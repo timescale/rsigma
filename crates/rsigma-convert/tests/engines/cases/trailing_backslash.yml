@@ -1,0 +1,17 @@
+description: A value ending in a backslash matches that backslash, in endswith and exact matches.
+rule:
+  title: trailing backslash
+  logsource: {category: process_creation, product: windows}
+  detection:
+    ends:
+      CommandLine|endswith: '\Temp\'
+    exact:
+      Image: 'C:\Windows\'
+    condition: ends or exact
+events:
+  - {CommandLine: 'cd C:\Temp\'}
+  - {CommandLine: 'cd C:\Temp'}
+  - {Image: 'C:\Windows\'}
+  - {Image: 'C:\Windows'}
+  - {Image: 'c:\windows\'}
+matches: [0, 2, 4]

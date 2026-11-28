@@ -45,6 +45,9 @@ pub enum ConvertError {
     #[error("invalid `fields` entry {entry:?}: {reason}")]
     InvalidSelectField { entry: String, reason: String },
 
+    #[error("query template placeholder {{{placeholder}}}: {reason}")]
+    InvalidQueryTemplate { placeholder: String, reason: String },
+
     #[error("pipeline error: {0}")]
     Pipeline(#[from] rsigma_eval::error::EvalError),
 }

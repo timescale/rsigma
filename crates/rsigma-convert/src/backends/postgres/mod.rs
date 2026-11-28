@@ -9,6 +9,7 @@
 mod correlation;
 mod jsonb;
 mod select;
+mod template;
 #[cfg(test)]
 mod tests;
 
@@ -172,6 +173,66 @@ fn relation_ident(name: &str) -> Result<String> {
     } else {
         name.to_string()
     })
+}
+
+/// A PostgreSQL string constant holding `s` that reads the same whatever
+/// `standard_conforming_strings` is set to.
+///
+/// With the setting off, a backslash in a plain `'...'` constant starts an
+/// escape, so a value holding one becomes an escape string constant
+/// (`E'...'`) with each backslash doubled. Every other value stays a plain
+/// constant. Single quotes are doubled in both forms.
+///
+/// ```
+/// use rsigma_convert::backends::postgres::string_literal;
+///
+/// assert_eq!(string_literal("it's"), "'it''s'");
+/// assert_eq!(string_literal(r"C:\Temp\"), r"E'C:\\Temp\\'");
+/// ```
+pub fn string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 3);
+    if s.contains('\\') {
+        out.push('E');
+    }
+    out.push('\'');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The `LIKE` pattern matching `pattern`, with `%` added before it for an
+/// `endswith` or `contains` match and after it for a `startswith` or
+/// `contains` match. `%`, `_`, and `\` in the value are escaped with `LIKE`'s
+/// default `\` escape character.
+fn like_pattern(pattern: &IrPattern, leading: bool, trailing: bool) -> String {
+    let mut out = String::with_capacity(pattern.parts.len() + 2);
+    if leading {
+        out.push('%');
+    }
+    for part in &pattern.parts {
+        match part {
+            IrPatternPart::Literal(s) => {
+                for ch in s.chars() {
+                    if matches!(ch, '%' | '_' | '\\') {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+            }
+            IrPatternPart::WildcardMulti => out.push('%'),
+            IrPatternPart::WildcardSingle => out.push('_'),
+        }
+    }
+    if trailing {
+        out.push('%');
+    }
+    out
 }
 
 /// Flatten a keyword [`IrPattern`] to its text form for full-text search,
@@ -525,72 +586,12 @@ impl PostgresBackend {
         let f = self.field_expr(field)?;
         Ok(if is_text {
             format!(
-                "(CASE WHEN {f} ~ '^[-+]?([0-9]{{1,100}}\\.?[0-9]{{0,100}}|\\.[0-9]{{1,100}})([eE][-+]?[0-9]{{1,3}})?$' \
+                "(CASE WHEN {f} ~ '^[-+]?([0-9]{{1,100}}[.]?[0-9]{{0,100}}|[.][0-9]{{1,100}})([eE][-+]?[0-9]{{1,3}})?$' \
                  THEN ({f})::numeric END)"
             )
         } else {
             f
         })
-    }
-
-    /// Escape a string value for use in a SQL single-quoted literal.
-    /// PostgreSQL uses `''` to escape single quotes inside string literals.
-    fn escape_sql_str(&self, s: &str) -> String {
-        s.replace('\'', "''")
-    }
-
-    /// Build an [`IrPattern`] into a SQL string literal with proper escaping and
-    /// wildcard translation for LIKE/ILIKE.
-    fn build_like_value_ir(&self, pattern: &IrPattern) -> String {
-        let mut result = String::with_capacity(pattern.parts.len() + 2);
-        result.push('\'');
-        for part in &pattern.parts {
-            match part {
-                IrPatternPart::Literal(s) => {
-                    for ch in s.chars() {
-                        match ch {
-                            '\'' => result.push_str("''"),
-                            '%' => result.push_str("\\%"),
-                            '_' => result.push_str("\\_"),
-                            '\\' => result.push_str("\\\\"),
-                            _ => result.push(ch),
-                        }
-                    }
-                }
-                IrPatternPart::WildcardMulti => result.push('%'),
-                IrPatternPart::WildcardSingle => result.push('_'),
-            }
-        }
-        result.push('\'');
-        result
-    }
-
-    /// Add `%` wildcards to a LIKE value based on modifier semantics.
-    /// The value is already a quoted `'...'` string from `build_like_value`.
-    fn wrap_like_wildcards(
-        &self,
-        quoted: &str,
-        is_contains: bool,
-        is_startswith: bool,
-        is_endswith: bool,
-    ) -> String {
-        if !is_contains && !is_startswith && !is_endswith {
-            return quoted.to_string();
-        }
-        let inner = &quoted[1..quoted.len() - 1];
-        let prefix = if is_contains || is_endswith { "%" } else { "" };
-        let suffix = if is_contains || is_startswith {
-            "%"
-        } else {
-            ""
-        };
-        format!("'{prefix}{inner}{suffix}'")
-    }
-
-    /// Build a plain SQL string literal from an [`IrPattern`] (no wildcards).
-    fn build_plain_value_ir(&self, pattern: &IrPattern) -> String {
-        let plain = pattern.as_plain().unwrap_or_default();
-        format!("'{}'", self.escape_sql_str(&plain))
     }
 }
 
@@ -757,12 +758,15 @@ impl Backend for PostgresBackend {
             _ => false,
         });
         if is_contains || is_startswith || is_endswith || has_wildcards || !(is_cased || caseless) {
-            let inner = self.build_like_value_ir(pattern);
-            let val = self.wrap_like_wildcards(&inner, is_contains, is_startswith, is_endswith);
+            let val = string_literal(&like_pattern(
+                pattern,
+                is_contains || is_endswith,
+                is_contains || is_startswith,
+            ));
             return Ok(ConvertResult::Query(format!("{f} {like_op} {val}")));
         }
 
-        let val = self.build_plain_value_ir(pattern);
+        let val = string_literal(&pattern.as_plain().unwrap_or_default());
         Ok(ConvertResult::Query(format!("{f} = {val}")))
     }
 
@@ -817,10 +821,10 @@ impl Backend for PostgresBackend {
         } else {
             pattern.to_string()
         };
-        let escaped_pattern = self.escape_sql_str(&pattern);
         let op = if flags.case_insensitive { "~*" } else { "~" };
         Ok(ConvertResult::Query(format!(
-            "{f} {op} '{escaped_pattern}'"
+            "{f} {op} {}",
+            string_literal(&pattern)
         )))
     }
 
@@ -847,7 +851,9 @@ impl Backend for PostgresBackend {
             (false, false) => format!("{address}(/(3[0-2]|[12]?[0-9]))?"),
         };
         Ok(ConvertResult::Query(format!(
-            "(CASE WHEN ({f})::text ~ '^{pattern}$' THEN ({f})::inet END) <<= '{cidr}'::cidr"
+            "(CASE WHEN ({f})::text ~ {} THEN ({f})::inet END) <<= {}::cidr",
+            string_literal(&format!("^{pattern}$")),
+            string_literal(cidr)
         )))
     }
 
@@ -933,9 +939,9 @@ impl Backend for PostgresBackend {
         if plain.is_empty() {
             return Err(ConvertError::UnsupportedKeyword);
         }
-        let escaped = self.escape_sql_str(&plain);
         Ok(format!(
-            "to_tsvector('simple', {search_target}) @@ plainto_tsquery('simple', '{escaped}')"
+            "to_tsvector('simple', {search_target}) @@ plainto_tsquery('simple', {})",
+            string_literal(&plain)
         ))
     }
 
@@ -950,8 +956,7 @@ impl Backend for PostgresBackend {
         reject_nul_pattern("PostgreSQL", pattern)?;
         let search_target = self.keyword_search_target(state)?;
         let like_op = if case_insensitive { "ILIKE" } else { "LIKE" };
-        let inner = self.build_like_value_ir(pattern);
-        let val = self.wrap_like_wildcards(&inner, true, false, false);
+        let val = string_literal(&like_pattern(pattern, true, true));
         Ok(format!("{search_target} {like_op} {val}"))
     }
 
@@ -961,9 +966,9 @@ impl Backend for PostgresBackend {
         state: &mut ConversionState,
     ) -> Result<String> {
         let search_target = self.keyword_search_target(state)?;
-        let v = value.to_string();
         Ok(format!(
-            "to_tsvector('simple', {search_target}) @@ plainto_tsquery('simple', '{v}')"
+            "to_tsvector('simple', {search_target}) @@ plainto_tsquery('simple', {})",
+            string_literal(&value.to_string())
         ))
     }
 
@@ -977,27 +982,14 @@ impl Backend for PostgresBackend {
     ) -> Result<String> {
         let qualified = self.resolve_table(&rule.custom_attributes, &state.processing_state)?;
 
-        let effective_tmpl = match state.get_state_str("query_expression_template") {
-            Some(t) => t.to_string(),
-            None => {
-                let (select, group_by) =
-                    self.select_list(&rule.fields, state.get_state_str("_output_format"), state)?;
-                format!("SELECT {select} FROM {{table}} WHERE {{query}}{group_by}")
-            }
-        };
-
-        // Rule metadata is free text, so it renders as string literal content
-        // on one line, which also keeps it inside a `--` comment.
-        Ok(render_query_template(&effective_tmpl, |key| match key {
-            "query" => Some(query.clone()),
-            "table" => Some(qualified.clone()),
-            "rule.title" => Some(sanitize_single_line(&rule.title).replace('\'', "''")),
-            "rule.id" => rule
-                .id
-                .as_ref()
-                .map(|id| sanitize_single_line(id).replace('\'', "''")),
-            _ => None,
-        }))
+        if let Some(tmpl) = state.get_state_str("query_expression_template") {
+            return template::render(tmpl, &query, &qualified, rule);
+        }
+        let (select, group_by) =
+            self.select_list(&rule.fields, state.get_state_str("_output_format"), state)?;
+        Ok(format!(
+            "SELECT {select} FROM {qualified} WHERE {query}{group_by}"
+        ))
     }
 
     fn finalize_query(
@@ -1102,7 +1094,7 @@ impl Backend for PostgresBackend {
 }
 
 /// A dotted-quad IPv4 address with octets from 0 to 255 and no leading zeros.
-const IPV4_ADDRESS_PATTERN: &str = "((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+const IPV4_ADDRESS_PATTERN: &str = "((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
 
 /// An IPv6 address in any RFC 4291 text form, following the RFC 3986
 /// `IPv6address` grammar.
