@@ -90,3 +90,7 @@ harness = false
 [[bench]]
 name = "windash"
 harness = false
+
+[[bench]]
+name = "placeholders"
+harness = false

@@ -1,0 +1,14 @@
+title: T
+logsource:
+    category: test
+detection:
+    sel:
+        F|contains|expand: plain
+        G|expand: "100\\%"
+        H|expand:
+            - a
+            - "%x%"
+    hosts:
+        list[any]:
+            .|expand: dc1
+    condition: sel or hosts

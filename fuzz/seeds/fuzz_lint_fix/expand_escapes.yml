@@ -1,0 +1,9 @@
+title: T
+logsource:
+    category: test
+detection:
+    sel:
+        - F|expand|all:
+            - one
+        - F|expand: "C:\\\\%x"
+    condition: sel
