@@ -483,37 +483,34 @@ impl<L> CorrelationEngine<L> {
     /// the whole collection. Without this batching, large rule sets
     /// (multi-thousand rules) hit an O(N²) rebuild cost on load.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
-        let mut compiled_batch = Vec::with_capacity(collection.rules.len());
-        if self.pipelines.is_empty() {
-            for rule in &collection.rules {
-                self.apply_custom_attributes(&rule.custom_attributes);
-                self.rule_ids
-                    .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
-                let compiled = crate::compiler::compile_rule(rule)?;
-                self.engine.check_runtime_placeholders(&compiled)?;
-                compiled_batch.push(compiled);
-            }
-        } else {
-            for rule in &collection.rules {
-                let mut transformed = rule.clone();
-                apply_pipelines(&self.pipelines, &mut transformed)?;
-                self.apply_custom_attributes(&transformed.custom_attributes);
-                self.rule_ids.push((
-                    transformed.id.clone(),
-                    transformed.name.clone(),
-                    transformed.title.clone(),
-                ));
-                // Bypass the inner engine's pipelines (would double-transform)
-                let compiled = crate::compiler::compile_rule(&transformed)?;
-                self.engine.check_runtime_placeholders(&compiled)?;
-                compiled_batch.push(compiled);
-            }
+        // Filters merge into their rules before the pipelines run, as in
+        // `Engine::add_collection`.
+        let first_counter = self.engine.filter_counter();
+        let rules = self.engine.merge_filters(collection);
+        let mut compiled_batch = Vec::with_capacity(rules.len());
+        for rule in &rules {
+            let transformed;
+            let rule = if self.pipelines.is_empty() {
+                rule
+            } else {
+                let mut owned = rule.clone();
+                apply_pipelines(&self.pipelines, &mut owned)?;
+                transformed = owned;
+                &transformed
+            };
+            self.apply_custom_attributes(&rule.custom_attributes);
+            self.rule_ids
+                .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
+            // Bypass the inner engine's pipelines (would double-transform)
+            let compiled = crate::compiler::compile_rule(rule)?;
+            self.engine.check_runtime_placeholders_with_filters(
+                &compiled,
+                &collection.filters,
+                first_counter,
+            )?;
+            compiled_batch.push(compiled);
         }
         self.engine.extend_compiled_rules(compiled_batch);
-        // Apply filter rules to the inner engine's detection rules
-        for filter in &collection.filters {
-            self.engine.apply_filter(filter)?;
-        }
         for corr in &collection.correlations {
             self.add_correlation(corr)?;
         }

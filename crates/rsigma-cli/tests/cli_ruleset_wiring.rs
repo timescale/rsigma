@@ -523,7 +523,8 @@ fn explicit_pipeline_overrides_the_ruleset_pipeline() {
             "--pipeline",
             "ecs_windows",
             "--event",
-            r#"{"process.executable":"C:\\Windows\\System32\\whoami.exe","User":"SYSTEM"}"#,
+            // The pipeline maps the filter's `User` too.
+            r#"{"process.executable":"C:\\Windows\\System32\\whoami.exe","user.name":"SYSTEM"}"#,
             "--emit-detections",
             "--output-format",
             "json",

@@ -1152,6 +1152,75 @@ fn correlation_engine_forwards_the_runtime_placeholder_policy() {
     );
 }
 
+const MAPPED_FILTER: &str = r#"
+title: Base
+id: 11111111-2222-4333-8444-555555555555
+logsource:
+    product: windows
+detection:
+    sel:
+        EventID: 1
+    condition: sel
+---
+title: Allowed
+logsource:
+    product: windows
+filter:
+    rules:
+        - 11111111-2222-4333-8444-555555555555
+    selection:
+        Host|expand: '%allowed%'
+    condition: not selection
+"#;
+
+const MAPPING_PIPELINE: &str = "name: p\nvars:\n  allowed: [dc1]\ntransformations:\n  - type: value_placeholders\n  - type: field_name_mapping\n    mapping:\n      Host: Computer\n";
+
+#[test]
+fn pipelines_reach_filter_rules() {
+    let collection = parse_sigma_yaml(MAPPED_FILTER).unwrap();
+    let pipeline = crate::pipeline::parse_pipeline(MAPPING_PIPELINE).unwrap();
+    let allowed = json!({"EventID": 1, "Computer": "dc1"});
+    let other = json!({"EventID": 1, "Computer": "dc2"});
+
+    let mut engine = Engine::new_with_pipeline(pipeline.clone());
+    engine.add_collection(&collection).unwrap();
+    assert!(engine.rules()[0].runtime_placeholders().is_empty());
+    assert!(engine.evaluate(&JsonEvent::borrow(&allowed)).is_empty());
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&other)).len(), 1);
+
+    let mut corr = crate::CorrelationEngine::new(crate::CorrelationConfig::default());
+    corr.add_pipeline(pipeline);
+    corr.add_collection(&collection).unwrap();
+    assert!(
+        corr.process_event_at(&JsonEvent::borrow(&allowed), 1)
+            .is_empty()
+    );
+    assert_eq!(
+        corr.process_event_at(&JsonEvent::borrow(&other), 2).len(),
+        1
+    );
+}
+
+#[test]
+fn filters_from_separate_collections_do_not_collide() {
+    let mut engine = Engine::new();
+    engine
+        .add_collection(&parse_sigma_yaml(MAPPED_FILTER).unwrap())
+        .unwrap();
+    let second = MAPPED_FILTER
+        .replace(
+            "11111111-2222-4333-8444-555555555555",
+            "11111111-2222-4333-8444-666666666666",
+        )
+        .replace("Host|expand: '%allowed%'", "User: admin");
+    engine
+        .add_collection(&parse_sigma_yaml(&second).unwrap())
+        .unwrap();
+    let mut keys: Vec<&String> = engine.rules()[1].detections.keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["__filter_1_v_selection", "sel"]);
+}
+
 #[test]
 fn field_less_expand_items_search_every_value() {
     let rule = |item: &str, value: &str, condition: &str| {

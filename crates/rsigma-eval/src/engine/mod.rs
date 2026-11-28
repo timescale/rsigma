@@ -15,7 +15,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rsigma_parser::{FilterRule, FilterRuleTarget, LogSource, SigmaCollection, SigmaRule};
+use rsigma_parser::{FilterRule, LogSource, SigmaCollection, SigmaRule};
 
 use rsigma_ir::{IrRule, LowerOptions, lower_rule};
 
@@ -34,6 +34,7 @@ use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 use bloom_index::{BloomCache, BloomLookup, FieldBloomIndex};
 
 pub use filters::apply_filters;
+pub(crate) use filters::apply_filters_from;
 use filters::{
     FilterTarget, filter_detection_key, filter_targets, logsource_compatible, logsource_matches,
     namespaced_filter_condition, stable_references,
@@ -424,6 +425,18 @@ impl<L> Engine<L> {
     /// Fail with [`EvalError::RuntimePlaceholder`] when runtime placeholders
     /// are rejected and `rule` has some.
     pub(crate) fn check_runtime_placeholders(&self, rule: &CompiledRule) -> Result<()> {
+        self.check_runtime_placeholders_with_filters(rule, &[], 0)
+    }
+
+    /// [`Self::check_runtime_placeholders`] for a rule that `filters`,
+    /// numbered from `first_counter`, were merged into: when every
+    /// placeholder comes from one filter, the error names that filter.
+    pub(crate) fn check_runtime_placeholders_with_filters(
+        &self,
+        rule: &CompiledRule,
+        filters: &[FilterRule],
+        first_counter: usize,
+    ) -> Result<()> {
         if !self.reject_runtime_placeholders {
             return Ok(());
         }
@@ -431,8 +444,19 @@ impl<L> Engine<L> {
         if placeholders.is_empty() {
             return Ok(());
         }
+        let mut sources = rule.detections.iter().filter_map(|(key, detection)| {
+            let mut names = Vec::new();
+            detection.collect_placeholders(&mut names);
+            (!names.is_empty())
+                .then(|| filters::injecting_filter(key, filters, first_counter).map(|f| &f.title))
+        });
+        let first = sources.next().flatten();
+        let named = match first {
+            Some(title) if sources.all(|other| other == Some(title)) => title.clone(),
+            _ => rule.title.clone(),
+        };
         Err(EvalError::RuntimePlaceholder {
-            rule: rule.title.clone(),
+            rule: named,
             placeholders: placeholders.into_iter().map(str::to_string).collect(),
         })
     }
@@ -487,20 +511,41 @@ impl<L> Engine<L> {
         errors
     }
 
-    /// Add all detection rules from a parsed collection, then apply filters.
+    /// Add all detection rules from a parsed collection, with its filters.
     ///
-    /// Filter rules modify referenced detection rules by appending exclusion
-    /// conditions. Correlation rules are handled by `CorrelationEngine`.
-    /// The inverted index is rebuilt once after all rules and filters are loaded.
+    /// Filter rules are merged into the detection rules they target before
+    /// the pipelines run (see [`apply_filters`]), as conversion and pySigma
+    /// do, so field mappings and placeholder pipelines reach the filters'
+    /// fields too. Correlation rules are handled by `CorrelationEngine`.
+    /// The inverted index is rebuilt once after all rules are loaded.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
-        for rule in &collection.rules {
-            self.compile_and_store(rule)?;
-        }
-        for filter in &collection.filters {
-            self.apply_filter_no_rebuild(filter)?;
+        let first_counter = self.filter_counter;
+        for rule in self.merge_filters(collection) {
+            self.compile_and_store_with_filters(&rule, &collection.filters, first_counter)?;
         }
         self.rebuild_index();
         Ok(())
+    }
+
+    /// The number the next applied filter's injected detections get.
+    pub(crate) fn filter_counter(&self) -> usize {
+        self.filter_counter
+    }
+
+    /// The collection's detection rules with its filters merged in, numbering
+    /// the injected detections after any filters this engine applied before.
+    pub(crate) fn merge_filters(&mut self, collection: &SigmaCollection) -> Vec<SigmaRule> {
+        if collection.filters.is_empty() {
+            return collection.rules.clone();
+        }
+        let (rules, applied) = apply_filters_from(collection, self.filter_counter);
+        self.filter_counter += collection.filters.len();
+        for (filter, applied) in collection.filters.iter().zip(applied) {
+            if !applied {
+                filters::warn_unapplied_filter(filter);
+            }
+        }
+        rules
     }
 
     /// Lower a rule to HIR (applying any configured pipelines first), compile
@@ -512,9 +557,18 @@ impl<L> Engine<L> {
     /// Both pushes happen only after lowering and compilation succeed, so a
     /// failing rule leaves neither vector mutated.
     fn compile_and_store(&mut self, rule: &SigmaRule) -> Result<()> {
+        self.compile_and_store_with_filters(rule, &[], 0)
+    }
+
+    fn compile_and_store_with_filters(
+        &mut self,
+        rule: &SigmaRule,
+        filters: &[FilterRule],
+        first_counter: usize,
+    ) -> Result<()> {
         let ir = self.lower_with_pipelines(rule)?;
         let compiled = compile_to_compiled(&ir)?;
-        self.check_runtime_placeholders(&compiled)?;
+        self.check_runtime_placeholders_with_filters(&compiled, filters, first_counter)?;
         self.store(ir, compiled);
         Ok(())
     }
@@ -632,6 +686,11 @@ impl<L> Engine<L> {
     }
 
     /// Apply a filter rule to all referenced detection rules and rebuild the index.
+    ///
+    /// The filter's detections are compiled as written: the engine's pipelines
+    /// transform rules when they load, and a filter applied to loaded rules
+    /// comes after that. Load filters with [`Engine::add_collection`] to have
+    /// the pipelines reach them.
     pub fn apply_filter(&mut self, filter: &FilterRule) -> Result<()> {
         self.apply_filter_no_rebuild(filter)?;
         self.rebuild_index();
@@ -698,14 +757,8 @@ impl<L> Engine<L> {
             matched_any = true;
         }
 
-        if let FilterRuleTarget::Specific(_) = &filter.rules
-            && !matched_any
-        {
-            log::warn!(
-                "filter '{}' references rules {:?} but none matched any loaded rule",
-                filter.title,
-                filter.rules
-            );
+        if !matched_any {
+            filters::warn_unapplied_filter(filter);
         }
 
         Ok(())

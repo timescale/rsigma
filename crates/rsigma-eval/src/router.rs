@@ -288,9 +288,8 @@ impl PartitionFallback {
             for pipeline in &self.pipelines {
                 engine.add_pipeline(pipeline.clone());
             }
-            let removed: Vec<&SigmaRule> = self
-                .collection
-                .rules
+            let merged = crate::apply_filters(&self.collection);
+            let removed: Vec<&SigmaRule> = merged
                 .iter()
                 .filter(|r| !rule_product_kept(r, &self.kept_products))
                 .collect();
@@ -299,14 +298,6 @@ impl PartitionFallback {
                     "schema routing: rule '{}' left out by partitioning failed to compile: {error}",
                     removed[idx].title
                 );
-            }
-            for filter in &self.collection.filters {
-                if let Err(error) = engine.apply_filter(filter) {
-                    log::warn!(
-                        "schema routing: filter '{}' failed to apply to the rules left out by partitioning: {error}",
-                        filter.title
-                    );
-                }
             }
             engine
         }
