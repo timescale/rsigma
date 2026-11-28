@@ -62,7 +62,9 @@ Each type computes one number per group and window, the `aggregated_value` in th
 | `temporal` | Number of distinct referenced rules that matched. Fires when all of them did, unless `condition` says otherwise. | no | Several techniques from one host in a short span |
 | `temporal_ordered` | Same as `temporal`, but the rules must match in the order listed in `rules`. | no | Attack chains: access, then escalation, then exfiltration |
 
-The four numeric types read `field` as a number. Integers, floats, and numeric strings such as `"4096"` count; any other value is skipped. When several fields are listed, only the first is used.
+The four numeric types read `field` as a number. Integers, floats, and numeric strings such as `"4096"` count; any other value is skipped. They take a single field; a list of fields is rejected when the rules load.
+
+A window that no event has added a value to never fires, whatever the condition. An event that matches a referenced rule but lacks `field`, or carries a non-numeric value for a numeric type, adds nothing, so a correlation with only an upper bound such as `lt: 3` fires once at least one event in the window carried the field, not on events that never had it. {{ added "unreleased" }}
 
 ### Counting distinct values
 
@@ -275,7 +277,40 @@ correlation:
         gte: 2
 ```
 
-Here `brute_burst` is the `name` of the first correlation. Only the top of a chain produces output; the correlations below it update its state silently unless a referencing correlation has `generate: true` or `--emit-detections` is on. A parent's `group-by` fields must all be in its child's `group-by`, because a child passes on only its own group key. Chains can be up to ten levels deep, and cycles are rejected when the rules load. A parent in `full` or `refs` event mode carries the events its children kept when they fired.
+Here `brute_burst` is the `name` of the first correlation. Only the top of a chain produces output; the correlations below it update its state silently unless a referencing correlation has `generate: true` or `--emit-detections` is on. Chains can be up to ten levels deep, and cycles are rejected when the rules load. A parent in `full` or `refs` event mode carries the events its children kept when they fired.
+
+A child passes on only its own group key, so a parent can read only the child's `group-by` fields. Each of the parent's `group-by` fields, read through the parent's [aliases](#aliases) for that child, must be in the child's `group-by`. {{ added "unreleased" }}
+
+A value-aggregating parent (`value_count`, `value_sum`, `value_avg`, `value_percentile`, or `value_median`) takes the value of its `field` from each firing of the child, so `field` must be in the child's `group-by` too. `value_count` counts the distinct values the child's firings carry, and the numeric types aggregate one number per firing. This one fires when bursts of failed logins against one user come from three different source addresses within an hour: {{ added "unreleased" }}
+
+```yaml
+title: Brute force burst per source
+name: burst_per_source
+correlation:
+    type: event_count
+    rules:
+        - failed_login
+    group-by:
+        - User
+        - SourceIp
+    timespan: 5m
+    condition:
+        gte: 5
+---
+title: Brute force bursts from several sources
+correlation:
+    type: value_count
+    rules:
+        - burst_per_source
+    group-by:
+        - User
+    timespan: 1h
+    condition:
+        field: SourceIp
+        gte: 3
+```
+
+A parent that needs a field its child does not group by is rejected when the rules load, and [`rule lint`](../reference/lint-rules.md) reports it as `chained_correlation_field_missing`, so the mismatch shows up before the rules are deployed. {{ added "unreleased" }}
 
 ## After a correlation fires
 
@@ -315,7 +350,7 @@ When several daemons share a NATS consumer group, each replica keeps its own sta
 - Pipe a file of events through `rsigma engine eval -r rules/` to check that a correlation fires. If it does not, add `--dump-correlation-state` to print each group's current value, threshold, and window entries at the end of the run. An absence correlation fires at the end of the input when its deadline is reached, and the dump prints after that finalization. {{ added "unreleased" }}
 - Attach timestamped example events to the rule with `rsigma.exemplars` and run [`rule test`](../cli/rule/test.md). Correlation exemplars use an `events` list with relative `offset`s; see [Custom Attributes](../reference/custom-attributes.md). An absence exemplar fires at the end of the listed events when the missing rule never arrived.
 - [`rule backtest`](../cli/rule/backtest.md) resets correlation state for each corpus file, so keep the events of one incident in one file.
-- [`rule lint`](linting-rules.md) checks correlation structure, such as a value type without `field`, a non-numeric threshold, or a session window without `gap`. The [lint rule reference](../reference/lint-rules.md#correlation-rules-24) lists every check.
+- [`rule lint`](linting-rules.md) checks correlation structure, such as a value type without `field`, a non-numeric threshold, a session window without `gap`, or a chained correlation that needs a field its child does not group by. The [lint rule reference](../reference/lint-rules.md#correlation-rules-25) lists every check.
 - [`rule draft --groups`](rule-drafting.md#drafting-correlations) turns example incidents into per-step detections and a `temporal` or `temporal_ordered` correlation. It infers the group-by, order, and window, and embeds an exemplar that `rule test` can run.
 
 [Troubleshooting](../getting-started/troubleshooting.md#a-correlation-never-fires) collects the common causes of a correlation that never fires.

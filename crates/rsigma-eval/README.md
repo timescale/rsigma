@@ -280,7 +280,8 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 ### Core Features
 
 - **Group-by partitioning**: composite keys with field aliasing across referenced rules
-- **Correlation chaining**: correlation results propagate to higher-level correlations and those parent firings are emitted (max depth: **10**, `MAX_CHAIN_DEPTH`). A correlation referenced by another correlation follows the generate flag below, so by default only the top of a chain is output
+- **Correlation chaining**: correlation results propagate to higher-level correlations and those parent firings are emitted (max depth: **10**, `MAX_CHAIN_DEPTH`). A correlation referenced by another correlation follows the generate flag below, so by default only the top of a chain is output. A child passes on only its group key: a value-aggregating parent reads its `field` from it, and `add_collection` rejects a parent that needs a group-by or condition field the child does not group by
+- **Empty windows**: a window nothing has contributed a value to never fires, so an upper-bound condition such as `lt: 3` does not fire on events that lack the condition field
 - **Temporal counting**: `temporal` and `temporal_ordered` thresholds count distinct referenced rules, so a rule listed twice in `rules` counts once
 - **Extended temporal conditions**: boolean expressions over rule references (e.g. `rule_a and rule_b and not rule_c`)
 - **Absence correlations**: a negated rule reference means the correlation fires at a deadline when that rule did not match; a condition with only one negated rule is a deadman alert. The engine keeps a per-tenant event-time clock, fires pending obligations from it or from `finalize()`, and reports an `AbsenceDetail` on the result. See `WindowState::Absence`, `Obligation`, `Deadman`, and `AbsenceCounters`

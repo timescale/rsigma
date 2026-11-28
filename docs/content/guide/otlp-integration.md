@@ -31,6 +31,8 @@ cargo install --locked rsigma --features daemon-otlp
 
 With the feature compiled in, the OTLP endpoints are always active, regardless of `--input`. You can pair OTLP ingestion with another primary source (`--input nats://...` or `--input http`) on the same daemon. OTLP logs and the primary source feed into the same engine.
 
+OTLP records are always decoded as JSON, whatever `--input-format` says, because the receiver flattens each record into a JSON event itself. `--input-format` applies only to the primary source, so a daemon reading CEF, logfmt, syslog, or plain text from `--input` still evaluates field-based rules against its OTLP records. {{ added "unreleased" }} A [raw-stage tap](../cli/engine/tap.md) captures OTLP records only when `--input-format` is `auto` or `json`, so a raw fixture always replays with the daemon's input format; the decoded stage captures them under every format.
+
 ```bash
 rsigma engine daemon -r rules/ --input http --api-addr 127.0.0.1:9090
 ```

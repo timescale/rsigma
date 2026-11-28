@@ -79,6 +79,8 @@ When `--input-format auto`, RSigma only attempts syslog on lines that start with
 
 `logfmt` is the `key=value key="quoted value"` format used by Go services. Hand-rolled parser, zero external dependencies, supports escaped quotes and bare keys.
 
+Inside a quoted value, `\"` is a literal quote and `\\` a literal backslash; any other backslash, including one at the end of an unterminated value, is kept as written. Values are UTF-8 text, so `user="José"` and `user=José` yield the same `José`, and a rule with a non-ASCII value matches either form. {{ added "unreleased" }}
+
 ```bash
 rsigma engine eval -r rules/ --input-format logfmt < app.log
 ```
@@ -101,8 +103,10 @@ rsigma engine eval -r rules/ --input-format cef < arcsight.log
 
 The parser produces:
 
-- `cef.version`, `cef.device_vendor`, `cef.device_product`, `cef.device_version`, `cef.signature_id`, `cef.name`, `cef.severity` (the seven header fields).
+- `cef_version`, `deviceVendor`, `deviceProduct`, `deviceVersion`, `signatureId`, `name`, and `severity` (the seven header fields).
 - Every extension key/value pair as a top-level field.
+
+In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "unreleased" }}
 
 Build with the `cef` feature:
 
@@ -177,7 +181,7 @@ OpenTelemetry Protocol log ingestion is wired into the daemon's API server, not 
 rsigma engine daemon -r rules/ --input http --api-addr 127.0.0.1:9090
 ```
 
-When the daemon is built with `daemon-otlp`, the OTLP endpoints are always active regardless of `--input`. You can pair OTLP ingestion with NATS or stdin input on the same daemon.
+When the daemon is built with `daemon-otlp`, the OTLP endpoints are always active regardless of `--input`. You can pair OTLP ingestion with NATS or stdin input on the same daemon. OTLP records are decoded as JSON whatever `--input-format` is set to; the flag applies to the primary source only. {{ added "unreleased" }}
 
 ```bash
 curl -X POST http://localhost:9090/v1/logs \

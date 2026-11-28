@@ -137,7 +137,9 @@ routing:
       pipelines: [my_vendor_map.yml]
 ```
 
-Aliasing affects routing only: the alias keeps its own classification label and implied logsource (so `ecs_windows` still contributes `product: windows`), but binds where its canonical binds. A direct binding for the alias itself always takes precedence over the alias.
+An alias keeps its own classification label and implied logsource (so `ecs_windows` still contributes `product: windows`), but binds where its canonical binds. A direct binding for the alias itself always takes precedence over the alias. Aliases chain: with `my_win: ecs_windows` and the built-in `ecs_windows: ecs`, a `my_win` event routes to the first schema on that chain with a binding. `config validate` reports an alias that leads back to itself. {{ added "unreleased" }}
+
+The same aliases apply to [ruleset `when` bindings](rulesets.md#several-rulesets-side-by-side): a ruleset bound to `ecs` receives `ecs_windows` and `ecs_linux` events, and `routing.aliases` from `--schema-config` count there too. {{ added "unreleased" }}
 
 Attach or override a schema's implied logsource per binding:
 
