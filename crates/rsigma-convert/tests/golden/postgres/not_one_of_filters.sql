@@ -1,1 +1,1 @@
-SELECT * FROM security_events WHERE ("Image" ILIKE '%\\a.exe' OR "Image" ILIKE '%\\b.exe') AND "CommandLine" ILIKE '%x%' AND ("CommandLine" ILIKE '%shell32%' OR "ParentImage" ILIKE '%\\explorer.exe') IS NOT TRUE
+SELECT * FROM security_events WHERE ("Image" ILIKE E'%\\\\a.exe' OR "Image" ILIKE E'%\\\\b.exe') AND "CommandLine" ILIKE '%x%' AND ("CommandLine" ILIKE '%shell32%' OR "ParentImage" ILIKE E'%\\\\explorer.exe') IS NOT TRUE

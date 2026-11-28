@@ -231,6 +231,11 @@ path = "fuzz_targets/fuzz_postgres_select_fields.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_postgres_literal"
+path = "fuzz_targets/fuzz_postgres_literal.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_lucene_frontend"
 path = "fuzz_targets/fuzz_lucene_frontend.rs"
 doc = false

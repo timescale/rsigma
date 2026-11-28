@@ -167,6 +167,10 @@ rsigma backend convert -r rules/ -t lynxdb -p pipeline.yml
 
 When a Sigma rule specifies `fields:`, the backend emits `SELECT field1, field2, ...` instead of `SELECT *`. Each entry must be `*`, a field name, or a `count`, `sum`, `avg`, `min`, or `max` call over a field (or `count(*)`), with an optional `AS alias`; anything else fails with `ConvertError::InvalidSelectField`. Fields and aliases are quoted like every other identifier, including reserved words such as `user`. An aggregate call groups the query by the other listed fields, and in JSONB mode extracted fields are aliased with their Sigma names. Correlations embed each referenced rule's `default` query without its `fields` projection (`Backend::correlation_source_query`).
 
+### String constants
+
+Every string literal the PostgreSQL backend generates reads the same whatever `standard_conforming_strings` is set to on the server: a value that holds a backslash renders as an escape string constant with backslashes doubled (`E'C:\\Temp\\'`), and any other value as a plain constant (`'don''t'`). `backends::postgres::string_literal` renders a constant the same way. In a pipeline `query_expression_template`, `{rule.title}` and `{rule.id}` render for where the template places them (a `'...'` or `E'...'` constant, a quoted identifier, or a comment); anywhere else, or where the value could end its constant or comment, conversion fails with `ConvertError::InvalidQueryTemplate`.
+
 ### CLI backend options
 
 Backend configuration can be set via `-O key=value` flags on the CLI, which are wired through to `PostgresBackend::from_options`. Recognized keys: `table`, `schema`, `database`, `timestamp_field`, `json_field`, `correlation_method`, `gap`.

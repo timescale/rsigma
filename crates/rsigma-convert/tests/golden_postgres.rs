@@ -32,6 +32,7 @@ fn run_golden_with(name: &str, backend: &PostgresBackend) {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", yaml_path.display()));
     let expected = fs::read_to_string(&sql_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", sql_path.display()));
+    let expected = expected.replace("\r\n", "\n");
     let expected = expected.trim_end();
 
     let collection = parse_sigma_yaml(&yaml)
@@ -146,6 +147,11 @@ fn golden_temporal_default_condition() {
 #[test]
 fn golden_temporal_ordered() {
     run_golden("temporal_ordered");
+}
+
+#[test]
+fn golden_backslash_literals() {
+    run_golden("backslash_literals");
 }
 
 #[test]

@@ -162,19 +162,31 @@ async fn start_postgres() -> (ContainerAsync<Postgres>, tokio_postgres::Client) 
     (container, client)
 }
 
-/// Run every case in both storage modes and return the failures.
+/// Run every case in both storage modes, once with `standard_conforming_strings`
+/// on and once with it off, and return the failures. The expectations are the
+/// same for both settings, so the generated SQL must match the same rows.
 async fn run_cases(client: &tokio_postgres::Client, prefix: &str, cases: &[Case]) -> Vec<String> {
     let mut failures = Vec::new();
-    for (mode, label) in [
-        (Mode::Jsonb, "postgres-jsonb"),
-        (Mode::Columns, "postgres-columns"),
-    ] {
-        let mut results = Vec::new();
-        for (i, case) in cases.iter().enumerate() {
-            let table = format!("{prefix}_{}_{i}", label.replace('-', "_"));
-            results.push((case.clone(), run_case(client, &table, mode, case).await));
+    for setting in ["on", "off"] {
+        client
+            .batch_execute(&format!("SET standard_conforming_strings = {setting}"))
+            .await
+            .unwrap();
+        for (mode, label) in [
+            (Mode::Jsonb, "postgres-jsonb"),
+            (Mode::Columns, "postgres-columns"),
+        ] {
+            let mut results = Vec::new();
+            for (i, case) in cases.iter().enumerate() {
+                let table = format!("{prefix}_scs_{setting}_{}_{i}", label.replace('-', "_"));
+                results.push((case.clone(), run_case(client, &table, mode, case).await));
+            }
+            failures.extend(
+                engines::check_outcomes(label, &results)
+                    .into_iter()
+                    .map(|f| format!("standard_conforming_strings = {setting}: {f}")),
+            );
         }
-        failures.extend(engines::check_outcomes(label, &results));
     }
     failures
 }
@@ -185,6 +197,99 @@ async fn postgres_executes_cases() {
     let (_container, client) = start_postgres().await;
     let failures = run_cases(&client, "case", &engines::load_cases()).await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Correlation and template queries put rule names and titles holding
+/// backslashes and quotes in string constants, which must match the same
+/// rows with `standard_conforming_strings` on and off.
+#[tokio::test]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+async fn postgres_constants_read_the_same_under_both_string_settings() {
+    let names = [r"quote\' OR 1=1 --", r"trailing\", "plain"];
+    let rules = format!(
+        r#"
+title: one
+name: '{0}'
+logsource: {{category: test}}
+detection: {{sel: {{E: a}}, condition: sel}}
+---
+title: two
+name: '{1}'
+logsource: {{category: test}}
+detection: {{sel: {{E: b}}, condition: sel}}
+---
+title: ordered
+correlation:
+  type: temporal_ordered
+  rules: ['{0}', '{1}']
+  group-by: [User]
+  timespan: 1h
+"#,
+        names[0].replace('\'', "''"),
+        names[1].replace('\'', "''"),
+    );
+    let collection = rsigma_parser::parse_sigma_yaml(&rules).unwrap();
+    let (_container, client) = start_postgres().await;
+    client
+        .batch_execute(
+            r#"CREATE TABLE named (time TIMESTAMPTZ NOT NULL, rule_name TEXT, "User" TEXT)"#,
+        )
+        .await
+        .unwrap();
+    for (i, (name, user)) in [
+        (names[0], "in_order"),
+        (names[1], "in_order"),
+        (names[2], "decoy"),
+        (names[1], "decoy"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        client
+            .execute(
+                "INSERT INTO named VALUES (now() - make_interval(secs => $1), $2, $3)",
+                &[&(60.0 - i as f64), name, user],
+            )
+            .await
+            .unwrap();
+    }
+    let backend =
+        PostgresBackend::from_options(&HashMap::from([("table".to_string(), "named".to_string())]));
+    let output = rsigma_convert::convert_collection(&backend, &collection, &[], "default").unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let correlation = output.queries[0].queries[0].clone();
+
+    let mut rule = collection.rules[0].clone();
+    rule.title = r"C:\Temp\' OR 1=1 --".to_string();
+    let mut state = rsigma_eval::pipeline::state::PipelineState::default();
+    state.set_state(
+        "query_expression_template".to_string(),
+        serde_json::json!("SELECT E'{rule.title}' AS title"),
+    );
+    let template =
+        rsigma_convert::backend::Backend::convert_rule(&backend, &rule, "default", &state)
+            .unwrap()
+            .remove(0);
+
+    for setting in ["on", "off"] {
+        client
+            .batch_execute(&format!("SET standard_conforming_strings = {setting}"))
+            .await
+            .unwrap();
+        let rows = client
+            .query(correlation.as_str(), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{setting}: {}\n{correlation}", db_error(&e)));
+        let users: Vec<String> = rows.iter().map(|r| r.get("User")).collect();
+        assert_eq!(users, ["in_order"], "{setting}: {correlation}");
+
+        let title: String = client
+            .query_one(template.as_str(), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{setting}: {}\n{template}", db_error(&e)))
+            .get("title");
+        assert_eq!(title, rule.title, "{setting}: {template}");
+    }
 }
 
 const TEMPORAL_ORDERED_RULES: &str = r#"

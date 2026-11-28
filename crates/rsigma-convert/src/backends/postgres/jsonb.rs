@@ -11,7 +11,7 @@ mod tests;
 use rsigma_ir::{IrDetection, IrDetectionItem};
 use rsigma_parser::ArrayQuantifier;
 
-use super::{PostgresBackend, is_field_key};
+use super::{PostgresBackend, is_field_key, string_literal};
 use crate::error::{ConvertError, Result};
 use crate::state::ConversionState;
 
@@ -55,12 +55,8 @@ pub(super) fn jsonb_path(base: &str, field: &str, as_text: bool) -> Result<Strin
         let text = as_text && i == last;
         match op {
             FieldOp::Key(k) => {
-                let escaped = k.replace('\'', "''");
-                if text {
-                    expr.push_str(&format!("->>'{escaped}'"));
-                } else {
-                    expr.push_str(&format!("->'{escaped}'"));
-                }
+                expr.push_str(if text { "->>" } else { "->" });
+                expr.push_str(&string_literal(k));
             }
             FieldOp::Index(n) => {
                 if text {

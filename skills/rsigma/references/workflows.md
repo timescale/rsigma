@@ -49,7 +49,7 @@ Guide: [Rule drafting](https://rsigma.io/guide/rule-drafting/).
 
 `hunt run -t postgres` converts detection rules, runs them read-only against a PostgreSQL archive within a `--since` and `--until` window, and writes the matching rows as NDJSON events. Run it with `--emit sql` first to review the queries without connecting. Pass the DSN through `RSIGMA_HUNT_DSN` rather than `--dsn` so the password stays out of the shell history.
 
-The output feeds `rule draft -e @file`, `rule tune --tp @file`, and `rule backtest --corpus file`. Its events carry the archive's native field names, so do not apply the mapping pipeline to them again. Correlation rules and other targets are refused; use `backend convert` for those. The per-rule `--limit` truncates output, and stderr says when it did. Guide: [Hunting in the Archive](https://rsigma.io/guide/hunting/).
+The output feeds `rule draft -e @file`, `rule tune --tp @file`, and `rule backtest --corpus file`. Its events carry the archive's native field names, so do not apply the mapping pipeline to them again. Correlation rules, other targets, and rules whose pipeline sets `query_expression_template` are refused; use `backend convert` for those. The per-rule `--limit` truncates output, and stderr says when it did. Guide: [Hunting in the Archive](https://rsigma.io/guide/hunting/).
 
 ## Curate a vendored rule set
 

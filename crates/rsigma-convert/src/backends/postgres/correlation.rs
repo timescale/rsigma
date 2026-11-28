@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use rsigma_eval::pipeline::state::PipelineState;
 use rsigma_parser::*;
 
+use super::string_literal;
 use crate::backend::Backend;
 use crate::error::{ConvertError, Result};
 
@@ -668,9 +669,9 @@ impl super::PostgresBackend {
             let rule_names = rule
                 .rules
                 .iter()
-                .map(|r| r.replace('\'', "''"))
+                .map(|r| string_literal(r))
                 .collect::<Vec<_>>()
-                .join("', '");
+                .join(", ");
             let time_filter = if include_time_filter {
                 format!(" AND {ts} >= NOW() - INTERVAL '{window_secs} seconds'")
             } else {
@@ -678,7 +679,7 @@ impl super::PostgresBackend {
             };
             Ok(format!(
                 "SELECT * FROM {default_table} \
-                 WHERE rule_name IN ('{rule_names}'){time_filter}"
+                 WHERE rule_name IN ({rule_names}){time_filter}"
             ))
         } else {
             let time_filter = if include_time_filter {
@@ -691,8 +692,8 @@ impl super::PostgresBackend {
                 .iter()
                 .flat_map(|(tbl, rules)| {
                     rules.iter().map(move |rule_ref| {
-                        let name = rule_ref.replace('\'', "''");
-                        format!("SELECT *, '{name}' AS rule_name FROM {tbl}{tf}")
+                        let name = string_literal(rule_ref);
+                        format!("SELECT *, {name} AS rule_name FROM {tbl}{tf}")
                     })
                 })
                 .collect();
@@ -724,7 +725,7 @@ impl super::PostgresBackend {
         let mut prev = source.to_string();
         for (i, rule_ref) in rule.rules.iter().enumerate() {
             let step = i + 1;
-            let name = rule_ref.replace('\'', "''");
+            let name = string_literal(rule_ref);
             let after = if i == 0 {
                 String::new()
             } else {
@@ -732,7 +733,7 @@ impl super::PostgresBackend {
             };
             ctes.push_str(&format!(
                 ", ordered_{step} AS (SELECT *, \
-                 MIN(CASE WHEN rule_name = '{name}'{after} THEN {ts} END) OVER {over} \
+                 MIN(CASE WHEN rule_name = {name}{after} THEN {ts} END) OVER {over} \
                  AS __step_{step} FROM {prev})"
             ));
             prev = format!("ordered_{step}");

@@ -1,0 +1,40 @@
+title: Backslash quote
+name: 'quote\'' OR 1=1 --'
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    exact:
+        CommandLine: 'x\'' OR 1=1 --'
+    trailing:
+        Image|endswith: '\System32\'
+    wildcard:
+        ParentImage: 'C:\\*\'
+    regex:
+        TargetFilename|re: '\x27\s*(--|;)'
+    plain:
+        ProcessId|cased: '1\'
+    keyword:
+        - '\'' OR 1=1 --'
+    condition: exact and trailing and wildcard and regex and plain and keyword
+---
+title: Trailing backslash
+name: 'trailing\'
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CurrentDirectory|startswith|cased: 'C:\Users\'
+    condition: selection
+---
+title: Ordered
+generate: true
+correlation:
+    type: temporal_ordered
+    rules:
+        - 'quote\'' OR 1=1 --'
+        - 'trailing\'
+    group-by:
+        - User
+    timespan: 1h

@@ -53,7 +53,7 @@ Keyword matching uses the `'simple'` text-search configuration (no language stem
 
 A keyword with `base64` or `base64offset` encodes to fragments of a longer base64 string, which full-text search can't find, so each fragment is a substring match over the same event text: `security_events::text ILIKE '%SUVY%'`, or `LIKE` with `cased`. {{ added "unreleased" }}
 
-Nested conditions are parenthesized by SQL precedence (`NOT` > `AND` > `OR`): an `OR` under an `AND`, such as a value list in a selection that also tests another field, becomes `("Image" ILIKE '%\\a.exe' OR "Image" ILIKE '%\\b.exe') AND "CommandLine" ILIKE '%x%'`, and every negation, such as `not 1 of filter_*`, becomes `(... OR ...) IS NOT TRUE`. {{ added "0.24.0" }}
+Nested conditions are parenthesized by SQL precedence (`NOT` > `AND` > `OR`): an `OR` under an `AND`, such as a value list in a selection that also tests another field, becomes `("Image" ILIKE E'%\\\\a.exe' OR "Image" ILIKE E'%\\\\b.exe') AND "CommandLine" ILIKE '%x%'`, and every negation, such as `not 1 of filter_*`, becomes `(... OR ...) IS NOT TRUE`. {{ added "0.24.0" }}
 
 A comparison on a missing field is NULL in SQL, and `NOT NULL` is still NULL, so `NOT` would drop an event that Sigma matches: `selection and not filter` must match when the event lacks the field `filter` tests. `IS NOT TRUE` maps NULL to true, which matches Sigma and the rsigma engine. {{ added "0.24.0" }}
 
@@ -61,9 +61,26 @@ Field names other than plain lowercase identifiers are double-quoted (`"CommandL
 
 A `"` inside a quoted field name is doubled (`"a""b"`), so it cannot end the identifier. {{ added "0.28.0" }}
 
+### String constants and `standard_conforming_strings`
+
+{{ added "unreleased" }}
+
+With `standard_conforming_strings` off, a backslash in a plain `'...'` constant starts an escape, so `'C:\Temp\'` would read as `C:Temp'` and run on into the rest of the query. A string literal that holds a backslash therefore renders as an escape string constant with each backslash doubled, which reads the same whatever the setting is: `"Image" ILIKE E'%\\\\System32\\\\'` for `Image|endswith: '\System32\'` (each backslash in the value is doubled once as the `LIKE` escape and again for the constant), `"CommandLine" ~ E'\\x27'` for a regex, and `rule_name IN (E'a\\b')` for a correlation over a rule named `a\b`. Literals without a backslash stay plain constants. The fixed patterns the backend adds for numeric casts and CIDR matching use `[.]` instead of `\.`, so they hold no backslash. `rsigma_convert::backends::postgres::string_literal` renders a constant this way for code that builds its own SQL.
+
 A lowercase field name that is a reserved PostgreSQL keyword, such as `user`, `group`, `order`, or `current_user`, is double-quoted too, in predicates, `fields`, `GROUP BY`, `PARTITION BY`, and aggregates. Unquoted, `user` and `current_user` read as the session user and `group` and `order` fail to parse. A table or schema name that is a reserved keyword is quoted in its lowercase form (`-O table=User` renders as `"user"`), so it names the same table an unquoted name would. {{ added "unreleased" }}
 
 A `query_expression_placeholders` template can use `{query}`, `{table}`, `{rule.title}`, and `{rule.id}`. Each placeholder is substituted once, so placeholder text inside a rule's values stays literal. The rule title and ID render with single quotes doubled, so place them inside a string literal such as `'{rule.title}'`. {{ added "0.28.0" }}
+
+The rule title and ID render for where the template places them, always on one line: {{ added "unreleased" }}
+
+- In an escape string constant (`E'{rule.title}'`), with backslashes and single quotes doubled. Use this form for metadata that can hold a backslash.
+- In a plain constant (`'{rule.title}'`) or a `U&'...'` constant, with single quotes doubled. A value with a backslash fails conversion, since no plain constant reads a backslash the same with `standard_conforming_strings` on and off.
+- In a quoted identifier (`"{rule.title}"`), with double quotes doubled.
+- In a `--` or `/* */` comment, as is. A value holding `/*` or `*/` fails conversion in a block comment.
+- In a dollar-quoted constant (`$$...$$`), as is. A value holding `$` fails conversion.
+- Anywhere else the text would read as SQL, so conversion fails with `InvalidQueryTemplate`.
+
+[`hunt run`](../../cli/hunt/run.md) refuses rules whose pipeline sets a template. {{ added "unreleased" }}
 
 ## Output formats
 

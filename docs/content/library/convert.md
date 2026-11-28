@@ -87,6 +87,8 @@ for result in &output.queries {
 
 `timestamp_field` and `json_field` must be plain SQL identifiers; conversion fails with `InvalidIdentifier` otherwise. `PostgresBackend::timestamp_column` returns the timestamp column as the backend renders it in SQL, quoted when it is mixed-case or a reserved word. {{ added "unreleased" }}
 
+`rsigma_convert::backends::postgres::string_literal(s)` renders `s` as a PostgreSQL string constant that reads the same whatever `standard_conforming_strings` is set to: `E'...'` with backslashes and single quotes doubled when `s` holds a backslash, `'...'` with single quotes doubled otherwise. The backend renders every string literal it generates this way. {{ added "unreleased" }}
+
 LynxDB has no CLI `-O` options; its only knob is the target index, controlled via pipeline `set_state` with `key: index` (default `main`).
 
 ## Writing a custom backend
@@ -116,6 +118,8 @@ See [Adding Backends](../developers/adding-backends.md) for the step-by-step wal
 `ConvertError` from `thiserror`. Variants include `RuleConversion` (a rule could not be converted with the chosen backend or format), `UnsupportedModifier`, `InvalidIdentifier` (a table, schema, `timestamp_field`, `json_field`, or JSONB path segment failed validation), and `Pipeline` (a pre-conversion pipeline step failed).
 
 `InvalidSelectField` reports a rule's `fields` entry outside the PostgreSQL SELECT list grammar, with the `entry` and a `reason`. {{ added "unreleased" }}
+
+`InvalidQueryTemplate` reports a PostgreSQL `query_expression_template` that places `{rule.title}` or `{rule.id}` where the rule's text would read as SQL or could end the surrounding constant or comment, with the `placeholder` and a `reason`. {{ added "unreleased" }}
 
 ## See also
 

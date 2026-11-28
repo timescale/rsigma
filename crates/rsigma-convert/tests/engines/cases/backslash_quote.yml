@@ -1,0 +1,14 @@
+description: A backslash before a single quote is literal and does not escape the quote.
+rule:
+  title: backslash quote
+  logsource: {category: process_creation, product: windows}
+  detection:
+    selection:
+      CommandLine|contains: 'a\''b'
+    condition: selection
+events:
+  - {CommandLine: "x a\\'b y"}
+  - {CommandLine: "x a'b y"}
+  - {CommandLine: "x a\\\\'b y"}
+  - {CommandLine: "x a\\b y"}
+matches: [0]

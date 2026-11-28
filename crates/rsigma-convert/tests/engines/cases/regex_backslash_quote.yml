@@ -1,0 +1,14 @@
+description: Backslash escapes in a regex reach the regex engine unchanged, next to a quote.
+rule:
+  title: regex backslash quote
+  logsource: {category: process_creation, product: windows}
+  detection:
+    selection:
+      CommandLine|re: '\x27\\$'
+    condition: selection
+events:
+  - {CommandLine: "echo '\\"}
+  - {CommandLine: "echo '$"}
+  - {CommandLine: "echo '"}
+  - {CommandLine: "echo \\"}
+matches: [0]

@@ -44,8 +44,12 @@ Two archive layouts are supported, selected by the backend's `-O` options:
 ## Safety posture
 
 - **Read-only is enforced by the session.** The session opens with `SET default_transaction_read_only = on` and `SET statement_timeout = <timeout>` before any hunt SQL runs, so even a buggy generated query cannot write and a pathological scan is bounded server-side. A dedicated read-only role for the DSN is still recommended defense in depth.
+- **Each query is isolated.** {{ added "unreleased" }} Each rule's query runs in its own `BEGIN READ ONLY` transaction that sets `SET LOCAL statement_timeout = <timeout>` and is rolled back when its rows are read. A setting one query changes, even for the session through `set_config(..., false)`, ends with its transaction, so a later query is still read-only and time-boxed.
+- **Literals read as generated.** {{ added "unreleased" }} The session sets `standard_conforming_strings = on` and checks it with `SHOW`, failing the hunt if the setting did not take effect (as behind a pooler that drops session settings). Generated literals do not depend on it: a value with a backslash renders as an `E'...'` constant.
+- **Only the default query shape runs.** {{ added "unreleased" }} A pipeline that sets `query_expression_template` for a rule, directly with `set_state` or through `query_expression_placeholders`, fails the hunt for both `--emit events` and `--emit sql`, since the template replaces the query the wrapper and these checks are built around. Convert such rules with `backend convert -t postgres` and run the query yourself.
+- **Bounded waits.** {{ added "unreleased" }} `--timeout` also bounds the connection, including the TLS handshake and authentication, and each query has a client-side deadline five seconds past it, so a server that stops answering cannot hang the hunt.
 - **DSN hygiene.** The connection string comes from `--dsn` or `RSIGMA_HUNT_DSN` (keeping the password out of `ps aux` and shell history). Logs and errors render a DSN rebuilt from the non-secret fields; the password never appears.
-- **TLS from the start.** rustls with the system root store; `sslmode` in the DSN is honored (`disable`, `prefer` with plaintext fallback, `require`).
+- **TLS from the start.** rustls with the system root store; `sslmode` in the DSN is honored (`disable`, `prefer` with plaintext fallback, `require`). With `prefer` (the default), a hunt against a host other than `localhost`, a loopback address, or a Unix socket warns on stderr when the server declined TLS and the session is unencrypted; add `sslmode=require` to refuse that connection instead. For an archive whose certificate a private CA signed, pass that CA with `--tls-ca`. {{ added "unreleased" }}
 
 ## Scope and alternatives
 

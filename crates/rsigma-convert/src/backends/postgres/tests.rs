@@ -32,7 +32,7 @@ pub(super) fn ipv4_in(expr: &str, cidr: &str, mask: bool) -> String {
     let octet = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
     let mask = if mask { "(/(3[0-2]|[12]?[0-9]))?" } else { "" };
     format!(
-        "(CASE WHEN ({expr})::text ~ '^({octet}\\.){{3}}{octet}{mask}$' THEN ({expr})::inet END) <<= '{cidr}'::cidr"
+        "(CASE WHEN ({expr})::text ~ '^({octet}[.]){{3}}{octet}{mask}$' THEN ({expr})::inet END) <<= '{cidr}'::cidr"
     )
 }
 
@@ -243,7 +243,7 @@ detection:
     assert_eq!(
         queries,
         vec![
-            r#"SELECT * FROM security_events WHERE "User" ILIKE 'NT AUTHORITY\\100\%\_x' AND "Group" = 'Admins_1'"#
+            r#"SELECT * FROM security_events WHERE "User" ILIKE E'NT AUTHORITY\\\\100\\%\\_x' AND "Group" = 'Admins_1'"#
         ]
     );
 }
@@ -821,7 +821,7 @@ detection:
     );
     assert_eq!(
         queries,
-        vec![r#"SELECT * FROM security_events WHERE "Path" ILIKE '%100\%%'"#]
+        vec![r#"SELECT * FROM security_events WHERE "Path" ILIKE E'%100\\%%'"#]
     );
 }
 
@@ -2989,7 +2989,7 @@ fn json_field_is_rendered_as_a_column() {
 #[test]
 fn jsonb_correlation_names_group_columns_and_casts_numeric_aggregates() {
     let backend = backend_with(&[("json_field", "data")]);
-    let num = "(CASE WHEN data->>'bytes' ~ '^[-+]?([0-9]{1,100}\\.?[0-9]{0,100}|\\.[0-9]{1,100})([eE][-+]?[0-9]{1,3})?$' \
+    let num = "(CASE WHEN data->>'bytes' ~ '^[-+]?([0-9]{1,100}[.]?[0-9]{0,100}|[.][0-9]{1,100})([eE][-+]?[0-9]{1,3})?$' \
                THEN (data->>'bytes')::numeric END)";
     let yaml = |ty: &str| {
         USER_COUNT
@@ -3160,4 +3160,159 @@ correlation:
         "{message}"
     );
     assert!(!message.contains("negated rules"), "{message}");
+}
+
+// --- String constants under every standard_conforming_strings setting ---
+
+#[test]
+fn string_literal_uses_an_escape_constant_only_for_backslashes() {
+    assert_eq!(string_literal(""), "''");
+    assert_eq!(string_literal("abc"), "'abc'");
+    assert_eq!(string_literal("a'b"), "'a''b'");
+    assert_eq!(string_literal(r"a\b"), r"E'a\\b'");
+    assert_eq!(string_literal(r"a\'b"), r"E'a\\''b'");
+    assert_eq!(string_literal(r"a\"), r"E'a\\'");
+    assert_eq!(string_literal(r"\\"), r"E'\\\\'");
+}
+
+const BACKSLASH_QUOTE_RULE: &str = r#"
+title: Backslash quote
+logsource:
+    category: test
+detection:
+    exact:
+        A: 'x\'' OR 1=1 --'
+    trailing:
+        B: 'C:\Temp\'
+    contains:
+        C|contains: '\'''
+    starts:
+        D|startswith: 'a\'
+    ends:
+        E|endswith|cased: '\'''
+    wildcard:
+        F: 'C:\\*\'
+    regex:
+        G|re: '\x27|\\'
+    plain:
+        H|cased: '1\'
+    keyword:
+        - '\'' OR 1=1 --'
+    condition: exact and trailing and contains and starts and ends and wildcard and regex and plain and keyword
+"#;
+
+#[test]
+fn backslash_quote_sequences_render_as_escape_constants() {
+    assert_eq!(
+        convert(BACKSLASH_QUOTE_RULE),
+        vec![
+            r#"SELECT * FROM security_events WHERE "A" ILIKE E'x\\\\'' OR 1=1 --' AND "B" ILIKE E'C:\\\\Temp\\\\' AND "C" ILIKE E'%\\\\''%' AND "D" ILIKE E'a\\\\%' AND "E" LIKE E'%\\\\''' AND "F" ILIKE E'C:\\\\%\\\\' AND "G" ~ E'\\x27|\\\\' AND "H" = E'1\\' AND to_tsvector('simple', security_events::text) @@ plainto_tsquery('simple', E'\\'' OR 1=1 --')"#
+        ]
+    );
+}
+
+#[test]
+fn backslash_quote_sequences_render_as_escape_constants_in_jsonb_mode() {
+    let mut backend = PostgresBackend::new();
+    backend.json_field = Some("data".to_string());
+    assert_eq!(
+        convert_with(BACKSLASH_QUOTE_RULE, &backend),
+        vec![
+            r#"SELECT * FROM security_events WHERE data->>'A' ILIKE E'x\\\\'' OR 1=1 --' AND data->>'B' ILIKE E'C:\\\\Temp\\\\' AND data->>'C' ILIKE E'%\\\\''%' AND data->>'D' ILIKE E'a\\\\%' AND data->>'E' LIKE E'%\\\\''' AND data->>'F' ILIKE E'C:\\\\%\\\\' AND data->>'G' ~ E'\\x27|\\\\' AND data->>'H' = E'1\\' AND to_tsvector('simple', data::text) @@ plainto_tsquery('simple', E'\\'' OR 1=1 --')"#
+        ]
+    );
+}
+
+const BACKSLASH_RULE_NAMES: &str = r#"
+title: first
+name: 'a\'' OR 1=1 --'
+logsource: {category: test}
+detection: {sel: {E: a}, condition: sel}
+---
+title: second
+name: 'b\'
+logsource: {category: test}
+detection: {sel: {E: b}, condition: sel}
+---
+title: ordered
+correlation:
+  type: temporal_ordered
+  rules: ['a\'' OR 1=1 --', 'b\']
+  group-by: [User]
+  timespan: 1h
+"#;
+
+#[test]
+fn correlation_rule_names_with_backslashes_render_as_escape_constants() {
+    let collection = parse_sigma_yaml(BACKSLASH_RULE_NAMES).unwrap();
+    let q = PostgresBackend::new()
+        .convert_correlation_rule(
+            &collection.correlations[0],
+            "default",
+            &PipelineState::default(),
+        )
+        .unwrap()
+        .remove(0);
+    assert!(
+        q.contains(r"WHERE rule_name IN (E'a\\'' OR 1=1 --', E'b\\')"),
+        "{q}"
+    );
+    assert!(
+        q.contains(r"MIN(CASE WHEN rule_name = E'a\\'' OR 1=1 --' THEN"),
+        "{q}"
+    );
+    assert!(
+        q.contains(r"MIN(CASE WHEN rule_name = E'b\\' AND time >= __step_1 THEN"),
+        "{q}"
+    );
+
+    // Rules in different tables are a UNION ALL with a rule_name per leg.
+    let mut state = PipelineState::default();
+    state.set_state(
+        "_rule_tables".to_string(),
+        serde_json::json!({r"a\' OR 1=1 --": "t1", r"b\": "t2"}),
+    );
+    let q = PostgresBackend::new()
+        .convert_correlation_rule(&collection.correlations[0], "default", &state)
+        .unwrap()
+        .remove(0);
+    assert!(
+        q.contains(r"SELECT *, E'a\\'' OR 1=1 --' AS rule_name FROM t1"),
+        "{q}"
+    );
+    assert!(q.contains(r"SELECT *, E'b\\' AS rule_name FROM t2"), "{q}");
+}
+
+#[test]
+fn template_rule_metadata_with_a_backslash_needs_an_escape_constant() {
+    let mut rule = parse_sigma_yaml(
+        "title: T\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        field: x\n    condition: selection\n",
+    )
+    .unwrap()
+    .rules
+    .remove(0);
+    rule.title = r"C:\Temp\' OR 1=1 --".to_string();
+    let with_template = |template: &str| {
+        let mut state = PipelineState::default();
+        state.set_state(
+            "query_expression_template".to_string(),
+            serde_json::json!(template),
+        );
+        PostgresBackend::new().convert_rule(&rule, "default", &state)
+    };
+    assert_eq!(
+        with_template("SELECT E'{rule.title}' AS title, * FROM {table} WHERE {query}").unwrap(),
+        vec![
+            r"SELECT E'C:\\Temp\\'' OR 1=1 --' AS title, * FROM security_events WHERE field ILIKE 'x'"
+        ]
+    );
+    assert_eq!(
+        with_template("-- {rule.title}\nSELECT * FROM {table} WHERE {query}").unwrap(),
+        vec!["-- C:\\Temp\\' OR 1=1 --\nSELECT * FROM security_events WHERE field ILIKE 'x'"]
+    );
+    let error = with_template("SELECT '{rule.title}' AS title, * FROM {table} WHERE {query}")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("{rule.title}"), "{error}");
+    assert!(error.contains("standard_conforming_strings"), "{error}");
 }

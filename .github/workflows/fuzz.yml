@@ -173,6 +173,8 @@ jobs:
             max_len: 4096
           - target: fuzz_postgres_select_fields
             max_len: 1024
+          - target: fuzz_postgres_literal
+            max_len: 1024
           - target: fuzz_correlation_absence
             max_len: 8192
     steps:

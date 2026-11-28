@@ -149,7 +149,7 @@ detection:
 }
 
 const NUMERIC_TEXT: &str =
-    r"^[-+]?([0-9]{1,100}\.?[0-9]{0,100}|\.[0-9]{1,100})([eE][-+]?[0-9]{1,3})?$";
+    r"^[-+]?([0-9]{1,100}[.]?[0-9]{0,100}|[.][0-9]{1,100})([eE][-+]?[0-9]{1,3})?$";
 
 #[test]
 fn test_jsonb_scalar_array_elements_compare_as_text() {
