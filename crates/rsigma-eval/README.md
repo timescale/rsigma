@@ -19,11 +19,13 @@ This library is part of [rsigma].
 | `add_pipeline(pipeline)` | Add a pipeline (sorted by `priority` after add) |
 | `add_rule(rule: &SigmaRule)` | Apply pipelines, compile, and incrementally fold into engine indexes (amortized O(1) per rule) |
 | `add_rules(rules)` | Batched add of many rules; returns per-rule compile errors as `(index, error)` pairs and rebuilds engine indexes once |
-| `add_collection(collection: &SigmaCollection)` | Add all rules, then apply all filters |
+| `add_collection(collection: &SigmaCollection)` | Merge the collection's filters into the rules they target, then apply the pipelines and compile each rule, so pipelines transform filter fields too |
 | `add_collection_with_pipelines(collection, pipelines)` | Temporarily replace pipelines, add collection, restore |
 | `add_compiled_rule(rule: CompiledRule)` | Add a pre-compiled rule directly; folds into engine indexes incrementally (amortized O(1) per rule) |
 | `extend_compiled_rules(rules)` | Batched add of pre-compiled rules; rebuilds engine indexes once |
-| `apply_filter(filter: &FilterRule)` | Inject filter as `AND NOT` into referenced rules |
+| `apply_filter(filter: &FilterRule)` | Inject a filter into already loaded rules, with its detections as written (the engine's pipelines ran when the rules loaded) |
+| `set_reject_runtime_placeholders(reject: bool)` | Refuse rules with `expand` placeholders left for match time with `EvalError::RuntimePlaceholder`, naming the rule (or the filter that added them); `add_rules` reports it per rule (off by default) |
+| `rules_with_runtime_placeholders()` | The loaded rules that fill `expand` placeholders from event fields at match time, as `RuntimePlaceholderRule` (title, id, names); also on `CorrelationEngine`, `SchemaRouter`, and `UnitEngine` |
 
 The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>` merges each filter into the detection rules it targets at the AST level, as pySigma does when a collection loads, so processing pipelines applied afterwards transform the filter's fields too. `rsigma-convert` uses it before converting.
 | `evaluate(event: &Event)` | Evaluate all rules against an event |
@@ -89,6 +91,7 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | Function | Description |
 |----------|-------------|
 | `compile_rule(rule: &SigmaRule)` | Compile a parsed rule into a `CompiledRule` |
+| `CompiledRule::runtime_placeholders()` | Sorted placeholder names the rule fills from event fields at match time |
 | `compile_detection(detection: &Detection)` | Compile a detection tree |
 | `evaluate_rule(rule: &CompiledRule, event: &Event)` | Evaluate one compiled rule |
 | `eval_condition(expr, detections, event, matched)` | Evaluate a condition expression tree |
@@ -213,10 +216,10 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 | `Cidr` | `\|cidr` | IP network matching via `IpNet` |
 | `NumericEq/Gt/Gte/Lt/Lte` | `\|gt`, `\|gte`, etc. | Holds a `NumericLiteral`: integer literals compare exactly, including above 2^53; float literals compare as f64 |
 | `Exists` | `\|exists` | Field presence; a field set to null is present. Accepts `true`/`yes`/`false`/`no` as values |
-| `FieldRef` | `\|fieldref` | Compares against another field. Optional `\|contains`, `\|startswith`, or `\|endswith` after `\|fieldref`. Case-insensitive unless `\|cased`. |
+| `FieldRef` | `\|fieldref` | Compares any value of the field against any value of the other field: each side's strings, numbers, and booleans at any array depth, as text (nulls and objects are skipped; a side with none never matches). Optional `\|contains`, `\|startswith`, or `\|endswith` after `\|fieldref`. Case-insensitive unless `\|cased`. |
 | `Null` | - | Matches null or missing values |
 | `BoolEq` | - | Boolean equality |
-| `Expand` | `\|expand` | Placeholders left unresolved by the pipeline, filled from event fields at match time; honors `\|contains`, `\|startswith`, and `\|endswith` |
+| `Expand` | `\|expand` | Placeholders left unresolved by the pipeline, filled from event fields at match time with the same value rules as `FieldRef` (an array field tries every value and every combination across placeholders); a placeholder whose field is missing, null, or an object never matches; honors `\|contains`, `\|startswith`, and `\|endswith`, and searches every event value without a field name |
 | `TimestampPart` | `\|minute`, `\|hour`, `\|day`, `\|week`, `\|month`, `\|year` | Extract timestamp component, match inner value |
 | `Not` | `\|neq` | Wraps inner matcher with negation; matches a missing field unless the inner matcher does |
 | `AnyOf` / `AllOf` | - | Multiple values combined (OR / AND with `\|all`) |
@@ -224,7 +227,7 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 ### Value Coercion
 
 - **Arrays**: string matchers use OR semantics (`any element matches`).
-- **Numbers**: coerced to string for string matchers.
+- **Numbers**: coerced to string for string matchers. An integer prints its digits and any other number its shortest decimal form (`1.0` is `1`). `-0.0` reads as `0`, and `event::parse_json` reads an exponent-form integer above 2^53 (`9.007199254740993e15`) as the exact `i64`, as PostgreSQL `jsonb` stores it.
 - **Booleans**: a boolean rule value matches the event booleans, the strings `"true"`, `"1"`, `"yes"` (for true) and `"false"`, `"0"`, `"no"` (for false), and the numbers `1` and `0`.
 
 ### Filter Rule Behavior

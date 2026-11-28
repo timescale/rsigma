@@ -142,6 +142,8 @@ Sinks work on both multi-threaded and current-thread Tokio runtimes; on a curren
 
 `load_rules` logs rule documents that fail to parse, leaves them out, and reports how many in `EngineStats::parse_errors`. It returns an error, leaving the previous engine in place, when every rule fails to parse, or on any parse error after `set_strict_rules(true)`. Hot-reload carries the strict setting forward. {{ added "0.26.0" }}
 
+`set_runtime_placeholder_policy(RuntimePlaceholderPolicy)` sets what `load_rules` does with rules that fill `expand` placeholders from event fields at match time: `Allow` loads them, `Warn` (the default) logs one `tracing` warning per rule on every load, and `Reject` fails the load as a compile error does, keeping the previous engine. `EngineStats::runtime_placeholder_rules` counts them under every policy, `rules_with_runtime_placeholders` lists them, and hot-reload carries the policy forward. `RuntimePlaceholderPolicy` parses from and displays as `allow`, `warn`, and `reject`. `EngineStats` is `#[non_exhaustive]`: read its fields, but do not build it with a struct literal. {{ added "unreleased" }}
+
 `set_follow_external_links(true)` makes `load_rules` follow links in the rules directory and in ruleset source and overlay directories that resolve outside them, instead of skipping them with a warning; hot-reload carries it forward too. `sources::registry::load_external_sources_with(paths, follow_external_links)` does the same for `--source` directories. {{ added "unreleased" }}
 
 ## Hot-reload

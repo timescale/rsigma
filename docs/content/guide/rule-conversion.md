@@ -67,6 +67,18 @@ A backend without correlation support (`lynxdb` and `test`) reports each correla
 
 A `temporal` or `temporal_ordered` string condition that contains negated rule references is an absence correlation, evaluated by the RSigma engine at an event-time deadline. The PostgreSQL and Fibratus backends reject it with a message naming the deadline semantics, because neither can express "no B in the window" as a query. Other extended conditions keep their existing rejection message. {{ added "unreleased" }}
 
+## Unresolved placeholders
+
+{{ added "unreleased" }}
+
+A query is built before any event exists, so conversion cannot fill an [`expand` placeholder](../reference/modifiers.md#placeholders-and-expand) from an event field the way `engine eval` does. After the pipelines run, every native backend and output format reports a rule that still has one with a single error, before any backend-specific check:
+
+```text
+Error: rule 'Known DCs' failed: unresolved placeholder(s) %known_cdcs% in field 'Attributes' in selection 'filter_main'; define them with a value_placeholders or wildcard_placeholders pipeline, since conversion cannot fill them from event fields
+```
+
+The error names the placeholders and where they occur: a field and its selection, `keyword in selection 'kw'` for an item without a field, and `of filter rule '<title>'` when a filter rule added the selection. `--skip-unsupported` skips such rules, and `backend build`, `hunt`, and the MCP `convert_rules` tool report the same error. Define the placeholders with a `value_placeholders` pipeline, or replace them with wildcards with `wildcard_placeholders`. Delegated sigma-cli targets get the same check when no pipeline is passed; see [Checks before delegating](../reference/backends/sigma-cli.md#checks-before-delegating).
+
 ## Encoding modifiers
 
 Every native backend converts the encoding modifiers (`windash`, `wide`, `utf16le`, `utf16be`, `utf16`, `base64`, `base64offset`) the way pySigma does. Each variant the modifiers produce becomes a plain string match, and the variants are ORed together, so `CommandLine|windash|contains: ' -f '` converts to one `contains` match for each of `-`, `/`, `–`, `—`, and `―`, and `|base64offset|contains` converts to one match for each of the three byte alignments. The OR is grouped under an enclosing AND like any value list. A UTF-16 encoding without a following `base64` or `base64offset` produces NUL characters, which the PostgreSQL and Fibratus backends cannot carry in a query, so those rules fail with `UnsupportedValue`. {{ added "0.24.0" }}

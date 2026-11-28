@@ -107,6 +107,8 @@ detection:
 
 All modifiers (`contains`, `startswith`, `re`, `cidr`, numeric comparisons, ...) compose and are applied per member.
 
+The same holds for values read from other fields. `User|fieldref: TargetUser` matches when any value of `User` equals any value of `TargetUser`, so `{"User": ["alice", "bob"], "TargetUser": "bob"}` matches, and an `expand` placeholder whose field holds an array resolves to each of its values: `Host|expand: '%dcs%'` matches `{"Host": "dc2", "dcs": ["dc1", "dc2"]}`. See [`fieldref`](../reference/modifiers.md#fieldref) and [Placeholders and `expand`](../reference/modifiers.md#placeholders-and-expand) for how numbers, empty arrays, and several array placeholders behave. {{ added "unreleased" }}
+
 ## Object-scope blocks: `[any]`, `[all]`, `[all_or_empty]`, `[none]`
 
 Implicit any-member cannot express **correlation**: "is there a connection that is both TCP *and* in a suspicious CIDR", where both predicates must hold for the **same** element. For that, append a quantifier to the field and give it a nested map. The map is evaluated against a single array element.

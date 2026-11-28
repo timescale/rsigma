@@ -4,7 +4,7 @@ description: "How RSigma is fuzzed: the cargo-fuzz harness inventory, the weekly
 
 # Fuzzing
 
-The workspace ships 57 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 51 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
+The workspace ships 58 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 52 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
 
 ## Harness inventory
 
@@ -13,7 +13,8 @@ The workspace ships 57 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuz
 | `fuzz_parse_yaml` | The Sigma YAML parser (`parse_sigma_yaml`). | 8192 |
 | `fuzz_rule_fmt` | The Sigma formatter (`format_yaml`, `format_yaml_range`): idempotency, value equality, and comment and anchor preservation. | 8192 |
 | `fuzz_condition` | Condition-expression parser only. Seeds in `fuzz/seeds/fuzz_condition/` include `not` runs and parentheses at and past the 64-level depth limit. {{ added "unreleased" }} | 512 |
-| `fuzz_eval_matching` | Engine evaluation. Feeds parsed rules and constructed JSON events. | 65536 |
+| `fuzz_eval_matching` | Engine evaluation. Feeds parsed rules and constructed JSON events. Seeds in `fuzz/seeds/fuzz_eval_matching/` include runtime `expand` placeholder and `fieldref` rules and events with large, nested, and mixed arrays. {{ added "unreleased" }} | 65536 |
+| `fuzz_parse_json_event` | JSON event text through `rsigma_eval::event::parse_json`: it must accept exactly the inputs serde_json accepts and return serde_json's value except for exponent-form integers above 2^53, which it returns exactly. Seeds in `fuzz/seeds/fuzz_parse_json_event/` cover exponent forms, `-0.0`, duplicate keys, escapes, nesting, and invalid input. {{ added "unreleased" }} | 16384 |
 | `fuzz_eval_matcher_diff` | Differential test for the matcher optimizer (`optimize_any_of`): runs the Aho-Corasick fast path against the naive scalar fallback on the same needles and haystacks. Not in the weekly matrix; run manually. | (default) |
 | `fuzz_field_modifiers` | The 30+ Sigma modifiers. | 256 |
 | `fuzz_regex_compile` | The hardened regex compilation path (size and complexity caps). | 1024 |
@@ -38,7 +39,7 @@ The workspace ships 57 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuz
 | `fuzz_template_expand` | The `${source.X}` template expander. | 4096 |
 | `fuzz_include_parse` | Include-directive resolution. | 8192 |
 | `fuzz_http_response` | The dynamic-pipeline HTTP-response parsing path. | 65536 |
-| `fuzz_lint_fix` | Linter auto-fix application and reparsing. Not in the weekly matrix; run manually. | (default) |
+| `fuzz_lint_fix` | Linter auto-fix application and reparsing. Not in the weekly matrix; run manually. Seeds in `fuzz/seeds/fuzz_lint_fix/` cover `expand_without_placeholder` fixes and escaped percent signs. {{ added "unreleased" }} | (default) |
 | `fuzz_scorecard_promtext` | Detection scorecard Prometheus text parser. Not in the weekly matrix; run manually. | (default) |
 | `fuzz_disposition_record` | Disposition record parsing. Not in the weekly matrix; run manually. | (default) |
 | `fuzz_capture_spool` | Disposition capture spool documents (`parse_manifest`, `parse_provenance`, `parse_corpus_events`). | 65536 |

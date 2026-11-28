@@ -121,6 +121,10 @@ See [Adding Backends](../developers/adding-backends.md) for the step-by-step wal
 
 `InvalidQueryTemplate` reports a PostgreSQL `query_expression_template` that places `{rule.title}` or `{rule.id}` where the rule's text would read as SQL or could end the surrounding constant or comment, with the `placeholder` and a `reason`. {{ added "unreleased" }}
 
+`UnresolvedPlaceholder { placeholders, locations }` reports `expand` placeholders the pipelines left for match time, which a query cannot fill from event fields. `convert_collection` checks each rule once, after its pipelines and before the backend, so field items, keyword items, and array blocks all report it, and a location names the filter rule that added a selection (`field 'F' in selection 'sel' of filter rule 'Title'`). A backend called directly through `Backend::convert_rule` returns it for a field item, with the field as the location. It replaces the earlier `UnsupportedModifier("expand placeholder(s) ...")`. {{ added "unreleased" }}
+
+With the `sigma-cli` feature, `sigma_cli::review_delegated_rules(collection, target, with_pipelines)` returns a `DelegationReview` for rules handed to sigma-cli: the rules with unresolved placeholders (when no pipeline is passed) and a warning for each rule that uses `fieldref`. `sigma_cli::without_rules` and `sigma_cli::emit_collection` stage the rules that remain. {{ added "unreleased" }}
+
 ## See also
 
 - [Rule Conversion](../guide/rule-conversion.md) for the operator-facing workflow.

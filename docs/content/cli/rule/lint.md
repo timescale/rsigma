@@ -65,6 +65,12 @@ The human-readable table renderer is the default when `--output-format` is unset
 
 Inline `# rsigma-disable` and `# rsigma-disable-next-line` comments also work; see [Linting Rules: suppression](../../guide/linting-rules.md#suppression-three-tiers).
 
+### Pipelines
+
+| Flag | Description |
+|------|-------------|
+| `-p, --pipeline <PIPELINE>` | Processing pipeline for the [`unresolved_placeholder`](../../reference/lint-rules.md#unresolved_placeholder) check: a builtin name or a YAML file path (repeatable). Replaces the `pipelines:` list of the lint config. Without pipelines the check does not run. {{ added "unreleased" }} |
+
 ### Auto-fix
 
 | Flag | Description |
@@ -88,6 +94,16 @@ rsigma rule lint rules/
 ```text
 Checked 1 file(s): 1 passed, 0 failed (0 error(s), 0 warning(s), 1 info(s))
 ```
+
+### Find placeholders a pipeline leaves for match time
+
+{{ added "unreleased" }}
+
+```bash
+rsigma rule lint rules/ -p pipelines/known-dcs.yml
+```
+
+Each `|expand` item whose placeholders `known-dcs.yml` does not define is reported as `unresolved_placeholder`.
 
 ### Stricter gate for shared repos
 

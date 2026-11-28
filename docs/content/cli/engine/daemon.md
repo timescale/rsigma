@@ -61,8 +61,9 @@ daemon:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--strict-rules` | off | Refuse to load a rule set in which any rule fails to parse. Config-file equivalent: `daemon.engine.strict_rules`. {{ added "0.26.0" }} |
+| `--runtime-placeholders <POLICY>` | `warn` | What a load does with rules that fill [`expand` placeholders](../../reference/modifiers.md#placeholders-and-expand) from event fields at match time. `warn` logs one warning per rule on every load (with `rule_id`, `rule_title`, `ruleset`, and `placeholders` fields), `allow` loads them silently, and `reject` refuses the load as for a compile error. `rsigma_runtime_placeholder_rules` counts them under every policy. Config-file equivalent: `daemon.engine.runtime_placeholders`. {{ added "unreleased" }} |
 
-Rules that fail to parse are logged, left out of the loaded rule set, and counted on `rsigma_rule_parse_errors`. A load in which every rule fails to parse is refused, and so is any load with a parse error under `--strict-rules`. A refused path-mode load at startup exits with code `2`, the same as a compile error; a refused ruleset-mode load exits with code `3`. A refused reload keeps the current rules active and increments `rsigma_reloads_failed_total`. A rules path with no rules and no parse errors still loads, with a warning. {{ added "0.26.0" }}
+Rules that fail to parse are logged, left out of the loaded rule set, and counted on `rsigma_rule_parse_errors`. A load in which every rule fails to parse is refused, and so is any load with a parse error under `--strict-rules`. A refused path-mode load at startup exits with code `2`, the same as a compile error; a refused ruleset-mode load exits with code `3`. A refused reload keeps the current rules active and increments `rsigma_reloads_failed_total`. A rules path with no rules and no parse errors still loads, with a warning. {{ added "0.26.0" }} A load refused by `--runtime-placeholders reject` behaves the same way. {{ added "unreleased" }}
 
 ### Configuration
 
@@ -629,7 +630,7 @@ End of input is held open, but a read error is not: the daemon marks itself not 
 | Code | Meaning |
 |------|---------|
 | `0` | Normal shutdown (including `--dry-run`). |
-| `2` | Initial rules could not be loaded or compiled. |
+| `2` | Initial rules could not be loaded or compiled, including rules with runtime placeholders under `--runtime-placeholders reject`. {{ added "unreleased" }} |
 | `3` | Configuration error: missing `--rules`/`daemon.rules`, bad `-p`, malformed `--suppress`, invalid `--input` URL, TLS/auth/audit misconfiguration, and similar startup failures. In a stdin batch run, also stored state that cannot be restored. {{ added "0.28.0" }} |
 | `4` | `RUNTIME_ERROR`: a stdin batch run that did not complete cleanly, because a signal stopped it before end of input, a stdin read failed, output reached neither a sink nor the DLQ, the final state save failed, or a pipeline task panicked. {{ added "0.28.0" }} Also a stream-mode stdin daemon whose stdin read failed. {{ added "unreleased" }} |
 

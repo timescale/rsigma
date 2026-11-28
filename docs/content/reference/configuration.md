@@ -216,6 +216,7 @@ daemon:
     # detect_inflight: 5    # 1-8 detection batches in flight (--detect-inflight, else RSIGMA_DETECT_INFLIGHT); 1 with correlation rules
   engine:
     strict_rules: false     # refuse a rule set in which any rule fails to parse (or --strict-rules)
+    runtime_placeholders: warn  # allow | warn | reject rules that fill expand placeholders at match time (or --runtime-placeholders)
     bloom_prefilter: false
     match_detail: off
     observe_fields: false
@@ -258,6 +259,7 @@ eval:
   pipelines: [sysmon]
   input_format: auto
   fail_on_detection: false
+  runtime_placeholders: warn  # allow | warn | reject rules that fill expand placeholders at match time (or --runtime-placeholders)
   # finding_format: native   # native | ocsf. ocsf composes with json/ndjson output.
   # ocsf_version: "1.1.0"    # 1.1.0 | 1.3.0, only with finding_format: ocsf
   schema:

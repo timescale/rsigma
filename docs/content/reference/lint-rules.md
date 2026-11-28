@@ -24,7 +24,7 @@ Override the threshold with `--fail-level warning` or `--fail-level info`. See [
 | Severity | Rules |
 |----------|------:|
 | `error` | 45 |
-| `warning` | 47 |
+| `warning` | 49 |
 | `info` | 8 |
 | `hint` | 0 |
 | Reserved (no production emission) | {{ rsigma.lint.reserved }} |
@@ -45,6 +45,7 @@ The `hint` severity is defined but not used by any of the shipped rules.
 | `duplicate_fields` | `warning` | Remove the duplicate entry from the top-level `fields:` list. |
 | `single_value_all_modifier` | `warning` | Remove the redundant `all` modifier on a single-value item. |
 | `all_with_re` | `warning` | Remove the redundant `all` modifier when used alongside `re`. |
+| `expand_without_placeholder` | `warning` | Remove the `expand` modifier from a key whose values have no placeholder, unless a value holds an escaped `\%`. {{ added "unreleased" }} |
 | `wildcard_only_value` | `warning` | Replace the lone `*` value with `exists: true`. |
 | `filter_has_level` | `warning` | Remove the inapplicable `level:` from the filter rule. |
 | `filter_has_status` | `warning` | Remove the inapplicable `status:` from the filter rule. |
@@ -162,9 +163,9 @@ Apply to filter rules (`kind: filter` with a `filter:` block). The ninth row (`e
 | `filter_reference_by_title` | `warning` | none | A `filter.rules` entry matches a rule title. Title references are deprecated; use the rule `id` or `name`. {{ added "0.24.0" }} |
 | `empty_filter_rules` | reserved | none | Variant declared in the enum and asserted in a regression test, but no production code emits it today. |
 
-## Modifier and `related:` hygiene (8)
+## Modifier and `related:` hygiene (10)
 
-These also apply to detection rules but sit apart from the core detection-block checks above: modifier-misuse checks on a single detection item (`single_value_all_modifier`, `all_with_re`, `incompatible_modifiers`), the `windash` expansion budget (`windash_expansion_too_large`), and validation of the `related:` cross-reference block.
+These also apply to detection rules but sit apart from the core detection-block checks above: modifier-misuse checks on a single detection item (`single_value_all_modifier`, `all_with_re`, `incompatible_modifiers`, `expand_without_placeholder`), the `windash` expansion budget (`windash_expansion_too_large`), `expand` placeholders the supplied pipelines leave for match time (`unresolved_placeholder`), and validation of the `related:` cross-reference block.
 
 | Rule | Severity | Fix | Description |
 |------|----------|-----|-------------|
@@ -172,6 +173,8 @@ These also apply to detection rules but sit apart from the core detection-block 
 | `all_with_re` | `warning` | yes | The `\|all` modifier is combined with `\|re`, which is not meaningful (regex matching is inherently set-style). The fix removes `\|all`. |
 | `incompatible_modifiers` | `error` | none | The modifier chain on a field is one the parser rejects, with the parser's reason: more than one operator (e.g. `\|contains\|startswith` or `\|re\|contains`), two UTF-16 encodings, `base64` with `base64offset`, a value transformation with a non-string operator, a regex flag without or before `re`, or a string modifier before `fieldref`. `fieldref` may be followed by one of `contains`, `startswith`, or `endswith`, and by `neq`. Chains with an unknown or repeated modifier are left to the parser's error. Reported as an `error` rather than a `warning`. {{ added "0.25.0" }} |
 | `windash_expansion_too_large` | `error` | none | The `\|windash` variants of one detection item exceed 4,096, or those of one rule or filter exceed 16,384. A value with k dash characters stands for 5^k variants, three times as many with `\|base64offset`. The parser, evaluation, and conversion reject the same rules with an error that names the rule, so this finding predicts what `rule validate`, `engine eval`, and `backend convert` will do. See [Encodings](modifiers.md#encodings). {{ added "unreleased" }} |
+| `expand_without_placeholder` | `warning` | yes | A key has `\|expand`, but none of its values contains a `%placeholder%`, so the modifier does nothing. The fix removes `\|expand`. It is not offered when a value contains `\%`, because without `\|expand` that is no longer an escaped percent sign. Array-block bodies are checked too. {{ added "unreleased" }} |
+| `unresolved_placeholder` | `warning` | none | An `\|expand` item uses a placeholder that the supplied processing pipelines leave unresolved, so the engine fills it from the event at match time and an event without that field does not match the item. Runs only when pipelines are given, with `rule lint -p` or the lint config's `pipelines:` list; see [Linting Rules](../guide/linting-rules.md). {{ added "unreleased" }} |
 | `invalid_related_id` | `warning` | none | `related[].id` is not a valid UUID. |
 | `invalid_related_type` | `error` | none | `related[].type` is not one of `derived`, `obsolete`, `merged`, `renamed`, `similar`. |
 | `related_missing_required` | `error` | none | `related[]` entry is missing the required `id:` or `type:` field. |
@@ -293,6 +296,53 @@ detection:
 ```
 
 `|all` says every value in the list must match the field. `|re` says match a single regex. Combining the two on a single field can't be both at once: a regex is by definition the only matcher, so `|all` adds nothing. The fix removes `|all` and the rule keeps its OR semantics across the patterns; if you actually needed AND, use two separate selections joined with `and` in `condition:`.
+
+### `expand_without_placeholder` {#expand_without_placeholder}
+
+{{ added "unreleased" }}
+
+Trigger:
+
+```yaml
+detection:
+    selection:
+        CommandLine|contains|expand: 'whoami'
+    condition: selection
+```
+
+`whoami` has no `%placeholder%`, so `|expand` changes nothing. The fix removes it:
+
+```yaml
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+```
+
+A value such as `'100\%'` also triggers the rule, but gets no fix: with `|expand`, `\%` is a literal percent sign, and without it the backslash would be part of the value.
+
+### `unresolved_placeholder` {#unresolved_placeholder}
+
+{{ added "unreleased" }}
+
+Given this rule and a pipeline that defines only `known_cdcs`:
+
+```yaml
+detection:
+    selection:
+        EventID: 4886
+    filter_main_known:
+        Attributes|contains|expand: '%known_cdcs%'
+    filter_main_admins:
+        User|expand: '%admins%'
+    condition: selection and not 1 of filter_main_*
+```
+
+```bash
+rsigma rule lint rules/ -p pipelines/known-dcs.yml
+```
+
+`rule lint` reports `'User|expand' in 'filter_main_admins' uses %admins%, which the supplied pipelines do not resolve; the value is filled from the event at match time` on the `User|expand` line. Without `-p` or a `pipelines:` list in the lint config the check does not run, so rules that rely on runtime substitution on purpose stay clean. Placeholders are matched by name: when a pipeline resolves a name for some items of a rule but not for others, every item of that rule using the name is reported.
 
 ### `non_lowercase_key`
 
