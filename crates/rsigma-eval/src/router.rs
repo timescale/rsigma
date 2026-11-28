@@ -269,7 +269,20 @@ impl PartitionFallback {
     }
 
     fn engine(&self) -> &Engine {
-        self.engine.get_or_init(|| {
+        self.engine.get_or_init(|| self.build_engine())
+    }
+
+    /// Runtime placeholder rules among the rules this fallback compiles,
+    /// without caching an engine that was not needed yet.
+    fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        match self.engine.get() {
+            Some(engine) => engine.rules_with_runtime_placeholders(),
+            None => self.build_engine().rules_with_runtime_placeholders(),
+        }
+    }
+
+    fn build_engine(&self) -> Engine {
+        {
             let mut engine = Engine::new();
             self.settings.apply(&mut engine);
             for pipeline in &self.pipelines {
@@ -296,7 +309,7 @@ impl PartitionFallback {
                 }
             }
             engine
-        })
+        }
     }
 }
 
@@ -668,6 +681,24 @@ impl<L> SchemaRouter<L> {
     /// Whether this router has a correlation store.
     pub fn has_correlations(&self) -> bool {
         self.correlation.is_some()
+    }
+
+    /// The rules that fill `expand` placeholders from event fields at match
+    /// time in any per-schema engine, merged across pipeline sets. A rule
+    /// whose placeholders one set resolves and another does not is listed
+    /// with the placeholders some set leaves.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        crate::RuntimePlaceholderRule::merge(
+            self.engines
+                .iter()
+                .map(|engine| engine.rules_with_runtime_placeholders())
+                .chain(
+                    self.fallbacks
+                        .iter()
+                        .flatten()
+                        .map(|fallback| fallback.rules_with_runtime_placeholders()),
+                ),
+        )
     }
 
     /// Number of detection rules (same across every per-schema engine, unless

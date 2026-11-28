@@ -128,7 +128,61 @@ pub struct CompiledDetectionItem {
     pub bloom_eligible: bool,
 }
 
+/// A loaded rule that fills `expand` placeholders from event fields at match
+/// time, as listed by [`Engine::rules_with_runtime_placeholders`](crate::Engine::rules_with_runtime_placeholders).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RuntimePlaceholderRule {
+    /// The rule title.
+    pub title: String,
+    /// The rule id, when it has one.
+    pub id: Option<String>,
+    /// The placeholder names, sorted.
+    pub placeholders: Vec<String>,
+}
+
+impl RuntimePlaceholderRule {
+    /// The [`EvalError::RuntimePlaceholder`](crate::EvalError::RuntimePlaceholder)
+    /// that refuses this rule.
+    pub fn to_error(&self) -> crate::EvalError {
+        crate::EvalError::RuntimePlaceholder {
+            rule: self.title.clone(),
+            placeholders: self.placeholders.clone(),
+        }
+    }
+
+    /// Merge lists from several engines: one entry per rule, with the union
+    /// of its placeholders, in first-seen order.
+    pub fn merge(lists: impl IntoIterator<Item = Vec<RuntimePlaceholderRule>>) -> Vec<Self> {
+        let mut merged: Vec<RuntimePlaceholderRule> = Vec::new();
+        for entry in lists.into_iter().flatten() {
+            match merged
+                .iter_mut()
+                .find(|m| m.title == entry.title && m.id == entry.id)
+            {
+                Some(existing) => {
+                    existing.placeholders.extend(entry.placeholders);
+                    existing.placeholders.sort();
+                    existing.placeholders.dedup();
+                }
+                None => merged.push(entry),
+            }
+        }
+        merged
+    }
+}
+
 impl CompiledRule {
+    /// This rule's [`RuntimePlaceholderRule`] entry, or `None` when every
+    /// placeholder was resolved.
+    pub fn runtime_placeholder_rule(&self) -> Option<RuntimePlaceholderRule> {
+        let placeholders = self.runtime_placeholders();
+        (!placeholders.is_empty()).then(|| RuntimePlaceholderRule {
+            title: self.title.clone(),
+            id: self.id.clone(),
+            placeholders: placeholders.into_iter().map(str::to_string).collect(),
+        })
+    }
+
     /// The placeholder names left in this rule's `expand` values, which are
     /// filled from event fields at match time, sorted and deduplicated.
     ///

@@ -340,3 +340,48 @@ fn partitioning_agrees_with_the_full_rule_set_under_logsource_routing() {
         "an explicit product outside the partition still reaches the removed rules"
     );
 }
+
+#[test]
+fn router_lists_runtime_placeholders_any_pipeline_set_leaves() {
+    let config = "schemas: []\nrouting:\n  default: [resolving]\n  bindings:\n    - schema: ecs\n      pipelines: [plain]\n";
+    let (_, routing) = parse_schema_config(config).expect("schema config parses");
+    let plan = RoutingPlan::from_config(&routing.unwrap_or_default());
+    let resolving = rsigma_eval::parse_pipeline(
+        "name: resolving\nvars:\n  x: [one]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    let sets: Vec<Vec<rsigma_eval::Pipeline>> = plan
+        .pipeline_sets()
+        .iter()
+        .map(|names| {
+            if names.iter().any(|n| n == "resolving") {
+                vec![resolving.clone()]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    assert_eq!(sets.len(), 2, "{:?}", plan.pipeline_sets());
+    let collection = parse_sigma_yaml(
+        "title: P\nid: p-1\nlogsource: {category: test}\ndetection:\n  sel:\n    F|expand: '%x%-%y%'\n  condition: sel\n",
+    )
+    .unwrap();
+    let router = SchemaRouter::build(
+        &collection,
+        SchemaClassifier::builtin(),
+        plan,
+        sets,
+        CorrelationConfig::default(),
+        false,
+        MatchDetailLevel::Off,
+        None,
+        false,
+    )
+    .expect("router builds");
+    let rules = router.rules_with_runtime_placeholders();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].title, "P");
+    assert_eq!(rules[0].id.as_deref(), Some("p-1"));
+    assert_eq!(rules[0].placeholders, ["x", "y"]);
+    assert!(rules[0].to_error().to_string().contains("%x%, %y%"));
+}

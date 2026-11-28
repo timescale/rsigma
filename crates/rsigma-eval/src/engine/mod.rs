@@ -21,7 +21,8 @@ use rsigma_ir::{IrRule, LowerOptions, lower_rule};
 
 use crate::candidate_index::CandidateIndex;
 use crate::compiler::{
-    CompiledRule, compile_detection, compile_to_compiled, evaluate_rule_with_bloom,
+    CompiledRule, RuntimePlaceholderRule, compile_detection, compile_to_compiled,
+    evaluate_rule_with_bloom,
 };
 use crate::error::{EvalError, Result};
 use crate::event::Event;
@@ -1120,6 +1121,15 @@ impl<L> Engine<L> {
     /// Access the compiled rules.
     pub fn rules(&self) -> &[CompiledRule] {
         &self.rules
+    }
+
+    /// The loaded rules that fill `expand` placeholders from event fields at
+    /// match time, in load order. See [`CompiledRule::runtime_placeholders`].
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<RuntimePlaceholderRule> {
+        self.rules
+            .iter()
+            .filter_map(CompiledRule::runtime_placeholder_rule)
+            .collect()
     }
 
     /// Resolve a rule key (an id, or a title for a rule without one) to the

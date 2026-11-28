@@ -3258,6 +3258,12 @@ impl<L> CorrelationEngine<L> {
         &self.engine
     }
 
+    /// Forward to [`crate::Engine::rules_with_runtime_placeholders`] on the
+    /// inner detection engine.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        self.engine.rules_with_runtime_placeholders()
+    }
+
     /// Resolve a rule key (an id, or a title for a rule without one) to the
     /// documentation of every loaded rule that carries it, across both the
     /// detection rules and the correlations.

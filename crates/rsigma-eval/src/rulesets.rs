@@ -38,6 +38,16 @@ pub enum UnitEngine {
 }
 
 impl UnitEngine {
+    /// The rules that fill `expand` placeholders from event fields at match
+    /// time in this unit.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        match self {
+            UnitEngine::Detection(engine) => engine.rules_with_runtime_placeholders(),
+            UnitEngine::Correlation(engine) => engine.rules_with_runtime_placeholders(),
+            UnitEngine::Routed(router) => router.rules_with_runtime_placeholders(),
+        }
+    }
+
     /// Set global `include_event` on the engine. Takes effect for the next
     /// event evaluated.
     pub fn set_include_event(&mut self, include: bool) {
