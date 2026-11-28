@@ -41,6 +41,7 @@
 pub mod config;
 pub mod correlation;
 pub mod envelope;
+pub mod field_types;
 pub mod macros;
 pub mod shared;
 
@@ -198,6 +199,94 @@ pub static FIBRATUS_CONFIG: TextQueryConfig = TextQueryConfig {
     state_defaults: &[],
 };
 
+/// How a Fibratus field's values compare, from its `params.Type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    /// A string. Also any field the type table does not list.
+    String,
+    /// A list of strings.
+    List,
+    /// A number of the named Go type; field types that share one compare
+    /// with each other.
+    Numeric(&'static str),
+    /// Any other type (IP, boolean, time, address, enumeration, ...).
+    Other(&'static str),
+}
+
+impl FieldKind {
+    fn of(field: &str) -> Self {
+        let Ok(index) = field_types::FIELD_TYPES.binary_search_by(|(name, _)| (*name).cmp(field))
+        else {
+            return Self::String;
+        };
+        match field_types::FIELD_TYPES[index].1 {
+            "UnicodeString" | "AnsiString" => Self::String,
+            "Slice" => Self::List,
+            "Int8" => Self::Numeric("int8"),
+            "Uint8" => Self::Numeric("uint8"),
+            "Int16" => Self::Numeric("int16"),
+            "Uint16" | "Port" => Self::Numeric("uint16"),
+            "Int32" => Self::Numeric("int32"),
+            "Uint32" | "PID" | "TID" => Self::Numeric("uint32"),
+            "Int64" => Self::Numeric("int64"),
+            "Uint64" => Self::Numeric("uint64"),
+            t => Self::Other(t),
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::String => "string".to_string(),
+            Self::List => "list".to_string(),
+            Self::Numeric(t) => t.to_string(),
+            Self::Other(t) => t.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// The `UnsupportedModifier` error for a matcher a list field cannot take.
+fn list_field_unsupported(field: &str, matcher: &str) -> ConvertError {
+    ConvertError::UnsupportedModifier(format!(
+        "{matcher} on list field '{field}': Fibratus has no list form of it, and the field holds several values"
+    ))
+}
+
+/// The Fibratus list operator for a string matcher, as used with a
+/// parenthesized list on the right.
+fn list_operator(op: IrStrOp, cased: bool, wildcards: bool, field: &str) -> &'static str {
+    match (op, cased) {
+        (IrStrOp::Contains, true) => "contains",
+        (IrStrOp::Contains, false) => "icontains",
+        (IrStrOp::StartsWith, true) => "startswith",
+        (IrStrOp::StartsWith, false) => "istartswith",
+        (IrStrOp::EndsWith, true) => "endswith",
+        (IrStrOp::EndsWith, false) => "iendswith",
+        (IrStrOp::Exact, cased) if wildcards => {
+            if cased {
+                "matches"
+            } else {
+                "imatches"
+            }
+        }
+        (IrStrOp::Exact, cased) if cased || field == "evt.name" => "in",
+        (IrStrOp::Exact, _) => "iin",
+    }
+}
+
+/// A wildcard pattern for a substring operator as an exact glob, with the
+/// operator's own leading or trailing `*`.
+fn glob_for_substring(op: IrStrOp, pattern: &IrPattern) -> IrPattern {
+    let mut parts = Vec::with_capacity(pattern.parts.len() + 2);
+    if matches!(op, IrStrOp::Contains | IrStrOp::EndsWith) {
+        parts.push(IrPatternPart::WildcardMulti);
+    }
+    parts.extend(pattern.parts.iter().cloned());
+    if matches!(op, IrStrOp::Contains | IrStrOp::StartsWith) {
+        parts.push(IrPatternPart::WildcardMulti);
+    }
+    IrPattern { parts }
+}
+
 /// Whether a literal part of the pattern contains `*` or `?`.
 fn has_literal_glob_char(pattern: &IrPattern) -> bool {
     pattern
@@ -297,39 +386,7 @@ impl FibratusBackend {
             return None;
         }
         let f = shared::field_ident(field).ok()?;
-
-        let list_op = match op {
-            IrStrOp::Contains => {
-                if cased {
-                    "contains"
-                } else {
-                    "icontains"
-                }
-            }
-            IrStrOp::StartsWith => {
-                if cased {
-                    "startswith"
-                } else {
-                    "istartswith"
-                }
-            }
-            IrStrOp::EndsWith => {
-                if cased {
-                    "endswith"
-                } else {
-                    "iendswith"
-                }
-            }
-            IrStrOp::Exact => {
-                if any_wild {
-                    if cased { "matches" } else { "imatches" }
-                } else if cased || field == "evt.name" {
-                    "in"
-                } else {
-                    "iin"
-                }
-            }
-        };
+        let list_op = list_operator(op, cased, any_wild, field);
 
         let list = patterns
             .iter()
@@ -409,6 +466,9 @@ impl Backend for FibratusBackend {
         if expr.is_empty() {
             return Ok(String::new());
         }
+        if shared::is_parenthesized(expr) {
+            return Ok(format!("not {expr}"));
+        }
         Ok(format!("not ({expr})"))
     }
 
@@ -451,6 +511,9 @@ impl Backend for FibratusBackend {
         {
             // Multi-value `|re` → one variadic `regex(field, 'a', 'b') = true`.
             if ms.iter().all(|m| matches!(m, IrMatcher::Regex { .. })) {
+                if FieldKind::of(field) == FieldKind::List {
+                    return Err(list_field_unsupported(field, "re"));
+                }
                 let mut quoted = Vec::with_capacity(ms.len());
                 for m in ms {
                     if let IrMatcher::Regex {
@@ -485,6 +548,9 @@ impl Backend for FibratusBackend {
 
             // Multi-value `|cidr` → one variadic `cidr_contains(field, ...)`.
             if ms.iter().all(|m| matches!(m, IrMatcher::Cidr { .. })) {
+                if FieldKind::of(field) == FieldKind::List {
+                    return Err(list_field_unsupported(field, "cidr"));
+                }
                 let masks: Vec<String> = ms
                     .iter()
                     .filter_map(|m| match m {
@@ -525,6 +591,36 @@ impl Backend for FibratusBackend {
         let f = shared::field_ident(field)?;
         let is_cased = self.fibratus.case_sensitive || !case_insensitive;
 
+        // A list field takes the list forms of the string operators, which
+        // match when any element does.
+        if FieldKind::of(field) == FieldKind::List {
+            if pattern.has_wildcards() && has_literal_glob_char(pattern) {
+                return Err(list_field_unsupported(
+                    field,
+                    "a wildcard value with a literal '*' or '?'",
+                ));
+            }
+            return Ok(ConvertResult::Query(
+                self.try_string_value_list_ir(
+                    field,
+                    &[IrMatcher::Str {
+                        op,
+                        pattern: pattern.clone(),
+                        case_insensitive,
+                    }],
+                )
+                .unwrap_or_else(|| {
+                    let globbed = glob_for_substring(op, pattern);
+                    let val =
+                        shared::quote_sigma_string(&crate::backend::ir_pattern_to_sigma(&globbed));
+                    format!(
+                        "{f} {} ({val})",
+                        list_operator(IrStrOp::Exact, is_cased, true, field)
+                    )
+                }),
+            ));
+        }
+
         // A glob has no escape for a literal `*` or `?`, so such a pattern
         // matches through an anchored regex instead.
         if pattern.has_wildcards() && has_literal_glob_char(pattern) {
@@ -537,15 +633,7 @@ impl Backend for FibratusBackend {
         // leading or trailing `*`.
         let globbed;
         let (op, pattern) = if pattern.has_wildcards() && op != IrStrOp::Exact {
-            let mut parts = Vec::with_capacity(pattern.parts.len() + 2);
-            if matches!(op, IrStrOp::Contains | IrStrOp::EndsWith) {
-                parts.push(IrPatternPart::WildcardMulti);
-            }
-            parts.extend(pattern.parts.iter().cloned());
-            if matches!(op, IrStrOp::Contains | IrStrOp::StartsWith) {
-                parts.push(IrPatternPart::WildcardMulti);
-            }
-            globbed = IrPattern { parts };
+            globbed = glob_for_substring(op, pattern);
             (IrStrOp::Exact, &globbed)
         } else {
             (op, pattern)
@@ -623,6 +711,9 @@ impl Backend for FibratusBackend {
         _state: &mut ConversionState,
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            return Err(list_field_unsupported(field, "a numeric value"));
+        }
         Ok(format!("{f} = {value}"))
     }
 
@@ -633,6 +724,9 @@ impl Backend for FibratusBackend {
         _state: &mut ConversionState,
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            return Err(list_field_unsupported(field, "a boolean value"));
+        }
         let v = if value {
             self.config.bool_true
         } else {
@@ -643,6 +737,10 @@ impl Backend for FibratusBackend {
 
     fn convert_field_eq_null(&self, field: &str, _state: &mut ConversionState) -> Result<String> {
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            // An absent list reads as an empty one, which has no element.
+            return Ok(format!("not ({f} icontains (''))"));
+        }
         Ok(self.config.field_null_expression.replace("{field}", f))
     }
 
@@ -660,6 +758,9 @@ impl Backend for FibratusBackend {
         }
         reject_nul("Fibratus", pattern)?;
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            return Err(list_field_unsupported(field, "re"));
+        }
         let quoted = shared::quote_plain_str(&format!("{}{pattern}", flags.inline_prefix()));
         Ok(ConvertResult::Query(format!("regex({f}, {quoted}) = true")))
     }
@@ -671,6 +772,9 @@ impl Backend for FibratusBackend {
         _state: &mut ConversionState,
     ) -> Result<ConvertResult> {
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            return Err(list_field_unsupported(field, "cidr"));
+        }
         let quoted = shared::quote_plain_str(cidr);
         Ok(ConvertResult::Query(format!(
             "cidr_contains({f}, {quoted})"
@@ -685,6 +789,9 @@ impl Backend for FibratusBackend {
         _state: &mut ConversionState,
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            return Err(list_field_unsupported(field, "a numeric comparison"));
+        }
         let op_name = match op {
             CompareOp::Lt => "lt",
             CompareOp::Lte => "lte",
@@ -709,6 +816,11 @@ impl Backend for FibratusBackend {
         _state: &mut ConversionState,
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
+        if FieldKind::of(field) == FieldKind::List {
+            // An absent list reads as an empty one, which has no element.
+            let any = format!("{f} icontains ('')");
+            return Ok(if exists { any } else { format!("not ({any})") });
+        }
         let template = if exists {
             self.config.field_exists_expression
         } else {
@@ -742,17 +854,53 @@ impl Backend for FibratusBackend {
         let f1 = shared::field_ident(field1)?;
         let f2 = shared::field_ident(field2)?;
         let cased = self.fibratus.case_sensitive || !case_insensitive;
-        let token = match (op, cased) {
-            (IrStrOp::Exact, false) => "~=",
-            (IrStrOp::Exact, true) => "=",
-            (IrStrOp::Contains, false) => "icontains",
-            (IrStrOp::Contains, true) => "contains",
-            (IrStrOp::StartsWith, false) => "istartswith",
-            (IrStrOp::StartsWith, true) => "startswith",
-            (IrStrOp::EndsWith, false) => "iendswith",
-            (IrStrOp::EndsWith, true) => "endswith",
+        let (k1, k2) = (FieldKind::of(field1), FieldKind::of(field2));
+        let token = list_operator(op, cased, false, "");
+        // Fibratus reads an absent field as its type's zero value, so a
+        // missing field (which never matches in rsigma) is told apart by
+        // that value; a present empty string or zero reads the same.
+        let expr = match (op, k1, k2) {
+            (IrStrOp::Exact, FieldKind::String, FieldKind::String) => {
+                format!(
+                    "({f2} != '' and {f1} {} {f2})",
+                    if cased { "=" } else { "~=" }
+                )
+            }
+            (IrStrOp::Exact, FieldKind::Numeric(a), FieldKind::Numeric(b)) if a == b => {
+                format!("({f2} != 0 and {f1} = {f2})")
+            }
+            (IrStrOp::Exact, FieldKind::List, _) | (IrStrOp::Exact, _, FieldKind::List) => {
+                return Err(ConvertError::UnsupportedModifier(format!(
+                    "fieldref between {} field '{field1}' and {} field '{field2}' needs an element-wise equality test, which Fibratus filters cannot express with a field operand",
+                    k1.describe(),
+                    k2.describe()
+                )));
+            }
+            (_, FieldKind::String, FieldKind::String) => {
+                format!("({f2} != '' and {f1} {token} {f2})")
+            }
+            (_, FieldKind::String, FieldKind::List) => {
+                format!("({f1} != '' and {f1} {token} {f2})")
+            }
+            (_, FieldKind::List, FieldKind::List) => format!("{f1} {token} {f2}"),
+            (IrStrOp::Contains, FieldKind::List, FieldKind::String) if cased => {
+                format!("({f2} != '' and {f1} contains {f2})")
+            }
+            (_, FieldKind::List, FieldKind::String) => {
+                return Err(ConvertError::UnsupportedModifier(format!(
+                    "fieldref|{} from list field '{field1}' to string field '{field2}': Fibratus compares a list with a string field only for case-sensitive contains",
+                    token.trim_start_matches('i')
+                )));
+            }
+            _ => {
+                return Err(ConvertError::UnsupportedModifier(format!(
+                    "fieldref between {} field '{field1}' and {} field '{field2}': Fibratus compares typed values and cannot compare their text as rsigma does",
+                    k1.describe(),
+                    k2.describe()
+                )));
+            }
         };
-        Ok(ConvertResult::Query(format!("{f1} {token} {f2}")))
+        Ok(ConvertResult::Query(expr))
     }
 
     fn convert_keyword_str(

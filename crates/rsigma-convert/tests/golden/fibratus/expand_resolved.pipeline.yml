@@ -1,0 +1,6 @@
+name: placeholders
+vars:
+  tool: [psexec.exe, paexec.exe]
+  allowed_parent: ['C:\Windows\explorer.exe']
+transformations:
+  - type: value_placeholders

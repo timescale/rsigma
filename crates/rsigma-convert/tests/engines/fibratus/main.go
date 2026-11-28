@@ -10,7 +10,11 @@
 // and writes a JSON response on stdout:
 //
 //	{"results": [{"name": "...", "matched": [0, 2], "error": ""}],
-//	 "invalid_fields": [{"field": "...", "error": "..."}]}
+//	 "invalid_fields": [{"field": "...", "error": "..."}],
+//	 "field_types": {"ps.exe": "UnicodeString", ...}}
+//
+// field_types lists every field Fibratus defines with the name of its
+// params.Type, so the test can compare it with rsigma's generated table.
 //
 // Macros are loaded from Fibratus's own macro library, so rule conditions
 // that use them (`spawn_process`, ...) expand exactly as in the rule loader.
@@ -57,8 +61,36 @@ type invalidField struct {
 }
 
 type response struct {
-	Results       []result       `json:"results"`
-	InvalidFields []invalidField `json:"invalid_fields"`
+	Results       []result          `json:"results"`
+	InvalidFields []invalidField    `json:"invalid_fields"`
+	FieldTypes    map[string]string `json:"field_types"`
+}
+
+// typeNames names the params.Type constants the field catalogue uses.
+var typeNames = map[params.Type]string{
+	params.UnicodeString: "UnicodeString",
+	params.AnsiString:    "AnsiString",
+	params.Int8:          "Int8",
+	params.Uint8:         "Uint8",
+	params.Int16:         "Int16",
+	params.Uint16:        "Uint16",
+	params.Int32:         "Int32",
+	params.Uint32:        "Uint32",
+	params.Int64:         "Int64",
+	params.Uint64:        "Uint64",
+	params.PID:           "PID",
+	params.TID:           "TID",
+	params.Port:          "Port",
+	params.Bool:          "Bool",
+	params.Time:          "Time",
+	params.IP:            "IP",
+	params.Slice:         "Slice",
+	params.Address:       "Address",
+	params.Enum:          "Enum",
+	params.Flags:         "Flags",
+	params.Flags64:       "Flags64",
+	params.Map:           "Map",
+	params.Object:        "Object",
 }
 
 func main() {
@@ -72,7 +104,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "cannot load macros:", err)
 		os.Exit(2)
 	}
-	resp := response{Results: []result{}, InvalidFields: []invalidField{}}
+	resp := response{Results: []result{}, InvalidFields: []invalidField{}, FieldTypes: map[string]string{}}
+	for _, info := range fields.Get() {
+		name, ok := typeNames[info.Type]
+		if !ok {
+			name = fmt.Sprintf("unnamed(%d)", info.Type)
+		}
+		resp.FieldTypes[string(info.Field)] = name
+	}
 	for _, c := range req.Cases {
 		resp.Results = append(resp.Results, evalCase(c, filters))
 	}
@@ -220,6 +259,20 @@ func typed(t params.Type, raw interface{}) (interface{}, error) {
 			return nil, fmt.Errorf("want bool, got %T", raw)
 		}
 		return b, nil
+	case params.Slice:
+		items, ok := raw.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("want list, got %T", raw)
+		}
+		list := make([]string, 0, len(items))
+		for _, item := range items {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("want list of strings, got %T element", item)
+			}
+			list = append(list, s)
+		}
+		return list, nil
 	case params.IP, params.IPv4, params.IPv6:
 		s, ok := raw.(string)
 		if !ok {

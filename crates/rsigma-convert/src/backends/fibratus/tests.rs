@@ -558,11 +558,11 @@ logsource:
   category: test
 detection:
   s:
-    ps.handles|lt: 10
+    ps.pid|lt: 10
   condition: s
 "#,
     );
-    assert_eq!(q, vec!["ps.handles < 10"]);
+    assert_eq!(q, vec!["ps.pid < 10"]);
 }
 
 // ---------------------------------------------------------------------
@@ -833,7 +833,8 @@ detection:
   condition: s
 "#,
     );
-    assert_eq!(q, vec!["ps.pid ~= thread.pid"]);
+    // Both are 32-bit unsigned integers; an absent `thread.pid` reads as 0.
+    assert_eq!(q, vec!["(thread.pid != 0 and ps.pid = thread.pid)"]);
 }
 
 // ---------------------------------------------------------------------
@@ -1195,7 +1196,7 @@ detection:
     );
     assert!(raw_out.contains("not (evt.pid = 4)"), "got: {raw_out}");
     assert!(
-        raw_out.contains("not (evt.pid ~= thread.pid)"),
+        raw_out.contains("not (thread.pid != 0 and evt.pid = thread.pid)"),
         "got: {raw_out}",
     );
 }
@@ -1436,4 +1437,214 @@ fn field_names_outside_identifier_syntax_are_rejected() {
             "{item}: {err}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// fieldref and list fields by field type
+// ---------------------------------------------------------------------
+
+fn convert_err(yaml: &str) -> String {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    FibratusBackend::new()
+        .convert_rule(&collection.rules[0], "expr", &PipelineState::default())
+        .unwrap_err()
+        .to_string()
+}
+
+fn one_item(item: &str) -> String {
+    format!(
+        "title: T\nlogsource:\n  category: test\ndetection:\n  s:\n    {item}\n  condition: s\n"
+    )
+}
+
+#[test]
+fn field_type_table_matches_the_pinned_catalogue() {
+    let lists: Vec<&str> = super::field_types::FIELD_TYPES
+        .iter()
+        .filter(|(_, t)| *t == "Slice")
+        .map(|(n, _)| *n)
+        .collect();
+    assert_eq!(lists.len(), 28, "{lists:?}");
+    for field in [
+        "ps.args",
+        "ps.modules",
+        "dns.answers",
+        "thread.callstack.symbols",
+    ] {
+        assert!(lists.contains(&field), "{field}");
+    }
+    assert!(
+        super::field_types::FIELD_TYPES
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0),
+        "the table must stay sorted for binary search"
+    );
+}
+
+#[test]
+fn fieldref_kind_matrix() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "ps.name|fieldref: ps.exe",
+            "(ps.exe != '' and ps.name ~= ps.exe)",
+        ),
+        (
+            "ps.name|fieldref|cased: ps.exe",
+            "(ps.exe != '' and ps.name = ps.exe)",
+        ),
+        (
+            "ps.pid|fieldref: ps.ppid",
+            "(ps.ppid != 0 and ps.pid = ps.ppid)",
+        ),
+        (
+            "net.dport|fieldref: net.sport",
+            "(net.sport != 0 and net.dport = net.sport)",
+        ),
+        (
+            "ps.cmdline|fieldref|contains: ps.exe",
+            "(ps.exe != '' and ps.cmdline icontains ps.exe)",
+        ),
+        (
+            "ps.cmdline|fieldref|startswith|cased: ps.exe",
+            "(ps.exe != '' and ps.cmdline startswith ps.exe)",
+        ),
+        (
+            "dns.rr.name|fieldref|endswith: dns.answers",
+            "(dns.rr.name != '' and dns.rr.name iendswith dns.answers)",
+        ),
+        (
+            "ps.args|fieldref|contains: ps.parent.args",
+            "ps.args icontains ps.parent.args",
+        ),
+        (
+            "ps.args|fieldref|endswith|cased: ps.parent.args",
+            "ps.args endswith ps.parent.args",
+        ),
+        (
+            "ps.args|fieldref|contains|cased: ps.exe",
+            "(ps.exe != '' and ps.args contains ps.exe)",
+        ),
+        (
+            "ps.name|fieldref|neq: ps.exe",
+            "not (ps.exe != '' and ps.name ~= ps.exe)",
+        ),
+        (
+            "ps.args|fieldref|contains|neq: ps.parent.args",
+            "not (ps.args icontains ps.parent.args)",
+        ),
+    ];
+    for (item, expected) in cases {
+        assert_eq!(convert(&one_item(item)), vec![*expected], "{item}");
+    }
+}
+
+#[test]
+fn fieldref_rejects_pairings_fibratus_cannot_express() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "dns.answers|fieldref: dns.rr.name",
+            "fieldref between list field 'dns.answers' and string field 'dns.rr.name' needs an element-wise equality test",
+        ),
+        (
+            "ps.name|fieldref: ps.args",
+            "between string field 'ps.name' and list field 'ps.args' needs an element-wise equality test",
+        ),
+        (
+            "ps.args|fieldref: ps.parent.args",
+            "between list field 'ps.args' and list field 'ps.parent.args'",
+        ),
+        (
+            "ps.args|fieldref|contains: ps.exe",
+            "Fibratus compares a list with a string field only for case-sensitive contains",
+        ),
+        (
+            "ps.args|fieldref|startswith|cased: ps.exe",
+            "only for case-sensitive contains",
+        ),
+        (
+            "ps.name|fieldref: ps.pid",
+            "between string field 'ps.name' and uint32 field 'ps.pid': Fibratus compares typed values",
+        ),
+        (
+            "ps.pid|fieldref: net.dport",
+            "between uint32 field 'ps.pid' and uint16 field 'net.dport'",
+        ),
+        (
+            "ps.pid|fieldref|contains: ps.ppid",
+            "between uint32 field 'ps.pid' and uint32 field 'ps.ppid'",
+        ),
+        (
+            "net.dip|fieldref: net.sip",
+            "between ip field 'net.dip' and ip field 'net.sip'",
+        ),
+    ];
+    for (item, expected) in cases {
+        let err = convert_err(&one_item(item));
+        assert!(err.contains(expected), "{item}: {err}");
+    }
+}
+
+#[test]
+fn list_fields_use_list_operators() {
+    let cases: &[(&str, &str)] = &[
+        ("dns.answers: 10.0.0.1", "dns.answers iin ('10.0.0.1')"),
+        ("ps.args|cased: '-enc'", "ps.args in ('-enc')"),
+        ("ps.args: '*.ps1'", "ps.args imatches ('*.ps1')"),
+        ("ps.args|cased: '*.ps1'", "ps.args matches ('*.ps1')"),
+        ("ps.modules|contains: amsi", "ps.modules icontains ('amsi')"),
+        (
+            "ps.modules|startswith|cased: C",
+            "ps.modules startswith ('C')",
+        ),
+        ("ps.modules|endswith: .dll", "ps.modules iendswith ('.dll')"),
+        (
+            "ps.modules|contains: 'a*b'",
+            "ps.modules imatches ('*a*b*')",
+        ),
+        ("ps.args|neq: '-enc'", "not (ps.args iin ('-enc'))"),
+        ("ps.args|exists: true", "ps.args icontains ('')"),
+        ("ps.args|exists: false", "not (ps.args icontains (''))"),
+        ("ps.args: null", "not (ps.args icontains (''))"),
+        ("ps.args: [a, b]", "ps.args iin ('a', 'b')"),
+    ];
+    for (item, expected) in cases {
+        assert_eq!(convert(&one_item(item)), vec![*expected], "{item}");
+    }
+}
+
+#[test]
+fn list_fields_reject_matchers_without_a_list_form() {
+    for (item, matcher) in [
+        ("ps.args|re: 'a.*'", "re on list field 'ps.args'"),
+        ("ps.args|re: ['a', 'b']", "re on list field 'ps.args'"),
+        (
+            "dns.answers|cidr: 10.0.0.0/8",
+            "cidr on list field 'dns.answers'",
+        ),
+        (
+            "dns.answers|cidr: [10.0.0.0/8, 192.168.0.0/16]",
+            "cidr on list field 'dns.answers'",
+        ),
+        (
+            "ps.args|gt: 5",
+            "a numeric comparison on list field 'ps.args'",
+        ),
+        ("ps.args: 5", "a numeric value on list field 'ps.args'"),
+        ("ps.args: true", "a boolean value on list field 'ps.args'"),
+        (
+            "ps.args: 'a\\*b*'",
+            "a wildcard value with a literal '*' or '?' on list field 'ps.args'",
+        ),
+    ] {
+        let err = convert_err(&one_item(item));
+        assert!(err.contains(matcher), "{item}: {err}");
+    }
+}
+
+#[test]
+fn negated_parenthesized_groups_are_not_doubled() {
+    assert!(super::shared::is_parenthesized("(a and b)"));
+    assert!(!super::shared::is_parenthesized("(a) and (b)"));
+    assert!(super::shared::is_parenthesized("(a = ')(')"));
+    assert!(!super::shared::is_parenthesized("a"));
 }

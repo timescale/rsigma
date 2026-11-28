@@ -1,0 +1,7 @@
+title: Expand replaced by wildcards
+logsource:
+  category: test
+detection:
+  selection:
+    ps.cmdline|expand: '%a% -c %b%'
+  condition: selection

@@ -1,0 +1,9 @@
+title: Expand resolved by a pipeline
+logsource:
+  category: test
+detection:
+  selection:
+    ps.exe|endswith|expand: '\\%tool%'
+  filter:
+    ps.parent.exe|expand: '%allowed_parent%'
+  condition: selection and not filter

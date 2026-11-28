@@ -1,0 +1,1 @@
+(dns.answers iin ('10.0.0.1') or ps.args in ('-enc') or ps.args imatches ('*.ps1') or ps.modules icontains ('amsi') and thread.callstack.symbols istartswith ('ntdll') and ps.handles endswith ('\\Device') or (dns.answers icontains ('evil') or dns.answers imatches ('*bad**')) or ps.envs icontains (''))

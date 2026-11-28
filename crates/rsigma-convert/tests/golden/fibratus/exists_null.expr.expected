@@ -1,1 +1,1 @@
-ps.exe != '' and ps.args = ''
+ps.exe != '' and not (ps.args icontains (''))

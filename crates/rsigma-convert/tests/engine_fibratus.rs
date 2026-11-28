@@ -267,3 +267,22 @@ fn fibratus_pipeline_fields_exist() {
             .join("\n  ")
     );
 }
+
+#[test]
+#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine workflow"]
+fn fibratus_field_types_match_the_generated_table() {
+    let (exe, macros) = build_harness("field-types");
+    let response = run_harness(&exe, &json!({"cases": [], "fields": [], "macros": macros}));
+    let _ = std::fs::remove_file(&exe);
+    let reported: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(response["field_types"].clone()).unwrap();
+    let generated: std::collections::BTreeMap<String, String> =
+        rsigma_convert::backends::fibratus::field_types::FIELD_TYPES
+            .iter()
+            .map(|(name, kind)| (name.to_string(), kind.to_string()))
+            .collect();
+    assert_eq!(
+        generated, reported,
+        "field_types.rs is stale; regenerate it with scripts/fibratus-field-types.py"
+    );
+}

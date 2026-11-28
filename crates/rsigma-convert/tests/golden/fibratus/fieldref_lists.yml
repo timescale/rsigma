@@ -1,0 +1,13 @@
+title: Fieldref list fields
+logsource:
+  category: test
+detection:
+  string_in_list:
+    dns.rr.name|fieldref|contains: dns.answers
+  list_in_list:
+    ps.args|fieldref|startswith: ps.parent.args
+  list_contains_string:
+    ps.args|fieldref|contains|cased: ps.exe
+  suffix:
+    ps.cmdline|fieldref|endswith: ps.args
+  condition: string_in_list or list_in_list or list_contains_string or not suffix

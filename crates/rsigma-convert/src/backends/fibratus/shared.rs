@@ -98,6 +98,35 @@ pub fn field_ident(name: &str) -> Result<&str> {
     }
 }
 
+/// Whether `expr` is one parenthesized group: it opens with `(` whose
+/// matching `)` is its last character. Parentheses inside single-quoted
+/// literals do not count.
+pub fn is_parenthesized(expr: &str) -> bool {
+    if !expr.starts_with('(') || !expr.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut chars = expr.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == expr.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 // =============================================================================
 // Regex compatibility
 // =============================================================================
