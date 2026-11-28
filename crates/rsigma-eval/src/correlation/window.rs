@@ -513,7 +513,9 @@ impl WindowState {
     /// Evaluate the window state against the correlation condition.
     ///
     /// Returns `Some(aggregated_value)` if the condition is satisfied,
-    /// `None` otherwise.
+    /// `None` otherwise. A window nothing has contributed to never satisfies
+    /// a condition, so an upper bound such as `lt: 3` cannot fire on events
+    /// that lack the condition field.
     ///
     /// For temporal correlations with an extended expression, the expression
     /// is evaluated against the set of rules that have fired in the window.
@@ -524,6 +526,9 @@ impl WindowState {
         rule_refs: &[String],
         extended_expr: Option<&ConditionExpr>,
     ) -> Option<f64> {
+        if self.entry_count() == 0 {
+            return None;
+        }
         let value = match (self, corr_type) {
             (WindowState::EventCount { timestamps }, CorrelationType::EventCount) => {
                 timestamps.len() as f64

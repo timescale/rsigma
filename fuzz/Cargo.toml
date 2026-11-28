@@ -301,6 +301,11 @@ path = "fuzz_targets/fuzz_correlation_absence.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_correlation_chain"
+path = "fuzz_targets/fuzz_correlation_chain.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_draft_emit"
 path = "fuzz_targets/fuzz_draft_emit.rs"
 doc = false
