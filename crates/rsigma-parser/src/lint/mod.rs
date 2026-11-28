@@ -137,6 +137,7 @@ pub enum LintRule {
     AbsenceSemantics,
     InvalidAbsenceGrace,
     AbsenceGraceWithoutAbsence,
+    ChainedCorrelationFieldMissing,
 
     // ── Filter rules ─────────────────────────────────────────────────────
     MissingFilter,
@@ -250,6 +251,7 @@ impl fmt::Display for LintRule {
             LintRule::AbsenceSemantics => "absence_semantics",
             LintRule::InvalidAbsenceGrace => "invalid_absence_grace",
             LintRule::AbsenceGraceWithoutAbsence => "absence_grace_without_absence",
+            LintRule::ChainedCorrelationFieldMissing => "chained_correlation_field_missing",
             LintRule::MissingFilter => "missing_filter",
             LintRule::MissingFilterRules => "missing_filter_rules",
             LintRule::EmptyFilterRules => "empty_filter_rules",
@@ -406,6 +408,7 @@ impl FileLintResult {
 static KEY_CACHE: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
     [
         "action",
+        "aliases",
         "author",
         "category",
         "condition",
@@ -606,6 +609,9 @@ struct RuleIndex {
     /// target, since filters never apply to correlation rules.
     detection_identities: HashMap<String, u32>,
     detection_titles: HashMap<String, u32>,
+    /// Correlation-rule ids and names mapped to the correlation's `group-by`
+    /// fields, the only fields its results carry to a parent correlation.
+    correlation_group_by: HashMap<String, Vec<String>>,
     /// Whether the index covers the whole set being linted. Only then is an
     /// unresolved reference genuinely missing rather than living in a file
     /// outside the linted scope.
@@ -618,6 +624,7 @@ impl RuleIndex {
             majors: HashMap::new(),
             detection_identities: HashMap::new(),
             detection_titles: HashMap::new(),
+            correlation_group_by: HashMap::new(),
             complete,
         }
     }
@@ -651,6 +658,9 @@ impl RuleIndex {
                     self.majors.insert(v.to_string(), major);
                     if doc_type == DocType::Detection {
                         self.detection_identities.insert(v.to_string(), major);
+                    } else {
+                        self.correlation_group_by
+                            .insert(v.to_string(), correlation_group_by(m));
                     }
                 }
             }
@@ -681,6 +691,91 @@ fn correlation_rule_refs(m: &yaml_serde::Mapping) -> Vec<String> {
         .and_then(|c| c.as_mapping())
         .map(|c| reference_list(c.get(key("rules"))))
         .unwrap_or_default()
+}
+
+/// A correlation rule's `correlation.group-by` fields.
+fn correlation_group_by(m: &yaml_serde::Mapping) -> Vec<String> {
+    m.get(key("correlation"))
+        .and_then(|c| c.as_mapping())
+        .map(|c| reference_list(c.get(key("group-by"))))
+        .unwrap_or_default()
+}
+
+/// Correlation types that aggregate the value of `condition.field`.
+const VALUE_CORRELATION_TYPES: &[&str] = &[
+    "value_count",
+    "value_sum",
+    "value_avg",
+    "value_percentile",
+    "value_median",
+];
+
+/// `chained_correlation_field_missing` (error): a correlation referencing
+/// another correlation needs a field the child's results do not carry. A child
+/// result carries only the child's `group-by` fields, so each of the parent's
+/// `group-by` fields (resolved through the parent's `aliases` for that child)
+/// and, for a value-aggregating parent, each `condition.field` must be among
+/// them, or the engine rejects the pair at load.
+fn lint_chained_fields(
+    m: &yaml_serde::Mapping,
+    refs: &[String],
+    index: &RuleIndex,
+    label: &str,
+    warnings: &mut Vec<LintWarning>,
+) {
+    let Some(corr) = m.get(key("correlation")).and_then(|c| c.as_mapping()) else {
+        return;
+    };
+    let group_by = reference_list(corr.get(key("group-by")));
+    let aliases = corr.get(key("aliases")).and_then(|a| a.as_mapping());
+    let condition_fields = corr
+        .get(key("type"))
+        .and_then(|t| t.as_str())
+        .filter(|t| VALUE_CORRELATION_TYPES.contains(t))
+        .and_then(|_| corr.get(key("condition")))
+        .and_then(|c| c.as_mapping())
+        .map(|c| reference_list(c.get(key("field"))))
+        .unwrap_or_default();
+
+    for r in refs {
+        if index.detection_identities.contains_key(r) {
+            continue;
+        }
+        let Some(carried) = index.correlation_group_by.get(r) else {
+            continue;
+        };
+        let resolve = |field: &str| -> String {
+            aliases
+                .and_then(|a| a.get(Value::String(field.to_string())))
+                .and_then(|mapping| mapping.as_mapping())
+                .and_then(|mapping| mapping.get(Value::String(r.clone())))
+                .and_then(|f| f.as_str())
+                .unwrap_or(field)
+                .to_string()
+        };
+        let needed = group_by
+            .iter()
+            .map(|f| (resolve(f), "/correlation/group-by"))
+            .chain(
+                condition_fields
+                    .iter()
+                    .map(|f| (f.clone(), "/correlation/condition/field")),
+            );
+        for (field, path) in needed {
+            if carried.contains(&field) {
+                continue;
+            }
+            warnings.push(err(
+                LintRule::ChainedCorrelationFieldMissing,
+                format!(
+                    "'{label}' needs field '{field}' from correlation '{r}', whose results carry \
+                     only its group-by fields ({}); add '{field}' to the group-by of '{r}'",
+                    carried.join(", ")
+                ),
+                path,
+            ));
+        }
+    }
 }
 
 /// References declared by a filter rule (`filter.rules`). Returns `None` when the
@@ -730,6 +825,9 @@ fn lint_cross_references(docs: &[Value], index: &RuleIndex, warnings: &mut Vec<L
         let label = get_str(m, "title")
             .or_else(|| get_str(m, "name"))
             .unwrap_or("<rule>");
+        if doc_type == DocType::Correlation {
+            lint_chained_fields(m, &refs, index, label, warnings);
+        }
         for r in refs {
             let identities = if doc_type == DocType::Filter {
                 &index.detection_identities
@@ -2453,6 +2551,149 @@ correlation:
         let all: Vec<_> = results.iter().flat_map(|r| &r.warnings).collect();
         assert!(all.iter().any(|w| w.rule == LintRule::SigmaVersionMismatch));
         assert!(!all.iter().any(|w| w.rule == LintRule::UnknownRuleReference));
+    }
+
+    /// A detection `det`, a child correlation grouping by `child_group_by`, and
+    /// a parent correlation with the given body.
+    fn chained_yaml(child_group_by: &str, parent: &str) -> String {
+        format!(
+            r#"
+title: Transfer
+id: det
+logsource:
+    category: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [det]
+    group-by: {child_group_by}
+    timespan: 5m
+    condition:
+        gte: 1
+---
+title: Parent
+{parent}
+"#
+        )
+    }
+
+    fn chained_findings(text: &str) -> Vec<LintWarning> {
+        lint_yaml_str(text)
+            .into_iter()
+            .filter(|w| w.rule == LintRule::ChainedCorrelationFieldMissing)
+            .collect()
+    }
+
+    #[test]
+    fn chained_value_parent_needs_its_condition_field_on_the_child() {
+        let text = chained_yaml(
+            "[User]",
+            "correlation:
+    type: value_count
+    rules: [child]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3",
+        );
+        let findings = chained_findings(&text);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[0].path, "/correlation/condition/field");
+        assert!(findings[0].message.contains("'SourceIp'"), "{findings:?}");
+        assert!(findings[0].span.is_some());
+
+        let fixed = text.replace(
+            "group-by: [User]\n    timespan: 5m\n    condition:\n        gte: 1",
+            "group-by: [User, SourceIp]\n    timespan: 5m\n    condition:\n        gte: 1",
+        );
+        assert!(chained_findings(&fixed).is_empty());
+    }
+
+    #[test]
+    fn chained_parent_group_by_resolves_aliases_for_the_child() {
+        let missing = chained_yaml(
+            "[User]",
+            "correlation:
+    type: event_count
+    rules: [child]
+    group-by: [Host]
+    timespan: 5m
+    condition:
+        gte: 2",
+        );
+        let findings = chained_findings(&missing);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].path, "/correlation/group-by");
+
+        let aliased = chained_yaml(
+            "[User]",
+            "correlation:
+    type: event_count
+    rules: [child]
+    aliases:
+        account:
+            child: User
+    group-by: [account]
+    timespan: 5m
+    condition:
+        gte: 2",
+        );
+        assert!(chained_findings(&aliased).is_empty());
+    }
+
+    #[test]
+    fn non_value_parent_ignores_condition_fields_and_detection_refs() {
+        let over_detection = chained_yaml(
+            "[User]",
+            "correlation:
+    type: value_count
+    rules: [det]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3",
+        );
+        assert!(chained_findings(&over_detection).is_empty());
+    }
+
+    #[test]
+    fn chained_fields_resolve_across_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = chained_yaml(
+            "[User]",
+            "correlation:
+    type: value_sum
+    rules: [child]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: Bytes
+        gte: 1000",
+        );
+        let (child, parent) = text.split_once("---\ntitle: Parent").unwrap();
+        std::fs::write(tmp.path().join("child.yml"), child).unwrap();
+        std::fs::write(
+            tmp.path().join("parent.yml"),
+            format!("title: Parent{parent}"),
+        )
+        .unwrap();
+        let results = lint_yaml_directory(tmp.path()).unwrap();
+        let findings: Vec<_> = results
+            .iter()
+            .flat_map(|r| &r.warnings)
+            .filter(|w| w.rule == LintRule::ChainedCorrelationFieldMissing)
+            .collect();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("'Bytes'"));
     }
 
     #[test]
