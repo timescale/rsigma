@@ -109,6 +109,9 @@ pub struct Engine<L = LogSourceExtractor> {
     /// Monotonic counter used to namespace injected filter detections,
     /// preventing key collisions when multiple filters share detection names.
     filter_counter: usize,
+    /// Refuse rules and filters that fill `expand` placeholders from event
+    /// fields. See [`Engine::set_reject_runtime_placeholders`].
+    reject_runtime_placeholders: bool,
     /// Witness-based inverted index from event shape to candidate rule
     /// indices. Rebuilt after every rule mutation (add, filter).
     rule_index: CandidateIndex,
@@ -189,6 +192,7 @@ impl<L> Engine<L> {
             include_event: false,
             match_detail: MatchDetailLevel::Off,
             filter_counter: 0,
+            reject_runtime_placeholders: false,
             rule_index: CandidateIndex::empty(),
             bloom_index: FieldBloomIndex::empty(),
             bloom_prefilter: false,
@@ -393,6 +397,45 @@ impl<L> Engine<L> {
         self.match_detail
     }
 
+    /// Refuse rules that fill `expand` placeholders from event fields at match
+    /// time.
+    ///
+    /// When on, a rule whose compiled form still holds a placeholder after
+    /// the pipelines ran fails to load with [`EvalError::RuntimePlaceholder`]
+    /// naming the rule and its placeholders: [`Engine::add_rule`] and
+    /// [`Engine::add_collection`] return the error, and [`Engine::add_rules`]
+    /// reports it for that rule and loads the others. The check also covers
+    /// rules loaded from a HIR cache ([`Engine::load_hir`]) and placeholders
+    /// a filter rule injects ([`Engine::apply_filter`]), naming the filter.
+    /// Rules handed over already compiled ([`Engine::add_compiled_rule`])
+    /// are not checked; [`CompiledRule::runtime_placeholders`] lists theirs.
+    ///
+    /// Off by default. Only affects rules and filters added after the call.
+    pub fn set_reject_runtime_placeholders(&mut self, reject: bool) {
+        self.reject_runtime_placeholders = reject;
+    }
+
+    /// Returns whether rules with runtime placeholders are refused.
+    pub fn reject_runtime_placeholders(&self) -> bool {
+        self.reject_runtime_placeholders
+    }
+
+    /// Fail with [`EvalError::RuntimePlaceholder`] when runtime placeholders
+    /// are rejected and `rule` has some.
+    pub(crate) fn check_runtime_placeholders(&self, rule: &CompiledRule) -> Result<()> {
+        if !self.reject_runtime_placeholders {
+            return Ok(());
+        }
+        let placeholders = rule.runtime_placeholders();
+        if placeholders.is_empty() {
+            return Ok(());
+        }
+        Err(EvalError::RuntimePlaceholder {
+            rule: rule.title.clone(),
+            placeholders: placeholders.into_iter().map(str::to_string).collect(),
+        })
+    }
+
     /// Add a pipeline to the engine.
     ///
     /// Pipelines are applied to rules during `add_rule` / `add_collection`.
@@ -470,6 +513,7 @@ impl<L> Engine<L> {
     fn compile_and_store(&mut self, rule: &SigmaRule) -> Result<()> {
         let ir = self.lower_with_pipelines(rule)?;
         let compiled = compile_to_compiled(&ir)?;
+        self.check_runtime_placeholders(&compiled)?;
         self.store(ir, compiled);
         Ok(())
     }
@@ -534,6 +578,7 @@ impl<L> Engine<L> {
         let rules = rsigma_ir::decode_rules(bytes)?;
         for ir in rules {
             let compiled = compile_to_compiled(&ir)?;
+            self.check_runtime_placeholders(&compiled)?;
             self.store(ir, compiled);
         }
         self.rebuild_index();
@@ -604,6 +649,20 @@ impl<L> Engine<L> {
 
         if filter_detections.is_empty() {
             return Ok(());
+        }
+        if self.reject_runtime_placeholders {
+            let mut names = Vec::new();
+            for (_, detection) in &filter_detections {
+                detection.collect_placeholders(&mut names);
+            }
+            if !names.is_empty() {
+                names.sort_unstable();
+                names.dedup();
+                return Err(EvalError::RuntimePlaceholder {
+                    rule: filter.title.clone(),
+                    placeholders: names.into_iter().map(str::to_string).collect(),
+                });
+            }
         }
 
         let fc = self.filter_counter;

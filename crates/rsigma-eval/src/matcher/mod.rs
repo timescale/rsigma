@@ -318,6 +318,30 @@ impl CompiledMatcher {
         }
     }
 
+    /// Append the placeholder names of every `Expand` in this matcher to
+    /// `out`.
+    pub(crate) fn collect_placeholders<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            CompiledMatcher::Expand { template, .. } => {
+                out.extend(template.iter().filter_map(|part| match part {
+                    ExpandPart::Placeholder(name) => Some(name.as_str()),
+                    ExpandPart::Literal(_) => None,
+                }));
+            }
+            CompiledMatcher::Not(inner) | CompiledMatcher::TimestampPart { inner, .. } => {
+                inner.collect_placeholders(out)
+            }
+            CompiledMatcher::AnyOf(children)
+            | CompiledMatcher::AllOf(children)
+            | CompiledMatcher::CaseInsensitiveGroup { children, .. } => {
+                for child in children {
+                    child.collect_placeholders(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Whether matching needs event fields beyond the value being tested.
     fn reads_event(&self) -> bool {
         match self {

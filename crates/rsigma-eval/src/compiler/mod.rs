@@ -128,6 +128,49 @@ pub struct CompiledDetectionItem {
     pub bloom_eligible: bool,
 }
 
+impl CompiledRule {
+    /// The placeholder names left in this rule's `expand` values, which are
+    /// filled from event fields at match time, sorted and deduplicated.
+    ///
+    /// Covers every detection, including keyword items, array blocks, and
+    /// detections injected by filter rules. Empty when the pipelines resolved
+    /// every placeholder.
+    pub fn runtime_placeholders(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for detection in self.detections.values() {
+            detection.collect_placeholders(&mut names);
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+impl CompiledDetection {
+    /// Append the runtime placeholder names this detection uses to `out`.
+    pub(crate) fn collect_placeholders<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            CompiledDetection::AllOf(items) => {
+                for item in items {
+                    item.matcher.collect_placeholders(out);
+                }
+            }
+            CompiledDetection::AnyOf(dets) | CompiledDetection::And(dets) => {
+                for det in dets {
+                    det.collect_placeholders(out);
+                }
+            }
+            CompiledDetection::Keywords(matcher) => matcher.collect_placeholders(out),
+            CompiledDetection::ArrayMatch { body, .. } => body.collect_placeholders(out),
+            CompiledDetection::Conditional { named, .. } => {
+                for det in named.values() {
+                    det.collect_placeholders(out);
+                }
+            }
+        }
+    }
+}
+
 // =============================================================================
 // Public API
 // =============================================================================

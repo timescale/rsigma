@@ -282,6 +282,18 @@ impl<L> CorrelationEngine<L> {
         self.engine.set_match_detail(level);
     }
 
+    /// Forward to [`crate::Engine::set_reject_runtime_placeholders`]: refuse
+    /// detection rules and filters that fill `expand` placeholders from event
+    /// fields at match time.
+    pub fn set_reject_runtime_placeholders(&mut self, reject: bool) {
+        self.engine.set_reject_runtime_placeholders(reject);
+    }
+
+    /// Returns whether rules with runtime placeholders are refused.
+    pub fn reject_runtime_placeholders(&self) -> bool {
+        self.engine.reject_runtime_placeholders()
+    }
+
     /// Forward to [`crate::Engine::set_bloom_prefilter`] on the inner
     /// detection engine. Off by default; the optimization helps only on
     /// substring-heavy rule sets paired with mostly-non-matching events.
@@ -367,6 +379,7 @@ impl<L> CorrelationEngine<L> {
             ));
             // Use compile_rule + add_compiled_rule to bypass inner engine's pipelines
             let compiled = crate::compiler::compile_rule(&transformed)?;
+            self.engine.check_runtime_placeholders(&compiled)?;
             self.engine.add_compiled_rule(compiled);
         }
         Ok(())
@@ -476,7 +489,9 @@ impl<L> CorrelationEngine<L> {
                 self.apply_custom_attributes(&rule.custom_attributes);
                 self.rule_ids
                     .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
-                compiled_batch.push(crate::compiler::compile_rule(rule)?);
+                let compiled = crate::compiler::compile_rule(rule)?;
+                self.engine.check_runtime_placeholders(&compiled)?;
+                compiled_batch.push(compiled);
             }
         } else {
             for rule in &collection.rules {
@@ -489,7 +504,9 @@ impl<L> CorrelationEngine<L> {
                     transformed.title.clone(),
                 ));
                 // Bypass the inner engine's pipelines (would double-transform)
-                compiled_batch.push(crate::compiler::compile_rule(&transformed)?);
+                let compiled = crate::compiler::compile_rule(&transformed)?;
+                self.engine.check_runtime_placeholders(&compiled)?;
+                compiled_batch.push(compiled);
             }
         }
         self.engine.extend_compiled_rules(compiled_batch);

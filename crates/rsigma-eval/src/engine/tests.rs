@@ -1004,6 +1004,155 @@ fn certighost_filter_on_a_missing_placeholder_field_does_not_suppress() {
 }
 
 #[test]
+fn runtime_placeholders_lists_names_left_after_pipelines() {
+    let engine = make_engine_with_rule(CERTIGHOST_REQUEST);
+    assert_eq!(engine.rules()[0].runtime_placeholders(), ["known_cdcs"]);
+
+    let pipeline = crate::pipeline::parse_pipeline(
+        "name: p\nvars:\n  known_cdcs: [DC01.lab.local]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    let mut resolved = Engine::new_with_pipeline(pipeline);
+    resolved
+        .add_collection(&parse_sigma_yaml(CERTIGHOST_REQUEST).unwrap())
+        .unwrap();
+    assert!(resolved.rules()[0].runtime_placeholders().is_empty());
+
+    let yaml = "title: t\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  kw:\n    '|contains|expand': '%z%'\n  arr:\n    hosts[any]:\n      .|expand: '%b%'\n  sel:\n    F|expand|neq: '%a%-%b%'\n  condition: kw or arr or sel\n";
+    let engine = make_engine_with_rule(yaml);
+    assert_eq!(engine.rules()[0].runtime_placeholders(), ["a", "b", "z"]);
+}
+
+const PLACEHOLDER_FILTER: &str = r#"
+title: Base
+id: 5c4b5f8e-0000-4000-8000-000000000001
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Known Hosts Filter
+logsource:
+    category: test
+filter:
+    rules:
+        - 5c4b5f8e-0000-4000-8000-000000000001
+    selection:
+        Host|contains|expand: '%known_hosts%'
+    condition: not selection
+"#;
+
+#[test]
+fn runtime_placeholders_include_injected_filters() {
+    let engine = make_engine_with_rule(PLACEHOLDER_FILTER);
+    assert_eq!(engine.rules()[0].runtime_placeholders(), ["known_hosts"]);
+}
+
+#[test]
+fn rejecting_runtime_placeholders_refuses_rules_and_filters() {
+    let plain = "title: Plain\nlogsource: {category: test}\ndetection:\n  sel:\n    F: x\n  condition: sel\n";
+    let mut yaml = String::from(CERTIGHOST_REQUEST);
+    yaml.push_str("\n---\n");
+    yaml.push_str(plain);
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    assert!(engine.reject_runtime_placeholders());
+    let errors = engine.add_rules(&collection.rules);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, 0);
+    match &errors[0].1 {
+        EvalError::RuntimePlaceholder { rule, placeholders } => {
+            assert_eq!(
+                rule,
+                "ADCS - Certighost CDC Chase Certificate Request (CVE-2026-54121)"
+            );
+            assert_eq!(placeholders, &["known_cdcs"]);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(engine.rules().len(), 1);
+    assert!(errors[0].1.to_string().contains("%known_cdcs%"));
+
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        engine.add_collection(&collection),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        engine.add_rule(&collection.rules[0]),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    match engine.add_collection(&parse_sigma_yaml(PLACEHOLDER_FILTER).unwrap()) {
+        Err(EvalError::RuntimePlaceholder { rule, placeholders }) => {
+            assert_eq!(rule, "Known Hosts Filter");
+            assert_eq!(placeholders, ["known_hosts"]);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let mut cached = Engine::new();
+    cached.set_retain_hir(true);
+    cached.add_rule(&collection.rules[0]).unwrap();
+    let blob = cached.save_hir().unwrap();
+    let mut warm = Engine::new();
+    warm.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        warm.load_hir(&blob),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+
+    let pipeline = crate::pipeline::parse_pipeline(
+        "name: p\nvars:\n  known_cdcs: [DC01.lab.local]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    let mut resolved = Engine::new_with_pipeline(pipeline);
+    resolved.set_reject_runtime_placeholders(true);
+    resolved.add_collection(&collection).unwrap();
+    assert_eq!(resolved.rules().len(), 2);
+}
+
+#[test]
+fn correlation_engine_forwards_the_runtime_placeholder_policy() {
+    use crate::{CorrelationConfig, CorrelationEngine};
+    let collection = parse_sigma_yaml(CERTIGHOST_REQUEST).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.set_reject_runtime_placeholders(true);
+    assert!(engine.reject_runtime_placeholders());
+    assert!(matches!(
+        engine.add_collection(&collection),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_pipeline(
+        crate::pipeline::parse_pipeline(
+            "name: p\ntransformations:\n  - type: field_name_suffix\n    suffix: ''\n",
+        )
+        .unwrap(),
+    );
+    engine.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        engine.add_rule(&collection.rules[0]),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    assert_eq!(
+        engine.engine().rules()[0].runtime_placeholders(),
+        ["known_cdcs"]
+    );
+}
+
+#[test]
 fn field_less_expand_items_search_every_value() {
     let rule = |item: &str, value: &str, condition: &str| {
         format!(
