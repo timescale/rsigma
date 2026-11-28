@@ -170,33 +170,32 @@ fn split_header(input: &str) -> Vec<&str> {
 
 /// Unescape a CEF header field value (`\|` → `|`, `\\` → `\`).
 fn unescape_header(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
+    unescape(input, |c| match c {
+        '|' => Some('|'),
+        '\\' => Some('\\'),
+        _ => None,
+    })
+}
 
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
-            match bytes[i + 1] {
-                b'|' => {
-                    out.push('|');
-                    i += 2;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 2;
-                }
-                _ => {
-                    out.push('\\');
-                    i += 1;
-                }
-            }
+/// Replace each `\` + `c` with `escape(c)`. An escape that maps to `None`,
+/// and a trailing `\`, are kept literally. Works on whole characters, so
+/// multi-byte UTF-8 text around an escape is copied unchanged.
+fn unescape(input: &str, escape: impl Fn(char) -> Option<char>) -> String {
+    if !input.contains('\\') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(unescaped) = chars.peek().copied().and_then(&escape)
+        {
+            out.push(unescaped);
+            chars.next();
         } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            out.push(c);
         }
     }
-
     out
 }
 
@@ -280,42 +279,13 @@ fn extract_last_word(s: &str) -> String {
 
 /// Unescape a CEF extension value (`\=` → `=`, `\\` → `\`, `\n` → newline, `\r` → CR).
 fn unescape_extension(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len {
-            match bytes[i + 1] {
-                b'=' => {
-                    out.push('=');
-                    i += 2;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 2;
-                }
-                b'n' => {
-                    out.push('\n');
-                    i += 2;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 2;
-                }
-                _ => {
-                    out.push('\\');
-                    i += 1;
-                }
-            }
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-
-    out
+    unescape(input, |c| match c {
+        '=' => Some('='),
+        '\\' => Some('\\'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -534,5 +504,68 @@ mod tests {
     fn version_1() {
         let r = parse("CEF:1|V|P|1|1|N|1|src=10.0.0.1").unwrap();
         assert_eq!(r.version, 1);
+    }
+
+    // -- UTF-8 ----------------------------------------------------------------
+
+    /// One 2-, 3- and 4-byte character each.
+    const WIDE: [&str; 3] = ["é", "€", "😀"];
+
+    #[test]
+    fn header_keeps_multibyte_chars_next_to_escapes() {
+        for c in WIDE {
+            let line = format!(r"CEF:0|{c}\|{c}|P\\{c}|1|1|N{c}|1|");
+            let r = parse(&line).unwrap();
+            assert_eq!(r.device_vendor, format!("{c}|{c}"));
+            assert_eq!(r.device_product, format!(r"P\{c}"));
+            assert_eq!(r.name, format!("N{c}"));
+        }
+    }
+
+    #[test]
+    fn header_keeps_multibyte_char_before_trailing_backslash() {
+        for c in WIDE {
+            let r = unescape_header(&format!(r"{c}\"));
+            assert_eq!(r, format!(r"{c}\"));
+        }
+    }
+
+    #[test]
+    fn header_unknown_escape_before_multibyte_char() {
+        for c in WIDE {
+            assert_eq!(unescape_header(&format!(r"\{c}x")), format!(r"\{c}x"));
+        }
+    }
+
+    #[test]
+    fn extension_keeps_multibyte_chars_next_to_escapes() {
+        for c in WIDE {
+            let line = format!(r"CEF:0|V|P|1|1|N|1|msg={c}\={c}\\{c}\n{c} user={c}");
+            let r = parse(&line).unwrap();
+            assert_eq!(
+                r.extensions[0],
+                ("msg".into(), format!("{c}={c}\\{c}\n{c}"))
+            );
+            assert_eq!(r.extensions[1], ("user".into(), c.to_string()));
+        }
+    }
+
+    #[test]
+    fn extension_keeps_multibyte_char_before_trailing_backslash() {
+        for c in WIDE {
+            assert_eq!(unescape_extension(&format!(r"{c}\")), format!(r"{c}\"));
+            assert_eq!(unescape_extension(&format!(r"\{c}")), format!(r"\{c}"));
+        }
+    }
+
+    #[test]
+    fn non_ascii_text_round_trips() {
+        let r = parse("CEF:0|Società|Überwachung|1|1|Ошибка входа|5|suser=José msg=日本語 テスト")
+            .unwrap();
+        assert_eq!(r.device_vendor, "Società");
+        assert_eq!(r.device_product, "Überwachung");
+        assert_eq!(r.name, "Ошибка входа");
+        assert_eq!(r.extensions[0], ("suser".into(), "José".into()));
+        assert_eq!(r.extensions[1], ("msg".into(), "日本語 テスト".into()));
     }
 }
