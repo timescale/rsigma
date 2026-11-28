@@ -11,6 +11,7 @@ mod json;
 mod kv;
 mod map;
 mod mapped;
+mod number;
 mod plain;
 
 pub use json::JsonEvent;
@@ -18,6 +19,7 @@ pub(crate) use json::resolve_array_index;
 pub use kv::KvEvent;
 pub use map::MapEvent;
 pub use mapped::MappedEvent;
+pub use number::parse_json;
 pub use plain::PlainEvent;
 
 use std::borrow::Cow;
@@ -135,7 +137,9 @@ impl<'a> From<&'a Value> for EventValue<'a> {
                 if let Some(i) = n.as_i64() {
                     EventValue::Int(i)
                 } else {
-                    EventValue::Float(n.as_f64().unwrap_or(f64::NAN))
+                    // `jsonb` stores `-0.0` as 0, so negative zero reads as 0.
+                    let f = n.as_f64().unwrap_or(f64::NAN);
+                    EventValue::Float(if f == 0.0 { 0.0 } else { f })
                 }
             }
             Value::Bool(b) => EventValue::Bool(*b),
@@ -496,6 +500,17 @@ mod tests {
         assert_eq!(EventValue::Float(42.0).as_i64(), Some(42));
         assert_eq!(EventValue::Float(42.5).as_i64(), None);
         assert_eq!(EventValue::Str(Cow::Borrowed("100")).as_i64(), Some(100));
+    }
+
+    #[test]
+    fn negative_zero_reads_as_zero() {
+        let v = json!(-0.0);
+        let value = EventValue::from(&v);
+        assert_eq!(value.as_str().unwrap(), "0");
+        let EventValue::Float(f) = value else {
+            panic!("expected a float");
+        };
+        assert!(f.is_sign_positive());
     }
 
     #[test]

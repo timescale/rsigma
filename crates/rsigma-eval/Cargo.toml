@@ -17,7 +17,8 @@ daachorse-index = ["dep:daachorse"]
 rsigma-parser = { path = "../rsigma-parser", version = "0.28.0", default-features = false }
 rsigma-ir = { path = "../rsigma-ir", version = "0.28.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# `float_roundtrip`: parse JSON numbers correctly rounded, as PostgreSQL does.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 yaml_serde = "0.10"
 regex = "1"
 regex-syntax = "0.8"
