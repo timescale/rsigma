@@ -120,7 +120,9 @@ fn query_error_exit_code(err: &HuntQueryError) -> i32 {
         HuntQueryError::CorrelationRejected { .. }
         | HuntQueryError::Conversion(_)
         | HuntQueryError::RuleFailures(_)
-        | HuntQueryError::NonSelectOutput { .. } => exit_code::RULE_ERROR,
+        | HuntQueryError::NonSelectOutput { .. }
+        | HuntQueryError::QueryTemplate { .. }
+        | HuntQueryError::Pipeline { .. } => exit_code::RULE_ERROR,
     }
 }
 

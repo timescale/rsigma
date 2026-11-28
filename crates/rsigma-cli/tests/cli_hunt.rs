@@ -245,6 +245,87 @@ fn events_mode_without_the_feature_is_a_pointed_error() {
         ));
 }
 
+/// A pipeline query template, set directly or through
+/// `query_expression_placeholders`, fails the hunt before any SQL is printed
+/// or a connection is made, in both emit modes.
+#[test]
+fn query_templates_are_refused_for_every_emit_mode() {
+    let rule = temp_file(".yml", RULE);
+    for transformation in [
+        "type: set_state\n    key: query_expression_template\n    value: \"SELECT * FROM {table} WHERE {query}\"",
+        "type: query_expression_placeholders\n    expression: \"SELECT * FROM {table} WHERE {query}\"",
+    ] {
+        let pipeline = temp_file(
+            ".yml",
+            &format!("name: template\npriority: 100\ntransformations:\n  - {transformation}\n"),
+        );
+        for emit in [
+            &["--emit", "sql"][..],
+            &[
+                "--emit",
+                "events",
+                "--dsn",
+                "postgres://hunter@127.0.0.1:9/siem",
+            ][..],
+        ] {
+            rsigma()
+                .args([
+                    "hunt",
+                    "run",
+                    "-r",
+                    rule.path().to_str().unwrap(),
+                    "-t",
+                    "postgres",
+                    "-p",
+                    pipeline.path().to_str().unwrap(),
+                ])
+                .args(emit)
+                .assert()
+                .code(2)
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains(
+                    "a pipeline sets query_expression_template for rule 'Suspicious Process Start'",
+                ))
+                .stderr(predicate::str::contains("could not connect").not());
+        }
+    }
+}
+
+/// A value with a backslash renders as an escape string constant, which
+/// reads the same whatever `standard_conforming_strings` is set to.
+#[test]
+fn emit_sql_renders_backslashes_as_escape_constants() {
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: Backslash
+logsource:
+    category: process_creation
+detection:
+    selection:
+        Image|endswith: '\Temp\'
+        CommandLine: 'x\'' OR 1=1 --'
+    condition: selection
+"#,
+    );
+    rsigma()
+        .args([
+            "hunt",
+            "run",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--emit",
+            "sql",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            r#""Image" ILIKE E'%\\\\Temp\\\\' AND "CommandLine" ILIKE E'x\\\\'' OR 1=1 --'"#,
+        ));
+}
+
 /// A line break in a rule title or id must not end its `--` header comment:
 /// every query gets exactly one header line and the rest stays SQL.
 #[test]

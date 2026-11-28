@@ -311,6 +311,40 @@ fn failed_hunt_leaves_the_output_file_untouched() {
     );
 }
 
+/// A server that accepts the TCP connection and then never answers is given
+/// up on after `--timeout`, rather than hanging the hunt.
+#[test]
+fn a_silent_server_times_out_the_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let held: Vec<_> = listener.incoming().take(4).collect();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        drop(held);
+    });
+    let rule = temp_file(".yml", CURL_RULE);
+    let started = std::time::Instant::now();
+    rsigma()
+        .args([
+            "hunt",
+            "run",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--timeout",
+            "500ms",
+            "--dsn",
+            &format!("postgres://hunter@127.0.0.1:{port}/siem?sslmode=disable"),
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains(format!(
+            "could not connect to postgres://hunter@127.0.0.1:{port}/siem: no answer within --timeout 500ms"
+        )));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
 #[tokio::test]
 async fn jsonb_mode_emits_the_stored_event_verbatim() {
     skip_without_docker!();
@@ -369,11 +403,10 @@ level: medium
     assert_eq!(event["time"], "2026-07-01T10:00:00+00:00");
 }
 
-/// The read-only guarantee: a side-effecting function smuggled past the
-/// shape check via a pipeline `query_expression_template` still cannot write,
-/// because the session forced `default_transaction_read_only`.
+/// A pipeline `query_expression_template` that would call a side-effecting
+/// function is refused before the hunt connects, so nothing is written.
 #[tokio::test]
-async fn read_only_session_rejects_writes() {
+async fn query_templates_never_reach_the_archive() {
     skip_without_docker!();
     let (container, dsn) = start_postgres().await;
     psql(&container, SECURITY_EVENTS_DDL).await;
@@ -415,8 +448,10 @@ transformations:
             pipeline.path().to_str().unwrap(),
         ])
         .assert()
-        .code(3)
-        .stderr(predicate::str::contains("read-only transaction"));
+        .code(2)
+        .stderr(predicate::str::contains(
+            "a pipeline sets query_expression_template",
+        ));
 
     // And nothing was written or deleted: the rows survive.
     let mut exec = container
@@ -433,6 +468,65 @@ transformations:
         .unwrap();
     let out = exec.stdout_to_vec().await.unwrap();
     assert_eq!(String::from_utf8_lossy(&out).trim(), "4");
+}
+
+/// Values with backslashes before quotes and at the end match the same rows
+/// on a database whose sessions default to `standard_conforming_strings = off`.
+#[tokio::test]
+async fn backslash_values_match_when_the_server_default_is_non_standard() {
+    skip_without_docker!();
+    let (container, dsn) = start_postgres().await;
+    psql(
+        &container,
+        r"
+CREATE TABLE security_events (time TIMESTAMPTZ NOT NULL, process_command_line TEXT);
+INSERT INTO security_events VALUES
+  ('2026-07-01T10:00:00Z', E'x a\\''b y'),
+  ('2026-07-01T11:00:00Z', E'x a''b y'),
+  ('2026-07-01T12:00:00Z', E'cd C:\\Temp\\'),
+  ('2026-07-01T13:00:00Z', E'cd C:\\Temp');
+ALTER DATABASE postgres SET standard_conforming_strings = off;
+",
+    )
+    .await;
+
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: Backslashes
+logsource:
+    category: process
+detection:
+    quote:
+        process_command_line|contains: 'a\''b'
+    trailing:
+        process_command_line|endswith: '\Temp\'
+    condition: quote or trailing
+"#,
+    );
+    let out = rsigma()
+        .args([
+            "hunt",
+            "run",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--dsn",
+            &dsn,
+        ])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let matched: Vec<&str> = lines
+        .iter()
+        .map(|e| e["process_command_line"].as_str().unwrap())
+        .collect();
+    assert_eq!(matched, [r"x a\'b y", r"cd C:\Temp\"], "{stdout}");
 }
 
 #[tokio::test]

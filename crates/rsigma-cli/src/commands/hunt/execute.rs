@@ -1,10 +1,13 @@
 //! The gated executor: one read-only tokio-postgres connection per
 //! invocation, rows streamed (never paged) and reshaped to NDJSON.
 //!
-//! Read-only is enforced, not promised: the session opens with
-//! `SET default_transaction_read_only = on` and a server-side statement
-//! timeout before any hunt SQL runs, so even a buggy generated query cannot
-//! write and a pathological scan is bounded. TLS uses rustls with the
+//! Read-only is enforced, not promised. The session opens with
+//! `SET default_transaction_read_only = on`, a server-side statement timeout,
+//! and `standard_conforming_strings = on` (checked with `SHOW`) before any
+//! hunt SQL runs. Each query then runs in its own `READ ONLY` transaction
+//! with `SET LOCAL statement_timeout`, which is rolled back afterwards, so a
+//! setting one query changes cannot carry over to the next. The connection
+//! and every query also have a client-side deadline. TLS uses rustls with the
 //! system root store; `sslmode` in the DSN is honored by tokio-postgres
 //! (`disable` plaintext, `prefer` TLS with plaintext fallback, `require`
 //! TLS-only).
@@ -16,11 +19,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
-use tokio_postgres::Row;
 use tokio_postgres::types::Type;
+use tokio_postgres::{Client, Row, SimpleQueryMessage};
 use tokio_stream::StreamExt;
 
-use super::query::HuntPlan;
+use super::query::{HuntPlan, HuntQuery};
 use super::reshape::{
     DecodedColumn, DecodedRow, ReshapeNote, SqlValue, reshape_flat, reshape_jsonb,
 };
@@ -53,36 +56,54 @@ async fn run_async(
     output: Option<&std::path::Path>,
     ctx: &OutputCtx,
 ) {
-    let config: tokio_postgres::Config = dsn.parse().unwrap_or_else(|e| {
+    let mut config: tokio_postgres::Config = dsn.parse().unwrap_or_else(|e| {
         eprintln!("invalid hunt DSN: {e}");
         process::exit(exit_code::CONFIG_ERROR);
     });
     let redacted = redacted_dsn(&config);
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(timeout);
+    }
 
     let tls = rustls_connector();
-    let (client, connection) = config.connect(tls).await.unwrap_or_else(|e| {
-        eprintln!("could not connect to {redacted}: {}", pg_error(&e));
-        process::exit(exit_code::CONFIG_ERROR);
-    });
+    // `connect_timeout` bounds each TCP connect; the deadline also covers the
+    // TLS handshake and authentication.
+    let (mut client, connection) = match tokio::time::timeout(timeout, config.connect(tls)).await {
+        Ok(Ok(connected)) => connected,
+        Ok(Err(e)) => {
+            eprintln!("could not connect to {redacted}: {}", pg_error(&e));
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+        Err(_) => {
+            eprintln!(
+                "could not connect to {redacted}: no answer within --timeout {}",
+                humantime::format_duration(timeout)
+            );
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+    };
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             eprintln!("connection to the archive failed mid-hunt: {e}");
         }
     });
 
-    // Enforce the read-only, time-boxed session before any hunt SQL runs.
-    // The timeout is an integer millisecond literal, never interpolated text.
-    let setup = format!(
-        "SET default_transaction_read_only = on; SET statement_timeout = {}",
-        timeout.as_millis()
-    );
-    client.batch_execute(&setup).await.unwrap_or_else(|e| {
-        eprintln!(
-            "could not establish the read-only session on {redacted}: {}",
-            pg_error(&e)
-        );
-        process::exit(exit_code::CONFIG_ERROR);
-    });
+    let session = open_session(&client, timeout);
+    match tokio::time::timeout(timeout + CLIENT_DEADLINE_GRACE, session).await {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => {
+            eprintln!("could not establish the read-only session on {redacted}: {msg}");
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+        Err(_) => {
+            eprintln!(
+                "could not establish the read-only session on {redacted}: no answer within \
+                 --timeout {}",
+                humantime::format_duration(timeout)
+            );
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+    }
 
     if ctx.explicit_format && ctx.format != OutputFormat::Ndjson {
         ctx.warn_ignored("hunt run", "hunt events are always NDJSON");
@@ -98,63 +119,46 @@ async fn run_async(
     let mut warned_types: HashSet<(String, String)> = HashSet::new();
     let mut noted_conflict = false;
 
-    for query in &plan.queries {
-        let rows = client
-            .query_raw(&query.sql, Vec::<String>::new())
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "hunt query for rule '{}' failed on {redacted}: {}",
-                    query.rule_title,
-                    pg_error(&e)
-                );
-                process::exit(exit_code::CONFIG_ERROR);
-            });
-        tokio::pin!(rows);
-
-        let mut rule_rows = 0usize;
-        while let Some(row) = rows.next().await {
-            let row = row.unwrap_or_else(|e| {
-                eprintln!(
-                    "hunt stream for rule '{}' failed: {}",
-                    query.rule_title,
-                    pg_error(&e)
-                );
-                process::exit(exit_code::CONFIG_ERROR);
-            });
-            let decoded = decode_row(&row);
+    let result = run_plan(
+        &mut client,
+        plan,
+        timeout,
+        |query, row| {
+            let decoded = decode_row(row);
             warn_unmapped_once(&decoded, &mut warned_types);
-            let event = match reshape_row(&decoded, plan, &mut noted_conflict) {
-                Ok(event) => event,
-                Err(msg) => {
-                    eprintln!(
-                        "cannot reshape a row for rule '{}': {msg}",
-                        query.rule_title
-                    );
-                    process::exit(exit_code::CONFIG_ERROR);
-                }
-            };
+            let event = reshape_row(&decoded, plan, &mut noted_conflict).map_err(|msg| {
+                format!(
+                    "cannot reshape a row for rule '{}': {msg}",
+                    query.rule_title
+                )
+            })?;
             write_event(
                 sink.get_or_insert_with(|| open_sink(output)).as_mut(),
                 &event,
             );
-            rule_rows += 1;
-        }
-
-        let truncated = plan.limit != 0 && rule_rows == plan.limit;
-        any_truncated |= truncated;
-        total_rows += rule_rows;
-        if ctx.show_progress() {
-            eprintln!(
-                "rule '{}': {rule_rows} row(s){}",
-                query.rule_title,
-                if truncated {
-                    format!(", reached --limit {} (output may be truncated)", plan.limit)
-                } else {
-                    String::new()
-                }
-            );
-        }
+            Ok(())
+        },
+        |query, rule_rows| {
+            let truncated = plan.limit != 0 && rule_rows == plan.limit;
+            any_truncated |= truncated;
+            total_rows += rule_rows;
+            if ctx.show_progress() {
+                eprintln!(
+                    "rule '{}': {rule_rows} row(s){}",
+                    query.rule_title,
+                    if truncated {
+                        format!(", reached --limit {} (output may be truncated)", plan.limit)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        },
+    )
+    .await;
+    if let Err(msg) = result {
+        eprintln!("{msg} (on {redacted})");
+        process::exit(exit_code::CONFIG_ERROR);
     }
 
     if sink.is_none() && output.is_some() {
@@ -169,6 +173,118 @@ async fn run_async(
             if any_truncated { " (truncated)" } else { "" },
         );
     }
+}
+
+/// How long past `--timeout` the client waits for a query before giving up,
+/// so the server's own statement timeout normally fires first and reports
+/// the failure.
+const CLIENT_DEADLINE_GRACE: Duration = Duration::from_secs(5);
+
+/// Make the session read-only and time-boxed by default, and make string
+/// constants read the same as generated, before any hunt SQL runs. The
+/// timeout is an integer millisecond literal, never interpolated text.
+async fn open_session(client: &Client, timeout: Duration) -> Result<(), String> {
+    let setup = format!(
+        "SET default_transaction_read_only = on; SET statement_timeout = {}; \
+         SET standard_conforming_strings = on",
+        timeout.as_millis()
+    );
+    client
+        .batch_execute(&setup)
+        .await
+        .map_err(|e| pg_error(&e))?;
+    expect_setting(
+        "standard_conforming_strings",
+        &show(client, "standard_conforming_strings").await?,
+        "on",
+    )
+}
+
+/// Fail when a setting the session just set reads back as something else,
+/// as behind a pooler that drops session settings.
+fn expect_setting(setting: &str, actual: &str, expected: &str) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{setting} is '{actual}' after setting it to '{expected}'"
+        ))
+    }
+}
+
+/// The value of a server setting.
+async fn show(client: &Client, setting: &str) -> Result<String, String> {
+    let messages = client
+        .simple_query(&format!("SHOW {setting}"))
+        .await
+        .map_err(|e| pg_error(&e))?;
+    messages
+        .iter()
+        .find_map(|m| match m {
+            SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+            _ => None,
+        })
+        .ok_or_else(|| format!("SHOW {setting} returned no value"))
+}
+
+/// Run each query of `plan` in its own read-only transaction, passing every
+/// row to `on_row` and each query's row count to `on_done`. The transaction
+/// sets its own statement timeout and is rolled back, so settings a query
+/// changes, even with `set_config(..., false)`, end with it. The error is the
+/// operator-facing message.
+async fn run_plan(
+    client: &mut Client,
+    plan: &HuntPlan,
+    timeout: Duration,
+    mut on_row: impl FnMut(&HuntQuery, &Row) -> Result<(), String>,
+    mut on_done: impl FnMut(&HuntQuery, usize),
+) -> Result<(), String> {
+    for query in &plan.queries {
+        let failed = |e: tokio_postgres::Error| {
+            format!(
+                "hunt query for rule '{}' failed: {}",
+                query.rule_title,
+                pg_error(&e)
+            )
+        };
+        let run = async {
+            let tx = client
+                .build_transaction()
+                .read_only(true)
+                .start()
+                .await
+                .map_err(failed)?;
+            tx.batch_execute(&format!(
+                "SET LOCAL statement_timeout = {}",
+                timeout.as_millis()
+            ))
+            .await
+            .map_err(failed)?;
+            let rows = tx
+                .query_raw(&query.sql, Vec::<String>::new())
+                .await
+                .map_err(failed)?;
+            tokio::pin!(rows);
+            let mut count = 0usize;
+            while let Some(row) = rows.next().await {
+                on_row(query, &row.map_err(failed)?)?;
+                count += 1;
+            }
+            tx.rollback().await.map_err(failed)?;
+            Ok::<_, String>(count)
+        };
+        let count = tokio::time::timeout(timeout + CLIENT_DEADLINE_GRACE, run)
+            .await
+            .map_err(|_| {
+                format!(
+                    "hunt query for rule '{}' did not finish within --timeout {}",
+                    query.rule_title,
+                    humantime::format_duration(timeout)
+                )
+            })??;
+        on_done(query, count);
+    }
+    Ok(())
 }
 
 /// Render a tokio-postgres error with the server's message when present:
@@ -371,6 +487,188 @@ mod tests {
         assert_eq!(numeric_value(dec("-3")), SqlValue::Float(-3.0));
         // Trailing zeros compare numerically, not by scale.
         assert_eq!(numeric_value(dec("2.50")), SqlValue::Float(2.5));
+    }
+
+    #[test]
+    fn a_setting_that_did_not_take_effect_fails_the_session() {
+        assert!(expect_setting("standard_conforming_strings", "on", "on").is_ok());
+        let err = expect_setting("standard_conforming_strings", "off", "on").unwrap_err();
+        assert_eq!(
+            err,
+            "standard_conforming_strings is 'off' after setting it to 'on'"
+        );
+    }
+
+    fn can_run_linux_containers() -> bool {
+        std::process::Command::new("docker")
+            .args(["info", "--format", "{{.OSType}}"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "linux"
+            })
+    }
+
+    /// A Postgres container, a superuser client for setup, and a hunt
+    /// session opened the way `run` opens it.
+    async fn hunt_session(
+        timeout: Duration,
+    ) -> (
+        testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
+        Client,
+        Client,
+    ) {
+        use testcontainers::runners::AsyncRunner;
+        let container = testcontainers_modules::postgres::Postgres::default()
+            .start()
+            .await
+            .expect("failed to start postgres");
+        let port = container.get_host_port_ipv4(5432).await.unwrap();
+        let dsn = format!("host=127.0.0.1 port={port} user=postgres password=postgres");
+        let connect = || async {
+            for _ in 0..60 {
+                if let Ok((client, connection)) =
+                    tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await
+                {
+                    tokio::spawn(connection);
+                    if client.simple_query("SELECT 1").await.is_ok() {
+                        return client;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            panic!("postgres did not become ready");
+        };
+        let admin = connect().await;
+        let hunt = connect().await;
+        open_session(&hunt, timeout).await.unwrap();
+        (container, admin, hunt)
+    }
+
+    fn plan(queries: &[&str]) -> HuntPlan {
+        HuntPlan {
+            queries: queries
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| HuntQuery {
+                    rule_title: format!("rule {i}"),
+                    rule_id: None,
+                    sql: sql.to_string(),
+                })
+                .collect(),
+            timestamp_field: "time".to_string(),
+            json_field: None,
+            limit: 0,
+        }
+    }
+
+    /// Run `plan` and collect every row as text columns.
+    async fn run_collect(
+        client: &mut Client,
+        plan: &HuntPlan,
+        timeout: Duration,
+    ) -> Result<Vec<Vec<String>>, String> {
+        let mut rows = Vec::new();
+        run_plan(
+            client,
+            plan,
+            timeout,
+            |_, row| {
+                rows.push(
+                    (0..row.len())
+                        .map(|i| row.try_get::<_, String>(i).unwrap_or_default())
+                        .collect(),
+                );
+                Ok(())
+            },
+            |_, _| {},
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    /// A query that switches the session's read-only default off cannot let
+    /// a later query write: each query runs in its own read-only transaction.
+    #[tokio::test]
+    async fn an_earlier_query_cannot_make_a_later_one_writable() {
+        if !can_run_linux_containers() {
+            eprintln!("Skipping: Docker with Linux container support is not available");
+            return;
+        }
+        let timeout = Duration::from_secs(30);
+        let (_container, admin, mut hunt) = hunt_session(timeout).await;
+        admin
+            .batch_execute(
+                "CREATE TABLE victims (id int); INSERT INTO victims VALUES (1), (2);
+                 CREATE FUNCTION sabotage() RETURNS boolean LANGUAGE plpgsql AS $$
+                 BEGIN DELETE FROM victims; RETURN true; END $$;",
+            )
+            .await
+            .unwrap();
+
+        for first in [
+            "SET default_transaction_read_only = off",
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
+        ] {
+            let err = run_collect(&mut hunt, &plan(&[first, "SELECT sabotage()"]), timeout)
+                .await
+                .unwrap_err();
+            assert!(
+                err.starts_with("hunt query for rule 'rule 1' failed"),
+                "{err}"
+            );
+            assert!(err.contains("read-only transaction"), "{err}");
+        }
+        let left: i64 = admin
+            .query_one("SELECT count(*) FROM victims", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(left, 2);
+    }
+
+    /// Settings a query changes for the session end with its transaction, so
+    /// the next query still runs read-only, with the statement timeout, and
+    /// with standard-conforming strings.
+    #[tokio::test]
+    async fn settings_do_not_leak_between_queries() {
+        if !can_run_linux_containers() {
+            eprintln!("Skipping: Docker with Linux container support is not available");
+            return;
+        }
+        let timeout = Duration::from_millis(1500);
+        let (_container, _admin, mut hunt) = hunt_session(timeout).await;
+        let rows = run_collect(
+            &mut hunt,
+            &plan(&[
+                "SELECT set_config('statement_timeout', '0', false), \
+                 set_config('standard_conforming_strings', 'off', false), \
+                 set_config('default_transaction_read_only', 'off', false)",
+                "SELECT current_setting('statement_timeout'), \
+                 current_setting('standard_conforming_strings'), \
+                 current_setting('default_transaction_read_only'), \
+                 current_setting('transaction_read_only')",
+            ]),
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[1], ["1500ms", "on", "on", "on"]);
+
+        let err = run_collect(
+            &mut hunt,
+            &plan(&[
+                "SELECT set_config('statement_timeout', '0', false)",
+                "SELECT pg_sleep(30)",
+            ]),
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.starts_with("hunt query for rule 'rule 1' failed"),
+            "{err}"
+        );
+        assert!(err.contains("statement timeout"), "{err}");
     }
 
     #[test]

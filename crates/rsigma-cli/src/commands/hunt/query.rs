@@ -11,10 +11,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use rsigma_convert::backends::postgres::PostgresBackend;
+use rsigma_convert::backends::postgres::{PostgresBackend, string_literal};
 
 /// Default per-rule row limit when `--limit` is not passed.
 pub(crate) const DEFAULT_LIMIT: usize = 1000;
+
+/// The pipeline state key holding a query template, which both
+/// `query_expression_placeholders` and `set_state` can set.
+const QUERY_TEMPLATE_STATE: &str = "query_expression_template";
 
 /// A hunt time window. `--since 30d`-style relative values are resolved
 /// against the wall clock when the flag is parsed, so by the time a window
@@ -80,9 +84,13 @@ pub(crate) enum HuntQueryError {
     Conversion(String),
     /// One or more rules failed to convert (`title: error` lines).
     RuleFailures(Vec<String>),
-    /// A rule produced output that is not a plain `SELECT` (e.g. a pipeline
-    /// `query_expression_template` replaced the default shape).
+    /// A rule produced output that is not a plain `SELECT`.
     NonSelectOutput { rule_title: String },
+    /// A pipeline sets `query_expression_template` for a rule, directly or
+    /// through `query_expression_placeholders`, replacing the default shape.
+    QueryTemplate { rule_title: String },
+    /// Applying the pipelines to a rule failed.
+    Pipeline { rule_title: String, error: String },
     /// A `--since`/`--until` value is neither RFC 3339 nor a humantime
     /// duration, or is out of range.
     InvalidTimeBound { value: String },
@@ -114,9 +122,17 @@ impl HuntQueryError {
             ),
             Self::NonSelectOutput { rule_title } => format!(
                 "rule '{rule_title}' did not produce a plain SELECT; hunts require the \
-                 backend's default format (a pipeline query_expression_template or custom \
-                 attribute replaced it)"
+                 backend's default format"
             ),
+            Self::QueryTemplate { rule_title } => format!(
+                "a pipeline sets query_expression_template for rule '{rule_title}' (directly or \
+                 through query_expression_placeholders); hunt run executes only the backend's \
+                 default query. Convert with `rsigma backend convert -t postgres` and run the \
+                 query manually."
+            ),
+            Self::Pipeline { rule_title, error } => {
+                format!("pipeline failed for rule '{rule_title}': {error}")
+            }
             Self::InvalidTimeBound { value } => format!(
                 "invalid time bound '{value}': expected an RFC 3339 instant or a duration \
                  like 30m, 12h, 7d"
@@ -165,10 +181,9 @@ fn validate_identifier(option: &str, value: &str) -> Result<(), HuntQueryError> 
     }
 }
 
-/// Render an instant as a timestamptz literal. The text is chrono-formatted,
-/// so there is no injection surface.
+/// Render an instant as a timestamptz literal.
 fn timestamp_literal(ts: &DateTime<Utc>) -> String {
-    format!("'{}'::timestamptz", ts.to_rfc3339())
+    format!("{}::timestamptz", string_literal(&ts.to_rfc3339()))
 }
 
 /// Wrap one generated `SELECT` with the hunt-owned predicates. The generated
@@ -237,6 +252,22 @@ pub(crate) fn build_hunt_plan(
     validate_identifier("timestamp_field", &backend.timestamp_field)?;
     if let Some(json_field) = &backend.json_field {
         validate_identifier("json_field", json_field)?;
+    }
+
+    // A template replaces the query the wrapper and the read-only checks are
+    // built around, so a rule whose pipeline state carries one is refused
+    // before anything is converted.
+    for mut rule in rsigma_eval::apply_filters(&collection) {
+        let state = rsigma_eval::pipeline::apply_pipelines_with_state(&pipelines, &mut rule)
+            .map_err(|e| HuntQueryError::Pipeline {
+                rule_title: rule.title.clone(),
+                error: e.to_string(),
+            })?;
+        if state.state.contains_key(QUERY_TEMPLATE_STATE) {
+            return Err(HuntQueryError::QueryTemplate {
+                rule_title: rule.title,
+            });
+        }
     }
 
     let output = rsigma_convert::convert_collection(&backend, &collection, &pipelines, "default")
@@ -539,6 +570,52 @@ level: low
         let plan = plan_for(FIELDS_RULE, &HashMap::new());
         let actual = format!("{};\n", plan.queries[0].sql);
         check_golden("hunt_sql_fields_cleared.sql", &actual);
+    }
+
+    fn plan_with_pipeline(pipeline_yaml: &str) -> Result<HuntPlan, HuntQueryError> {
+        let mut rule = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut rule, FLAT_RULE.as_bytes()).unwrap();
+        let mut pipeline = tempfile::Builder::new().suffix(".yml").tempfile().unwrap();
+        std::io::Write::write_all(&mut pipeline, pipeline_yaml.as_bytes()).unwrap();
+        build_hunt_plan(
+            crate::load_collection_multi(&[rule.path().to_path_buf()]),
+            &[pipeline.path().to_path_buf()],
+            &HashMap::new(),
+            &HuntWindow::default(),
+            1000,
+        )
+    }
+
+    #[test]
+    fn query_templates_are_refused() {
+        for transformation in [
+            "type: query_expression_placeholders\n    expression: \"SELECT * FROM {table} WHERE {query}\"",
+            "type: set_state\n    key: query_expression_template\n    val: \"SELECT * FROM {table} WHERE {query}\"",
+        ] {
+            let err = plan_with_pipeline(&format!(
+                "name: template\npriority: 100\ntransformations:\n  - {transformation}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(&err, HuntQueryError::QueryTemplate { rule_title } if rule_title == "Suspicious Process Start"),
+                "{transformation}: {}",
+                err.message()
+            );
+            assert!(err.message().contains("query_expression_template"));
+        }
+    }
+
+    #[test]
+    fn a_template_for_other_rules_is_not_refused() {
+        let plan = plan_with_pipeline(
+            "name: template\npriority: 100\ntransformations:\n  - type: query_expression_placeholders\n    expression: \"SELECT 1\"\n    rule_conditions:\n      - type: logsource\n        product: okta\n",
+        )
+        .unwrap();
+        assert!(
+            plan.queries[0]
+                .sql
+                .starts_with("SELECT * FROM (SELECT * FROM security_events")
+        );
     }
 
     #[test]
