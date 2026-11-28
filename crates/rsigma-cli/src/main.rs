@@ -19,6 +19,7 @@ pub(crate) mod metrics_source;
 pub(crate) mod output;
 pub(crate) mod rule_meta;
 mod ruleset;
+pub(crate) mod runtime_placeholders;
 
 use std::path::PathBuf;
 use std::process;

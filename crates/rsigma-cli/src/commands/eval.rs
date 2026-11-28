@@ -207,6 +207,13 @@ pub(crate) struct EvalArgs {
     #[arg(long = "fail-on-detection")]
     pub fail_on_detection: bool,
 
+    /// What to do with rules that fill `expand` placeholders from event
+    /// fields at match time, which an event without those fields never
+    /// matches: `allow` loads them silently, `warn` (the default) prints one
+    /// warning per rule, and `reject` refuses them as compile errors (exit 2).
+    #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = crate::runtime_placeholders::POLICIES, default_value = "warn")]
+    pub runtime_placeholders: String,
+
     /// Enable bloom-filter pre-filtering of positive substring matchers.
     /// See `rsigma engine daemon --help` for the trade-off.
     #[arg(long = "bloom-prefilter")]
@@ -454,6 +461,11 @@ fn overlay_eval_config(
         {
             args.fail_on_detection = v;
         }
+        if !explicit("runtime_placeholders")
+            && let Some(v) = eval.runtime_placeholders
+        {
+            args.runtime_placeholders = v;
+        }
         if let Some(schema) = eval.schema {
             if !explicit("schema_routing")
                 && let Some(v) = schema.routing
@@ -555,6 +567,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         syslog_tz,
         syslog_strip_bom,
         fail_on_detection: _,
+        runtime_placeholders,
         bloom_prefilter,
         bloom_max_bytes,
         #[cfg(feature = "daachorse-index")]
@@ -716,6 +729,10 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
     );
 
     let engine_options = EngineOptions {
+        runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
+            &runtime_placeholders,
+        ),
+        quiet: renderer.ctx().quiet,
         include_event,
         match_detail,
         bloom_prefilter,
@@ -737,6 +754,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             schema_partition_rules,
         );
         engine_options.apply_to_router(&mut router);
+        engine_options.report_runtime_placeholders(&router.rules_with_runtime_placeholders());
         let had_matches = cmd_eval_routed(
             event_source,
             &mut renderer,
@@ -829,6 +847,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         syslog_tz,
         syslog_strip_bom,
         fail_on_detection: _,
+        runtime_placeholders,
         bloom_prefilter,
         bloom_max_bytes,
         #[cfg(feature = "daachorse-index")]
@@ -979,6 +998,10 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
     );
 
     let engine_options = EngineOptions {
+        runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
+            &runtime_placeholders,
+        ),
+        quiet: renderer.ctx().quiet,
         include_event,
         match_detail,
         bloom_prefilter,
@@ -1096,6 +1119,12 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
     };
 
+    engine_options.report_runtime_placeholders(&rsigma_eval::RuntimePlaceholderRule::merge(
+        engines
+            .units()
+            .iter()
+            .map(|unit| unit.engine.rules_with_runtime_placeholders()),
+    ));
     if dynamic_pipelines && renderer.ctx().show_progress() {
         eprintln!("{DYNAMIC_SOURCES_NOTE}");
     }
@@ -1541,6 +1570,8 @@ fn count_ruleset_match(
 /// Engine tuning shared by every evaluation path.
 #[derive(Clone)]
 struct EngineOptions {
+    runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy,
+    quiet: bool,
     include_event: bool,
     match_detail: MatchDetailLevel,
     bloom_prefilter: bool,
@@ -1552,6 +1583,7 @@ struct EngineOptions {
 
 impl EngineOptions {
     fn apply_to_engine(&self, engine: &mut Engine) {
+        engine.set_reject_runtime_placeholders(self.runtime_placeholders.rejects());
         engine.set_include_event(self.include_event);
         engine.set_match_detail(self.match_detail);
         if let Some(budget) = self.bloom_max_bytes {
@@ -1561,6 +1593,12 @@ impl EngineOptions {
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(self.cross_rule_ac);
         engine.set_logsource_extractor(self.logsource_extractor.clone());
+    }
+
+    /// Warn about, or under `reject` refuse, the loaded rules that fill
+    /// `expand` placeholders from event fields at match time.
+    fn report_runtime_placeholders(&self, rules: &[rsigma_eval::RuntimePlaceholderRule]) {
+        self.runtime_placeholders.report(rules, self.quiet);
     }
 
     fn apply_to_router(&self, router: &mut SchemaRouter) {
@@ -1573,6 +1611,7 @@ impl EngineOptions {
     }
 
     fn apply_to_correlation(&self, engine: &mut CorrelationEngine) {
+        engine.set_reject_runtime_placeholders(self.runtime_placeholders.rejects());
         engine.set_include_event(self.include_event);
         engine.set_match_detail(self.match_detail);
         if let Some(budget) = self.bloom_max_bytes {
@@ -1611,6 +1650,7 @@ fn cmd_eval_with_correlations(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
+    options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
     if renderer.ctx().show_progress() {
         eprintln!(
@@ -1802,6 +1842,7 @@ fn cmd_eval_detection_only(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
+    options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
     if renderer.ctx().show_progress() {
         eprintln!("Loaded {} rules from {}", engine.rule_count(), rules_label);
@@ -2408,6 +2449,25 @@ mod tests {
 
     fn partial(yaml: &str) -> config::RsigmaConfigPartial {
         yaml_serde::from_str(yaml).expect("valid partial")
+    }
+
+    #[test]
+    fn runtime_placeholders_flag_beats_config_file() {
+        let (mut args, matches) = parse(&["eval", "--rules", "/r"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholders: reject\n"),
+        );
+        assert_eq!(args.runtime_placeholders, "reject");
+        let (mut args, matches) =
+            parse(&["eval", "--rules", "/r", "--runtime-placeholders", "allow"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholders: reject\n"),
+        );
+        assert_eq!(args.runtime_placeholders, "allow");
     }
 
     #[test]

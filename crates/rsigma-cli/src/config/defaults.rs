@@ -107,6 +107,9 @@ pub(crate) const EGRESS_POLICY: &str = "default";
 /// Default match-detail verbosity for detection output. `off` preserves the
 /// historical `{ field, value }` wire shape.
 pub(crate) const MATCH_DETAIL: &str = "off";
+/// Default policy for rules that fill `expand` placeholders from event fields
+/// at match time: load them with a warning.
+pub(crate) const RUNTIME_PLACEHOLDERS: &str = "warn";
 /// Default minimum TLS version for the daemon API listener. Only consumed by
 /// the `--tls-min-version` flag, so it is gated on the same `daemon-tls`
 /// feature to avoid a dead-code warning in builds without it.
@@ -224,6 +227,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 observe_fields_max_keys: Some(OBSERVE_FIELDS_MAX_KEYS),
                 allow_remote_include: Some(false),
                 strict_rules: Some(false),
+                runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
                 cross_rule_ac: Some(false),
                 match_detail: Some(MATCH_DETAIL.to_string()),
                 egress_policy: Some(EGRESS_POLICY.to_string()),
@@ -285,6 +289,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
             output: None,
             fail_on_detection: Some(false),
+            runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
             finding_format: None,
             ocsf_version: None,
             schema: Some(SchemaPartial {

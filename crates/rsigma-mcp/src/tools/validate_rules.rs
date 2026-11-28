@@ -93,6 +93,13 @@ impl RsigmaMcp {
                 json!({ "rule": id, "error": e.to_string() })
             })
             .collect();
+        let mut compile_errors = compile_errors;
+        for filter in &collection.filters {
+            if let Err(e) = engine.apply_filter(filter) {
+                compile_errors.push(json!({ "rule": filter.title, "error": e.to_string() }));
+            }
+        }
+        let runtime_placeholders = engine.rules_with_runtime_placeholders();
 
         let mut correlation_error: Option<String> = None;
         if !collection.correlations.is_empty() {
@@ -123,10 +130,12 @@ impl RsigmaMcp {
                 "parse_errors": collection.error_count(),
                 "parse_warnings": collection.warning_count(),
                 "compile_errors": compile_errors.len(),
+                "runtime_placeholders": runtime_placeholders.len(),
             },
             "parse_errors": diagnostic_messages(collection.errors()),
             "parse_warnings": diagnostic_messages(collection.warnings()),
             "compile_errors": compile_errors,
+            "runtime_placeholders": runtime_placeholders,
             "correlation_error": correlation_error,
             "source_errors": source_errors,
         }))
@@ -171,6 +180,21 @@ mod tests {
                 fail_level: FailLevel::Error,
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn validate_rules_counts_runtime_placeholders() {
+        let rule = "title: Known\nid: k-1\nlogsource: {category: test}\ndetection:\n  selection:\n    EventID: 1\n  filter:\n    Host|contains|expand: '%known%'\n  condition: selection and not filter\n";
+        let v = validate(rule).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["summary"]["runtime_placeholders"], 1);
+        assert_eq!(v["runtime_placeholders"][0]["title"], "Known");
+        assert_eq!(
+            v["runtime_placeholders"][0]["placeholders"],
+            json!(["known"])
+        );
+        let plain = validate(VALID_RULE).await.unwrap();
+        assert_eq!(plain["summary"]["runtime_placeholders"], 0);
     }
 
     #[tokio::test]

@@ -980,6 +980,7 @@ impl LogProcessor {
         let external_sources = old.external_sources().to_vec();
         let allow_remote_include = old.allow_remote_include();
         let strict_rules = old.strict_rules();
+        let runtime_placeholders = old.runtime_placeholder_policy();
         let follow_external_links = old.follow_external_links();
         let bloom_prefilter = old.bloom_prefilter();
         let bloom_max_bytes = old.bloom_max_bytes();
@@ -1005,6 +1006,7 @@ impl LogProcessor {
         new_engine.set_pipeline_paths(pipeline_paths);
         new_engine.set_allow_remote_include(allow_remote_include);
         new_engine.set_strict_rules(strict_rules);
+        new_engine.set_runtime_placeholder_policy(runtime_placeholders);
         new_engine.set_follow_external_links(follow_external_links);
         new_engine.set_match_detail(match_detail);
         new_engine.set_bloom_prefilter(bloom_prefilter);
@@ -1638,6 +1640,7 @@ detection:
         );
         engine.set_bloom_prefilter(true);
         engine.set_bloom_max_bytes(2 * 1024 * 1024);
+        engine.set_runtime_placeholder_policy(crate::RuntimePlaceholderPolicy::Reject);
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(true);
         engine.load_rules().unwrap();
@@ -1655,6 +1658,11 @@ detection:
             reloaded.bloom_max_bytes(),
             Some(2 * 1024 * 1024),
             "bloom_max_bytes must survive reload_rules"
+        );
+        assert_eq!(
+            reloaded.runtime_placeholder_policy(),
+            crate::RuntimePlaceholderPolicy::Reject,
+            "the runtime placeholder policy must survive reload_rules"
         );
         #[cfg(feature = "daachorse-index")]
         assert!(

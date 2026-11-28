@@ -14,6 +14,7 @@ pub struct Metrics {
     pub detection_rules_loaded: IntGauge,
     pub correlation_rules_loaded: IntGauge,
     pub rule_parse_errors: IntGauge,
+    pub runtime_placeholder_rules: IntGauge,
     pub correlation_state_entries: IntGauge,
     pub correlation_future_events_skipped: IntCounter,
     pub correlation_absence_pending: IntGauge,
@@ -220,6 +221,11 @@ impl Metrics {
         let rule_parse_errors = IntGauge::with_opts(Opts::new(
             "rsigma_rule_parse_errors",
             "Rule documents that failed to parse and were skipped in the loaded rule set",
+        ))
+        .unwrap();
+        let runtime_placeholder_rules = IntGauge::with_opts(Opts::new(
+            "rsigma_runtime_placeholder_rules",
+            "Loaded rules that fill expand placeholders from event fields at match time",
         ))
         .unwrap();
         let correlation_state_entries = IntGauge::with_opts(Opts::new(
@@ -513,6 +519,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(rule_parse_errors.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(runtime_placeholder_rules.clone()))
             .unwrap();
         registry
             .register(Box::new(correlation_state_entries.clone()))
@@ -1786,6 +1795,7 @@ impl Metrics {
             detection_rules_loaded,
             correlation_rules_loaded,
             rule_parse_errors,
+            runtime_placeholder_rules,
             correlation_state_entries,
             correlation_future_events_skipped,
             correlation_absence_pending,

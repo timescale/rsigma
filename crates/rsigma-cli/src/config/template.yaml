@@ -223,6 +223,9 @@ daemon:
     # Refuse to load a rule set in which any rule fails to parse. Off: rules
     # that fail to parse are skipped; a load in which every rule fails is refused.
     strict_rules: false
+    # Rules that fill expand placeholders from event fields at match time:
+    # allow (load silently), warn (log one warning per rule), or reject (refuse the load).
+    runtime_placeholders: warn
     # Enable the cross-rule Aho-Corasick pre-filter (daachorse-index feature).
     # cross_rule_ac: false
     # HTTP egress policy applied to dynamic-source and enrichment HTTP clients.
@@ -366,6 +369,9 @@ eval:
   # Write results to a file instead of stdout (NDJSON unless --output-format is set).
   # output: ./detections.ndjson
   fail_on_detection: false
+  # Rules that fill expand placeholders from event fields at match time:
+  # allow (no warning), warn (one warning per rule), or reject (exit 2).
+  runtime_placeholders: warn
   # Finding wire shape for each fire: native (default) or ocsf.
   # finding_format: native
   # ocsf_version: "1.1.0"
