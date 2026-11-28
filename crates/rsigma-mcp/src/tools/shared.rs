@@ -351,7 +351,7 @@ impl RsigmaMcp {
                     if line.is_empty() {
                         continue;
                     }
-                    let value: Value = serde_json::from_str(line)
+                    let value: Value = rsigma_eval::event::parse_json(line)
                         .map_err(|e| invalid(format!("invalid JSON on line {}: {e}", i + 1)))?;
                     out.push(value);
                 }

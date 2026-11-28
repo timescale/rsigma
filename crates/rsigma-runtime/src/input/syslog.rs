@@ -74,7 +74,7 @@ fn build_event_from_message(parsed: &Message<&str>, strip_bom: bool) -> EventInp
     let msg_str = msg.trim();
 
     // Try to parse the message body as JSON.
-    if let Ok(mut json_obj) = serde_json::from_str::<serde_json::Value>(msg_str)
+    if let Ok(mut json_obj) = rsigma_eval::event::parse_json(msg_str)
         && let Some(obj) = json_obj.as_object_mut()
     {
         inject_syslog_headers(parsed, obj);

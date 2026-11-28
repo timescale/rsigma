@@ -1131,7 +1131,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
 
     match event_source {
         EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1391,7 +1391,7 @@ fn cmd_eval_routed(
     match event_source {
         EventSource::SingleJson(json_str) => {
             events = 1;
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1629,7 +1629,7 @@ fn cmd_eval_with_correlations(
 
     let had_matches = match event_source {
         EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1815,7 +1815,7 @@ fn cmd_eval_detection_only(
 
     match event_source {
         EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");

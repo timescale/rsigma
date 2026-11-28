@@ -435,7 +435,7 @@ impl LogProcessor {
         // Phase 1: Parse JSON and apply event filters, tracking line origin.
         let mut parsed: Vec<(usize, Vec<serde_json::Value>)> = Vec::with_capacity(batch.len());
         for (line_idx, line) in batch.iter().enumerate() {
-            match serde_json::from_str::<serde_json::Value>(line) {
+            match rsigma_eval::event::parse_json(line) {
                 Ok(value) => {
                     let payloads = event_filter(value);
                     if !payloads.is_empty() {
