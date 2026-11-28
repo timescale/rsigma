@@ -58,6 +58,51 @@ level: high
     );
 }
 
+#[cfg(all(feature = "cef", feature = "logfmt"))]
+#[test]
+fn non_ascii_rule_matches_cef_and_quoted_logfmt() {
+    use rsigma_runtime::InputFormat;
+
+    let (proc, _dir) = build_processor(
+        r#"
+title: Non-ASCII Values
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        suser: 'José Müller'
+        msg|contains: 'échec de connexion 😀'
+    condition: selection
+level: high
+"#,
+    );
+
+    let cef = vec![
+        r"CEF:0|V|P|1|1|N|5|suser=José Müller msg=échec de connexion 😀 \= ok".to_string(),
+        "CEF:0|V|P|1|1|N|5|suser=Jose Muller msg=echec de connexion".to_string(),
+    ];
+    let results = proc.process_batch_with_format(&cef, &InputFormat::Cef, None);
+    assert_eq!(
+        results[0].detection_count(),
+        1,
+        "non-ASCII CEF line must match"
+    );
+    assert_eq!(results[1].detection_count(), 0);
+
+    let logfmt = vec![
+        r#"suser="José Müller" msg="échec de connexion 😀 \"quoted\"""#.to_string(),
+        r#"suser="Jose Muller" msg="echec de connexion""#.to_string(),
+    ];
+    let results = proc.process_batch_with_format(&logfmt, &InputFormat::Logfmt, None);
+    assert_eq!(
+        results[0].detection_count(),
+        1,
+        "non-ASCII quoted logfmt line must match"
+    );
+    assert_eq!(results[1].detection_count(), 0);
+}
+
 #[test]
 fn no_match_yields_empty_detections() {
     let (proc, _dir) = build_processor(

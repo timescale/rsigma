@@ -5651,7 +5651,23 @@ fn test_parent_with_unbuildable_group_key_merges_nothing() {
         "        - corr-a\n    group-by:\n        - User",
         "        - corr-a\n    group-by:\n        - Host",
     );
-    let mut engine = chain_events_engine(&yaml, CorrelationConfig::default());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    assert!(
+        CorrelationEngine::new(CorrelationConfig::default())
+            .add_collection(&collection)
+            .is_err(),
+        "a collection whose parent groups by a field the child lacks is rejected"
+    );
+
+    // Correlations added one by one skip that check; the chain still drops the
+    // child's firings instead of merging them into an unrelated group.
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let mut detections = collection.clone();
+    detections.correlations.clear();
+    engine.add_collection(&detections).unwrap();
+    for corr in &collection.correlations {
+        engine.add_correlation(corr).unwrap();
+    }
     let r = click(&mut engine, 1000, 1);
     assert!(fired(&r, "correlation B").is_none());
     assert!(engine.event_buffers.keys().all(|k| k.corr_idx == 0));
@@ -6959,4 +6975,275 @@ fn the_latest_event_decides_whether_a_tenant_follows_the_wall_clock() {
     );
     plain.process_event(&JsonEvent::borrow(&untimed));
     assert!(!plain.follows_wall_clock(None));
+}
+
+// =========================================================================
+// Chained value-aggregating parents and empty windows
+// =========================================================================
+
+/// A detection, a child `event_count` that fires on every event and groups by
+/// `child_group_by`, and `parent` (a correlation over the child).
+fn chained_collection(child_group_by: &str, parent: &str) -> String {
+    format!(
+        r#"
+title: transfer
+id: det-transfer
+logsource:
+    product: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: child
+id: child
+correlation:
+    type: event_count
+    rules:
+        - det-transfer
+    group-by: {child_group_by}
+    timespan: 5m
+    condition:
+        gte: 1
+---
+{parent}
+"#
+    )
+}
+
+/// Feed one `transfer` event per `(field, value)` and return the step (1-based)
+/// at which the correlation titled `parent` first fired, with its value.
+fn first_parent_firing(yaml: &str, events: &[serde_json::Value]) -> Option<(usize, f64)> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(emit_every_hop());
+    engine.add_collection(&collection).unwrap();
+    for (step, event) in events.iter().enumerate() {
+        let r = engine.process_event_at(&JsonEvent::borrow(event), 1_000 + step as i64);
+        if let Some(body) = r
+            .correlations()
+            .find(|c| c.header.rule_title == "parent")
+            .and_then(|c| c.as_correlation())
+        {
+            return Some((step + 1, body.aggregated_value));
+        }
+    }
+    None
+}
+
+fn transfers(field: &str, values: &[&str]) -> Vec<serde_json::Value> {
+    values
+        .iter()
+        .map(|v| json!({"action": "transfer", "User": "alice", field: v}))
+        .collect()
+}
+
+#[test]
+fn chained_value_count_counts_distinct_values_from_child_firings() {
+    let yaml = chained_collection(
+        "[User, SourceIp]",
+        r#"title: parent
+correlation:
+    type: value_count
+    rules:
+        - child
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3"#,
+    );
+    let events = transfers(
+        "SourceIp",
+        &["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.3"],
+    );
+    assert_eq!(first_parent_firing(&yaml, &events), Some((4, 3.0)));
+}
+
+#[test]
+fn chained_numeric_aggregations_use_values_from_child_firings() {
+    let cases = [
+        (
+            "value_sum",
+            "gte: 300",
+            vec!["100", "150", "100"],
+            (3, 350.0),
+        ),
+        ("value_avg", "gte: 120", vec!["100", "150"], (2, 125.0)),
+        ("value_median", "gte: 20", vec!["10", "30"], (2, 20.0)),
+        (
+            "value_percentile",
+            "percentile: 100\n        gte: 40",
+            vec!["10", "40"],
+            (2, 40.0),
+        ),
+    ];
+    for (corr_type, condition, values, expected) in cases {
+        let yaml = chained_collection(
+            "[User, Bytes]",
+            &format!(
+                r#"title: parent
+correlation:
+    type: {corr_type}
+    rules:
+        - child
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: Bytes
+        {condition}"#
+            ),
+        );
+        assert_eq!(
+            first_parent_firing(&yaml, &transfers("Bytes", &values)),
+            Some(expected),
+            "{corr_type}"
+        );
+    }
+}
+
+#[test]
+fn chained_parent_condition_field_missing_from_the_child_is_rejected() {
+    let yaml = chained_collection(
+        "[User]",
+        r#"title: parent
+correlation:
+    type: value_count
+    rules:
+        - child
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3"#,
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let error = engine.add_collection(&collection).unwrap_err().to_string();
+    assert!(
+        error.contains("'parent'") && error.contains("SourceIp") && error.contains("'child'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn chained_parent_group_by_missing_from_the_child_is_rejected() {
+    let yaml = chained_collection(
+        "[User]",
+        r#"title: parent
+correlation:
+    type: event_count
+    rules:
+        - child
+    group-by:
+        - Host
+    timespan: 5m
+    condition:
+        gte: 2"#,
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let error = engine.add_collection(&collection).unwrap_err().to_string();
+    assert!(
+        error.contains("Host") && error.contains("'child'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn chained_parent_resolves_its_group_by_alias_for_the_child() {
+    let yaml = chained_collection(
+        "[User]",
+        r#"title: parent
+correlation:
+    type: event_count
+    rules:
+        - child
+    aliases:
+        account:
+            child: User
+    group-by:
+        - account
+    timespan: 5m
+    condition:
+        gte: 2"#,
+    );
+    let events = transfers("SourceIp", &["10.0.0.1", "10.0.0.2"]);
+    assert_eq!(first_parent_firing(&yaml, &events), Some((2, 2.0)));
+}
+
+#[test]
+fn an_upper_bound_condition_does_not_fire_on_an_empty_window() {
+    for (corr_type, condition) in [
+        ("value_count", "lt: 3"),
+        ("value_count", "lte: 0"),
+        ("value_sum", "lt: 10"),
+        ("value_avg", "lte: 5"),
+        ("value_median", "lt: 10"),
+        ("value_percentile", "lt: 10"),
+    ] {
+        let yaml = format!(
+            r#"
+title: transfer
+id: det-transfer
+logsource:
+    product: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: parent
+correlation:
+    type: {corr_type}
+    rules:
+        - det-transfer
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: Bytes
+        {condition}
+"#
+        );
+        let without_field = vec![json!({"action": "transfer", "User": "alice"}); 3];
+        assert_eq!(
+            first_parent_firing(&yaml, &without_field),
+            None,
+            "{corr_type} {condition}: no event contributed a value"
+        );
+    }
+}
+
+#[test]
+fn an_upper_bound_condition_fires_once_a_value_contributes() {
+    let yaml = r#"
+title: transfer
+id: det-transfer
+logsource:
+    product: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: parent
+correlation:
+    type: value_count
+    rules:
+        - det-transfer
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: Bytes
+        lt: 3
+"#;
+    let events = vec![
+        json!({"action": "transfer", "User": "alice"}),
+        json!({"action": "transfer", "User": "alice", "Bytes": "7"}),
+    ];
+    assert_eq!(first_parent_firing(yaml, &events), Some((2, 1.0)));
 }

@@ -598,6 +598,100 @@ fn otlp_grpc_checks_credentials_and_limits() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// OTLP records under a non-JSON --input-format
+// ---------------------------------------------------------------------------
+
+const KEYWORD_RULE: &str = r#"
+title: Keyword Rule
+id: 00000000-0000-0000-0000-000000000002
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    keywords:
+        - plainmarker
+    condition: keywords
+level: high
+"#;
+
+fn status_counter(daemon: &DaemonProcess, key: &str) -> u64 {
+    let (_, body) = http_get(&daemon.url("/api/v1/status"));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    v[key].as_u64().unwrap_or(0)
+}
+
+fn wait_for_matches(daemon: &DaemonProcess, want: u64, what: &str) {
+    poll_until(Duration::from_secs(10), || {
+        (status_counter(daemon, "detection_matches") >= want).then_some(())
+    })
+    .unwrap_or_else(|| {
+        let (_, body) = http_get(&daemon.url("/api/v1/status"));
+        panic!("{what}: detection_matches never reached {want}: {body}")
+    });
+}
+
+/// OTLP records are flattened to JSON by the receiver, so they decode as JSON
+/// whatever `--input-format` says, while lines on `/api/v1/events` keep the
+/// configured format.
+#[test]
+fn otlp_records_decode_as_json_under_any_input_format() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("field.yml"), SIMPLE_RULE).unwrap();
+    std::fs::write(dir.path().join("keyword.yml"), KEYWORD_RULE).unwrap();
+    let rules = dir.path().to_str().unwrap();
+
+    let mut formats = vec![
+        ("plain", "plainmarker in a plain line"),
+        (
+            "syslog",
+            r#"<134>1 2024-01-15T10:30:00Z host app 1 ID1 - {"CommandLine":"syslog malware.exe"}"#,
+        ),
+    ];
+    if cfg!(feature = "logfmt") {
+        formats.push(("logfmt", r#"CommandLine="logfmt malware.exe" level=info"#));
+    }
+    if cfg!(feature = "cef") {
+        formats.push(("cef", "CEF:0|V|P|1|1|N|5|CommandLine=cef malware.exe"));
+    }
+
+    for (format, primary_line) in formats {
+        let daemon = DaemonProcess::spawn_http_with_args(rules, &["--input-format", format]);
+
+        let request = make_otlp_request(vec![kv("CommandLine", string_val("otlp malware.exe"))]);
+        let resp = ureq::post(&daemon.url("/v1/logs"))
+            .header("Content-Type", "application/x-protobuf")
+            .send(&request.encode_to_vec()[..])
+            .expect("OTLP/HTTP POST failed");
+        assert_eq!(resp.status().as_u16(), 200);
+        wait_for_matches(&daemon, 1, &format!("{format}: OTLP/HTTP record"));
+
+        let url = daemon.url("");
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let mut client = LogsServiceClient::connect(url).await.unwrap();
+                client
+                    .export(grpc_request(request, None))
+                    .await
+                    .expect("OTLP/gRPC export failed");
+            });
+        wait_for_matches(&daemon, 2, &format!("{format}: OTLP/gRPC record"));
+
+        let (status, _) = common::http_post(&daemon.url("/api/v1/events"), primary_line);
+        assert_eq!(status, 200);
+        wait_for_matches(&daemon, 3, &format!("{format}: primary-source line"));
+
+        let (_, metrics) = http_get(&daemon.url("/metrics"));
+        assert_eq!(
+            metric_value(&metrics, "rsigma_events_parse_errors_total"),
+            Some(0),
+            "{format}: no event failed to parse:\n{metrics}"
+        );
+    }
+}
+
 #[test]
 fn otlp_grpc_a_large_resource_over_many_records_is_bounded() {
     let rule = temp_file(".yml", SIMPLE_RULE);

@@ -290,17 +290,44 @@ pub struct SchemaMatch {
 #[derive(Debug, Clone)]
 pub struct SchemaClassifier {
     signatures: Vec<SchemaSignature>,
+    aliases: SchemaAliases,
 }
 
 impl SchemaClassifier {
-    /// Build a classifier from an explicit signature set.
+    /// Build a classifier from an explicit signature set, with the built-in
+    /// schema aliases.
     pub fn new(mut signatures: Vec<SchemaSignature>) -> Self {
         signatures.sort_by(|a, b| {
             b.specificity
                 .cmp(&a.specificity)
                 .then_with(|| a.name.cmp(&b.name))
         });
-        Self { signatures }
+        Self {
+            signatures,
+            aliases: SchemaAliases::builtin(),
+        }
+    }
+
+    /// Merge `routing.aliases` from a schema config over the built-in aliases,
+    /// so [`satisfies`](Self::satisfies) treats each alias as its canonical
+    /// schema.
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: &HashMap<String, String>) -> Self {
+        self.aliases = SchemaAliases::with_user(aliases);
+        self
+    }
+
+    /// The alias relation this classifier resolves schemas through.
+    pub fn aliases(&self) -> &SchemaAliases {
+        &self.aliases
+    }
+
+    /// Whether an event classified as `schema` satisfies a binding to
+    /// `binding`: the names are equal or `schema` aliases (directly or through
+    /// a chain) to `binding`. A binding to a specialization does not admit
+    /// its canonical schema.
+    pub fn satisfies(&self, schema: &str, binding: &str) -> bool {
+        self.aliases.resolves_to(schema, binding)
     }
 
     /// Build a classifier from the built-in signatures only.
@@ -849,6 +876,106 @@ fn builtin_schema_aliases() -> HashMap<String, String> {
     ])
 }
 
+/// The schema alias relation (`schema -> canonical schema`): the built-in ECS
+/// platform specializations plus any `routing.aliases` from a schema config.
+///
+/// An event classified as an alias also counts as its canonical schema, and
+/// aliases chain: with `my_win -> ecs_windows` and the built-in
+/// `ecs_windows -> ecs`, a `my_win` event counts as `ecs_windows` and `ecs`.
+/// Schema routing and ruleset `when` bindings both resolve schemas through
+/// this relation.
+///
+/// ```
+/// use std::collections::HashMap;
+/// use rsigma_eval::SchemaAliases;
+///
+/// let aliases = SchemaAliases::with_user(&HashMap::from([(
+///     "my_win".to_string(),
+///     "ecs_windows".to_string(),
+/// )]));
+/// assert!(aliases.resolves_to("ecs_windows", "ecs"));
+/// assert!(aliases.resolves_to("my_win", "ecs"));
+/// assert!(!aliases.resolves_to("ecs", "ecs_windows"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaAliases {
+    map: HashMap<String, String>,
+}
+
+impl SchemaAliases {
+    /// The built-in aliases only.
+    pub fn builtin() -> Self {
+        Self {
+            map: builtin_schema_aliases(),
+        }
+    }
+
+    /// The built-in aliases with `user` merged over them; a user alias for a
+    /// built-in alias name replaces its target.
+    pub fn with_user(user: &HashMap<String, String>) -> Self {
+        let mut map = builtin_schema_aliases();
+        for (alias, canonical) in user {
+            map.insert(alias.clone(), canonical.clone());
+        }
+        Self { map }
+    }
+
+    /// `schema` followed by each schema it aliases to, in order. Stops before
+    /// revisiting a schema, so an alias cycle ends the chain.
+    pub fn chain<'a>(&'a self, schema: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut next = Some(schema);
+        std::iter::from_fn(move || {
+            let current = next.take()?;
+            if seen.contains(&current) {
+                return None;
+            }
+            seen.push(current);
+            next = self.map.get(current).map(String::as_str);
+            Some(current)
+        })
+    }
+
+    /// Whether an event classified as `schema` counts as `target`: the two are
+    /// equal, or `target` is on `schema`'s alias chain.
+    pub fn resolves_to(&self, schema: &str, target: &str) -> bool {
+        self.chain(schema).any(|s| s == target)
+    }
+
+    /// The aliases as `(alias, canonical)` pairs, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.map.iter().map(|(a, c)| (a.as_str(), c.as_str()))
+    }
+
+    /// Alias names that lead back to themselves through the relation.
+    pub fn cycles(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .map
+            .keys()
+            .filter(|alias| {
+                let mut current = self.map.get(alias.as_str());
+                for _ in 0..self.map.len() {
+                    match current {
+                        Some(next) if next == *alias => return true,
+                        Some(next) => current = self.map.get(next),
+                        None => return false,
+                    }
+                }
+                false
+            })
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+impl Default for SchemaAliases {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
 // =============================================================================
 // User-supplied signatures (YAML config)
 // =============================================================================
@@ -1232,6 +1359,11 @@ pub fn validate_schema_config(
                 ));
             }
         }
+        for alias in SchemaAliases::with_user(&routing.aliases).cycles() {
+            findings.push(format!(
+                "alias '{alias}' leads back to itself; an alias cycle never reaches a canonical schema"
+            ));
+        }
     }
 
     findings
@@ -1461,8 +1593,8 @@ pub struct RoutingPlan {
     schema_logsource: HashMap<String, LogSource>,
     /// Schema aliases (`schema -> canonical schema`): built-in ECS platform
     /// specializations plus any from the config. An aliased schema routes as
-    /// its canonical when the canonical is bound and the alias itself is not.
-    aliases: HashMap<String, String>,
+    /// the first schema on its alias chain that is bound.
+    aliases: SchemaAliases,
     on_unknown: OnUnknown,
 }
 
@@ -1476,11 +1608,7 @@ impl RoutingPlan {
         // Seed the built-in platform-locked defaults, then let bindings
         // override or add per-schema logsources.
         let mut schema_logsource = builtin_schema_logsource();
-        // Seed built-in aliases, then merge any from the config.
-        let mut aliases = builtin_schema_aliases();
-        for (alias, canonical) in &config.aliases {
-            aliases.insert(alias.clone(), canonical.clone());
-        }
+        let aliases = SchemaAliases::with_user(&config.aliases);
 
         for binding in &config.bindings {
             let idx = pipeline_sets
@@ -1574,52 +1702,40 @@ impl RoutingPlan {
     }
 
     /// `(set index, schema)` pairs for every schema that routes to a bound
-    /// set: direct bindings, plus aliases whose canonical is bound and which
-    /// are not themselves directly bound.
+    /// set: direct bindings, plus aliases that are not directly bound and
+    /// whose alias chain reaches a bound schema.
     pub(crate) fn routes(&self) -> Vec<(usize, &str)> {
         let mut routes: Vec<(usize, &str)> = self
             .schema_to_set
             .iter()
             .map(|(s, &set)| (set, s.as_str()))
             .collect();
-        for (alias, canonical) in &self.aliases {
+        for (alias, _) in self.aliases.iter() {
             if !self.schema_to_set.contains_key(alias)
-                && let Some(&set) = self.schema_to_set.get(canonical)
+                && let Some(set) = self.bound_set(alias)
             {
-                routes.push((set, alias.as_str()));
+                routes.push((set, alias));
             }
         }
         routes
+    }
+
+    /// The set of the first schema on `schema`'s alias chain that is bound.
+    fn bound_set(&self, schema: &str) -> Option<usize> {
+        self.aliases
+            .chain(schema)
+            .find_map(|s| self.schema_to_set.get(s).copied())
     }
 
     /// Decide how to route an event given its classified schema (or `None`
     /// when nothing matched).
     pub fn decide(&self, schema: Option<&str>) -> RouteDecision {
         match schema {
-            // Recognized and bound: its own set.
-            Some(s) if self.schema_to_set.contains_key(s) => RouteDecision::Evaluate {
-                set: self.schema_to_set[s],
-                unknown: false,
-            },
-            // Recognized but unbound: route as the canonical schema if this is
-            // an alias whose canonical is bound (for example `ecs_windows` ->
-            // `ecs`), otherwise the default set. Not flagged unknown.
-            Some(s)
-                if self
-                    .aliases
-                    .get(s)
-                    .and_then(|canonical| self.schema_to_set.get(canonical))
-                    .is_some() =>
-            {
-                let canonical = &self.aliases[s];
-                RouteDecision::Evaluate {
-                    set: self.schema_to_set[canonical],
-                    unknown: false,
-                }
-            }
-            // Recognized but unbound: the default set, not flagged unknown.
-            Some(_) => RouteDecision::Evaluate {
-                set: 0,
+            // Recognized: its own set when bound, else the set of the first
+            // bound schema it aliases to (for example `ecs_windows` -> `ecs`),
+            // else the default set. Not flagged unknown.
+            Some(s) => RouteDecision::Evaluate {
+                set: self.bound_set(s).unwrap_or(0),
                 unknown: false,
             },
             // Unrecognized: per the unknown policy.
@@ -2209,6 +2325,84 @@ routing:
             plan.decide(Some("my_win")),
             RouteDecision::Evaluate { unknown: false, .. }
         ));
+    }
+
+    #[test]
+    fn alias_chains_resolve_transitively_and_stop_at_cycles() {
+        let aliases = SchemaAliases::with_user(&HashMap::from([
+            ("my_win".to_string(), "ecs_windows".to_string()),
+            ("loop_a".to_string(), "loop_b".to_string()),
+            ("loop_b".to_string(), "loop_a".to_string()),
+        ]));
+        assert_eq!(
+            aliases.chain("my_win").collect::<Vec<_>>(),
+            vec!["my_win", "ecs_windows", "ecs"]
+        );
+        assert!(aliases.resolves_to("my_win", "ecs"));
+        assert!(aliases.resolves_to("ecs", "ecs"));
+        assert!(!aliases.resolves_to("ecs", "ecs_windows"));
+        assert!(!aliases.resolves_to("loop_a", "ecs"));
+        assert_eq!(
+            aliases.chain("loop_a").collect::<Vec<_>>(),
+            vec!["loop_a", "loop_b"]
+        );
+        assert_eq!(aliases.cycles(), vec!["loop_a", "loop_b"]);
+        assert!(SchemaAliases::builtin().cycles().is_empty());
+    }
+
+    #[test]
+    fn routing_follows_an_alias_chain_to_the_first_bound_schema() {
+        let yaml = r#"
+routing:
+  aliases:
+    my_win: ecs_windows
+  bindings:
+    - schema: ecs
+      pipelines: [ecs_windows]
+"#;
+        let (_sigs, routing) = parse_schema_config(yaml).unwrap();
+        let plan = RoutingPlan::from_config(&routing.expect("routing"));
+        assert_eq!(plan.decide(Some("my_win")), plan.decide(Some("ecs")));
+        assert_ne!(
+            plan.decide(Some("my_win")),
+            RouteDecision::Evaluate {
+                set: 0,
+                unknown: false
+            }
+        );
+        assert!(plan.routes().contains(&(1, "my_win")));
+    }
+
+    #[test]
+    fn alias_cycles_are_reported_by_validation() {
+        let yaml = r#"
+routing:
+  aliases:
+    ecs: ecs_windows
+"#;
+        let (sigs, routing) = parse_schema_config(yaml).unwrap();
+        let findings = validate_schema_config(&sigs, routing.as_ref());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("alias 'ecs' leads back to itself")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn classifier_satisfies_bindings_through_aliases() {
+        let cls = SchemaClassifier::builtin();
+        assert!(cls.satisfies("ecs_windows", "ecs"));
+        assert!(cls.satisfies("ecs_linux", "ecs"));
+        assert!(cls.satisfies("ecs", "ecs"));
+        assert!(!cls.satisfies("ecs", "ecs_windows"));
+        let cls = cls.with_aliases(&HashMap::from([(
+            "sysmon".to_string(),
+            "windows_eventlog".to_string(),
+        )]));
+        assert!(cls.satisfies("sysmon", "windows_eventlog"));
+        assert!(cls.satisfies("ecs_windows", "ecs"), "built-ins are kept");
     }
 
     #[test]

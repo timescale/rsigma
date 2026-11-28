@@ -188,7 +188,10 @@ impl RulesetEngines {
                 .collect();
             for unit in &units {
                 for schema in &unit.when_schemas {
-                    if !known.iter().any(|known| known == schema) {
+                    if !known
+                        .iter()
+                        .any(|known| classifier.satisfies(known, schema))
+                    {
                         return Err(RulesetEnginesError::UnknownSchema {
                             name: unit.name.to_string(),
                             schema: schema.clone(),
@@ -890,11 +893,12 @@ impl RulesetEngines {
 
     fn acceptance<E: Event>(&self, event: &E, tenant: Option<&TenantId>) -> Vec<bool> {
         let any_when = self.units.iter().any(|unit| !unit.when_schemas.is_empty());
-        let schema = if any_when {
-            self.classifier
-                .as_ref()
-                .and_then(|classifier| classifier.classify(event))
-                .map(|matched| matched.name)
+        let classified = if any_when {
+            self.classifier.as_ref().and_then(|classifier| {
+                classifier
+                    .classify(event)
+                    .map(|matched| (classifier, matched.name))
+            })
         } else {
             None
         };
@@ -902,9 +906,11 @@ impl RulesetEngines {
             .iter()
             .map(|unit| {
                 let schema_ok = unit.when_schemas.is_empty()
-                    || schema
-                        .as_ref()
-                        .is_some_and(|schema| unit.when_schemas.iter().any(|name| name == schema));
+                    || classified.as_ref().is_some_and(|(classifier, schema)| {
+                        unit.when_schemas
+                            .iter()
+                            .any(|name| classifier.satisfies(schema, name))
+                    });
                 let tenant_ok = unit.tenants.is_empty()
                     || tenant.is_some_and(|tenant| unit.tenants.iter().any(|t| t == tenant));
                 schema_ok && tenant_ok
@@ -1139,6 +1145,96 @@ correlation:
         assert_eq!(taken[1].1, 1);
         assert_eq!(engines.take_skipped()[1].1, 0);
         assert_eq!(engines.skipped_totals()[1].1, 1);
+    }
+
+    #[test]
+    fn when_admits_schemas_that_alias_to_the_binding() {
+        let engines = || {
+            RulesetEngines::new(
+                vec![
+                    bound_unit("ecs", &["ecs"]),
+                    bound_unit("ecs_windows_only", &["ecs_windows"]),
+                ],
+                Some(Arc::new(SchemaClassifier::builtin())),
+            )
+            .unwrap()
+        };
+        let windows = serde_json::json!({
+            "ecs.version": "8.11.0",
+            "host.os.type": "windows",
+            "Image": "whoami",
+        });
+        let winlog = serde_json::json!({
+            "ecs": {"version": "8.11.0"},
+            "winlog": {"channel": "Security"},
+            "Image": "whoami",
+        });
+        let linux = serde_json::json!({
+            "ecs.version": "8.11.0",
+            "host.os.type": "linux",
+            "Image": "whoami",
+        });
+        let plain_ecs = serde_json::json!({"ecs.version": "8.11.0", "Image": "whoami"});
+        let rulesets = |results: &ProcessResult| -> Vec<String> {
+            results
+                .iter()
+                .map(|r| r.header.ruleset.as_deref().unwrap_or_default().to_string())
+                .collect()
+        };
+
+        let cases = [
+            (&windows, vec!["ecs", "ecs_windows_only"]),
+            (&winlog, vec!["ecs", "ecs_windows_only"]),
+            (&linux, vec!["ecs"]),
+            (&plain_ecs, vec!["ecs"]),
+        ];
+        let mut single = engines();
+        let mut batch = engines();
+        let detect = engines();
+        for (value, expected) in &cases {
+            let event = JsonEvent::borrow(value);
+            assert_eq!(
+                rulesets(&single.process_event(&event)),
+                *expected,
+                "{value}"
+            );
+            assert_eq!(
+                rulesets(&batch.process_batch(&[&event])[0]),
+                *expected,
+                "{value}"
+            );
+            assert_eq!(
+                rulesets(&detect.detect_batch(&[&event]).unwrap()[0]),
+                *expected,
+                "{value}"
+            );
+        }
+        for engines in [&single, &batch, &detect] {
+            let skipped = engines.skipped_totals();
+            assert_eq!(skipped[0].1, 0, "the ecs binding skips no ECS event");
+            assert_eq!(skipped[1].1, 2, "only the plain and Linux events skip");
+        }
+    }
+
+    #[test]
+    fn when_resolves_user_aliases_from_the_classifier() {
+        let classifier = SchemaClassifier::new(vec![SchemaSignature {
+            name: "vendor_edr".to_string(),
+            predicates: vec![SchemaPredicate::FieldPresent("schema_marker".to_string())],
+            specificity: 10,
+        }])
+        .with_aliases(&std::collections::HashMap::from([(
+            "vendor_edr".to_string(),
+            "ecs".to_string(),
+        )]));
+        let mut engines = RulesetEngines::new(
+            vec![bound_unit("ecs", &["ecs"])],
+            Some(Arc::new(classifier)),
+        )
+        .unwrap();
+        let value = serde_json::json!({"schema_marker": true, "Image": "whoami"});
+        assert_eq!(engines.process_event(&JsonEvent::borrow(&value)).len(), 1);
+        assert_eq!(engines.skipped_totals()[0].1, 0);
     }
 
     /// Counts classifier probes of `schema_marker`; detection never reads it.

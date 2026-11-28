@@ -483,6 +483,7 @@ impl Iterator for LogRecordConverter<'_> {
                 payload,
                 ack_token: AckToken::Noop,
                 tenant: self.tenant.clone(),
+                format: Some(crate::input::InputFormat::Json),
             });
         }
     }
@@ -934,6 +935,11 @@ mod tests {
 
         let events = logs_request_to_raw_events(&request);
         assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].format,
+            Some(crate::input::InputFormat::Json),
+            "a flattened record is JSON whatever the configured input format"
+        );
 
         let json: Value = serde_json::from_str(&events[0].payload).unwrap();
         assert_eq!(json["severity_text"], "INFO");

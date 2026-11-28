@@ -2155,7 +2155,7 @@ fn build_ruleset_bindings(
     }
 
     let classifier = if any_when {
-        let (signatures, _) = match schema_config {
+        let (signatures, routing) = match schema_config {
             Some(path) => match load_schema_config(path) {
                 Ok(value) => value,
                 Err(error) => {
@@ -2169,6 +2169,10 @@ fn build_ruleset_bindings(
             SchemaClassifier::builtin()
         } else {
             SchemaClassifier::with_user_signatures(signatures)
+        };
+        let classifier = match routing {
+            Some(routing) => classifier.with_aliases(&routing.aliases),
+            None => classifier,
         };
         Some(Arc::new(classifier))
     } else {

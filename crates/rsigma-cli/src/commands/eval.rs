@@ -1261,7 +1261,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
 }
 
 fn load_schema_classifier(schema_config: Option<&Path>) -> SchemaClassifier {
-    let (signatures, _) = match schema_config {
+    let (signatures, routing) = match schema_config {
         Some(path) => match load_schema_config(path) {
             Ok(value) => value,
             Err(error) => {
@@ -1271,10 +1271,14 @@ fn load_schema_classifier(schema_config: Option<&Path>) -> SchemaClassifier {
         },
         None => (Vec::new(), None),
     };
-    if signatures.is_empty() {
+    let classifier = if signatures.is_empty() {
         SchemaClassifier::builtin()
     } else {
         SchemaClassifier::with_user_signatures(signatures)
+    };
+    match routing {
+        Some(routing) => classifier.with_aliases(&routing.aliases),
+        None => classifier,
     }
 }
 

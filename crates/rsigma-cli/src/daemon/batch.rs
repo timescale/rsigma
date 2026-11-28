@@ -149,6 +149,7 @@ mod tests {
             payload: "{}".to_string(),
             ack_token: AckToken::Noop,
             tenant: None,
+            format: None,
         }))
     }
 

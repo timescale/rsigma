@@ -576,23 +576,58 @@ impl LogProcessor {
         format: &InputFormat,
         event_filter: Option<&EventFilter>,
     ) -> BatchProcessOutcome {
-        if !tenants.is_empty() && tenants.len() != batch.len() {
-            debug_assert!(
-                false,
-                "tenants must be empty or parallel to the batch: {} tenants for {} lines",
-                tenants.len(),
-                batch.len()
-            );
-            tracing::error!(
-                tenants = tenants.len(),
-                lines = batch.len(),
-                "tenant slice length mismatch; returning empty results"
-            );
-            return BatchProcessOutcome {
-                results: empty_results(batch.len()),
-                parse_error_indices: Vec::new(),
-            };
+        self.process_batch_with_formats_detailed_for_tenants(
+            batch,
+            tenants,
+            &[],
+            format,
+            event_filter,
+        )
+    }
+
+    /// Like
+    /// [`process_batch_with_format_detailed_for_tenants`](Self::process_batch_with_format_detailed_for_tenants),
+    /// with a per-line format: a line whose entry in `formats` is `Some`
+    /// decodes with that format instead of `format`, the way the daemon
+    /// decodes OTLP records as JSON whatever the configured input format.
+    ///
+    /// `tenants` and `formats` are each empty or exactly parallel to `batch`;
+    /// any other length logs and returns empty results. The raw-stage tap only
+    /// sees lines that `format` decodes the same way, so a raw fixture replays
+    /// with the configured input format.
+    pub fn process_batch_with_formats_detailed_for_tenants(
+        &self,
+        batch: &[String],
+        tenants: &[Option<TenantId>],
+        formats: &[Option<InputFormat>],
+        format: &InputFormat,
+        event_filter: Option<&EventFilter>,
+    ) -> BatchProcessOutcome {
+        for (name, len) in [("tenant", tenants.len()), ("format", formats.len())] {
+            if len != 0 && len != batch.len() {
+                debug_assert!(
+                    false,
+                    "{name} slice must be empty or parallel to the batch: {len} for {} lines",
+                    batch.len()
+                );
+                tracing::error!(
+                    slice = name,
+                    len,
+                    lines = batch.len(),
+                    "per-line slice length mismatch; returning empty results"
+                );
+                return BatchProcessOutcome {
+                    results: empty_results(batch.len()),
+                    parse_error_indices: Vec::new(),
+                };
+            }
         }
+        let format_at = |index: usize| -> &InputFormat {
+            formats
+                .get(index)
+                .and_then(Option::as_ref)
+                .unwrap_or(format)
+        };
 
         let mut engine_guard = self.engine.load();
         let mut concurrent = engine_guard.read().allows_concurrent_detection();
@@ -630,7 +665,7 @@ impl LogProcessor {
         // indexed parallel collect retains input order.
         if tap_has_raw && let Some(sessions) = tap_sessions.as_ref() {
             for (line_idx, line) in batch.iter().enumerate() {
-                if line.trim().is_empty() {
+                if line.trim().is_empty() || !replays_as(format, format_at(line_idx)) {
                     continue;
                 }
                 let tenant = tenant_at(tenants, line_idx);
@@ -643,11 +678,16 @@ impl LogProcessor {
         let parse_start = Instant::now();
         let parsed_lines: Vec<Option<EventInputDecoded>> =
             if batch.iter().map(String::len).sum::<usize>() < PARALLEL_PARSE_BYTES {
-                batch.iter().map(|line| parse_line(line, format)).collect()
+                batch
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| parse_line(line, format_at(index)))
+                    .collect()
             } else {
                 batch
                     .par_iter()
-                    .map(|line| parse_line(line, format))
+                    .enumerate()
+                    .map(|(index, line)| parse_line(line, format_at(index)))
                     .collect()
             };
         self.metrics
@@ -1166,6 +1206,13 @@ fn empty_results(count: usize) -> Vec<ProcessResult> {
     (0..count).map(|_| ProcessResult::new()).collect()
 }
 
+/// Whether a line decoded as `actual` decodes the same way under the
+/// configured format `configured`, so replaying it with that format is exact.
+fn replays_as(configured: &InputFormat, actual: &InputFormat) -> bool {
+    configured == actual
+        || (matches!(configured, InputFormat::Auto(_)) && *actual == InputFormat::Json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1214,6 +1261,65 @@ detection:
             results[1].detection_count() == 0,
             "EventID=2 should not match"
         );
+    }
+
+    #[test]
+    fn a_format_hint_overrides_the_configured_format_per_line() {
+        let proc = make_processor(
+            r#"
+title: Field Rule
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+"#,
+        );
+        let tap = TapRegistry::new(8, 2, std::time::Duration::from_secs(30));
+        proc.set_event_tap(Some(tap.clone()));
+        let mut raw = tap.register(TapStage::Raw, None).expect("raw session");
+
+        let batch = vec![
+            r#"{"EventID": 1}"#.to_string(),
+            r#"{"EventID": 1}"#.to_string(),
+        ];
+        let formats = [Some(InputFormat::Json), None];
+        let outcome = proc.process_batch_with_formats_detailed_for_tenants(
+            &batch,
+            &[],
+            &formats,
+            &InputFormat::Plain,
+            None,
+        );
+        assert_eq!(
+            outcome.results[0].detection_count(),
+            1,
+            "the hinted line decodes as JSON"
+        );
+        assert_eq!(
+            outcome.results[1].detection_count(),
+            0,
+            "the unhinted line decodes as plain text"
+        );
+
+        // Only the line plain decoding reproduces reaches the raw tap.
+        let Ok(TapPayload::Raw(line)) = raw.rx.try_recv() else {
+            panic!("the unhinted line is tapped");
+        };
+        assert_eq!(line, batch[1]);
+        assert!(raw.rx.try_recv().is_err(), "the hinted line is not tapped");
+    }
+
+    #[test]
+    fn json_hinted_lines_reach_the_raw_tap_under_auto() {
+        assert!(replays_as(
+            &InputFormat::Auto(crate::input::SyslogConfig::default()),
+            &InputFormat::Json
+        ));
+        assert!(replays_as(&InputFormat::Json, &InputFormat::Json));
+        assert!(!replays_as(&InputFormat::Plain, &InputFormat::Json));
     }
 
     #[test]

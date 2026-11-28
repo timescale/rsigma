@@ -502,6 +502,76 @@ impl<L> CorrelationEngine<L> {
         }
         self.validate_rule_refs()?;
         self.detect_correlation_cycles()?;
+        self.validate_chained_fields()?;
+        Ok(())
+    }
+
+    /// Reject a correlation over another correlation that needs a field the
+    /// child's firings do not carry. A child firing carries only its group-by
+    /// fields, so every parent group-by field (resolved through the parent's
+    /// aliases for the child) and, for a value-aggregating parent, every
+    /// condition field must be among them. Without this the parent would never
+    /// group or never aggregate a value, and so never fire.
+    fn validate_chained_fields(&self) -> Result<()> {
+        let detection_refs: std::collections::HashSet<&str> = self
+            .rule_ids
+            .iter()
+            .flat_map(|(id, name, _)| id.iter().chain(name.iter()).map(String::as_str))
+            .collect();
+        let mut children: HashMap<&str, usize> = HashMap::new();
+        for (idx, corr) in self.correlations.iter().enumerate() {
+            for key in corr.id.iter().chain(corr.name.iter()) {
+                children.insert(key.as_str(), idx);
+            }
+        }
+        let label = |corr: &CompiledCorrelation| {
+            corr.id
+                .as_deref()
+                .or(corr.name.as_deref())
+                .unwrap_or(&corr.title)
+                .to_string()
+        };
+
+        for parent in &self.correlations {
+            for rule_ref in &parent.rule_refs {
+                if detection_refs.contains(rule_ref.as_str()) {
+                    continue;
+                }
+                let Some(&child_idx) = children.get(rule_ref.as_str()) else {
+                    continue;
+                };
+                let child = &self.correlations[child_idx];
+                let carried: Vec<&str> = child.group_by.iter().map(|f| f.name()).collect();
+                let require = |field: &str| -> Result<()> {
+                    if carried.contains(&field) {
+                        return Ok(());
+                    }
+                    Err(EvalError::CorrelationError(format!(
+                        "correlation '{}' needs field '{field}' from correlation '{}', whose results \
+                         carry only its group-by fields ({}); add '{field}' to the group-by of '{}'",
+                        label(parent),
+                        label(child),
+                        carried.join(", "),
+                        label(child),
+                    )))
+                };
+                for field in &parent.group_by {
+                    require(field.resolve(&[rule_ref.as_str()]))?;
+                }
+                if matches!(
+                    parent.correlation_type,
+                    CorrelationType::ValueCount
+                        | CorrelationType::ValueSum
+                        | CorrelationType::ValueAvg
+                        | CorrelationType::ValuePercentile
+                        | CorrelationType::ValueMedian
+                ) {
+                    for field in parent.condition.field.iter().flatten() {
+                        require(field)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2518,10 +2588,21 @@ impl<L> CorrelationEngine<L> {
             let mut next_pending = Vec::new();
             let mut next_retained = Vec::new();
             for (corr_idx, group_key_pairs, fired_ref, tenant, slot) in work {
-                let (corr_type, timespan, window_mode, gap_secs, max_group_entries, group_key) = {
+                let (
+                    corr_type,
+                    timespan,
+                    window_mode,
+                    gap_secs,
+                    max_group_entries,
+                    group_key,
+                    contribution,
+                ) = {
                     let corr = &self.correlations[corr_idx];
-                    let Some(group_key) = GroupKey::from_pairs(&group_key_pairs, &corr.group_by)
-                    else {
+                    let Some(group_key) = GroupKey::from_child_pairs(
+                        &group_key_pairs,
+                        &corr.group_by,
+                        &[fired_ref.as_str()],
+                    ) else {
                         continue;
                     };
                     (
@@ -2533,6 +2614,7 @@ impl<L> CorrelationEngine<L> {
                             .or(self.config.max_group_entries)
                             .unwrap_or_else(|| default_group_cap(corr)),
                         group_key,
+                        chained_contribution(corr, &group_key_pairs),
                     )
                 };
                 if self.correlations[corr_idx].absence.is_some() {
@@ -2596,16 +2678,14 @@ impl<L> CorrelationEngine<L> {
                     }
                 }
 
-                match corr_type {
-                    CorrelationType::EventCount => {
-                        state.push_event_count(ts);
-                    }
-                    CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
+                match (corr_type, contribution) {
+                    (CorrelationType::Temporal | CorrelationType::TemporalOrdered, _) => {
                         state.push_temporal(ts, &fired_ref);
                     }
-                    _ => {
-                        state.push_event_count(ts);
-                    }
+                    (_, Contribution::Value(value)) => state.push_value_count(ts, value),
+                    (_, Contribution::Numeric(n)) => state.push_numeric(ts, n),
+                    (_, Contribution::Count) => state.push_event_count(ts),
+                    (_, Contribution::Missing) => {}
                 }
 
                 // Same per-group cap as the direct path; session windows
@@ -3686,6 +3766,60 @@ fn composite_value_count_key(event: &impl Event, fields: &[String]) -> Option<St
         let rendered = value_to_string_for_count(&val)?;
         parts.push(rendered);
     }
+    Some(join_value_count_parts(parts))
+}
+
+/// What a child correlation's firing adds to a parent's window.
+enum Contribution {
+    /// One firing, for `event_count` and temporal parents.
+    Count,
+    /// The distinct-count key of the parent's condition fields.
+    Value(String),
+    /// The numeric value of the parent's condition field.
+    Numeric(f64),
+    /// The child's group key lacks a field the parent aggregates, or its value
+    /// is not numeric.
+    Missing,
+}
+
+/// Take a value-aggregating parent's condition field values from a child
+/// firing's group-key pairs, the same way the direct path takes them from an
+/// event.
+fn chained_contribution(parent: &CompiledCorrelation, pairs: &[(String, String)]) -> Contribution {
+    let value_of = |field: &String| {
+        pairs
+            .iter()
+            .find(|(name, _)| name == field)
+            .map(|(_, value)| value.clone())
+    };
+    let fields = parent.condition.field.as_deref().unwrap_or_default();
+    let found = match parent.correlation_type {
+        CorrelationType::EventCount
+        | CorrelationType::Temporal
+        | CorrelationType::TemporalOrdered => return Contribution::Count,
+        CorrelationType::ValueCount => match fields {
+            [field] => value_of(field).map(Contribution::Value),
+            _ => fields
+                .iter()
+                .map(value_of)
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| Contribution::Value(join_value_count_parts(parts))),
+        },
+        CorrelationType::ValueSum
+        | CorrelationType::ValueAvg
+        | CorrelationType::ValuePercentile
+        | CorrelationType::ValueMedian => fields
+            .first()
+            .and_then(value_of)
+            .and_then(|value| value.parse::<f64>().ok())
+            .map(Contribution::Numeric),
+    };
+    found.unwrap_or(Contribution::Missing)
+}
+
+/// Join rendered `value_count` parts into one distinct key; see
+/// [`composite_value_count_key`].
+fn join_value_count_parts(parts: Vec<String>) -> String {
     if parts.iter().any(|part| part.contains('\u{1f}')) {
         let mut key = "\u{1f}".repeat(parts.len() + 1);
         for part in &parts {
@@ -3693,9 +3827,9 @@ fn composite_value_count_key(event: &impl Event, fields: &[String]) -> Option<St
             key.push(':');
             key.push_str(part);
         }
-        return Some(key);
+        return key;
     }
-    Some(parts.join("\u{1f}"))
+    parts.join("\u{1f}")
 }
 
 /// Convert an [`EventValue`] to f64 for numeric aggregation.

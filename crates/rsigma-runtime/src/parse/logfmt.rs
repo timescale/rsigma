@@ -73,7 +73,7 @@ pub fn parse(input: &str) -> Vec<(String, String)> {
         let value = if pos < len && bytes[pos] == b'"' {
             // Quoted value: consume until closing unescaped `"`.
             pos += 1; // skip opening quote
-            parse_quoted(bytes, &mut pos)
+            parse_quoted(input, &mut pos)
         } else {
             // Unquoted value: consume until whitespace or end.
             let val_start = pos;
@@ -93,39 +93,30 @@ pub fn parse(input: &str) -> Vec<(String, String)> {
 ///
 /// Handles `\"` and `\\` escape sequences. Advances `pos` past the closing
 /// quote (or to end-of-input if the closing quote is missing).
-fn parse_quoted(bytes: &[u8], pos: &mut usize) -> String {
+fn parse_quoted(input: &str, pos: &mut usize) -> String {
     let mut buf = String::new();
-    let len = bytes.len();
+    let mut chars = input[*pos..].char_indices().peekable();
 
-    while *pos < len {
-        let b = bytes[*pos];
-        match b {
-            b'\\' if *pos + 1 < len => {
-                let next = bytes[*pos + 1];
-                match next {
-                    b'"' | b'\\' => {
-                        buf.push(next as char);
-                        *pos += 2;
-                    }
-                    // Unknown escape — preserve the backslash literally.
-                    _ => {
-                        buf.push('\\');
-                        *pos += 1;
-                    }
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            // Unknown escapes and a trailing backslash are kept literally.
+            '\\' => match chars.peek() {
+                Some(&(_, next @ ('"' | '\\'))) => {
+                    buf.push(next);
+                    chars.next();
                 }
-            }
-            b'"' => {
-                *pos += 1; // skip closing quote
+                _ => buf.push('\\'),
+            },
+            '"' => {
+                *pos += offset + 1; // skip closing quote
                 return buf;
             }
-            _ => {
-                buf.push(b as char);
-                *pos += 1;
-            }
+            _ => buf.push(c),
         }
     }
 
     // Unterminated quote — return what we have.
+    *pos = input.len();
     buf
 }
 
@@ -299,6 +290,49 @@ mod tests {
         // `key=a=b` should give key="a=b" (greedy unquoted value up to whitespace).
         let pairs = parse("expr=a=b");
         assert_eq!(pairs, vec![("expr".into(), "a=b".into())]);
+    }
+
+    /// One 2-, 3- and 4-byte character each.
+    const WIDE: [&str; 3] = ["é", "€", "😀"];
+
+    #[test]
+    fn quoted_value_equals_unquoted_value() {
+        for value in ["é", "€", "😀", "José", "日本語", "a€b😀c"] {
+            let quoted = parse(&format!(r#"k="{value}""#));
+            let unquoted = parse(&format!("k={value}"));
+            assert_eq!(quoted, unquoted, "value {value:?}");
+            assert_eq!(quoted, vec![("k".into(), value.to_string())]);
+        }
+    }
+
+    #[test]
+    fn quoted_multibyte_chars_next_to_escapes() {
+        for c in WIDE {
+            let pairs = parse(&format!(r#"k="{c}\"{c}\\{c}" next={c}"#));
+            assert_eq!(
+                pairs,
+                vec![
+                    ("k".into(), format!(r#"{c}"{c}\{c}"#)),
+                    ("next".into(), c.to_string()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_unknown_escape_before_multibyte_char() {
+        for c in WIDE {
+            let pairs = parse(&format!(r#"k="\{c}""#));
+            assert_eq!(pairs, vec![("k".into(), format!(r"\{c}"))]);
+        }
+    }
+
+    #[test]
+    fn unterminated_quote_keeps_multibyte_char_before_trailing_backslash() {
+        for c in WIDE {
+            let pairs = parse(&format!(r#"k="{c}\"#));
+            assert_eq!(pairs, vec![("k".into(), format!(r"{c}\"))]);
+        }
     }
 
     #[test]
