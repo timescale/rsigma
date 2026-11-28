@@ -181,11 +181,11 @@ pub use rulesets::{
 };
 pub use schema::{
     FieldValueConfig, OnUnknown, PredicateOutcome, RouteDecision, RoutingConfig, RoutingPlan,
-    SchemaBinding, SchemaClassifier, SchemaCountEntry, SchemaError, SchemaExplanation, SchemaMatch,
-    SchemaObservation, SchemaObserver, SchemaPredicate, SchemaPredicateConfig, SchemaSignature,
-    SchemaSignatureConfig, SchemaSignaturesFile, SignatureExplanation, UnknownShapeEntry,
-    builtin_schema_names, load_schema_config, load_schema_signatures, parse_schema_config,
-    parse_schema_signatures, validate_schema_config,
+    SchemaAliases, SchemaBinding, SchemaClassifier, SchemaCountEntry, SchemaError,
+    SchemaExplanation, SchemaMatch, SchemaObservation, SchemaObserver, SchemaPredicate,
+    SchemaPredicateConfig, SchemaSignature, SchemaSignatureConfig, SchemaSignaturesFile,
+    SignatureExplanation, UnknownShapeEntry, builtin_schema_names, load_schema_config,
+    load_schema_signatures, parse_schema_config, parse_schema_signatures, validate_schema_config,
 };
 pub use schema_discovery::{
     CandidateSource, DiscoveryCandidate, DiscoveryConfig, DiscoveryReport, DiscoveryStats,

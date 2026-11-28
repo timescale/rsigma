@@ -483,3 +483,64 @@ fn batch_run_refuses_a_single_engine_snapshot_across_several_rulesets() {
         .code(3)
         .stderr(predicate::str::contains("Stored state cannot be restored"));
 }
+
+/// A ruleset bound only to `ecs` evaluates the `ecs_windows` and `ecs_linux`
+/// specializations, one event per request and several per request alike.
+#[test]
+fn when_ecs_admits_ecs_platform_specializations() {
+    let dir = fixture_copy();
+    fs::write(
+        dir.path().join("ecs.yaml"),
+        "rulesets:
+  ecs:
+    sources:
+      - rules
+    include:
+      - id: [11111111-1111-4111-8111-111111111111]
+daemon:
+  rulesets:
+    - name: ecs
+      when:
+        schemas: [ecs]
+",
+    )
+    .unwrap();
+    let output = dir.path().join("out.ndjson");
+    let daemon = spawn_config(dir.path(), &output, "ecs.yaml", &[]);
+
+    let single = r#"{"ecs":{"version":"8.11.0"},"host":{"os":{"type":"windows"}},"Image":"whoami","User":"alice"}"#;
+    assert_eq!(http_post(&daemon.url("/api/v1/events"), single).0, 200);
+    wait_for_lines(&output, 1, Duration::from_secs(5));
+
+    let batch = concat!(
+        r#"{"ecs":{"version":"8.11.0"},"winlog":{"channel":"Security"},"Image":"whoami","User":"bob"}"#,
+        "\n",
+        r#"{"ecs.version":"8.11.0","host.os.type":"linux","Image":"whoami","User":"carol"}"#,
+        "\n",
+        r#"{"ecs.version":"8.11.0","host.os.type":"windows","Image":"whoami","User":"dave"}"#,
+        "\n",
+    );
+    assert_eq!(http_post(&daemon.url("/api/v1/events"), batch).0, 200);
+    let lines = wait_for_lines(&output, 4, Duration::from_secs(5));
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.contains("\"ruleset\":\"ecs\"")),
+        "{lines:?}"
+    );
+
+    assert_eq!(
+        http_post(&daemon.url("/api/v1/events"), r#"{"Image":"whoami"}"#).0,
+        200
+    );
+    wait_for_metric(
+        &daemon,
+        "rsigma_ruleset_events_skipped_total{ruleset=\"ecs\"} 1",
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        fs::read_to_string(&output).unwrap().lines().count(),
+        4,
+        "only the non-ECS event is skipped"
+    );
+}
