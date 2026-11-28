@@ -1,0 +1,10 @@
+title: Expand resolved by a pipeline
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    Image|endswith|expand: '\\%tool%'
+  filter:
+    ParentImage|expand: '%allowed_parent%'
+  condition: selection and not filter

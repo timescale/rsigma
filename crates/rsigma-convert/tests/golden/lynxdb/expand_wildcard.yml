@@ -1,0 +1,8 @@
+title: Expand replaced by wildcards
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|expand: '%a% -c %b%'
+  condition: selection

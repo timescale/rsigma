@@ -1,0 +1,1 @@
+FROM main | search Image=*"\\psexec.exe" OR Image=*"\\paexec.exe" AND NOT ParentImage="C:\\Windows\\explorer.exe"

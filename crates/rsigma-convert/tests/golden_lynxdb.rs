@@ -27,13 +27,24 @@ fn run_golden(name: &str) {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", yaml_path.display()));
     let expected = fs::read_to_string(&expected_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", expected_path.display()));
+    // Normalize CRLF so a Windows checkout of the fixtures still compares equal.
+    let expected = expected.replace("\r\n", "\n");
     let expected = expected.trim_end();
 
     let collection = parse_sigma_yaml(&yaml)
         .unwrap_or_else(|e| panic!("failed to parse {}: {e}", yaml_path.display()));
     let backend = LynxDbBackend::new();
+    let pipeline_path = base.join(format!("{name}.pipeline.yml"));
+    let pipelines: Vec<_> = pipeline_path
+        .exists()
+        .then(|| {
+            rsigma_eval::parse_pipeline_file(&pipeline_path)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", pipeline_path.display()))
+        })
+        .into_iter()
+        .collect();
 
-    let output = convert_collection(&backend, &collection, &[], "default")
+    let output = convert_collection(&backend, &collection, &pipelines, "default")
         .unwrap_or_else(|e| panic!("conversion failed for {name}: {e}"));
     assert!(
         output.errors.is_empty(),
@@ -127,4 +138,14 @@ fn golden_large_integers() {
 #[test]
 fn golden_placeholders_in_values() {
     run_golden("placeholders_in_values");
+}
+
+#[test]
+fn golden_expand_resolved() {
+    run_golden("expand_resolved");
+}
+
+#[test]
+fn golden_expand_wildcard() {
+    run_golden("expand_wildcard");
 }

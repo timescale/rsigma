@@ -67,7 +67,7 @@ pub(crate) fn try_native_backend(
             rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
         )),
         "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
+            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
         )),
         "fibratus" => Some(Box::new(
             rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
