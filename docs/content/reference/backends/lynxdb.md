@@ -18,7 +18,11 @@ LynxDB is a log analytics engine with its own search language (SPL2 syntax). The
 
 ## Backend options
 
-LynxDB has no CLI options today. The single configurable knob is the target index, controlled exclusively via pipeline `set_state`:
+| Option | Default | Description |
+|--------|---------|-------------|
+| `array_fields` | none | Comma-separated fields whose values are JSON arrays (`-O array_fields=QueryResults,Tags`, or the pipeline state key `array_fields` as a string or a list). LynxDB reads an array field as null, and `json_extract` returns the array as JSON text in which an element and an object member look the same, so no query can match an element. A rule that matches on a declared field, including through `fieldref` or an array block, fails with `field 'F' holds arrays, which LynxDB reads as null, so it cannot be matched` instead of converting into a query that never matches. {{ added "unreleased" }} |
+
+The target index is set through pipeline `set_state`:
 
 ```yaml
 transformations:
@@ -198,7 +202,8 @@ The CIDR check puts the whole condition in `where`, so the `Action` equality ren
 | Feature | Status |
 |---------|--------|
 | Correlation rules | Not supported. Each correlation fails with `UnsupportedCorrelation`; the detection rules it references still convert. {{ added "0.24.0" }} |
-| Field-to-field comparison (`fieldref`) | Not supported. |
+| Field-to-field comparison (`fieldref`) | Not supported: LynxDB reads JSON array fields as null and has no function to compare two fields element by element, so it cannot match what [`fieldref`](../modifiers.md#fieldref) matches. {{ added "unreleased" }} |
+| Array values | LynxDB reads a JSON array field as null, so a value matcher never matches an array element. Declare such fields with `array_fields` to have the rules rejected. {{ added "unreleased" }} |
 | Field names outside LynxDB identifier syntax | Not supported. A field name with spaces, quotes, operators, brackets, or non-ASCII letters fails conversion; map it to a plain name with a `field_name_mapping` pipeline. {{ added "0.28.0" }} |
 | Fields with mixed value types | LynxDB stores each column with a single type, so a field holding numbers in some events and strings or booleans in others loses values once events are flushed to segments. For example, a boolean in a numeric field turns every value into 0 or 1. {{ added "0.24.0" }} |
 | Keywords that are part of a word | LynxDB skips a segment whose bloom filter lacks the tokens of a keyword, so a keyword such as `hoami` misses `whoami` in events flushed to segments, in both `search` and `where` queries. {{ added "0.24.0" }} |

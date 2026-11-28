@@ -56,13 +56,33 @@ Verified against the Fibratus backend's unit tests at [`crates/rsigma-convert/sr
 | Numeric compare (`gt`/`gte`/`lt`/`lte`) | `field > N`, `field >= N`, `field < N`, `field <= N`. |
 | `exists: true`/`false` | `field != ''`/`field = ''`. Fibratus resolves a field the event lacks to its type's zero value, so absence is only observable as an empty string: a present empty string counts as absent, and absence on a numeric, boolean, or IP field is not expressible. {{ added "0.24.0" }} |
 | `null` value | `field = ''` (Fibratus has no `null` token, and an absent field reads as an empty string, so a null comparison is an empty-string comparison that also matches a present empty value). |
-| Field reference (`fieldref` modifier) | `field1 ~= field2` (case-insensitive). With `\|cased` or `case_sensitive`: `field1 = field2`. With `contains`, `startswith`, or `endswith`: `field1 icontains field2`, `istartswith`, or `iendswith` (bare `contains`, `startswith`, or `endswith` when case-sensitive). The string modifier must follow `fieldref`. |
-| `neq` | `not (field ~= 'value')` for a string, `not (field = N)` for a number, and `not (field1 ~= field2)` for a field reference. A list negates the whole item: `not (field iin ('a', 'b'))`. |
+| Field reference (`fieldref` modifier) | Depends on the two fields' types; see [Field references](#field-references). {{ added "unreleased" }} |
+| `neq` | `not (field ~= 'value')` for a string, `not (field = N)` for a number, and `not (fieldref expression)` for a field reference, such as `not (ps.parent.name != '' and ps.exe ~= ps.parent.name)`. A list negates the whole item: `not (field iin ('a', 'b'))`. {{ added "unreleased" }} |
+| List fields (`ps.args`, `dns.answers`, ...) | A list field holds several strings, and a match on any element counts, as for an array in `engine eval`. String matchers use the list forms: `field iin ('x')` (`in` with `\|cased`), `field imatches ('p*')` for a wildcard, and `field icontains ('x')`, `istartswith`, or `iendswith`, because Fibratus accepts only a parenthesized list on the right of a list field. `exists: true` is `field icontains ('')`, which holds when the list has an element, and `exists: false` and `null` negate it. `re`, `cidr`, numeric comparisons, numbers, booleans, and a wildcard value with a literal `*` or `?` have no list form and fail with `UnsupportedModifier` naming the field. Scalar fields are unchanged. {{ added "unreleased" }} |
 | Boolean `AND`, `OR`, `NOT` | Lowercase tokens; OR groups inside AND are explicitly parenthesized so the standard Sigma precedence is preserved. |
 | Encoding modifiers (`windash`, `wide`, `utf16le`, `utf16be`, `utf16`, `base64`, `base64offset`) | One match per encoded variant, folded into a list clause: `ps.cmdline icontains (' -f ', ' /f ', ' –f ', ' —f ', ' ―f ')`. A UTF-16 encoding without a following `base64` or `base64offset` produces NUL characters, which a YAML rule cannot carry, and fails with `UnsupportedValue`. {{ added "0.24.0" }} |
 | Keywords (unbound full-text search) | `UnsupportedKeyword`. Sigma keywords have no field, and Fibratus operators require a bound field, so there is no faithful lowering. Bind the search to a field via a pipeline if you need it. |
 
 Integer, float, and boolean values keep their literal form (`evt.pid = 4`, `ps.is_protected = true`). Strings are single-quoted; `\` and `'` are backslash-escaped, and a line break is written as `\n`, the only escapes the Fibratus lexer accepts. {{ added "0.24.0" }}
+
+## Field references
+
+{{ added "unreleased" }}
+
+Fibratus compares a field with another field by their runtime types: each field has one static type (a string, a list of strings, a number of a given width, an IP address, and so on), and a field the event lacks reads as its type's zero value. The backend looks the types up in a table generated from the pinned Fibratus field catalogue (`scripts/fibratus-field-types.py`; the Windows engine test checks it against the running Fibratus). A field the table does not list is treated as a string.
+
+The conversion reproduces what [`fieldref`](../modifiers.md#fieldref) matches in `engine eval`, where any value of one field is compared with any value of the other as text, or fails with `UnsupportedModifier`:
+
+| `A` | `B` | `A\|fieldref: B` | `A\|fieldref\|contains: B` (also `startswith`, `endswith`) |
+|-----|-----|-------------------|------------------------------------------------------------|
+| string | string | `(B != '' and A ~= B)`, `=` with `\|cased` | `(B != '' and A icontains B)`, bare operator with `\|cased` |
+| number | number of the same width | `(B != 0 and A = B)` | rejected |
+| string | list | rejected: no element-wise equality with a field operand | `(A != '' and A icontains B)`: any element |
+| list | list | rejected | `A icontains B`: any pair |
+| list | string | rejected | `(B != '' and A contains B)` with `\|cased` only; rejected otherwise |
+| any other pairing (a string with a number, IP, boolean, or time; numbers of different widths) | | rejected: Fibratus compares typed values, not their text | rejected |
+
+The `!= ''` and `!= 0` guards stand for rsigma's rule that a missing field never matches: in Fibratus an absent field and a present empty string (or zero) are the same value, so an event that holds an empty string or zero there is treated as if it lacked the field. `in` and `iin` need a literal list, and `intersects` tests for a subset, so neither can compare two fields. A rejected rule reports the field names and types, such as `fieldref between list field 'dns.answers' and string field 'dns.rr.name' needs an element-wise equality test, which Fibratus filters cannot express with a field operand`.
 
 ## Field naming
 
