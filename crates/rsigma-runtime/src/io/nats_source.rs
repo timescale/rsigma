@@ -172,6 +172,7 @@ impl EventSource for NatsSource {
                         payload,
                         ack_token: AckToken::Nats(Box::new(msg)),
                         tenant: None,
+                        format: None,
                     });
                 }
                 Some(Err(e)) => {

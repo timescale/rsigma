@@ -2699,7 +2699,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             let mut payloads = Vec::with_capacity(batch.len());
             let mut tokens = Vec::with_capacity(batch.len());
             let mut tenants = Vec::with_capacity(batch.len());
+            let mut formats = Vec::with_capacity(batch.len());
             for raw_event in batch {
+                formats.push(raw_event.format);
                 payloads.push(raw_event.payload);
                 tokens.push(raw_event.ack_token);
                 tenants.push(raw_event.tenant);
@@ -2719,17 +2721,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // Keep the single-batch path on the engine task: no extra thread
                 // hop, same ordering as before concurrent detection.
                 let process_start = Instant::now();
-                let outcome = match filter.as_ref() {
-                    Some(f) => processor.process_batch_with_format_detailed_for_tenants(
-                        &payloads,
-                        &tenants,
-                        &format,
-                        Some(f.as_ref()),
-                    ),
-                    None => processor.process_batch_with_format_detailed_for_tenants(
-                        &payloads, &tenants, &format, None,
-                    ),
-                };
+                let outcome = processor.process_batch_with_formats_detailed_for_tenants(
+                    &payloads,
+                    &tenants,
+                    &formats,
+                    &format,
+                    filter.as_deref().map(|f| f as &rsigma_runtime::EventFilter),
+                );
                 let process_elapsed_ms = process_start.elapsed().as_millis() as u64;
                 let match_count = outcome.results.iter().filter(|r| !r.is_empty()).count();
                 tracing::debug!(
@@ -2758,17 +2756,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             } else {
                 join_set.spawn_blocking(move || {
                     let process_start = Instant::now();
-                    let outcome = match filter.as_ref() {
-                        Some(f) => processor.process_batch_with_format_detailed_for_tenants(
-                            &payloads,
-                            &tenants,
-                            &format,
-                            Some(f.as_ref()),
-                        ),
-                        None => processor.process_batch_with_format_detailed_for_tenants(
-                            &payloads, &tenants, &format, None,
-                        ),
-                    };
+                    let outcome = processor.process_batch_with_formats_detailed_for_tenants(
+                        &payloads,
+                        &tenants,
+                        &formats,
+                        &format,
+                        filter.as_deref().map(|f| f as &rsigma_runtime::EventFilter),
+                    );
                     let process_elapsed_ms = process_start.elapsed().as_millis() as u64;
                     let match_count = outcome.results.iter().filter(|r| !r.is_empty()).count();
                     tracing::debug!(
@@ -6041,6 +6035,7 @@ async fn ingest_events(
             payload: line,
             ack_token: AckToken::Noop,
             tenant: tenant.clone(),
+            format: None,
         };
         // Mirror `spawn_source`'s accounting so the input-queue-depth and
         // back-pressure metrics are accurate for the HTTP push source too,

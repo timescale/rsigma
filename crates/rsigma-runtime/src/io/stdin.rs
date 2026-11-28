@@ -202,6 +202,7 @@ impl EventSource for StdinSource {
                         payload: line,
                         ack_token: AckToken::Noop,
                         tenant: None,
+                        format: None,
                     });
                 }
                 Some(_) => continue,

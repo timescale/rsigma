@@ -153,6 +153,7 @@ impl EventSource for UnixSocketSource {
                         payload: line,
                         ack_token: AckToken::Noop,
                         tenant: None,
+                        format: None,
                     });
                 }
                 Some(_) => continue,

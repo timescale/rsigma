@@ -371,6 +371,10 @@ pub struct RawEvent {
     /// Tenant bound to this event by its source or ingest principal. `None`
     /// when tenancy is off.
     pub tenant: Option<TenantId>,
+    /// Format the payload is known to be in, set by sources that produce
+    /// their own encoding (the OTLP receiver emits JSON). `None` decodes the
+    /// payload with the configured input format.
+    pub format: Option<crate::input::InputFormat>,
 }
 
 /// Contract for event input adapters.
@@ -1054,6 +1058,7 @@ mod tests {
             payload: payload.into(),
             ack_token: AckToken::Noop,
             tenant: None,
+            format: None,
         }
     }
 
@@ -1145,6 +1150,7 @@ mod tests {
                 payload: "{}".to_string(),
                 ack_token: AckToken::Noop,
                 tenant: None,
+                format: None,
             }],
         };
         let mut source = WithTenant::new(source, tenant.clone());
