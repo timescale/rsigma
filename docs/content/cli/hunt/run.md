@@ -20,6 +20,25 @@ rsigma hunt run [OPTIONS] --target postgres [--rules <PATH>... | --ruleset <NAME
 
 rsigma is a read-only client of a store it already generates queries for; it does not store or search logs itself. The session opens with `SET default_transaction_read_only = on` and a server-side statement timeout before any hunt SQL runs, so the server enforces read-only access. Rows stream without OFFSET paging, so memory is bounded by one row regardless of result size.
 
+### Session and transactions
+
+{{ added "unreleased" }}
+
+Before any hunt SQL runs, the session also sets `standard_conforming_strings = on` and reads it back with `SHOW`. If it reads anything else, as behind a connection pooler that drops session settings, the hunt fails with exit code `3`. The generated literals read the same under either setting, since a value with a backslash renders as an `E'...'` constant.
+
+Each rule's query then runs in its own transaction:
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = <timeout in ms>;
+<wrapped query>;
+ROLLBACK;
+```
+
+The transaction is read-only whatever the session default says, and rolling it back undoes any setting the query changed, including session settings changed with `set_config(..., false)`. A query therefore cannot make a later one writable, lift its timeout, or change how its literals parse.
+
+A pipeline that sets `query_expression_template` for a rule, directly with `set_state` or through `query_expression_placeholders`, fails the hunt with exit code `2` before any SQL is printed or a connection is made, in both `--emit events` and `--emit sql`. The template replaces the query shape the wrapper and these checks rely on; convert such rules with [`backend convert`](../backend/convert.md) and run the query yourself. A template that a pipeline's `rule_conditions` apply only to other rules does not affect the hunt.
+
 The generated per-rule `SELECT` is wrapped, never edited:
 
 ```sql
@@ -57,8 +76,9 @@ Hunts run detection rules only. Correlation rules are rejected with an error, be
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dsn <DSN>` | `$RSIGMA_HUNT_DSN` | PostgreSQL connection string (URL or keyword form). Required for `--emit events`. The password is never rendered in logs or errors; messages show a DSN rebuilt from the non-secret fields. `sslmode` is honored (`disable`, `prefer` with plaintext fallback, `require`); TLS uses rustls with the system root store. A dedicated read-only role is recommended but not relied upon. |
-| `--timeout <DURATION>` | `60s` | Server-side `statement_timeout` for the hunt session, rendered as an integer millisecond literal. Must be between `1ms` and `2147483647ms` (a sub-millisecond value would truncate to `0`, which disables the server timeout). Validated on every path, including `--emit sql`. |
+| `--dsn <DSN>` | `$RSIGMA_HUNT_DSN` | PostgreSQL connection string (URL or keyword form). Required for `--emit events`. The password is never rendered in logs or errors; messages show a DSN rebuilt from the non-secret fields. `sslmode` is honored (`disable`, `prefer` with plaintext fallback, `require`); TLS uses rustls with the system root store. A dedicated read-only role is recommended but not relied upon. TLS always verifies the server certificate chain and host name, so `require` behaves like libpq's `verify-full`; pass `--tls-ca` instead of libpq's `sslrootcert` for a private CA. With `prefer`, the default, a connection to a host other than `localhost`, a loopback address, or a Unix socket that ends up unencrypted because the server declined TLS prints a warning on stderr; add `sslmode=require` to refuse it. {{ added "unreleased" }} |
+| `--tls-ca <PATH>` | system roots | PEM file of CA certificates that verify the server's TLS certificate, used instead of the system root store, for an archive whose certificate a private CA signed. A file that cannot be read or holds no certificate fails the hunt with exit code `3`. {{ added "unreleased" }} |
+| `--timeout <DURATION>` | `60s` | Server-side `statement_timeout` for the hunt session, rendered as an integer millisecond literal. Must be between `1ms` and `2147483647ms` (a sub-millisecond value would truncate to `0`, which disables the server timeout). Validated on every path, including `--emit sql`. Each query's transaction sets it again with `SET LOCAL`. The same duration bounds connecting, including the TLS handshake and authentication, and is the default `connect_timeout` when the DSN sets none. Each query also has a client-side deadline five seconds past it, so a server that stops answering fails the hunt instead of hanging it. {{ added "unreleased" }} |
 
 ### Query shaping
 
@@ -117,8 +137,8 @@ rsigma rule draft -e @/tmp/tp.ndjson
 | Code | Meaning |
 |------|---------|
 | `0` | The hunt ran; events (or SQL) were emitted. |
-| `2` | A rule failed to load or convert, a correlation rule was passed, or a rule produced non-`SELECT` output. |
-| `3` | Bad flags or options (unknown target, empty window, invalid identifier or time bound), missing DSN, a binary built without `hunt-postgres`, or a connection/execution failure against the archive. |
+| `2` | A rule failed to load or convert, a correlation rule was passed, a rule produced non-`SELECT` output, or a pipeline sets `query_expression_template` for a rule. |
+| `3` | Bad flags or options (unknown target, empty window, invalid identifier or time bound), missing DSN, a binary built without `hunt-postgres`, a session setting that did not take effect, a timeout, or a connection/execution failure against the archive. |
 
 ## See also
 
