@@ -127,6 +127,17 @@ impl SigmaString {
             .any(|p| matches!(p, StringPart::Special(_)))
     }
 
+    /// The placeholder names an `expand` modifier reads in this value, in
+    /// order, from its source text.
+    ///
+    /// A placeholder is `%name%` with a non-empty name that has no `*`, `?`,
+    /// or backslash. A backslash escapes `*`, `?`, `%`, and itself, so `\%`
+    /// is a plain percent and `\\%user%` is a backslash followed by a
+    /// placeholder.
+    pub fn expand_placeholders(&self) -> Vec<&str> {
+        expand_placeholder_names(&self.original)
+    }
+
     /// Get the plain string content (without wildcards). Returns `None` if wildcards present.
     pub fn as_plain(&self) -> Option<String> {
         if !self.is_plain() {
@@ -302,9 +313,66 @@ impl fmt::Display for Timespan {
     }
 }
 
+/// The placeholder names in the source text of an `expand` value. See
+/// [`SigmaString::expand_placeholders`].
+pub fn expand_placeholder_names(s: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if chars
+                .peek()
+                .is_some_and(|&(_, next)| matches!(next, '*' | '?' | '%' | '\\')) =>
+            {
+                chars.next();
+            }
+            '%' => {
+                let rest = &s[i + 1..];
+                if let Some(len) = rest.find(['%', '*', '?', '\\'])
+                    && len > 0
+                    && rest[len..].starts_with('%')
+                {
+                    names.push(&rest[..len]);
+                    let end = i + len + 2;
+                    while chars.peek().is_some_and(|&(j, _)| j < end) {
+                        chars.next();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_placeholder_grammar() {
+        let cases: &[(&str, &[&str])] = &[
+            ("%x%", &["x"]),
+            ("plain", &[]),
+            ("100\\%", &[]),
+            ("\\%user\\%", &[]),
+            ("\\%plain%name%", &["name"]),
+            ("C:\\Users\\\\%user%\\AppData", &["user"]),
+            ("C:\\Users\\%user%\\AppData", &[]),
+            ("%%x%", &["x"]),
+            ("%a%:%b%", &["a", "b"]),
+            ("%a%%b%", &["a", "b"]),
+            ("%user%*", &["user"]),
+            ("%us*er%", &[]),
+            ("%%", &[]),
+            ("50%_off", &[]),
+            ("ä%ü%ö", &["ü"]),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(&expand_placeholder_names(raw), expected, "{raw}");
+            assert_eq!(&SigmaString::new(raw).expand_placeholders(), expected);
+        }
+    }
 
     #[test]
     fn test_sigma_string_plain() {

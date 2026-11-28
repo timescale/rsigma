@@ -81,6 +81,14 @@ pub fn convert_collection(
             rule_schema_map.insert(rule.title.clone(), schema.to_string());
         }
 
+        if let Ok(ir) = crate::condition_ir::lower_rule_for_conversion(&rule)
+            && let Some(error) =
+                crate::placeholders::unresolved_placeholder_error(&ir, &collection.filters)
+        {
+            output.errors.push((rule.title.clone(), error));
+            continue;
+        }
+
         let converted = backend.convert_rule(&rule, output_format, &pipeline_state);
         let source = if backend.supports_correlation() && !collection.correlations.is_empty() {
             backend.correlation_source_query(&rule, output_format, &pipeline_state)

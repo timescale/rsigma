@@ -287,6 +287,21 @@ mod proptests {
 
     proptest! {
         #[test]
+        fn expand_template_and_parser_agree_on_placeholders(s in "[ab%\\\\*?é]{0,16}") {
+            let ours: Vec<String> = parse_expand_template(&s)
+                .into_iter()
+                .filter_map(|part| match part {
+                    ExpandPart::Placeholder(name) => Some(name),
+                    ExpandPart::Literal(_) => None,
+                })
+                .collect();
+            let parser: Vec<&str> = rsigma_parser::value::expand_placeholder_names(&s);
+            prop_assert_eq!(ours, parser, "{:?}", s);
+        }
+    }
+
+    proptest! {
+        #[test]
         fn wildcard_regex_always_valid(parts in arb_string_parts(), ci in any::<bool>()) {
             let pattern = sigma_string_to_regex(&parts, ci);
             prop_assert!(regex::Regex::new(&pattern).is_ok(),
