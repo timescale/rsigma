@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### PostgreSQL literals read the same under every server setting, and hunt queries stay read-only and time-boxed
+### PostgreSQL literals read the same under every server setting, and hunt queries stay read-only and time-boxed (#823)
 
 The PostgreSQL backend escaped only single quotes in string literals. With `standard_conforming_strings` off, a backslash in a plain constant starts an escape, so a value such as `C:\Temp\` or `x\' OR 1=1 --` read differently from what the rule said, failed the query, or ended the constant early. Every literal the backend generates (values, `LIKE` patterns, regexes, keywords, correlation rule names, and JSONB keys) now renders as an `E'...'` escape string constant with backslashes doubled when it holds a backslash, and as a plain constant otherwise. The fixed numeric and CIDR patterns use `[.]` instead of `\.`. Generated SQL for values with backslashes, `%`, or `_` changes accordingly, and the new public `backends::postgres::string_literal` renders a constant the same way.
 
