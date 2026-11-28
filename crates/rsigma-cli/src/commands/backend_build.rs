@@ -483,6 +483,9 @@ fn build_group(
             });
         }
     };
+    for warning in &delegated.warnings {
+        eprintln!("{warning}");
+    }
     if !delegated.stderr.is_empty() {
         eprint!("{}", delegated.stderr);
     }

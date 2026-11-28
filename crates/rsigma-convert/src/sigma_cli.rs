@@ -241,6 +241,77 @@ pub fn install_hint(
     }
 }
 
+/// What rsigma finds in the rules before it hands them to sigma-cli.
+#[derive(Debug, Default)]
+pub struct DelegationReview {
+    /// Rules whose `expand` placeholders no pipeline resolves, with the
+    /// [`ConvertError::UnresolvedPlaceholder`](crate::ConvertError) that names
+    /// them. Empty when pipelines are passed: pySigma then resolves or
+    /// rejects them itself.
+    pub unresolved: Vec<(String, crate::ConvertError)>,
+    /// Rule title and warning text, to print or return with the output.
+    pub warnings: Vec<(String, String)>,
+}
+
+/// Review the rules of a delegated conversion to `target`.
+///
+/// pySigma cannot fill an `expand` placeholder from an event field, and some
+/// versions emit the placeholder as literal text, so without pipelines a rule
+/// that still has one is reported in [`DelegationReview::unresolved`]. A rule
+/// that uses `fieldref` gets a warning, since the target's own field
+/// comparison applies and may not match array elements as rsigma does.
+pub fn review_delegated_rules(
+    collection: &rsigma_parser::SigmaCollection,
+    target: &str,
+    with_pipelines: bool,
+) -> DelegationReview {
+    let mut review = DelegationReview::default();
+    for rule in rsigma_eval::apply_filters(collection) {
+        if !with_pipelines
+            && let Some(error) =
+                crate::placeholders::source_placeholder_error(&rule, &collection.filters)
+        {
+            review.unresolved.push((rule.title.clone(), error));
+        }
+        if crate::placeholders::uses_fieldref(&rule) {
+            review.warnings.push((
+                rule.title.clone(),
+                format!(
+                    "uses fieldref; the {target} backend's own field comparison applies, which may not match array elements as rsigma does"
+                ),
+            ));
+        }
+    }
+    review
+}
+
+/// `collection` without the detection rules titled in `titles`, for a
+/// delegated conversion that skips them.
+pub fn without_rules(
+    collection: &rsigma_parser::SigmaCollection,
+    titles: &[&str],
+) -> rsigma_parser::SigmaCollection {
+    let mut kept = collection.clone();
+    kept.rules
+        .retain(|rule| !titles.contains(&rule.title.as_str()));
+    kept
+}
+
+/// Emit a collection as one multi-document YAML stream for sigma-cli.
+pub fn emit_collection(collection: &rsigma_parser::SigmaCollection) -> String {
+    let mut documents = Vec::new();
+    for rule in &collection.rules {
+        documents.push(rsigma_parser::emit_rule_yaml(rule));
+    }
+    for correlation in &collection.correlations {
+        documents.push(rsigma_parser::emit_correlation_yaml(correlation));
+    }
+    for filter in &collection.filters {
+        documents.push(rsigma_parser::emit_filter_yaml(filter));
+    }
+    documents.join("---\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
