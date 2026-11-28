@@ -1,0 +1,416 @@
+//! Text candidates of event values, shared by `fieldref` and `expand`.
+//!
+//! A value's candidates are its scalar values at any array depth: strings as
+//! they are, numbers and booleans as text. Nulls and objects have no text and
+//! are skipped. A value with no candidates (missing, null, an object, or an
+//! array holding none) cannot be compared, so the item does not match.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, Anchored, Input, MatchKind, StartKind};
+use rsigma_ir::IrStrOp;
+
+use super::ExpandPart;
+use crate::event::{Event, EventValue};
+
+/// Above this many candidate pairs, substring tests go through an
+/// Aho-Corasick automaton instead of comparing every pair.
+const PAIRWISE_LIMIT: usize = 4096;
+
+/// Above this many candidates in one placeholder, template matching finds
+/// their occurrences with an Aho-Corasick automaton.
+const DIRECT_CANDIDATES_LIMIT: usize = 8;
+
+/// The text of a scalar value; `None` for null, arrays, and objects.
+pub(super) fn scalar_text<'a>(value: &'a EventValue<'_>) -> Option<Cow<'a, str>> {
+    match value {
+        EventValue::Str(s) => Some(Cow::Borrowed(s.as_ref())),
+        EventValue::Int(n) => Some(Cow::Owned(n.to_string())),
+        EventValue::Float(f) => Some(Cow::Owned(f.to_string())),
+        EventValue::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
+        EventValue::Null | EventValue::Array(_) | EventValue::Map(_) => None,
+    }
+}
+
+/// Append the candidates of `value`, in order, to `out`.
+pub(super) fn push_candidates<'a>(value: &'a EventValue<'_>, out: &mut Vec<Cow<'a, str>>) {
+    match value {
+        EventValue::Array(items) => {
+            for item in items {
+                push_candidates(item, out);
+            }
+        }
+        other => out.extend(scalar_text(other)),
+    }
+}
+
+fn lowered(texts: Vec<Cow<'_, str>>, case_insensitive: bool) -> Vec<Cow<'_, str>> {
+    if !case_insensitive {
+        return texts;
+    }
+    texts
+        .into_iter()
+        .map(|t| Cow::Owned(t.to_lowercase()))
+        .collect()
+}
+
+fn str_cmp(op: IrStrOp, haystack: &str, needle: &str) -> bool {
+    match op {
+        IrStrOp::Contains => haystack.contains(needle),
+        IrStrOp::StartsWith => haystack.starts_with(needle),
+        IrStrOp::EndsWith => haystack.ends_with(needle),
+        IrStrOp::Exact => haystack == needle,
+    }
+}
+
+/// Whether any haystack satisfies `op` against any needle. Both sides are
+/// already lowercased when the comparison is case-insensitive.
+pub(super) fn any_pair(op: IrStrOp, haystacks: &[Cow<'_, str>], needles: &[Cow<'_, str>]) -> bool {
+    if haystacks.is_empty() || needles.is_empty() {
+        return false;
+    }
+    let pairs = haystacks.len().saturating_mul(needles.len());
+    if op == IrStrOp::Exact {
+        if pairs <= 64 {
+            return haystacks
+                .iter()
+                .any(|h| needles.iter().any(|n| h.as_ref() == n.as_ref()));
+        }
+        let (small, large) = if haystacks.len() <= needles.len() {
+            (haystacks, needles)
+        } else {
+            (needles, haystacks)
+        };
+        let set: HashSet<&str> = small.iter().map(AsRef::as_ref).collect();
+        return large.iter().any(|t| set.contains(t.as_ref()));
+    }
+    if pairs <= PAIRWISE_LIMIT {
+        return haystacks
+            .iter()
+            .any(|h| needles.iter().any(|n| str_cmp(op, h, n)));
+    }
+    SubstringSet::new(op, needles).is_some_and(|set| haystacks.iter().any(|h| set.matches(h)))
+}
+
+/// One Aho-Corasick automaton answering a substring operator for many
+/// needles at once.
+struct SubstringSet {
+    op: IrStrOp,
+    automaton: AhoCorasick,
+}
+
+impl SubstringSet {
+    fn new(op: IrStrOp, needles: &[Cow<'_, str>]) -> Option<Self> {
+        let mut builder = AhoCorasickBuilder::new();
+        builder.match_kind(MatchKind::Standard);
+        let automaton = match op {
+            IrStrOp::Contains => builder.build(needles.iter().map(|n| n.as_bytes())),
+            IrStrOp::StartsWith => builder
+                .start_kind(StartKind::Anchored)
+                .build(needles.iter().map(|n| n.as_bytes())),
+            IrStrOp::EndsWith => builder
+                .start_kind(StartKind::Anchored)
+                .build(needles.iter().map(|n| reversed(n))),
+            IrStrOp::Exact => return None,
+        };
+        automaton.ok().map(|automaton| Self { op, automaton })
+    }
+
+    fn matches(&self, haystack: &str) -> bool {
+        match self.op {
+            IrStrOp::Contains => self.automaton.is_match(haystack),
+            IrStrOp::StartsWith => self
+                .automaton
+                .is_match(Input::new(haystack).anchored(Anchored::Yes)),
+            IrStrOp::EndsWith => {
+                let reversed = reversed(haystack);
+                self.automaton
+                    .is_match(Input::new(&reversed).anchored(Anchored::Yes))
+            }
+            IrStrOp::Exact => false,
+        }
+    }
+}
+
+fn reversed(s: &str) -> Vec<u8> {
+    s.bytes().rev().collect()
+}
+
+/// Whether the `fieldref` comparison holds between the item's value and the
+/// referenced field's value.
+pub(super) fn field_ref_matches(
+    value: &EventValue<'_>,
+    referenced: &EventValue<'_>,
+    op: IrStrOp,
+    case_insensitive: bool,
+) -> bool {
+    if let (Some(a), Some(b)) = (scalar_text(value), scalar_text(referenced)) {
+        return if case_insensitive {
+            str_cmp(op, &a.to_lowercase(), &b.to_lowercase())
+        } else {
+            str_cmp(op, &a, &b)
+        };
+    }
+    let mut haystacks = Vec::new();
+    push_candidates(value, &mut haystacks);
+    let mut needles = Vec::new();
+    push_candidates(referenced, &mut needles);
+    any_pair(
+        op,
+        &lowered(haystacks, case_insensitive),
+        &lowered(needles, case_insensitive),
+    )
+}
+
+/// A template part with its placeholder resolved to candidates.
+pub(super) enum Segment<'t> {
+    Literal(Cow<'t, str>),
+    Candidates(Vec<Cow<'static, str>>),
+}
+
+/// An `expand` template resolved against one event.
+pub(super) enum ResolvedTemplate<'t> {
+    /// Every placeholder had one candidate: the expanded text, not lowercased.
+    Single(String),
+    /// Some placeholder had several candidates: the parts, lowercased when
+    /// the comparison is case-insensitive. Matches when any combination of
+    /// candidates, in template order, satisfies the operator.
+    Product(Vec<Segment<'t>>),
+}
+
+impl<'t> ResolvedTemplate<'t> {
+    /// Resolve `template` from `event`; `None` when a placeholder field is
+    /// missing or has no candidates.
+    pub(super) fn resolve(
+        template: &'t [ExpandPart],
+        event: &impl Event,
+        case_insensitive: bool,
+    ) -> Option<Self> {
+        let mut values = Vec::new();
+        let mut single = true;
+        for part in template {
+            if let ExpandPart::Placeholder(name) = part {
+                let value = event.get_field(name)?;
+                match value {
+                    EventValue::Null | EventValue::Map(_) => return None,
+                    EventValue::Array(_) => single = false,
+                    _ => {}
+                }
+                values.push(value);
+            }
+        }
+        let mut values = values.iter();
+        if single {
+            let mut text = String::new();
+            for part in template {
+                match part {
+                    ExpandPart::Literal(s) => text.push_str(s),
+                    ExpandPart::Placeholder(_) => text.push_str(&scalar_text(values.next()?)?),
+                }
+            }
+            return Some(Self::Single(text));
+        }
+        let fold = |t: &str| -> Cow<'static, str> {
+            Cow::Owned(if case_insensitive {
+                t.to_lowercase()
+            } else {
+                t.to_owned()
+            })
+        };
+        let mut segments = Vec::with_capacity(template.len());
+        for part in template {
+            segments.push(match part {
+                ExpandPart::Literal(s) if case_insensitive => {
+                    Segment::Literal(Cow::Owned(s.to_lowercase()))
+                }
+                ExpandPart::Literal(s) => Segment::Literal(Cow::Borrowed(s.as_str())),
+                ExpandPart::Placeholder(_) => {
+                    let mut texts = Vec::new();
+                    push_candidates(values.next()?, &mut texts);
+                    if texts.is_empty() {
+                        return None;
+                    }
+                    Segment::Candidates(texts.iter().map(|t| fold(t)).collect())
+                }
+            });
+        }
+        Some(Self::Product(segments))
+    }
+
+    /// Whether `haystack` satisfies `op` against the resolved template.
+    pub(super) fn matches(&self, op: IrStrOp, haystack: &str, case_insensitive: bool) -> bool {
+        match self {
+            Self::Single(text) => {
+                if case_insensitive {
+                    str_cmp(op, &haystack.to_lowercase(), &text.to_lowercase())
+                } else {
+                    str_cmp(op, haystack, text)
+                }
+            }
+            Self::Product(segments) => {
+                let haystack = if case_insensitive {
+                    Cow::Owned(haystack.to_lowercase())
+                } else {
+                    Cow::Borrowed(haystack)
+                };
+                if let [Segment::Candidates(needles)] = segments.as_slice() {
+                    return any_pair(op, &[haystack], needles);
+                }
+                product_matches(op, haystack.as_bytes(), segments)
+            }
+        }
+    }
+}
+
+/// Whether some combination of the segments' texts, concatenated in order,
+/// satisfies `op` against `haystack`.
+///
+/// Tracks the haystack offsets each prefix of the template can end at, so
+/// the work grows with the haystack and the candidates, not with the number
+/// of combinations.
+fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bool {
+    let n = haystack.len();
+    let anchored_start = matches!(op, IrStrOp::Exact | IrStrOp::StartsWith);
+    let mut reach = vec![!anchored_start; n + 1];
+    reach[0] = true;
+    let mut next = vec![false; n + 1];
+    for segment in segments {
+        next.fill(false);
+        let mut any = false;
+        match segment {
+            Segment::Literal(text) => {
+                let text = text.as_bytes();
+                for start in reach_positions(&reach) {
+                    if haystack[start..].starts_with(text) {
+                        next[start + text.len()] = true;
+                        any = true;
+                    }
+                }
+            }
+            Segment::Candidates(texts) if texts.len() <= DIRECT_CANDIDATES_LIMIT => {
+                for start in reach_positions(&reach) {
+                    for text in texts {
+                        if haystack[start..].starts_with(text.as_bytes()) {
+                            next[start + text.len()] = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            Segment::Candidates(texts) => {
+                let Ok(automaton) = AhoCorasick::new(texts.iter().map(|t| t.as_bytes())) else {
+                    return false;
+                };
+                for found in automaton.find_overlapping_iter(haystack) {
+                    if reach[found.start()] {
+                        next[found.end()] = true;
+                        any = true;
+                    }
+                }
+                if texts.iter().any(|t| t.is_empty()) {
+                    for start in reach_positions(&reach) {
+                        next[start] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut reach, &mut next);
+    }
+    match op {
+        IrStrOp::Exact | IrStrOp::EndsWith => reach[n],
+        IrStrOp::Contains | IrStrOp::StartsWith => true,
+    }
+}
+
+fn reach_positions(reach: &[bool]) -> impl Iterator<Item = usize> + '_ {
+    reach
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &reached)| reached.then_some(i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(items: &[&str]) -> Vec<Cow<'static, str>> {
+        items.iter().map(|t| Cow::Owned((*t).to_owned())).collect()
+    }
+
+    fn many_with(extra: &[&str]) -> Vec<Cow<'static, str>> {
+        let mut out: Vec<Cow<'static, str>> =
+            (0..20).map(|i| Cow::Owned(format!("n{i}"))).collect();
+        out.extend(texts(extra));
+        out
+    }
+
+    #[test]
+    fn empty_candidates_match_like_empty_strings() {
+        for (segments_many, label) in [(false, "direct"), (true, "automaton")] {
+            let candidates = if segments_many {
+                many_with(&[""])
+            } else {
+                texts(&[""])
+            };
+            let segments = vec![
+                Segment::Literal(Cow::Borrowed("a")),
+                Segment::Candidates(candidates),
+                Segment::Literal(Cow::Borrowed("b")),
+            ];
+            assert!(product_matches(IrStrOp::Exact, b"ab", &segments), "{label}");
+            assert!(
+                product_matches(IrStrOp::Contains, b"xxabyy", &segments),
+                "{label}"
+            );
+            assert!(
+                !product_matches(IrStrOp::Exact, b"axb", &segments),
+                "{label}"
+            );
+        }
+        let needles = many_with(&[""]);
+        let haystacks: Vec<Cow<'_, str>> = (0..300).map(|i| Cow::Owned(format!("h{i}"))).collect();
+        for op in [IrStrOp::Contains, IrStrOp::StartsWith, IrStrOp::EndsWith] {
+            assert!(any_pair(op, &haystacks, &needles), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn automaton_product_handles_overlaps_and_unicode() {
+        let candidates = many_with(&["ä", "äa", "aä"]);
+        let segments = vec![
+            Segment::Candidates(candidates.clone()),
+            Segment::Literal(Cow::Borrowed("-")),
+            Segment::Candidates(candidates),
+        ];
+        assert!(product_matches(
+            IrStrOp::Exact,
+            "äa-aä".as_bytes(),
+            &segments
+        ));
+        assert!(product_matches(
+            IrStrOp::Exact,
+            "ä-n19".as_bytes(),
+            &segments
+        ));
+        assert!(product_matches(
+            IrStrOp::EndsWith,
+            "xxn3-ä".as_bytes(),
+            &segments
+        ));
+        assert!(!product_matches(
+            IrStrOp::Exact,
+            "äb-ä".as_bytes(),
+            &segments
+        ));
+        assert!(!product_matches(
+            IrStrOp::StartsWith,
+            "xä-ä".as_bytes(),
+            &segments
+        ));
+    }
+}

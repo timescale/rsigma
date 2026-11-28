@@ -260,6 +260,15 @@ fn compile_keyword_matcher(matcher: &IrMatcher) -> Result<CompiledMatcher> {
             pattern,
             case_insensitive,
         } => compile_encoded(encodings, IrStrOp::Contains, pattern, *case_insensitive),
+        IrMatcher::Expand {
+            template,
+            op: IrStrOp::Exact,
+            case_insensitive,
+        } => Ok(CompiledMatcher::Expand {
+            template: template.iter().map(ir_expand_part).collect(),
+            op: IrStrOp::Contains,
+            case_insensitive: *case_insensitive,
+        }),
         IrMatcher::NumericEq(n) => {
             let pattern = IrPattern {
                 parts: vec![IrPatternPart::Literal(ir_number_literal(n)?.to_string())],

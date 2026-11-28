@@ -7,7 +7,7 @@ use ipnet::IpNet;
 use rsigma_ir::NumericLiteral;
 
 use super::{ExpandPart, TimePart};
-use crate::event::{Event, EventValue};
+use crate::event::EventValue;
 use crate::timestamp::{normalize_epoch, parse_timestamp_str};
 
 /// Lowercase a `&str` with minimal allocation, falling back to full Unicode case
@@ -155,24 +155,6 @@ pub fn sigma_string_to_regex(
     }
     pattern.push('$');
     pattern
-}
-
-/// Resolve all placeholders in an expand template from the event.
-pub(super) fn expand_template(template: &[ExpandPart], event: &impl Event) -> String {
-    let mut result = String::new();
-    for part in template {
-        match part {
-            ExpandPart::Literal(s) => result.push_str(s),
-            ExpandPart::Placeholder(field) => {
-                if let Some(val) = event.get_field(field)
-                    && let Some(s) = val.as_str()
-                {
-                    result.push_str(&s);
-                }
-            }
-        }
-    }
-    result
 }
 
 /// Parse the raw source text of an expand template, like
