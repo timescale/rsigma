@@ -153,6 +153,8 @@ pub enum LintRule {
     // ── Detection logic (cross-cutting) ──────────────────────────────────
     NullInValueList,
     SingleValueAllModifier,
+    ExpandWithoutPlaceholder,
+    UnresolvedPlaceholder,
     AllWithRe,
     IncompatibleModifiers,
     WindashExpansionTooLarge,
@@ -263,6 +265,8 @@ impl fmt::Display for LintRule {
             LintRule::FilterReferenceByTitle => "filter_reference_by_title",
             LintRule::NullInValueList => "null_in_value_list",
             LintRule::SingleValueAllModifier => "single_value_all_modifier",
+            LintRule::ExpandWithoutPlaceholder => "expand_without_placeholder",
+            LintRule::UnresolvedPlaceholder => "unresolved_placeholder",
             LintRule::AllWithRe => "all_with_re",
             LintRule::IncompatibleModifiers => "incompatible_modifiers",
             LintRule::WindashExpansionTooLarge => "windash_expansion_too_large",
@@ -1267,6 +1271,11 @@ pub struct LintConfig {
     /// presence checks off; an `ads:` block in the config enables them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ads: Option<AdsConfig>,
+    /// Processing pipelines the `unresolved_placeholder` check applies: builtin
+    /// names, or paths (resolved against the config file's directory when it
+    /// was loaded from one). Empty turns the check off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<String>,
 }
 
 /// ADS (Alerting and Detection Strategy) enforcement configuration.
@@ -1328,6 +1337,8 @@ struct RawLintConfig {
     tag_namespaces: Vec<String>,
     #[serde(default)]
     ads: Option<RawAdsConfig>,
+    #[serde(default)]
+    pipelines: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1446,12 +1457,28 @@ impl LintConfig {
 
         let ads = raw.ads.map(ads_config_from_raw).transpose()?;
 
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let mut pipelines: Vec<String> = raw
+            .pipelines
+            .into_iter()
+            .map(|entry| {
+                let candidate = base.join(&entry);
+                if Path::new(&entry).is_relative() && candidate.exists() {
+                    candidate.to_string_lossy().into_owned()
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        dedup_preserving_order(&mut pipelines);
+
         Ok(LintConfig {
             disabled_rules,
             severity_overrides,
             exclude_patterns,
             tag_namespaces,
             ads,
+            pipelines,
         })
     }
 
@@ -1493,6 +1520,8 @@ impl LintConfig {
         if other.ads.is_some() {
             self.ads = other.ads.clone();
         }
+        self.pipelines.extend(other.pipelines.iter().cloned());
+        dedup_preserving_order(&mut self.pipelines);
     }
 
     pub fn is_disabled(&self, rule: &LintRule) -> bool {
@@ -1639,6 +1668,27 @@ pub fn apply_suppressions(
             w
         })
         .collect()
+}
+
+/// Give warnings produced outside this crate (such as the pipeline-aware
+/// placeholder check in `rsigma-eval`) their source spans in `text`, then
+/// apply `config` and the inline suppression comments in `text`, as the
+/// built-in checks get.
+pub fn finalize_external_warnings(
+    text: &str,
+    warnings: Vec<LintWarning>,
+    config: &LintConfig,
+) -> Vec<LintWarning> {
+    let warnings = warnings
+        .into_iter()
+        .map(|mut w| {
+            if w.span.is_none() {
+                w.span = resolve_path_to_span(text, &w.path);
+            }
+            w
+        })
+        .collect();
+    apply_suppressions(warnings, config, &parse_inline_suppressions(text))
 }
 
 pub fn lint_yaml_str_with_config(text: &str, config: &LintConfig) -> Vec<LintWarning> {
@@ -2145,6 +2195,7 @@ detection:
             exclude_patterns: vec!["test/**".to_string()],
             tag_namespaces: vec!["myns".to_string()],
             ads: None,
+            pipelines: vec!["p.yml".to_string()],
         };
 
         base.merge(&other);

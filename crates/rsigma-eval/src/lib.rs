@@ -103,6 +103,7 @@ pub mod explain;
 pub mod field_observer;
 pub mod fields;
 mod key_shape;
+pub mod lint;
 pub mod logsource;
 pub mod matcher;
 mod parallel;
