@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### OTLP records decode as JSON, chained value correlations aggregate, ruleset `when` follows schema aliases, and CEF and logfmt keep UTF-8 intact
+### OTLP records decode as JSON, chained value correlations aggregate, ruleset `when` follows schema aliases, and CEF and logfmt keep UTF-8 intact (#824)
 
 The daemon decoded OTLP records with the configured `--input-format`, although the OTLP receivers flatten every record into JSON. Under `plain`, `logfmt`, `cef`, or `syslog`, OTLP records lost their fields or failed to parse, so field-based rules never matched them. `RawEvent` now carries a `format` hint that the OTLP/HTTP and OTLP/gRPC receivers set to JSON, and `LogProcessor::process_batch_with_formats_detailed_for_tenants` decodes each line with its hint, falling back to the configured format. Lines from stdin, HTTP, NATS, and Unix sockets keep the configured format. The raw-stage tap captures only lines the configured format decodes the same way, so a raw fixture still replays with `--input-format`.
 
