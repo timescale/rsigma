@@ -345,6 +345,131 @@ fn a_silent_server_times_out_the_connection() {
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
+/// A `--tls-ca` file without a certificate, or one that cannot be read,
+/// fails before connecting.
+#[test]
+fn an_unusable_tls_ca_file_is_a_config_error() {
+    let rule = temp_file(".yml", CURL_RULE);
+    let empty = temp_file(".pem", "");
+    let missing = empty.path().with_extension("missing");
+    for (path, reason) in [
+        (empty.path().to_path_buf(), "no certificates in the file"),
+        (missing, "invalid --tls-ca"),
+    ] {
+        rsigma()
+            .args([
+                "hunt",
+                "run",
+                "-r",
+                rule.path().to_str().unwrap(),
+                "-t",
+                "postgres",
+                "--dsn",
+                "postgres://hunter@127.0.0.1:9/siem",
+                "--tls-ca",
+                path.to_str().unwrap(),
+            ])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains(reason))
+            .stderr(predicate::str::contains("could not connect").not());
+    }
+}
+
+/// Write `contents` to `path` in the container, owned by `postgres` and
+/// readable only by it, as the server requires for its private key.
+async fn write_private_file(
+    container: &testcontainers::ContainerAsync<Postgres>,
+    path: &str,
+    contents: &str,
+) {
+    let mut exec = container
+        .exec(ExecCommand::new(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("printf '%s' \"$0\" > {path} && chown postgres {path} && chmod 600 {path}"),
+            contents.to_string(),
+        ]))
+        .await
+        .expect("exec failed to start");
+    let _ = exec.stdout_to_vec().await;
+    assert_eq!(exec.exit_code().await.unwrap(), Some(0), "writing {path}");
+}
+
+/// With `sslmode=require` against a server whose certificate a private CA
+/// signed, the hunt fails verification against the system roots and
+/// succeeds when `--tls-ca` names that CA.
+#[tokio::test]
+async fn tls_ca_verifies_a_server_signed_by_a_private_ca() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    skip_without_docker!();
+    let (container, dsn) = start_postgres().await;
+    psql(&container, SECURITY_EVENTS_DDL).await;
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let server_params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    let server_key = KeyPair::generate().unwrap();
+    let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+    write_private_file(&container, "/tmp/server.crt", &server_cert.pem()).await;
+    write_private_file(&container, "/tmp/server.key", &server_key.serialize_pem()).await;
+    for setting in [
+        "ALTER SYSTEM SET ssl_cert_file = '/tmp/server.crt'",
+        "ALTER SYSTEM SET ssl_key_file = '/tmp/server.key'",
+        "ALTER SYSTEM SET ssl = on",
+        "SELECT pg_reload_conf()",
+    ] {
+        psql(&container, setting).await;
+    }
+
+    let ca = temp_file(".pem", &ca_pem);
+    let rule = temp_file(".yml", CURL_RULE);
+    let dsn = format!("{dsn}?sslmode=require");
+    let hunt = |tls_ca: Option<&str>| {
+        let mut cmd = rsigma();
+        cmd.args([
+            "hunt",
+            "run",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--dsn",
+            &dsn,
+        ]);
+        if let Some(path) = tls_ca {
+            cmd.args(["--tls-ca", path]);
+        }
+        cmd
+    };
+
+    // The reload is asynchronous; wait until the server offers TLS.
+    let mut verified = None;
+    for _ in 0..20 {
+        let out = hunt(Some(ca.path().to_str().unwrap())).output().unwrap();
+        if out.status.success() {
+            verified = Some(out);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let out = verified.expect("the hunt never succeeded with --tls-ca");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 3, "{stdout}");
+
+    hunt(None)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("could not connect"))
+        .stderr(predicate::str::contains("certificate"));
+}
+
 #[tokio::test]
 async fn jsonb_mode_emits_the_stored_event_verbatim() {
     skip_without_docker!();

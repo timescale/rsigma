@@ -8,7 +8,7 @@
 //! with `SET LOCAL statement_timeout`, which is rolled back afterwards, so a
 //! setting one query changes cannot carry over to the next. The connection
 //! and every query also have a client-side deadline. TLS uses rustls with the
-//! system root store; `sslmode` in the DSN is honored by tokio-postgres
+//! system root store or the `--tls-ca` file; `sslmode` in the DSN is honored by tokio-postgres
 //! (`disable` plaintext, `prefer` TLS with plaintext fallback, `require`
 //! TLS-only).
 
@@ -36,6 +36,7 @@ pub(crate) fn run(
     dsn: &str,
     plan: &HuntPlan,
     timeout: Duration,
+    tls_ca: Option<&std::path::Path>,
     output: Option<&std::path::Path>,
     ctx: &OutputCtx,
 ) {
@@ -46,13 +47,14 @@ pub(crate) fn run(
             eprintln!("failed to start the async runtime: {e}");
             process::exit(exit_code::CONFIG_ERROR);
         });
-    runtime.block_on(run_async(dsn, plan, timeout, output, ctx));
+    runtime.block_on(run_async(dsn, plan, timeout, tls_ca, output, ctx));
 }
 
 async fn run_async(
     dsn: &str,
     plan: &HuntPlan,
     timeout: Duration,
+    tls_ca: Option<&std::path::Path>,
     output: Option<&std::path::Path>,
     ctx: &OutputCtx,
 ) {
@@ -65,7 +67,10 @@ async fn run_async(
         config.connect_timeout(timeout);
     }
 
-    let tls = rustls_connector();
+    let tls = rustls_connector(tls_ca).unwrap_or_else(|msg| {
+        eprintln!("{msg}");
+        process::exit(exit_code::CONFIG_ERROR);
+    });
     // `connect_timeout` bounds each TCP connect; the deadline also covers the
     // TLS handshake and authentication.
     let (mut client, connection) = match tokio::time::timeout(timeout, config.connect(tls)).await {
@@ -88,9 +93,16 @@ async fn run_async(
         }
     });
 
-    let session = open_session(&client, timeout);
-    match tokio::time::timeout(timeout + CLIENT_DEADLINE_GRACE, session).await {
-        Ok(Ok(())) => {}
+    let session = async {
+        open_session(&client, timeout).await?;
+        Ok::<_, String>(
+            config.get_ssl_mode() != tokio_postgres::config::SslMode::Disable
+                && !is_local_host(&config)
+                && session_is_plaintext(&client).await,
+        )
+    };
+    let plaintext = match tokio::time::timeout(timeout + CLIENT_DEADLINE_GRACE, session).await {
+        Ok(Ok(plaintext)) => plaintext,
         Ok(Err(msg)) => {
             eprintln!("could not establish the read-only session on {redacted}: {msg}");
             process::exit(exit_code::CONFIG_ERROR);
@@ -103,6 +115,12 @@ async fn run_async(
             );
             process::exit(exit_code::CONFIG_ERROR);
         }
+    };
+    if plaintext {
+        eprintln!(
+            "warning: the connection to {redacted} is not encrypted because the server \
+             declined TLS; add sslmode=require to the DSN to refuse a plaintext connection"
+        );
     }
 
     if ctx.explicit_format && ctx.format != OutputFormat::Ndjson {
@@ -227,6 +245,38 @@ async fn show(client: &Client, setting: &str) -> Result<String, String> {
         .ok_or_else(|| format!("SHOW {setting} returned no value"))
 }
 
+/// Whether the DSN targets this machine: a Unix socket or a loopback host,
+/// where a plaintext connection does not cross a network.
+fn is_local_host(config: &tokio_postgres::Config) -> bool {
+    config.get_hosts().iter().all(|host| match host {
+        tokio_postgres::config::Host::Tcp(name) => {
+            name == "localhost"
+                || name
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        #[cfg(unix)]
+        tokio_postgres::config::Host::Unix(_) => true,
+    })
+}
+
+/// Whether the server reports this session as unencrypted. A server that
+/// cannot answer (no `pg_stat_ssl`) is not reported.
+async fn session_is_plaintext(client: &Client) -> bool {
+    client
+        .query_opt(
+            "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.try_get::<_, bool>(0).ok())
+        == Some(false)
+}
+
 /// Run each query of `plan` in its own read-only transaction, passing every
 /// row to `on_row` and each query's row count to `on_done`. The transaction
 /// sets its own statement timeout and is rolled back, so settings a query
@@ -292,9 +342,18 @@ async fn run_plan(
 /// wrapped `DbError` carries the SQLSTATE detail ("ERROR: cannot execute
 /// DELETE in a read-only transaction").
 fn pg_error(e: &tokio_postgres::Error) -> String {
-    e.as_db_error()
-        .map(|db| db.to_string())
-        .unwrap_or_else(|| e.to_string())
+    if let Some(db) = e.as_db_error() {
+        return db.to_string();
+    }
+    // A client-side error such as a failed TLS handshake keeps its reason
+    // ("invalid peer certificate: UnknownIssuer") in its source.
+    let mut message = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    message
 }
 
 /// Decode one wire row into the reshaper's column list.
@@ -405,29 +464,53 @@ fn reshape_row(
     }
 }
 
-/// rustls with the system root store and the workspace's aws-lc-rs provider.
-/// `sslmode` handling lives in tokio-postgres, so one connector covers
-/// disable/prefer/require.
-fn rustls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
-    let native = rustls_native_certs::load_native_certs();
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, ignored) = roots.add_parsable_certificates(native.certs);
-    if added == 0 {
-        eprintln!(
-            "warning: no usable system root certificates ({ignored} ignored); \
-             TLS verification will fail unless the server uses a publicly trusted chain"
-        );
-    }
+/// rustls with the workspace's aws-lc-rs provider, trusting the CA
+/// certificates in `tls_ca` or else the system root store. `sslmode` handling
+/// lives in tokio-postgres, so one connector covers disable/prefer/require.
+fn rustls_connector(
+    tls_ca: Option<&std::path::Path>,
+) -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
+    let roots = match tls_ca {
+        Some(path) => ca_roots(path)?,
+        None => {
+            let native = rustls_native_certs::load_native_certs();
+            let mut roots = rustls::RootCertStore::empty();
+            let (added, ignored) = roots.add_parsable_certificates(native.certs);
+            if added == 0 {
+                eprintln!(
+                    "warning: no usable system root certificates ({ignored} ignored); \
+                     TLS verification will fail unless the server uses a publicly trusted \
+                     chain or --tls-ca names its CA"
+                );
+            }
+            roots
+        }
+    };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .unwrap_or_else(|e| {
-            eprintln!("failed to configure TLS: {e}");
-            process::exit(exit_code::CONFIG_ERROR);
-        })
+        .map_err(|e| format!("failed to configure TLS: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tokio_postgres_rustls::MakeRustlsConnect::new(config)
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
+}
+
+/// The CA certificates in the PEM file at `path`.
+fn ca_roots(path: &std::path::Path) -> Result<rustls::RootCertStore, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    let invalid = |reason: String| format!("invalid --tls-ca {}: {reason}", path.display());
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(path).map_err(|e| invalid(e.to_string()))? {
+        roots
+            .add(cert.map_err(|e| invalid(e.to_string()))?)
+            .map_err(|e| invalid(e.to_string()))?;
+    }
+    if roots.is_empty() {
+        return Err(invalid("no certificates in the file".to_string()));
+    }
+    Ok(roots)
 }
 
 /// Render the connection target for logs and errors without ever including
@@ -497,6 +580,20 @@ mod tests {
             err,
             "standard_conforming_strings is 'off' after setting it to 'on'"
         );
+    }
+
+    #[test]
+    fn only_sockets_and_loopback_hosts_are_local() {
+        let local = |dsn: &str| is_local_host(&dsn.parse().unwrap());
+        assert!(local("postgres://u@localhost/db"));
+        assert!(local("postgres://u@127.0.0.1/db"));
+        assert!(local("postgres://u@[::1]/db"));
+        assert!(local("host=127.0.0.2 user=u"));
+        #[cfg(unix)]
+        assert!(local("host=/var/run/postgresql user=u"));
+        assert!(!local("postgres://u@archive.example/db"));
+        assert!(!local("postgres://u@10.0.0.5/db"));
+        assert!(!local("host=localhost,archive.example user=u"));
     }
 
     fn can_run_linux_containers() -> bool {

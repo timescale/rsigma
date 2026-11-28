@@ -84,6 +84,11 @@ pub(crate) struct HuntRunArgs {
     #[arg(long, default_value_t = DEFAULT_LIMIT)]
     pub limit: usize,
 
+    /// PEM file of CA certificates that verify the server's TLS certificate,
+    /// used instead of the system root store.
+    #[arg(long = "tls-ca", value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
+
     /// Server-side statement timeout for the hunt session.
     #[arg(long, default_value = "60s")]
     pub timeout: String,
@@ -268,7 +273,14 @@ fn run_events(
         );
         process::exit(exit_code::CONFIG_ERROR);
     });
-    execute::run(&dsn, &plan, timeout, args.output.as_deref(), ctx);
+    execute::run(
+        &dsn,
+        &plan,
+        timeout,
+        args.tls_ca.as_deref(),
+        args.output.as_deref(),
+        ctx,
+    );
 }
 
 /// `--emit events` without the executor compiled in: fail with a pointed
