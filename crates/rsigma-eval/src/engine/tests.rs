@@ -955,6 +955,131 @@ level: medium
     assert!(engine.evaluate(&JsonEvent::borrow(&ev2)).is_empty());
 }
 
+const CERTIGHOST_REQUEST: &str = include_str!(
+    "../../tests/fixtures/certighost/win_security_adcs_certighost_cdc_chase_request.yml"
+);
+const CERTIGHOST_ISSUED: &str = include_str!(
+    "../../tests/fixtures/certighost/win_security_adcs_certighost_cert_issued_via_chase.yml"
+);
+
+fn certighost_hits(rule: &str, event_id: u32, known_cdcs: Option<serde_json::Value>) -> usize {
+    let engine = make_engine_with_rule(rule);
+    let mut ev = json!({
+        "EventID": event_id,
+        "Computer": "DC01.lab.local",
+        "EventRecordID": 5526,
+        "Attributes": "\ncdc:DC01.lab.local\nrmd:DC01.lab.local\n\nccm:DC01.lab.local"
+    });
+    if let Some(known) = known_cdcs {
+        ev["known_cdcs"] = known;
+    }
+    engine.evaluate(&JsonEvent::borrow(&ev)).len()
+}
+
+#[test]
+fn certighost_filter_on_a_missing_placeholder_field_does_not_suppress() {
+    for (rule, event_id) in [(CERTIGHOST_REQUEST, 4886), (CERTIGHOST_ISSUED, 4887)] {
+        assert_eq!(certighost_hits(rule, event_id, None), 1, "{event_id}");
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!("DC02.lab.local"))),
+            1,
+            "{event_id}"
+        );
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!("DC01.lab.local"))),
+            0,
+            "{event_id}"
+        );
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!(["DC09", "DC01.lab.local"]))),
+            0,
+            "{event_id}"
+        );
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!(null))),
+            1,
+            "{event_id}"
+        );
+    }
+}
+
+#[test]
+fn field_less_expand_items_search_every_value() {
+    let rule = |item: &str, value: &str, condition: &str| {
+        format!(
+            "title: t\nlogsource: {{category: test}}\ndetection:\n  sel:\n    kind: x\n  kw:\n    '{item}': '{value}'\n  condition: {condition}\n"
+        )
+    };
+    let resolved = json!({"kind": "x", "msg": "hello world", "x": "world"});
+    let other = json!({"kind": "x", "msg": "hello world", "x": "mars"});
+    let unresolved = json!({"kind": "x", "msg": "hello world"});
+    let arrays = json!({"kind": "x", "msg": "hello world", "x": ["mars", "world"]});
+    for (item, value) in [
+        ("|expand", "hello %x%"),
+        ("|contains|expand", "lo %x%"),
+        ("|startswith|expand", "hello %x%"),
+        ("|endswith|expand", "o %x%"),
+    ] {
+        let kw = make_engine_with_rule(&rule(item, value, "kw"));
+        assert_eq!(
+            kw.evaluate(&JsonEvent::borrow(&resolved)).len(),
+            1,
+            "{item}"
+        );
+        assert_eq!(kw.evaluate(&JsonEvent::borrow(&arrays)).len(), 1, "{item}");
+        assert_eq!(kw.evaluate(&JsonEvent::borrow(&other)).len(), 0, "{item}");
+        assert_eq!(
+            kw.evaluate(&JsonEvent::borrow(&unresolved)).len(),
+            0,
+            "{item}"
+        );
+        let filtered = make_engine_with_rule(&rule(item, value, "sel and not kw"));
+        assert_eq!(
+            filtered.evaluate(&JsonEvent::borrow(&resolved)).len(),
+            0,
+            "{item}"
+        );
+        assert_eq!(
+            filtered.evaluate(&JsonEvent::borrow(&other)).len(),
+            1,
+            "{item}"
+        );
+        assert_eq!(
+            filtered.evaluate(&JsonEvent::borrow(&unresolved)).len(),
+            1,
+            "{item}"
+        );
+    }
+    // The placeholder field is one of the values searched.
+    let kw = make_engine_with_rule(&rule("|expand", "%x%", "kw"));
+    assert_eq!(kw.evaluate(&JsonEvent::borrow(&other)).len(), 1);
+    assert_eq!(kw.evaluate(&JsonEvent::borrow(&unresolved)).len(), 0);
+}
+
+#[test]
+fn keyword_lists_with_expand_values_resolve_each_value() {
+    let yaml = "title: t\nlogsource: {category: test}\ndetection:\n  kw:\n    '|expand':\n      - 'find %a%'\n      - 'find %b%'\n  condition: kw\n";
+    let engine = make_engine_with_rule(yaml);
+    let hit = json!({"msg": "find me", "b": "me"});
+    let miss = json!({"msg": "find me", "a": "you"});
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&hit)).len(), 1);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&miss)).len(), 0);
+}
+
+#[test]
+fn expand_inside_an_array_block_resolves_against_the_event() {
+    let yaml = "title: t\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  selection:\n    hosts[any]:\n      .|expand: '%dc%'\n  condition: selection\n";
+    let engine = make_engine_with_rule(yaml);
+    let hit = json!({"hosts": ["a", "dc2"], "dc": "dc2"});
+    let array_hit = json!({"hosts": ["a", "dc2"], "dc": ["dc9", "dc2"]});
+    let miss = json!({"hosts": ["a", "b"], "dc": "dc2"});
+    let unresolved = json!({"hosts": ["a", "dc2"]});
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&hit)).len(), 1);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&array_hit)).len(), 1);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&miss)).len(), 0);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&unresolved)).len(), 0);
+}
+
 // =========================================================================
 // Timestamp modifier end-to-end
 // =========================================================================

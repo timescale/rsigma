@@ -556,3 +556,137 @@ fn time_part_modifiers_accept_every_timestamp_form() {
         (0..10).collect::<Vec<_>>()
     );
 }
+
+/// Indexes of the events a full rule (with its own condition) matches.
+fn matching_rule(rule: &str, pipeline: Option<&str>, events: &[Value]) -> Vec<usize> {
+    let collection = parse_sigma_yaml(rule).expect("rule parses");
+    let mut engine = Engine::new();
+    if let Some(pipeline) = pipeline {
+        engine.add_pipeline(parse_pipeline(pipeline).expect("pipeline parses"));
+    }
+    engine.add_collection(&collection).expect("rule compiles");
+    events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !engine.evaluate(&JsonEvent::borrow(e)).is_empty())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn expand_with_a_missing_placeholder_field_does_not_match() {
+    let events = [
+        json!({"F": "abc", "x": "b"}),
+        json!({"F": "abc"}),
+        json!({"F": "abc", "x": null}),
+        json!({"F": "abc", "x": {"k": "b"}}),
+        json!({"F": "abc", "x": ""}),
+        json!({"F": "abc", "x": ["z", "c"]}),
+    ];
+    assert_eq!(
+        matching("selection:\n  F|contains|expand: '%x%'", &events),
+        [0, 4, 5]
+    );
+    assert_eq!(
+        matching("selection:\n  F|startswith|expand: '%x%'", &events),
+        [4]
+    );
+    assert_eq!(
+        matching("selection:\n  F|endswith|expand: '%x%'", &events),
+        [4, 5]
+    );
+    // `neq` negates the whole item, so an unresolved template matches.
+    assert_eq!(
+        matching("selection:\n  F|expand|neq: '%x%'", &events),
+        [0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        matching("selection:\n  F|contains|expand|neq: '%x%'", &events),
+        [1, 2, 3]
+    );
+}
+
+#[test]
+fn not_filter_on_a_runtime_placeholder_suppresses_only_resolved_matches() {
+    let rule = "title: t\nlogsource: {category: test}\ndetection:\n  selection:\n    EventID: 1\n  filter:\n    Host|contains|expand: '%known%'\n  condition: selection and not filter\n";
+    let events = [
+        json!({"EventID": 1, "Host": "dc1.lab"}),
+        json!({"EventID": 1, "Host": "dc1.lab", "known": "dc1"}),
+        json!({"EventID": 1, "Host": "dc1.lab", "known": "dc2"}),
+        json!({"EventID": 1, "Host": "dc1.lab", "known": ["dc2", "dc1"]}),
+        json!({"EventID": 1, "Host": "dc1.lab", "known": []}),
+    ];
+    assert_eq!(matching_rule(rule, None, &events), [0, 2, 4]);
+}
+
+#[test]
+fn allow_unresolved_value_placeholders_leave_event_lookup_for_the_rest() {
+    let pipeline = "name: p\nvars:\n  b: [two]\ntransformations:\n  - type: value_placeholders\n    allow_unresolved: true\n";
+    let events = [
+        json!({"F": "one-two", "a": "one"}),
+        json!({"F": "one-two"}),
+        json!({"F": "-two"}),
+    ];
+    assert_eq!(
+        matching_with(
+            "selection:\n  F|contains|expand: '%a%-%b%'",
+            Some(pipeline),
+            &events
+        ),
+        [0]
+    );
+    let pipeline = "name: p\nvars:\n  a: [one, uno]\n  b: [two]\ntransformations:\n  - type: value_placeholders\n";
+    let events = [
+        json!({"F": "uno-two"}),
+        json!({"F": "one-two"}),
+        json!({"F": "x-two"}),
+    ];
+    assert_eq!(
+        matching_with("selection:\n  F|expand: '%a%-%b%'", Some(pipeline), &events),
+        [0, 1]
+    );
+}
+
+#[test]
+fn fieldref_matches_any_value_of_either_field() {
+    let events = [
+        json!({"A": "x", "B": ["y", "x"]}),
+        json!({"A": ["y", "x"], "B": "X"}),
+        json!({"A": ["a", "b"], "B": ["b", "c"]}),
+        json!({"A": [], "B": []}),
+        json!({"A": null, "B": null}),
+        json!({"A": {"k": 1}, "B": {"k": 1}}),
+        json!({"A": 5, "B": "5"}),
+        json!({"A": "x"}),
+    ];
+    assert_eq!(
+        matching("selection:\n  A|fieldref: B", &events),
+        [0, 1, 2, 6]
+    );
+    assert_eq!(
+        matching("selection:\n  A|fieldref|cased: B", &events),
+        [0, 2, 6]
+    );
+    assert_eq!(
+        matching("selection:\n  A|fieldref|neq: B", &events),
+        [3, 4, 5, 7]
+    );
+    let events = [
+        json!({"A": ["C:\\Tools\\run.exe"], "B": ["\\tools\\", "zzz"]}),
+        json!({"A": "C:\\Tools\\run.exe", "B": ["\\Tools\\"]}),
+        json!({"A": "C:\\Tools\\run.exe", "B": []}),
+        json!({"A": "50%_off", "B": "%_"}),
+    ];
+    assert_eq!(
+        matching("selection:\n  A|fieldref|contains: B", &events),
+        [0, 1, 3]
+    );
+    assert_eq!(
+        matching("selection:\n  A|fieldref|contains|cased: B", &events),
+        [1, 3]
+    );
+    assert_eq!(
+        matching("selection:\n  A|fieldref|contains|neq: B", &events),
+        [2]
+    );
+}

@@ -2365,6 +2365,14 @@ level: medium
     let r3 = engine.process_event_at(&JsonEvent::borrow(&ev3), ts + 2);
     // Detection doesn't fire for this event since expand resolves to C:\Users\bob\Temp
     assert_eq!(r3.detection_count(), 0);
+
+    // No User field: the placeholder is unresolved, so nothing matches.
+    let ev4 = json!({"FilePath": "C:\\Users\\\\Temp"});
+    for offset in 3..6 {
+        let r4 = engine.process_event_at(&JsonEvent::borrow(&ev4), ts + offset);
+        assert_eq!(r4.detection_count(), 0);
+        assert_eq!(r4.correlation_count(), 0);
+    }
 }
 
 // =========================================================================

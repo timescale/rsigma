@@ -419,3 +419,118 @@ fn schema_router_applies_prefilters_to_every_engine() {
     assert!(expected.iter().any(|t| !t.is_empty()));
     assert_eq!(titles(&on), expected);
 }
+
+const PLACEHOLDER_RULES: &str = r#"
+title: Contains Filter Placeholder
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|contains: 'cdc:'
+    filter:
+        CommandLine|contains|expand: '%known%'
+    condition: selection and not filter
+---
+title: Exact Placeholder
+logsource:
+    category: test
+detection:
+    selection:
+        Host|expand: '%dcs%'
+    condition: selection
+---
+title: Fieldref Contains
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|fieldref|contains: User
+    condition: selection
+---
+title: Fieldref Exact
+logsource:
+    category: test
+detection:
+    selection:
+        Host|fieldref: dcs
+        CommandLine|contains: 'cdc:'
+    condition: selection
+---
+title: Long Needle Neighbour
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|contains: 'cdc:dc1.lab.local'
+    condition: selection
+"#;
+
+/// An engine setting a differential run turns on.
+type Configure = fn(&mut Engine);
+
+fn placeholder_events() -> Vec<Value> {
+    vec![
+        json!({"CommandLine": "x cdc:dc1.lab.local", "Host": "dc2"}),
+        json!({"CommandLine": "x cdc:dc1.lab.local", "known": "dc1", "Host": "dc2", "dcs": ["dc1", "dc2"]}),
+        json!({"CommandLine": "x cdc:dc1.lab.local", "known": ["dc9", "dc1"], "dcs": [["dc3"], "dc2"], "Host": ["dc3"]}),
+        json!({"CommandLine": ["run as alice", "cdc:x"], "User": ["bob", "ALICE"]}),
+        json!({"CommandLine": "cdc:", "User": [], "known": null, "dcs": {"a": "dc2"}, "Host": "dc2"}),
+        json!({"CommandLine": "nothing", "User": "nobody"}),
+    ]
+}
+
+#[test]
+fn placeholder_and_fieldref_rules_agree_with_and_without_prefilters() {
+    let loaded = rules(PLACEHOLDER_RULES);
+    let events = placeholder_events();
+    #[allow(unused_mut)]
+    let mut variants: Vec<(&str, Configure)> =
+        vec![("bloom", |e: &mut Engine| e.set_bloom_prefilter(true))];
+    #[cfg(feature = "daachorse-index")]
+    {
+        variants.push(("cross-rule AC", |e: &mut Engine| e.set_cross_rule_ac(true)));
+        variants.push(("both", |e: &mut Engine| {
+            e.set_bloom_prefilter(true);
+            e.set_cross_rule_ac(true);
+        }));
+    }
+    for (label, configure) in variants {
+        let off = engine_batch(&loaded, |_| {});
+        assert_same_results(&off, &engine_batch(&loaded, configure), &events, label);
+        let off = engine_incremental(&loaded, |_| {});
+        assert_same_results(
+            &off,
+            &engine_incremental(&loaded, configure),
+            &events,
+            label,
+        );
+    }
+    let off = engine_batch(&loaded, |_| {});
+    let titles = titles_per_event(&off, &events);
+    assert_eq!(
+        titles[0],
+        ["Contains Filter Placeholder", "Long Needle Neighbour"]
+    );
+    assert_eq!(
+        titles[1],
+        [
+            "Exact Placeholder",
+            "Fieldref Exact",
+            "Long Needle Neighbour"
+        ]
+    );
+    assert_eq!(
+        titles[2],
+        [
+            "Exact Placeholder",
+            "Fieldref Exact",
+            "Long Needle Neighbour"
+        ]
+    );
+    assert_eq!(
+        titles[3],
+        ["Contains Filter Placeholder", "Fieldref Contains"]
+    );
+    assert_eq!(titles[4], ["Contains Filter Placeholder"]);
+    assert!(titles[5].is_empty());
+}
