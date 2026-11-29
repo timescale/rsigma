@@ -435,7 +435,7 @@ fn ruleset_build_refuses_a_linked_subdirectory() {
     fs::create_dir_all(&out).unwrap();
     fs::write(
         out.join("ruleset.lock.json"),
-        "{\"lock_version\":1,\"ruleset\":\"local\"}\n",
+        "{\"lock_version\":1,\"ruleset\":\"local\",\"documents\":[]}\n",
     )
     .unwrap();
     link_dir(&layout.outside, &out.join("rules"));

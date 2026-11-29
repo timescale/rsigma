@@ -385,6 +385,124 @@ fn a_project_eval_output_is_replaced_only_when_rsigma_wrote_it() {
     assert!(explicit.status.success(), "{}", stderr(&explicit));
 }
 
+fn fixture(dir: &str, name: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(dir)
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+const COMMITTED_RESULT: &str = r#"{"rule_title":"Old rule","rule_id":"x","level":"low","tags":[],"matched_selections":["selection"],"matched_fields":[]}"#;
+
+/// Runs `args` with `config` as the project file, against `path` already
+/// holding `existing`, and reports whether the command replaced it.
+fn replaces(layout: &Layout, config: &str, path: &str, existing: &str, args: &[&str]) -> bool {
+    layout.project_config(config);
+    fs::write(layout.project.join(path), existing).unwrap();
+    let output = layout.run(args);
+    let now = fs::read_to_string(layout.project.join(path)).unwrap();
+    if now == existing {
+        assert!(
+            stderr(&output).contains("refusing to replace"),
+            "{}",
+            stderr(&output)
+        );
+        false
+    } else {
+        true
+    }
+}
+
+#[test]
+fn committed_and_cut_off_rsigma_outputs_are_replaced_without_a_record() {
+    let layout = layout();
+    let event = r#"{"Image":"C:\\Windows\\System32\\whoami.exe"}"#;
+    let eval = ["engine", "eval", "-r", "rules", "-e", event];
+    let eval_config = "eval:\n  output: results.ndjson\n";
+    for existing in [
+        format!("{COMMITTED_RESULT}\n{COMMITTED_RESULT}\n"),
+        format!("{COMMITTED_RESULT}\n{}", &COMMITTED_RESULT[..40]),
+        String::new(),
+        "LEVEL,RULE,TYPE,DETAIL\nlow,Old rule,detection,x\n".to_string(),
+    ] {
+        assert!(
+            replaces(&layout, eval_config, "results.ndjson", &existing, &eval),
+            "{existing}"
+        );
+    }
+    for existing in ["fn main() {}\n", "{\"name\":\"package\"}\n", "# Notes\n"] {
+        assert!(
+            !replaces(&layout, eval_config, "results.ndjson", existing, &eval),
+            "{existing}"
+        );
+    }
+
+    let rules = fixture("backtest", "rules.yml");
+    let corpus = fixture("backtest", "corpus");
+    let backtest = [
+        "rule",
+        "backtest",
+        "--rules",
+        &rules,
+        "--corpus",
+        &corpus,
+        "--unexpected",
+        "ignore",
+    ];
+    let backtest_config = "backtest:\n  findings: findings.ndjson\n";
+    for (existing, replaced) in [
+        (format!("{COMMITTED_RESULT}\n"), true),
+        (COMMITTED_RESULT[..25].to_string(), true),
+        ("password=hunter2\n".to_string(), false),
+    ] {
+        assert_eq!(
+            replaces(
+                &layout,
+                backtest_config,
+                "findings.ndjson",
+                &existing,
+                &backtest
+            ),
+            replaced,
+            "{existing}"
+        );
+    }
+
+    let backtest_report = fixture("scorecard", "backtest.json");
+    let coverage_report = fixture("scorecard", "coverage.json");
+    let scorecard = [
+        "rule",
+        "scorecard",
+        "--backtest",
+        &backtest_report,
+        "--coverage",
+        &coverage_report,
+        "--output-format",
+        "json",
+    ];
+    let committed = "# Detection scorecard\n\n- Rules: 1\n- Verdicts: 1 keep, 0 tune, 0 retire\n\n## Keep (1)\n\n| Rule | Level | Precision | Volume | FP | ATT&CK | Reason |\n|---|---|---|---|---|---|---|\n| Old | low | 1.00 | 3 | 0 | - | ok |\n";
+    let scorecard_config = "scorecard:\n  report: scorecard.md\n";
+    for (existing, replaced) in [
+        (committed.to_string(), true),
+        (committed[..60].to_string(), true),
+        ("# Project README\n\nHow to build.\n".to_string(), false),
+    ] {
+        assert_eq!(
+            replaces(
+                &layout,
+                scorecard_config,
+                "scorecard.md",
+                &existing,
+                &scorecard
+            ),
+            replaced,
+            "{existing}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn project_outputs_through_a_dangling_link_are_ignored() {
@@ -434,7 +552,7 @@ fn project_outputs_through_a_dangling_link_are_ignored() {
 }
 
 #[test]
-fn a_project_ruleset_output_needs_its_own_lockfile_to_be_rebuilt() {
+fn a_project_ruleset_output_is_rebuilt_only_over_an_earlier_build() {
     let layout = layout();
     layout.project_config("rulesets:\n  local:\n    sources: [rules]\n    output: build\n");
     let first = layout.run(&["ruleset", "build", "local"]);
@@ -442,20 +560,24 @@ fn a_project_ruleset_output_needs_its_own_lockfile_to_be_rebuilt() {
     let again = layout.run(&["ruleset", "build", "local"]);
     assert!(again.status.success(), "{}", stderr(&again));
 
-    fs::write(
-        layout.project.join("build/ruleset.lock.json"),
-        r#"{"lock_version":1,"ruleset":"vendor"}"#,
-    )
-    .unwrap();
+    layout.project_config("rulesets:\n  renamed:\n    sources: [rules]\n    output: build\n");
+    let renamed = layout.run(&["ruleset", "build", "renamed"]);
+    assert!(renamed.status.success(), "{}", stderr(&renamed));
+
+    fs::create_dir_all(layout.project.join("docs")).unwrap();
+    fs::write(layout.project.join("docs/guide.md"), USER_DATA).unwrap();
+    layout.project_config("rulesets:\n  local:\n    sources: [rules]\n    output: docs\n");
     let refused = layout.run(&["ruleset", "build", "local"]);
     assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
     assert!(
-        stderr(&refused).contains("holds a ruleset.lock.json for another ruleset"),
+        stderr(&refused).contains("is not empty and has no ruleset.lock.json"),
         "{}",
         stderr(&refused)
     );
-    let forced = layout.run(&["ruleset", "build", "local", "--force"]);
-    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert_eq!(
+        fs::read_to_string(layout.project.join("docs/guide.md")).unwrap(),
+        USER_DATA
+    );
 
     layout.project_config("rulesets:\n  local:\n    sources: [rules]\n    output: .git/build\n");
     let validate = layout.run(&["config", "validate", "--format", "json"]);

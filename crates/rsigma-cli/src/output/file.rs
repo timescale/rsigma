@@ -97,7 +97,9 @@ impl OutputFile {
     /// Create `path`, which a project config file under `root` named. The
     /// path must stay inside `root` and out of version-control metadata, a
     /// link there is replaced instead of followed, and an existing file is
-    /// replaced only when rsigma wrote it or `allow_overwrite` is set.
+    /// replaced only when it holds rsigma results (see
+    /// [`crate::fsutil::project_files::holds_rsigma_results`]), rsigma
+    /// recorded writing it, or `allow_overwrite` is set.
     pub(crate) fn create_in_project(path: PathBuf, root: &Path, allow_overwrite: bool) -> Self {
         let fail = |message: String| -> ! {
             eprintln!(
@@ -107,7 +109,9 @@ impl OutputFile {
             std::process::exit(crate::exit_code::CONFIG_ERROR);
         };
         let target = ProjectTarget::open(&path, root).unwrap_or_else(|e| fail(e.to_string()));
-        if let Err(message) = target.check_replace(allow_overwrite, |_| false) {
+        if let Err(message) = target.check_replace(allow_overwrite, |_, file| {
+            crate::fsutil::project_files::holds_rsigma_results(file)
+        }) {
             fail(message);
         }
         let file = target.create().unwrap_or_else(|e| fail(e.to_string()));

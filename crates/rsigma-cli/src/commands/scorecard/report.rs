@@ -484,8 +484,13 @@ fn html_cell(s: &str) -> String {
     out
 }
 
+/// Largest existing report read back to recognize an earlier run's report.
+const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Write the report. A path from a project config file is written through a
-/// [`ProjectTarget`] and recorded as an rsigma artifact.
+/// [`ProjectTarget`] and recorded as an rsigma artifact. It replaces an
+/// existing file only when that file is a scorecard report, rsigma recorded
+/// writing it, or the operator allowed overwrites.
 fn write_string_file(
     path: &Path,
     contents: &str,
@@ -502,7 +507,16 @@ fn write_string_file(
     };
     let target = ProjectTarget::open(path, &project.root)?;
     target
-        .check_replace(project.allow_overwrite, |_| false)
+        .check_replace(project.allow_overwrite, |_, file| {
+            let mut existing = Vec::new();
+            io::Read::read_to_end(
+                &mut io::Read::take(file, MAX_REPORT_BYTES + 1),
+                &mut existing,
+            )
+            .is_ok()
+                && existing.len() as u64 <= MAX_REPORT_BYTES
+                && crate::fsutil::project_files::holds_scorecard_report(&existing)
+        })
         .map_err(io::Error::other)?;
     target.replace(contents.as_bytes())?;
     artifacts::record(&target.real_path(), &artifacts::digest(contents.as_bytes()));

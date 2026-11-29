@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::config::{ConvertGroupPartial, manifest_path};
 use crate::exit_code::{CONFIG_ERROR, FINDINGS, RULE_ERROR};
-use crate::fsutil::project_files::manifest_names;
+use crate::fsutil::project_files::is_manifest;
 use crate::fsutil::{ProjectTarget, atomic_write};
 use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{ManifestDocument, manifest_documents};
@@ -684,29 +684,21 @@ fn check_group(output: &GroupOutput) -> Vec<String> {
 fn write_group(output: &GroupOutput, policy: &BuildPolicy) -> Result<bool, String> {
     let manifest = manifest_path(&output.output);
     let contents = manifest_contents(&output.manifest);
-    let owner = ArtifactOwner {
-        group: &output.manifest.group,
-        output: &output.manifest.output,
-        allow_overwrite: policy.allow_overwrite,
-    };
     let mut changed = false;
     for (path, text) in [
         (&output.output, output.query_text.as_str()),
         (&manifest, contents.as_str()),
     ] {
-        if write_if_changed(path, text, output.output_root.as_deref(), &owner)? {
+        if write_if_changed(
+            path,
+            text,
+            output.output_root.as_deref(),
+            policy.allow_overwrite,
+        )? {
             changed = true;
         }
     }
     Ok(changed)
-}
-
-/// The group a project output belongs to, for recognizing what an earlier
-/// build wrote.
-struct ArtifactOwner<'a> {
-    group: &'a str,
-    output: &'a str,
-    allow_overwrite: bool,
 }
 
 /// Largest manifest read back to recognize an earlier build's files.
@@ -715,14 +707,15 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 /// Write `text` to `path` unless it already holds it. A path from a project
 /// file goes through a [`ProjectTarget`]: it cannot leave `root` or reach
 /// version-control metadata, a symlink at the path itself is replaced rather
-/// than followed, and an existing file is replaced only when it belongs to
-/// this group's earlier output (its manifest, or the manifest next to it,
-/// names this group and output) or the operator allowed overwrites.
+/// than followed, and an existing file is replaced only when it is an
+/// earlier build's output (it is a manifest, or a manifest sits next to it)
+/// or `allow_overwrite` is set. Any group's manifest counts, so renaming a
+/// group or its output path keeps working.
 fn write_if_changed(
     path: &Path,
     text: &str,
     root: Option<&Path>,
-    owner: &ArtifactOwner<'_>,
+    allow_overwrite: bool,
 ) -> Result<bool, String> {
     let Some(root) = root else {
         if let Some(parent) = path.parent()
@@ -746,18 +739,20 @@ fn write_if_changed(
     {
         return Ok(false);
     }
-    target.check_replace(owner.allow_overwrite, |target| {
-        let name = target.name().to_string_lossy();
-        let manifest = if name.ends_with(crate::config::MANIFEST_SUFFIX) {
-            target.name().to_os_string()
-        } else {
-            let mut manifest = target.name().to_os_string();
-            manifest.push(crate::config::MANIFEST_SUFFIX);
-            manifest
-        };
-        target
-            .read_sibling(&manifest, MAX_MANIFEST_BYTES)
-            .is_some_and(|contents| manifest_names(&contents, owner.group, owner.output))
+    target.check_replace(allow_overwrite, |target, file| {
+        let mut own = Vec::new();
+        let own_is_manifest = std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_MANIFEST_BYTES),
+            &mut own,
+        )
+        .is_ok()
+            && is_manifest(&own);
+        let mut manifest = target.name().to_os_string();
+        manifest.push(crate::config::MANIFEST_SUFFIX);
+        own_is_manifest
+            || target
+                .read_sibling(&manifest, MAX_MANIFEST_BYTES)
+                .is_some_and(|contents| is_manifest(&contents))
     })?;
     target
         .replace(text.as_bytes())
@@ -770,12 +765,6 @@ mod tests {
     use super::*;
     use crate::config::Merge;
 
-    const OWNER: ArtifactOwner<'static> = ArtifactOwner {
-        group: "g",
-        output: "build/q.txt",
-        allow_overwrite: false,
-    };
-
     #[test]
     fn a_rooted_write_creates_missing_directories_and_skips_unchanged_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -783,12 +772,12 @@ mod tests {
         fs::create_dir_all(dir.path().join("build/deep")).unwrap();
         fs::write(
             manifest_path(&path),
-            r#"{"manifest_version":1,"group":"g","output":"build/q.txt"}"#,
+            r#"{"manifest_version":1,"group":"g","output":"build/q.txt","rules":[]}"#,
         )
         .unwrap();
-        assert!(write_if_changed(&path, "q", Some(dir.path()), &OWNER).unwrap());
-        assert!(!write_if_changed(&path, "q", Some(dir.path()), &OWNER).unwrap());
-        assert!(write_if_changed(&path, "q2", Some(dir.path()), &OWNER).unwrap());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
+        assert!(!write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
+        assert!(write_if_changed(&path, "q2", Some(dir.path()), false).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "q2");
     }
 
@@ -797,7 +786,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         fs::create_dir(&root).unwrap();
-        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root), &OWNER).unwrap_err();
+        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root), false).unwrap_err();
         assert!(error.contains("resolves outside"), "{error}");
         assert!(!dir.path().join("q.txt").exists());
     }
@@ -807,21 +796,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
         fs::write(&path, "mine").unwrap();
-        let error = write_if_changed(&path, "q", Some(dir.path()), &OWNER).unwrap_err();
+        let error = write_if_changed(&path, "q", Some(dir.path()), false).unwrap_err();
         assert!(error.starts_with("refusing to replace"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
 
         fs::write(
             manifest_path(&path),
-            r#"{"manifest_version":1,"group":"other","output":"build/q.txt"}"#,
+            r#"{"group":"g","output":"notes.txt"}"#,
         )
         .unwrap();
-        assert!(write_if_changed(&path, "q", Some(dir.path()), &OWNER).is_err());
-        let allowed = ArtifactOwner {
-            allow_overwrite: true,
-            ..OWNER
-        };
-        assert!(write_if_changed(&path, "q", Some(dir.path()), &allowed).unwrap());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).is_err());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), true).unwrap());
+
+        let renamed = dir.path().join("renamed.txt");
+        fs::write(&renamed, "old query").unwrap();
+        fs::write(
+            manifest_path(&renamed),
+            r#"{"manifest_version":1,"group":"old_name","output":"elsewhere.txt","rules":[]}"#,
+        )
+        .unwrap();
+        assert!(write_if_changed(&renamed, "q", Some(dir.path()), false).unwrap());
+        assert!(write_if_changed(&manifest_path(&renamed), "{}", Some(dir.path()), false).unwrap());
     }
 
     #[test]
@@ -836,12 +831,8 @@ mod tests {
             ".GIT/x",
         ] {
             let path = dir.path().join(target);
-            let allowed = ArtifactOwner {
-                allow_overwrite: true,
-                ..OWNER
-            };
             assert!(
-                write_if_changed(&path, "q", Some(dir.path()), &allowed).is_err(),
+                write_if_changed(&path, "q", Some(dir.path()), true).is_err(),
                 "{target}"
             );
         }
@@ -859,10 +850,10 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("build")).unwrap();
         let path = dir.path().join("build/q.txt");
-        assert!(write_if_changed(&path, "q", Some(dir.path()), &OWNER).is_err());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).is_err());
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
 
-        assert!(write_if_changed(&path, "q", None, &OWNER).unwrap());
+        assert!(write_if_changed(&path, "q", None, false).unwrap());
         assert!(outside.path().join("q.txt").is_file());
     }
 

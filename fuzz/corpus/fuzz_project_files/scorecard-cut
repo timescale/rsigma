@@ -1,0 +1,8 @@
+# Detection scorecard
+
+- Rules: 2
+- Verdicts: 1 keep, 1 tune, 0 retire
+
+## Tune (1)
+
+| Rule | Lev

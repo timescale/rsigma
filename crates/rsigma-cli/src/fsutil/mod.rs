@@ -301,16 +301,16 @@ impl ProjectTarget {
         Ok(file)
     }
 
-    /// Refuse to replace a regular file at the target unless an earlier
-    /// rsigma run wrote it or the operator allowed it. `prior` recognizes the
-    /// output of an earlier run from the files around it, such as a
-    /// manifest; the [`artifacts`] registry recognizes one whose contents are
-    /// unchanged since rsigma wrote them. A missing file or a symlink is
-    /// always replaced.
+    /// Refuse to replace a regular file at the target unless it holds an
+    /// earlier rsigma run's output or the operator allowed it. `prior`
+    /// recognizes that output from the open file or the files around it,
+    /// such as its content or a manifest next to it; the [`artifacts`]
+    /// registry recognizes a file whose contents are unchanged since rsigma
+    /// wrote them. A missing file or a symlink is always replaced.
     pub(crate) fn check_replace(
         &self,
         allow_overwrite: bool,
-        prior: impl FnOnce(&Self) -> bool,
+        prior: impl FnOnce(&Self, &mut fs::File) -> bool,
     ) -> Result<(), String> {
         let display = self.real_path();
         let mut file = match self.existing() {
@@ -318,7 +318,10 @@ impl ProjectTarget {
             Ok(Existing::File(file)) => file,
             Err(error) => return Err(format!("cannot replace {}: {error}", display.display())),
         };
-        if allow_overwrite || prior(self) || artifacts::holds_recorded(&display, &mut file) {
+        if allow_overwrite || artifacts::holds_recorded(&display, &mut file) {
+            return Ok(());
+        }
+        if std::io::Seek::rewind(&mut file).is_ok() && prior(self, &mut file) {
             return Ok(());
         }
         Err(format!(
@@ -800,19 +803,19 @@ mod tests {
         let path = root.join("notes.txt");
         fs::write(&path, "mine").unwrap();
         let target = ProjectTarget::open(&path, root).unwrap();
-        let error = target.check_replace(false, |_| false).unwrap_err();
+        let error = target.check_replace(false, |_, _| false).unwrap_err();
         assert!(error.starts_with("refusing to replace"), "{error}");
-        assert!(target.check_replace(true, |_| false).is_ok());
-        assert!(target.check_replace(false, |_| true).is_ok());
+        assert!(target.check_replace(true, |_, _| false).is_ok());
+        assert!(target.check_replace(false, |_, _| true).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
 
         let fresh = ProjectTarget::open(&root.join("new/out.txt"), root).unwrap();
-        assert!(fresh.check_replace(false, |_| false).is_ok());
+        assert!(fresh.check_replace(false, |_, _| false).is_ok());
         fresh.replace(b"generated").unwrap();
         artifacts::record(&fresh.real_path(), &artifacts::digest(b"generated"));
-        assert!(fresh.check_replace(false, |_| false).is_ok());
+        assert!(fresh.check_replace(false, |_, _| false).is_ok());
         fs::write(root.join("new/out.txt"), "edited").unwrap();
-        assert!(fresh.check_replace(false, |_| false).is_err());
+        assert!(fresh.check_replace(false, |_, _| false).is_err());
     }
 
     #[cfg(unix)]

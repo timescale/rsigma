@@ -13,7 +13,7 @@ use super::lock::{
     LOCK_VERSION, LockedDocument, LockedOverlayFile, LockedSource, Lockfile, content_sha256,
     lock_path, sha256_hex, source_digest, spec_digest,
 };
-use crate::fsutil::project_files::lockfile_names;
+use crate::fsutil::project_files::is_lockfile;
 use crate::fsutil::{ConfinedDir, EntryKind, entry_holds, open_output_dir, replace_entry};
 use crate::output::ProjectOutput;
 
@@ -415,8 +415,9 @@ const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// With `project` (a project config file named `dir`), `dir` must also stay
 /// inside that project and out of version-control metadata at the moment it
-/// is opened, and a non-empty `dir` is written into only when its lockfile
-/// names this ruleset, `force` is set, or the operator allowed overwrites.
+/// is opened, and a non-empty `dir` is written into only when it holds a
+/// lockfile `ruleset build` wrote (for this ruleset or under an earlier
+/// name), `force` is set, or the operator allowed overwrites.
 pub(crate) fn write_output(
     dir: &Path,
     plan: &[PlannedFile],
@@ -435,13 +436,13 @@ pub(crate) fn write_output(
     let lock_matches = has_lock
         && project.is_none_or(|_| {
             read_capped(&out, lock_name, MAX_LOCK_BYTES)
-                .is_some_and(|contents| lockfile_names(&contents, &lock.ruleset))
+                .is_some_and(|contents| is_lockfile(&contents))
         });
     let allowed = force || project.is_some_and(|p| p.allow_overwrite);
     if non_empty && !lock_matches && !allowed {
         return Err(if has_lock {
             format!(
-                "{} holds a ruleset.lock.json for another ruleset; pass --force to write into it",
+                "{} holds a ruleset.lock.json that ruleset build did not write; pass --force to write into it",
                 dir.display()
             )
         } else {
@@ -702,21 +703,28 @@ mod tests {
     }
 
     #[test]
-    fn a_project_output_needs_a_lockfile_for_this_ruleset() {
+    fn a_project_output_needs_a_lockfile_ruleset_build_wrote() {
         let (_rules, plan, lock) = one_rule_plan();
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("build");
         std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(
-            out.join("ruleset.lock.json"),
-            r#"{"lock_version":1,"ruleset":"other"}"#,
-        )
-        .unwrap();
+        std::fs::write(out.join("ruleset.lock.json"), r#"{"name":"package"}"#).unwrap();
         let project = project(root.path());
         let error = write_output(&out, &plan, &lock, false, Some(&project)).unwrap_err();
-        assert!(error.contains("for another ruleset"), "{error}");
+        assert!(
+            error.contains("that ruleset build did not write"),
+            "{error}"
+        );
         assert!(write_output(&out, &plan, &lock, false, None).is_ok());
         assert!(write_output(&out, &plan, &lock, false, Some(&project)).is_ok());
+
+        std::fs::write(
+            out.join("ruleset.lock.json"),
+            r#"{"lock_version":1,"ruleset":"renamed_from","documents":[]}"#,
+        )
+        .unwrap();
+        assert!(write_output(&out, &plan, &lock, false, Some(&project)).is_ok());
+
         let allowed = ProjectOutput {
             allow_overwrite: true,
             ..project
