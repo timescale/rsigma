@@ -1,0 +1,9 @@
+title: Hourly tagged events
+id: 7d3e1a90-4b2c-4f5d-8e6a-1c2b3d4e5f60
+logsource:
+    category: test
+detection:
+    selection:
+        Tags: malware
+        Name: plain
+    condition: selection

@@ -7,19 +7,27 @@
 //! semi-structured event data.
 
 mod correlation;
+mod functions;
 mod jsonb;
 mod select;
 mod template;
 #[cfg(test)]
 mod tests;
+mod values;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use rsigma_eval::pipeline::state::PipelineState;
-use rsigma_ir::{IrDetection, IrPattern, IrPatternPart, IrStrOp, NumericLiteral};
+use rsigma_ir::{
+    IrDetection, IrDetectionItem, IrMatcher, IrNumber, IrPattern, IrPatternPart, IrStrOp,
+    NumericLiteral,
+};
 use rsigma_parser::*;
+
+use jsonb::{ELEMENT_SELF, FieldOp};
+use values::{MatchParts, NumOp, Source, ValueMatcher};
 
 use crate::backend::*;
 use crate::condition_ir::convert_rule_via_ir;
@@ -387,6 +395,11 @@ pub struct PostgresBackend {
     /// `correlation_method=session`) and the rule does not declare its own
     /// `gap`. A rule's own `gap` always wins.
     pub session_gap_secs: Option<u64>,
+    /// Columns that hold JSON values, such as arrays, from the
+    /// `array_fields` option. In column mode their values are matched
+    /// through `to_jsonb` the way the evaluator matches event values;
+    /// other columns are compared directly.
+    pub array_fields: Vec<String>,
 }
 
 impl PostgresBackend {
@@ -401,6 +414,7 @@ impl PostgresBackend {
             timescaledb: false,
             correlation_method: None,
             session_gap_secs: None,
+            array_fields: Vec::new(),
         }
     }
 
@@ -408,7 +422,8 @@ impl PostgresBackend {
     ///
     /// Recognized keys: `table`, `schema`, `database`, `timestamp_field`,
     /// `json_field`, `correlation_method` (sliding/tumbling/session), `gap`
-    /// (default session gap, e.g. `5m`).
+    /// (default session gap, e.g. `5m`), `array_fields` (comma-separated
+    /// column names).
     /// Unknown keys are silently ignored so forward-compatible options can be
     /// added without breaking existing invocations.
     pub fn from_options(options: &HashMap<String, String>) -> Self {
@@ -435,6 +450,9 @@ impl PostgresBackend {
             // Invalid durations are ignored here (consistent with the lenient
             // option handling above); the CLI validates the format up front.
             backend.session_gap_secs = Timespan::parse(v).ok().map(|t| t.seconds);
+        }
+        if let Some(v) = options.get("array_fields") {
+            backend.array_fields = split_field_list(v);
         }
         backend
     }
@@ -555,29 +573,215 @@ impl PostgresBackend {
         }
     }
 
-    /// A field as a JSONB value (`->` on every hop), which tells a JSON
-    /// `null` from a missing key and feeds `jsonb_array_elements`.
-    fn jsonb_value_expr(&self, json_col: &str, field: &str) -> Result<String> {
-        jsonb::jsonb_path(&self.json_column(json_col)?, field, false)
+    /// A field as a number, for aggregates. Text is cast only when it reads
+    /// as a number of bounded size, so a string such as `abc` or `9e999999`
+    /// aggregates as NULL instead of failing the query.
+    fn numeric_expr(&self, field: &str, _state: &ConversionState) -> Result<String> {
+        self.numeric_field(field, self.json_field.is_some())
     }
 
-    /// Whether `field` holds text: a JSONB extraction, or the element alias of
-    /// a scalar array, which `jsonb_array_elements_text` yields as text.
-    fn is_text_field(&self, field: &str, state: &ConversionState) -> bool {
-        self.json_field.is_some()
-            || state
-                .processing_state
-                .get(jsonb::TEXT_ELEMENT_KEY)
-                .and_then(|v| v.as_str())
-                == Some(field)
+    /// The columns declared in `array_fields`, from the option and the
+    /// pipeline state key of the same name.
+    fn declared_array_fields(&self, state: &ConversionState) -> Result<Vec<String>> {
+        let mut fields = self.array_fields.clone();
+        match state.processing_state.get("array_fields") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => fields.extend(split_field_list(s)),
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    match item.as_str() {
+                        Some(s) => fields.extend(split_field_list(s)),
+                        None => return Err(invalid_array_fields()),
+                    }
+                }
+            }
+            Some(_) => return Err(invalid_array_fields()),
+        }
+        Ok(fields)
     }
 
-    /// A field as a number. Text is cast only when it reads as a number of
-    /// bounded size, so a string such as `abc` or `9e999999` compares as NULL
-    /// instead of failing the query, and a numeric string such as `"4"`
-    /// matches as the engine does.
-    fn numeric_expr(&self, field: &str, state: &ConversionState) -> Result<String> {
-        self.numeric_field(field, self.is_text_field(field, state))
+    /// Where a field's values come from when the evaluator's value rules
+    /// apply to it: a field of the JSONB column, a field relative to the
+    /// array element being converted, or a column declared in
+    /// `array_fields` (or a path into one). `None` for any other column,
+    /// which is compared directly.
+    fn source(&self, field: &str, state: &ConversionState) -> Result<Option<Source>> {
+        self.source_in(field, state, Self::element_alias(state))
+    }
+
+    /// [`source`](Self::source) inside the array element `element`, or at
+    /// the top level of the event.
+    fn source_in(
+        &self,
+        field: &str,
+        state: &ConversionState,
+        element: Option<String>,
+    ) -> Result<Option<Source>> {
+        if let Some(alias) = element {
+            if field == ELEMENT_SELF {
+                return Ok(Some(Source::Value(alias)));
+            }
+            return Ok(Some(path_source(alias, field, true)?));
+        }
+        if let Some(json_col) = &self.json_field {
+            return self.json_source(json_col, field).map(Some);
+        }
+        let declared = self.declared_array_fields(state)?;
+        let is_declared = |name: &str| declared.iter().any(|d| d == name);
+        let whole = || -> Result<String> { Ok(format!("to_jsonb({})", self.quote_column(field)?)) };
+        if !declared.is_empty()
+            && let Ok(ops) = jsonb::parse_field_ops(field)
+            && let Some(FieldOp::Key(first)) = ops.first()
+            && ops.len() > 1
+            && is_declared(first)
+        {
+            return Ok(Some(Source::Path {
+                base: format!("to_jsonb({})", self.quote_column(first)?),
+                ops: ops[1..].to_vec(),
+                root: is_declared(field).then(whole).transpose()?,
+                first_only: false,
+            }));
+        }
+        if is_declared(field) {
+            return Ok(Some(Source::Value(whole()?)));
+        }
+        if crate::convert::field_has_positional_index(field) {
+            return Err(ConvertError::UnsupportedArrayMatching);
+        }
+        Ok(None)
+    }
+
+    /// A field of the JSONB column, ignoring any array element scope, as a
+    /// field reference resolves its referenced field.
+    fn json_source(&self, json_col: &str, field: &str) -> Result<Source> {
+        let column = self.json_column(json_col)?;
+        let ops = jsonb::parse_field_ops(field)?;
+        Ok(match ops.as_slice() {
+            [FieldOp::Key(k)] if k == field => Source::Key {
+                column,
+                key: field.to_string(),
+            },
+            _ => path_source(column, field, false)?,
+        })
+    }
+
+    /// The source of the field a `fieldref` names, which resolves against
+    /// the whole event even inside an array element.
+    fn referenced_source(&self, field: &str, state: &ConversionState) -> Result<Source> {
+        match &self.json_field {
+            Some(json_col) => self.json_source(json_col, field),
+            None => match self.source_in(field, state, None)? {
+                Some(src) => Ok(src),
+                None => Ok(Source::Value(format!(
+                    "to_jsonb({})",
+                    self.quote_column(field)?
+                ))),
+            },
+        }
+    }
+
+    /// Match `matchers` (any of them) against the values of `src`.
+    fn match_values(
+        &self,
+        src: &Source,
+        matchers: &[ValueMatcher<'_>],
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        match values::match_values_parts(src, matchers) {
+            MatchParts::Split {
+                inline,
+                rest_guard,
+                subquery,
+            } => {
+                self.note_refs(src, state);
+                let subquery = self.subquery_predicate(state, &[src], |_, _| Ok(subquery))?;
+                Ok(format!("({inline} OR ({rest_guard} AND {subquery}))"))
+            }
+            MatchParts::Whole(sql) => self.subquery_predicate(state, &[src], |_, _| Ok(sql)),
+        }
+    }
+
+    /// The value matcher an IR matcher denotes, if it is one.
+    fn value_matcher<'a>(matcher: &'a IrMatcher) -> Result<Option<ValueMatcher<'a>>> {
+        let num = |n: &IrNumber| match n {
+            IrNumber::Literal(v) => Ok(*v),
+            IrNumber::DynamicSourceRef { source_id, .. } => Err(ConvertError::UnsupportedValue(
+                format!("unresolved dynamic source reference '{source_id}'"),
+            )),
+        };
+        Ok(Some(match matcher {
+            IrMatcher::Str {
+                op,
+                pattern,
+                case_insensitive,
+            } => {
+                reject_nul_pattern("PostgreSQL", pattern)?;
+                ValueMatcher::Str {
+                    op: *op,
+                    pattern,
+                    case_insensitive: *case_insensitive,
+                }
+            }
+            IrMatcher::Regex {
+                pattern,
+                case_insensitive,
+                multiline,
+                ..
+            } => {
+                reject_nul("PostgreSQL", pattern)?;
+                ValueMatcher::Regex {
+                    pattern: regex_pattern(pattern, *multiline),
+                    case_insensitive: *case_insensitive,
+                }
+            }
+            IrMatcher::Cidr { network } => ValueMatcher::Cidr(network),
+            IrMatcher::NumericEq(n) => ValueMatcher::Num(NumOp::Eq, num(n)?),
+            IrMatcher::NumericGt(n) => ValueMatcher::Num(NumOp::Gt, num(n)?),
+            IrMatcher::NumericGte(n) => ValueMatcher::Num(NumOp::Gte, num(n)?),
+            IrMatcher::NumericLt(n) => ValueMatcher::Num(NumOp::Lt, num(n)?),
+            IrMatcher::NumericLte(n) => ValueMatcher::Num(NumOp::Lte, num(n)?),
+            IrMatcher::BoolEq(b) => ValueMatcher::Bool(*b),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The value matchers of a value list, if every entry is one.
+    fn value_matchers<'a>(ms: &'a [IrMatcher]) -> Result<Option<Vec<ValueMatcher<'a>>>> {
+        let mut out = Vec::with_capacity(ms.len());
+        for m in ms {
+            match Self::value_matcher(m)? {
+                Some(v) => out.push(v),
+                None => return Ok(None),
+            }
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
+    /// One value matcher on a field: over the field's values when the
+    /// evaluator's value rules apply to it, or directly on the column.
+    fn value_leaf(
+        &self,
+        field: &str,
+        matcher: ValueMatcher<'_>,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        let Some(src) = self.source(field, state)? else {
+            let f = self.field_expr(field)?;
+            return Ok(match matcher {
+                ValueMatcher::Str { .. } | ValueMatcher::Regex { .. } => matcher.on_text(&f),
+                ValueMatcher::Cidr(cidr) => cidr_predicate(&f, cidr, false),
+                ValueMatcher::Num(op, value) => format!("{f} {} {value}", op.sql()),
+                ValueMatcher::Bool(b) => format!(
+                    "{f} = {}",
+                    if b {
+                        self.config.bool_true
+                    } else {
+                        self.config.bool_false
+                    }
+                ),
+            });
+        };
+        self.match_values(&src, &[matcher], state)
     }
 
     /// [`numeric_expr`](Self::numeric_expr) for a field known to hold text
@@ -601,23 +805,98 @@ impl Default for PostgresBackend {
     }
 }
 
-/// Substring comparison of two SQL expressions. `strpos` and `right` keep
-/// `%` and `_` inside the referenced value literal, unlike `LIKE`.
-fn fieldref_substr_sql(lhs: &str, rhs: &str, op: IrStrOp, case_insensitive: bool) -> String {
-    let (lhs, rhs) = if case_insensitive {
-        (
-            format!("lower(({lhs})::text)"),
-            format!("lower(({rhs})::text)"),
-        )
+/// Column names from a comma-separated list, trimmed, without empty entries.
+fn split_field_list(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn invalid_array_fields() -> ConvertError {
+    ConvertError::RuleConversion(
+        "pipeline state `array_fields` must be a string of comma-separated column names or a list of names"
+            .into(),
+    )
+}
+
+/// A dotted or indexed path from `base`, which the evaluator resolves with
+/// the whole path as a key first.
+fn path_source(base: String, field: &str, first_only: bool) -> Result<Source> {
+    let ops = jsonb::parse_field_ops(field)?;
+    let single_key = matches!(ops.as_slice(), [FieldOp::Key(k)] if k == field);
+    Ok(Source::Path {
+        root: (!single_key).then(|| format!("{base}->{}", string_literal(field))),
+        base,
+        ops,
+        first_only,
+    })
+}
+
+/// The regex pattern PostgreSQL runs for a Sigma regex. PostgreSQL's default
+/// regex mode lets `.` match a newline even without `|s`, so a regex can
+/// over-match a multi-line value but never misses one. The `w` embedded
+/// option makes `^` and `$` match at line breaks for `|m` without changing
+/// what `.` matches.
+fn regex_pattern(pattern: &str, multiline: bool) -> String {
+    if multiline {
+        with_newline_sensitive_option(pattern)
     } else {
-        (format!("({lhs})::text"), format!("({rhs})::text"))
-    };
-    match op {
-        IrStrOp::Contains => format!("strpos({lhs}, {rhs}) > 0"),
-        IrStrOp::StartsWith => format!("strpos({lhs}, {rhs}) = 1"),
-        IrStrOp::EndsWith => format!("right({lhs}, char_length({rhs})) = {rhs}"),
-        IrStrOp::Exact => unreachable!("equality is rendered with ="),
+        pattern.to_string()
     }
+}
+
+/// A string match on the text expression `f`.
+fn str_predicate(f: &str, op: IrStrOp, pattern: &IrPattern, case_insensitive: bool) -> String {
+    let is_cased = !case_insensitive;
+    let is_contains = matches!(op, IrStrOp::Contains);
+    let is_startswith = matches!(op, IrStrOp::StartsWith);
+    let is_endswith = matches!(op, IrStrOp::EndsWith);
+    let has_wildcards = pattern.has_wildcards();
+
+    let like_op = if is_cased { "LIKE" } else { "ILIKE" };
+
+    // Without wildcards or cased characters ILIKE matches exactly what `=`
+    // matches, and `=` also accepts a quoted literal on a non-text column.
+    let caseless = !pattern.parts.iter().any(|p| match p {
+        IrPatternPart::Literal(s) => s.chars().any(|c| c.to_lowercase().ne(c.to_uppercase())),
+        _ => false,
+    });
+    if is_contains || is_startswith || is_endswith || has_wildcards || !(is_cased || caseless) {
+        let val = string_literal(&like_pattern(
+            pattern,
+            is_contains || is_endswith,
+            is_contains || is_startswith,
+        ));
+        return format!("{f} {like_op} {val}");
+    }
+
+    let val = string_literal(&pattern.as_plain().unwrap_or_default());
+    format!("{f} = {val}")
+}
+
+/// A CIDR match on the expression `f`. The value is cast only when its text
+/// is an address of the network's family, so a value such as `-` compares
+/// as NULL instead of failing the query. A column may be of type `inet`,
+/// whose text carries a mask, so a mask is allowed unless `is_text`.
+fn cidr_predicate(f: &str, cidr: &str, is_text: bool) -> String {
+    let v6 = cidr.contains(':');
+    let address = if v6 {
+        ipv6_address_pattern()
+    } else {
+        IPV4_ADDRESS_PATTERN.to_string()
+    };
+    let pattern = match (is_text, v6) {
+        (true, _) => address,
+        (false, true) => format!("{address}(/(12[0-8]|1[01][0-9]|[1-9]?[0-9]))?"),
+        (false, false) => format!("{address}(/(3[0-2]|[12]?[0-9]))?"),
+    };
+    format!(
+        "(CASE WHEN ({f})::text ~ {} THEN ({f})::inet END) <<= {}::cidr",
+        string_literal(&format!("^{pattern}$")),
+        string_literal(cidr)
+    )
 }
 
 impl Backend for PostgresBackend {
@@ -663,6 +942,10 @@ impl Backend for PostgresBackend {
         let table = self.resolve_table_name(&rule.custom_attributes, &pipeline_state.state)?;
         let mut state = pipeline_state.clone();
         state.set_state(ROW_RELATION_STATE.to_string(), table.into());
+        state.set_state(
+            functions::VIEW_NAME_STATE.to_string(),
+            view_name(rule).into(),
+        );
         convert_rule_via_ir(self, rule, output_format, &state)
     }
 
@@ -703,6 +986,65 @@ impl Backend for PostgresBackend {
         Ok(format!("({expr}) IS NOT TRUE"))
     }
 
+    /// Inside an array element, keywords match the element itself.
+    fn convert_ir_detection(
+        &self,
+        det: &IrDetection,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        if let IrDetection::Keywords(matcher) = det
+            && Self::element_alias(state).is_some()
+        {
+            let item = IrDetectionItem {
+                field: Some(ELEMENT_SELF.to_string()),
+                matcher: matcher.clone(),
+                exists: None,
+            };
+            return self.convert_ir_detection_item(&item, state);
+        }
+        crate::ir_convert::default_convert_ir_detection(self, det, state)
+    }
+
+    /// A value list on a field whose values follow the evaluator's rules is
+    /// matched in one pass over the field's values. Inside an array element,
+    /// an item without a field matches the element itself.
+    fn convert_ir_detection_item(
+        &self,
+        item: &IrDetectionItem,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        let item = match &item.field {
+            None if Self::element_alias(state).is_some() => &IrDetectionItem {
+                field: Some(ELEMENT_SELF.to_string()),
+                matcher: item.matcher.clone(),
+                exists: item.exists,
+            },
+            _ => item,
+        };
+        if let Some(field) = item.field.as_deref() {
+            let (list, negated) = match &item.matcher {
+                IrMatcher::AnyOf(ms) => (Some(ms), false),
+                IrMatcher::Not(inner) => match inner.as_ref() {
+                    IrMatcher::AnyOf(ms) => (Some(ms), true),
+                    _ => (None, false),
+                },
+                _ => (None, false),
+            };
+            if let Some(ms) = list
+                && let Some(matchers) = Self::value_matchers(ms)?
+                && let Some(src) = self.source(field, state)?
+            {
+                let sql = self.match_values(&src, &matchers, state)?;
+                return if negated {
+                    self.convert_condition_not(&sql)
+                } else {
+                    Ok(sql)
+                };
+            }
+        }
+        crate::ir_convert::default_convert_ir_detection_item(self, item, state)
+    }
+
     fn convert_ir_array_match(
         &self,
         field: &str,
@@ -710,18 +1052,13 @@ impl Backend for PostgresBackend {
         body: &IrDetection,
         state: &mut ConversionState,
     ) -> Result<String> {
-        let json_col = self
-            .json_field
-            .as_deref()
-            .ok_or(ConvertError::UnsupportedArrayMatching)?;
-        let array_expr = self.jsonb_value_expr(json_col, field)?;
-        self.array_exists_from_expr_ir(&array_expr, quantifier, body, state)
+        self.array_match(field, quantifier, body, state)
     }
 
+    /// Positional `field[N]` works on the JSONB column and on columns
+    /// declared in `array_fields`; conversion rejects it on any other column.
     fn supports_field_index(&self) -> bool {
-        // Positional `field[N]` lowers to JSONB `->n` / `->>n`, but only when
-        // events are stored in a JSONB column; flat columns have no array.
-        self.json_field.is_some()
+        true
     }
 
     // --- Field/value escaping ---
@@ -739,35 +1076,16 @@ impl Backend for PostgresBackend {
         op: IrStrOp,
         pattern: &IrPattern,
         case_insensitive: bool,
-        _state: &mut ConversionState,
+        state: &mut ConversionState,
     ) -> Result<ConvertResult> {
         reject_nul_pattern("PostgreSQL", pattern)?;
-        let f = self.field_expr(field)?;
-        let is_cased = !case_insensitive;
-        let is_contains = matches!(op, IrStrOp::Contains);
-        let is_startswith = matches!(op, IrStrOp::StartsWith);
-        let is_endswith = matches!(op, IrStrOp::EndsWith);
-        let has_wildcards = pattern.has_wildcards();
-
-        let like_op = if is_cased { "LIKE" } else { "ILIKE" };
-
-        // Without wildcards or cased characters ILIKE matches exactly what `=`
-        // matches, and `=` also accepts a quoted literal on a non-text column.
-        let caseless = !pattern.parts.iter().any(|p| match p {
-            IrPatternPart::Literal(s) => s.chars().any(|c| c.to_lowercase().ne(c.to_uppercase())),
-            _ => false,
-        });
-        if is_contains || is_startswith || is_endswith || has_wildcards || !(is_cased || caseless) {
-            let val = string_literal(&like_pattern(
-                pattern,
-                is_contains || is_endswith,
-                is_contains || is_startswith,
-            ));
-            return Ok(ConvertResult::Query(format!("{f} {like_op} {val}")));
-        }
-
-        let val = string_literal(&pattern.as_plain().unwrap_or_default());
-        Ok(ConvertResult::Query(format!("{f} = {val}")))
+        let matcher = ValueMatcher::Str {
+            op,
+            pattern,
+            case_insensitive,
+        };
+        self.value_leaf(field, matcher, state)
+            .map(ConvertResult::Query)
     }
 
     fn convert_field_eq_num(
@@ -776,8 +1094,7 @@ impl Backend for PostgresBackend {
         value: NumericLiteral,
         state: &mut ConversionState,
     ) -> Result<String> {
-        let f = self.numeric_expr(field, state)?;
-        Ok(format!("{f} = {value}"))
+        self.value_leaf(field, ValueMatcher::Num(NumOp::Eq, value), state)
     }
 
     fn convert_field_eq_bool(
@@ -786,21 +1103,17 @@ impl Backend for PostgresBackend {
         value: bool,
         state: &mut ConversionState,
     ) -> Result<String> {
-        let f = self.field_expr(field)?;
-        let v = if value {
-            self.config.bool_true
-        } else {
-            self.config.bool_false
-        };
-        if self.is_text_field(field, state) {
-            return Ok(format!("{f} ILIKE '{v}'"));
-        }
-        Ok(format!("{f} = {v}"))
+        self.value_leaf(field, ValueMatcher::Bool(value), state)
     }
 
-    fn convert_field_eq_null(&self, field: &str, _state: &mut ConversionState) -> Result<String> {
-        let f = self.field_expr(field)?;
-        Ok(format!("{f} IS NULL"))
+    fn convert_field_eq_null(&self, field: &str, state: &mut ConversionState) -> Result<String> {
+        match self.source(field, state)? {
+            Some(src) => {
+                let sql = src.is_null();
+                self.wrap_subquery(&src, sql, state)
+            }
+            None => Ok(format!("{} IS NULL", self.field_expr(field)?)),
+        }
     }
 
     fn convert_field_regex(
@@ -808,24 +1121,15 @@ impl Backend for PostgresBackend {
         field: &str,
         pattern: &str,
         flags: RegexFlags,
-        _state: &mut ConversionState,
+        state: &mut ConversionState,
     ) -> Result<ConvertResult> {
         reject_nul("PostgreSQL", pattern)?;
-        let f = self.field_expr(field)?;
-        // PostgreSQL's default regex mode lets `.` match a newline even
-        // without `|s`, so a regex can over-match a multi-line value but never
-        // misses one. The `w` embedded option makes `^` and `$` match at line
-        // breaks for `|m` without changing what `.` matches.
-        let pattern = if flags.multiline {
-            with_newline_sensitive_option(pattern)
-        } else {
-            pattern.to_string()
+        let matcher = ValueMatcher::Regex {
+            pattern: regex_pattern(pattern, flags.multiline),
+            case_insensitive: flags.case_insensitive,
         };
-        let op = if flags.case_insensitive { "~*" } else { "~" };
-        Ok(ConvertResult::Query(format!(
-            "{f} {op} {}",
-            string_literal(&pattern)
-        )))
+        self.value_leaf(field, matcher, state)
+            .map(ConvertResult::Query)
     }
 
     fn convert_field_eq_cidr(
@@ -834,27 +1138,8 @@ impl Backend for PostgresBackend {
         cidr: &str,
         state: &mut ConversionState,
     ) -> Result<ConvertResult> {
-        let f = self.field_expr(field)?;
-        // The value is cast only when its text is an address of the network's
-        // family, so a value such as `-` compares as NULL instead of failing
-        // the query. A column may be of type `inet`, whose text carries a
-        // mask, so a mask is allowed there.
-        let v6 = cidr.contains(':');
-        let address = if v6 {
-            ipv6_address_pattern()
-        } else {
-            IPV4_ADDRESS_PATTERN.to_string()
-        };
-        let pattern = match (self.is_text_field(field, state), v6) {
-            (true, _) => address,
-            (false, true) => format!("{address}(/(12[0-8]|1[01][0-9]|[1-9]?[0-9]))?"),
-            (false, false) => format!("{address}(/(3[0-2]|[12]?[0-9]))?"),
-        };
-        Ok(ConvertResult::Query(format!(
-            "(CASE WHEN ({f})::text ~ {} THEN ({f})::inet END) <<= {}::cidr",
-            string_literal(&format!("^{pattern}$")),
-            string_literal(cidr)
-        )))
+        self.value_leaf(field, ValueMatcher::Cidr(cidr), state)
+            .map(ConvertResult::Query)
     }
 
     fn convert_field_compare_op(
@@ -864,34 +1149,35 @@ impl Backend for PostgresBackend {
         value: NumericLiteral,
         state: &mut ConversionState,
     ) -> Result<String> {
-        let f = self.numeric_expr(field, state)?;
-        let op_token = match op {
-            CompareOp::Lt => "<",
-            CompareOp::Lte => "<=",
-            CompareOp::Gt => ">",
-            CompareOp::Gte => ">=",
+        let op = match op {
+            CompareOp::Lt => NumOp::Lt,
+            CompareOp::Lte => NumOp::Lte,
+            CompareOp::Gt => NumOp::Gt,
+            CompareOp::Gte => NumOp::Gte,
         };
-        let val_str = value.to_string();
-        Ok(format!("{f} {op_token} {val_str}"))
+        self.value_leaf(field, ValueMatcher::Num(op, value), state)
     }
 
     fn convert_field_exists(
         &self,
         field: &str,
         exists: bool,
-        _state: &mut ConversionState,
+        state: &mut ConversionState,
     ) -> Result<String> {
-        // `->` yields a jsonb `null` for a null value and SQL NULL only when
-        // the key is absent, so it tells a null field from a missing one.
-        let f = match &self.json_field {
-            Some(json_col) => self.jsonb_value_expr(json_col, field)?,
-            None => self.field_expr(field)?,
+        let present = match self.source(field, state)? {
+            Some(src) => {
+                let sql = src.exists();
+                self.wrap_subquery(&src, sql, state)?
+            }
+            None => format!("{} IS NOT NULL", self.field_expr(field)?),
         };
-        if exists {
-            Ok(format!("{f} IS NOT NULL"))
+        Ok(if exists {
+            present
+        } else if let Some(rest) = present.strip_suffix(" IS NOT NULL") {
+            format!("{rest} IS NULL")
         } else {
-            Ok(format!("{f} IS NULL"))
-        }
+            format!("NOT {present}")
+        })
     }
 
     fn convert_field_eq_query_expr(
@@ -906,26 +1192,26 @@ impl Backend for PostgresBackend {
         Ok(resolved)
     }
 
+    /// Every value of the field against every value of the referenced
+    /// field, as the evaluator compares them: the scalars at any array
+    /// depth, numbers and booleans as text. Columns are read through
+    /// `to_jsonb`, so columns of different types compare as text.
     fn convert_field_ref(
         &self,
         field1: &str,
         field2: &str,
         op: IrStrOp,
         case_insensitive: bool,
-        _state: &mut ConversionState,
+        state: &mut ConversionState,
     ) -> Result<ConvertResult> {
-        let f1 = self.field_expr(field1)?;
-        let f2 = self.field_expr(field2)?;
-        let expr = match op {
-            IrStrOp::Exact if case_insensitive => {
-                format!("lower(({f1})::text) = lower(({f2})::text)")
-            }
-            IrStrOp::Exact => format!("{f1} = {f2}"),
-            IrStrOp::Contains | IrStrOp::StartsWith | IrStrOp::EndsWith => {
-                fieldref_substr_sql(&f1, &f2, op, case_insensitive)
-            }
+        let a = match self.source(field1, state)? {
+            Some(src) => src,
+            None => Source::Value(format!("to_jsonb({})", self.quote_column(field1)?)),
         };
-        Ok(ConvertResult::Query(expr))
+        let b = self.referenced_source(field2, state)?;
+        let sql = values::field_ref(&a, &b, op, case_insensitive);
+        self.subquery_predicate(state, &[&a, &b], |_, _| Ok(sql))
+            .map(ConvertResult::Query)
     }
 
     fn convert_keyword_str(
@@ -997,34 +1283,25 @@ impl Backend for PostgresBackend {
         rule: &SigmaRule,
         query: String,
         _index: usize,
-        _state: &ConversionState,
+        state: &ConversionState,
         output_format: &str,
     ) -> Result<String> {
-        let view_name = || {
-            let raw = match &rule.id {
-                Some(id) => id.replace('-', "_"),
-                None => rule.title.to_lowercase().replace([' ', '-'], "_"),
-            };
-            let sanitized: String = raw
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if sanitized.is_empty() {
-                "sigma_rule".to_string()
-            } else {
-                format!("sigma_{sanitized}")
-            }
-        };
-
         match output_format {
             "default" | "timescaledb" => Ok(query),
-            "view" => Ok(format!("CREATE OR REPLACE VIEW {} AS {query}", view_name())),
-            "continuous_aggregate" => Ok(format!(
-                "CREATE MATERIALIZED VIEW {} \
-                 WITH (timescaledb.continuous) AS {query} \
-                 WITH NO DATA",
-                view_name()
+            "view" => Ok(format!(
+                "CREATE OR REPLACE VIEW {} AS {query}",
+                view_name(rule)
             )),
+            "continuous_aggregate" => {
+                let mut statements = functions::helper_definitions(state);
+                statements.push(format!(
+                    "CREATE MATERIALIZED VIEW {} \
+                     WITH (timescaledb.continuous) AS {query} \
+                     WITH NO DATA",
+                    view_name(rule)
+                ));
+                Ok(statements.join(";\n\n"))
+            }
             other => Err(ConvertError::RuleConversion(format!(
                 "unknown output format: {other}"
             ))),
@@ -1090,6 +1367,24 @@ impl Backend for PostgresBackend {
         warnings: &mut Vec<String>,
     ) -> Result<Vec<String>> {
         self.convert_correlation(rule, output_format, pipeline_state, warnings)
+    }
+}
+
+/// The name of a rule's view: `sigma_` and the rule ID (or title) with
+/// every character other than an ASCII letter, digit, or `_` dropped.
+fn view_name(rule: &SigmaRule) -> String {
+    let raw = match &rule.id {
+        Some(id) => id.replace('-', "_"),
+        None => rule.title.to_lowercase().replace([' ', '-'], "_"),
+    };
+    let sanitized: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if sanitized.is_empty() {
+        "sigma_rule".to_string()
+    } else {
+        format!("sigma_{sanitized}")
     }
 }
 
