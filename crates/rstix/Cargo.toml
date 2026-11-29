@@ -191,6 +191,11 @@ harness = false
 required-features = ["serde"]
 
 [[bench]]
+name = "email_decoding"
+harness = false
+required-features = ["serde"]
+
+[[bench]]
 name = "store_query"
 harness = false
 required-features = ["store"]
