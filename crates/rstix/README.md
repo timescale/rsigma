@@ -499,7 +499,8 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 | `clock_skew_correction(b)` | `true` | Shift a caller-supplied `added_after` by the server's HTTP `Date` offset. Cursors taken from `X-TAXII-Date-Added-Last` during pagination are never shifted, and an offset over 24 hours is ignored. Turn off when the caller's own `added_after` came from the server. |
 | `client_certificate(c)` | none | [`ClientCertificate`](taxii::ClientCertificate): mTLS (PEM or PKCS#12, rustls). |
 | `allow_insecure_http(b)` | `false` | Allow `http://` (tests/interop only). |
-| `address_filter(f)` | none | Keep only destinations `f` accepts. Name lookup drops rejected addresses and fails when none remain. IP literals are checked on every request, including absolute URLs from the server. Redirects and proxies are disabled. With no filter, resolver, redirect, and proxy behavior stay unchanged. |
+| `address_filter(f)` | none | Keep only destinations `f` accepts. Name lookup drops rejected addresses and fails when none remain. IP literals are checked on every request, including absolute URLs from the server. Requests go through the proxy the environment (or `proxies`) names, and each destination is checked before the proxy sees it: an IP literal, a cloud-metadata host name when `f` rejects `169.254.169.254`, or a host that resolves locally to a rejected address is refused. Redirects are followed one hop at a time with the same check, at most 10 hops, never from HTTPS to HTTP unless `allow_insecure_http` is set, and credentials go only to the original origin. With no filter, resolver, redirect, and proxy behavior stay unchanged. |
+| `proxies(http, https, no_proxy)` | environment | Proxy URLs for `http://` and `https://` destinations and the `NO_PROXY` list, in place of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The proxy's own host is exempt from `address_filter`. |
 | `max_response_bytes(n)` | 512 MiB | Reject oversized bodies (`Content-Length` or streaming cap) → [`TaxiiError::ResponseTooLarge`](taxii::TaxiiError::ResponseTooLarge). |
 | `parse_options(o)` | default | STIX parse options for envelope objects. |
 | `status_poll_interval(d)` | 1s | Delay between status polls. |
@@ -752,7 +753,7 @@ Request invariants (all calls): `Accept: application/taxii+json;version=2.1`, `U
 | Auth secrets | `SecretString`; redacted `Debug` | Credentials never in `TaxiiError` messages |
 | Pagination headers | `TaxiiPaged<T>` exposes `X-TAXII-Date-Added-First` / `Last` | One-shot GETs and streams |
 | HTTPS | Required by default; `allow_insecure_http(true)` for tests | Spec section 3.3 |
-| Destination filter | `address_filter` rejects IP literals before the request and drops rejected DNS answers. Redirects and proxies are off while a filter is set | `TaxiiError::DestinationRejected` for a rejected literal. No filter leaves redirects and the default resolver in place |
+| Destination filter | `address_filter` rejects IP literals before the request and drops rejected DNS answers. Behind a proxy it checks each destination before the proxy sees it, and redirects are followed one hop at a time with a check per hop | `TaxiiError::DestinationRejected` for a rejected destination, `TaxiiError::Redirect` for a redirect that cannot be followed. No filter leaves redirects and the default resolver in place |
 | DELETE preflight | Requires both `can_read` and `can_write` | Spec section 5.7 |
 | Manifest Accept | TAXII + STIX media types | Spec section 5.3 |
 | DNS SRV discovery | `resolve_taxii_srv` + `TaxiiClient::discover_via_srv` | `_taxii2._tcp` records |
