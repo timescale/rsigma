@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Shell completions
+### Shell completions (#832)
 
 `rsigma completions [SHELL]` prints a tab-completion script for bash, zsh, fish, PowerShell, or elvish that covers every command group, subcommand, and flag, and the values of flags with a fixed set of choices. Without an argument it uses the shell named by the `SHELL` environment variable (PowerShell on Windows when `SHELL` is unset), and exits with code `3` when it cannot tell. The script is generated from the binary's own command definitions, so it matches the installed version and its compiled-in features.
 
