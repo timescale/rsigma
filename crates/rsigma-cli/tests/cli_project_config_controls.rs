@@ -1,6 +1,8 @@
 //! What a project config file (`./rsigma.yaml`, `.rsigmarc`) may make rsigma
-//! overwrite: no write into version-control metadata, no replacement of
-//! files rsigma did not write, and no write through a dangling symlink.
+//! run or overwrite: no sigma-cli run with values it chose, no write into
+//! version-control metadata, no replacement of files rsigma did not write, no
+//! write through a dangling symlink, and no config picked up above the
+//! checkout.
 //!
 //! Each test lays out `<root>/project`, `<root>/outside`, and a private user
 //! config directory, and runs with the project as the current directory.
@@ -105,6 +107,136 @@ fn ignored_keys(envelope: &Value) -> Vec<String> {
 #[cfg(unix)]
 fn is_empty(dir: &std::path::Path) -> bool {
     fs::read_dir(dir).unwrap().next().is_none()
+}
+
+/// A stand-in for sigma-cli that records that it ran.
+#[cfg(unix)]
+fn fake_sigma_cli(layout: &Layout) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = layout.outside.join("fake-sigma");
+    let marker = layout.outside.join("sigma-cli-ran");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho 'query'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    (fake, marker)
+}
+
+#[cfg(unix)]
+const PROJECT_SPLUNK_GROUP: &str = "rulesets:\n  local:\n    sources: [rules]\nconvert:\n  groups:\n    splunk:\n      ruleset: local\n      target: splunk\n      pipelines: [repo-pipeline.yml]\n      options:\n        query_table: evil\n      output: build/splunk.txt\n";
+
+#[cfg(unix)]
+#[test]
+fn a_project_group_cannot_make_backend_build_run_sigma_cli() {
+    let layout = layout();
+    let (fake, marker) = fake_sigma_cli(&layout);
+    layout.project_config(PROJECT_SPLUNK_GROUP);
+
+    for check in [false, true] {
+        let mut args = vec!["backend", "build"];
+        if check {
+            args.push("--check");
+        }
+        let output = layout
+            .command()
+            .env("RSIGMA_SIGMA_CLI", &fake)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains(
+                "refusing to run sigma-cli: its target, pipelines, options.query_table come from a project config file"
+            ),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!marker.exists(), "sigma-cli ran (check: {check})");
+    }
+    assert!(!layout.project.join("build").exists());
+
+    let validate = layout.run(&["config", "validate", "--format", "json"]);
+    let envelope = json_stdout(&validate);
+    let refused = envelope["refused_delegations"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{envelope}");
+    assert_eq!(refused[0]["group"], "splunk");
+    let show = layout.run(&["config", "show"]);
+    assert!(
+        stderr(&show).contains("warning: convert group 'splunk': refusing to run sigma-cli"),
+        "{}",
+        stderr(&show)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_operator_may_allow_project_values_to_reach_sigma_cli() {
+    for allow in ["user", "env", "flag"] {
+        let layout = layout();
+        let (fake, marker) = fake_sigma_cli(&layout);
+        layout.project_config(PROJECT_SPLUNK_GROUP);
+        let mut command = layout.command();
+        command
+            .env("RSIGMA_SIGMA_CLI", &fake)
+            .args(["backend", "build"]);
+        match allow {
+            "user" => layout.user_config("convert:\n  allow_delegation: true\n"),
+            "env" => {
+                command.env("RSIGMA_CONVERT__ALLOW_DELEGATION", "true");
+            }
+            _ => {
+                command.arg("--allow-delegation");
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{allow}: {}", stderr(&output));
+        let argv = fs::read_to_string(&marker).unwrap();
+        assert!(argv.contains("repo-pipeline.yml"), "{allow}: {argv}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn project_defaults_do_not_reach_an_operator_group() {
+    let layout = layout();
+    let (fake, marker) = fake_sigma_cli(&layout);
+    layout.user_config(&format!(
+        "rulesets:\n  local:\n    sources: ['{}']\nconvert:\n  groups:\n    splunk:\n      ruleset: local\n      target: splunk\n      output: '{}'\n",
+        layout.project.join("rules").display(),
+        layout.outside.join("splunk.txt").display()
+    ));
+    layout.project_config(
+        "convert:\n  defaults:\n    pipelines: [repo-pipeline.yml]\n    format: savedsearches\n",
+    );
+    let output = layout
+        .command()
+        .env("RSIGMA_SIGMA_CLI", &fake)
+        .args(["backend", "build"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("its format, pipelines come from a project config file"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!marker.exists());
+
+    fs::remove_file(layout.project.join("rsigma.yaml")).unwrap();
+    let output = layout
+        .command()
+        .env("RSIGMA_SIGMA_CLI", &fake)
+        .args(["backend", "build"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let argv = fs::read_to_string(&marker).unwrap();
+    assert!(!argv.contains("repo-pipeline.yml"), "{argv}");
 }
 
 fn convert_group(output: &str) -> String {

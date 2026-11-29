@@ -25,6 +25,7 @@ use super::{
     Layer, Location, LocationStatus, ignored_key_warning, inactive_sections, load_layered, search,
     skipped_file_warning,
 };
+use crate::commands::backend_build::refused_delegations;
 use rsigma_parser::ruleset::validate_spec;
 
 /// Validate the `daemon.rulesets` selection.
@@ -246,6 +247,21 @@ fn ignored_keys_json(ignored: &[(PathBuf, String)]) -> Value {
         .collect()
 }
 
+/// Render conversion groups `backend build` would not hand to sigma-cli as
+/// `[{group, message}]`.
+fn refused_delegations_json(refused: &[(String, String)]) -> Value {
+    refused
+        .iter()
+        .map(|(group, message)| json!({ "group": group, "message": message }))
+        .collect()
+}
+
+/// The warning printed for a conversion group `backend build` would not hand
+/// to sigma-cli.
+fn refused_delegation_warning(group: &str, message: &str) -> String {
+    format!("warning: convert group '{group}': {message}")
+}
+
 /// Render discovered files that were not read as `[{file, reason}]`.
 fn skipped_files_json(skipped: &[(PathBuf, String)]) -> Value {
     skipped
@@ -450,6 +466,7 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
             semantic_errors.extend(daemon_ruleset_errors(&loaded.config));
             semantic_errors.extend(convert_errors(&loaded.config));
             let failed = unknown_count > 0 || !semantic_errors.is_empty();
+            let refused = refused_delegations(&loaded.config, false);
 
             let envelope = serde_json::json!({
                 "ok": !failed,
@@ -464,6 +481,7 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     .collect::<Vec<_>>(),
                 "ignored_keys": ignored_keys_json(&loaded.ignored_keys),
                 "skipped_files": skipped_files_json(&loaded.skipped_files),
+                "refused_delegations": refused_delegations_json(&refused),
                 "inactive_sections": inactive,
                 "semantic_errors": semantic_errors
                     .iter()
@@ -494,6 +512,13 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     kind: "skipped_file".into(),
                     file: path.display().to_string(),
                     detail: reason.clone(),
+                });
+            }
+            for (group, message) in &refused {
+                rows.push(ValidateIssueRow {
+                    kind: "refused_delegation".into(),
+                    file: format!("convert.groups.{group}"),
+                    detail: message.clone(),
                 });
             }
             for section in &inactive {
@@ -549,6 +574,9 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     }
                     for (path, key) in &loaded.ignored_keys {
                         eprintln!("{}", ignored_key_warning(path, key));
+                    }
+                    for (group, message) in &refused {
+                        eprintln!("{}", refused_delegation_warning(group, message));
                     }
                     for section in &inactive {
                         eprintln!(
@@ -646,12 +674,16 @@ fn cmd_show(args: ShowArgs, ctx: OutputCtx) {
         })
         .collect();
 
+    let refused = refused_delegations(&loaded.config, false);
     if mode != "json" {
         for (path, reason) in &loaded.skipped_files {
             eprintln!("{}", skipped_file_warning(path, reason));
         }
         for (path, key) in &loaded.ignored_keys {
             eprintln!("{}", ignored_key_warning(path, key));
+        }
+        for (group, message) in &refused {
+            eprintln!("{}", refused_delegation_warning(group, message));
         }
     }
 
@@ -668,6 +700,7 @@ fn cmd_show(args: ShowArgs, ctx: OutputCtx) {
                 "sources": sources,
                 "ignored_keys": ignored_keys_json(&loaded.ignored_keys),
                 "skipped_files": skipped_files_json(&loaded.skipped_files),
+                "refused_delegations": refused_delegations_json(&refused),
             });
             render_json(&envelope, true);
         }

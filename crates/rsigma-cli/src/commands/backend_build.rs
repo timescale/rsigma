@@ -43,10 +43,16 @@ pub(crate) struct BackendBuildArgs {
     /// differs from what a build would write.
     #[arg(long)]
     pub check: bool,
+
+    /// Let groups that delegate to sigma-cli use a target, format, pipeline,
+    /// or option set by a project config file (`./rsigma.yaml`, `.rsigmarc`).
+    #[arg(long)]
+    pub allow_delegation: bool,
 }
 
 /// What the operator allowed, from flags and operator config layers.
 struct BuildPolicy {
+    allow_delegation: bool,
     allow_overwrite: bool,
 }
 
@@ -168,6 +174,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
     }
     let specs = config.rulesets.clone().unwrap_or_default();
     let policy = BuildPolicy {
+        allow_delegation: args.allow_delegation || convert.allow_delegation.unwrap_or(false),
         allow_overwrite: config
             .global
             .as_ref()
@@ -200,7 +207,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
     for name in selected {
         let group = &groups[&name];
         let effective = convert.effective(group);
-        match build_group(&name, &effective, &specs, &ctx) {
+        match build_group(&name, &effective, &specs, &ctx, &policy) {
             GroupResult::Converted(output) => {
                 let status = if args.check {
                     let drifted = check_group(&output);
@@ -331,6 +338,7 @@ fn build_group(
     group: &ConvertGroupPartial,
     specs: &BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
     ctx: &OutputCtx,
+    policy: &BuildPolicy,
 ) -> GroupResult {
     let Some(ruleset_name) = group.ruleset.as_deref() else {
         return GroupResult::ConfigFailed("no ruleset is set".to_string());
@@ -465,6 +473,10 @@ fn build_group(
         };
     }
 
+    if let Some(message) = refused_delegation(group, policy.allow_delegation) {
+        return GroupResult::ConfigFailed(message);
+    }
+
     // Delegated targets are materialized so sigma-cli reads a stable tree.
     let materialized = match crate::ruleset::build::materialize_temp(&resolved, spec) {
         Ok(dir) => dir,
@@ -531,6 +543,52 @@ fn build_group(
         output_root: group.output_root.clone(),
         query_text: delegated.raw,
     })
+}
+
+/// Every configured group a build would refuse to hand to sigma-cli, as
+/// `(group, message)` in group name order. `allowed` is the operator's
+/// `--allow-delegation`, which `config validate` and `config show` lack.
+pub(crate) fn refused_delegations(
+    config: &crate::config::RsigmaConfigPartial,
+    allowed: bool,
+) -> Vec<(String, String)> {
+    let Some(convert) = config.convert.as_ref() else {
+        return Vec::new();
+    };
+    let allowed = allowed || convert.allow_delegation.unwrap_or(false);
+    convert
+        .groups
+        .iter()
+        .flatten()
+        .filter_map(|(name, group)| {
+            let effective = convert.effective(group);
+            let target = effective.target.as_deref()?;
+            let options: HashMap<String, String> = effective
+                .options
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if try_native_backend(target, &options).is_some() {
+                return None;
+            }
+            refused_delegation(&effective, allowed).map(|message| (name.clone(), message))
+        })
+        .collect()
+}
+
+/// Why `group`, which delegates to sigma-cli, may not run: sigma-cli would
+/// receive a target, format, pipeline, or option from a project config file
+/// and the operator has not allowed that. `None` when it may run.
+pub(crate) fn refused_delegation(group: &ConvertGroupPartial, allowed: bool) -> Option<String> {
+    let keys = group.delegated_project_values();
+    if allowed || keys.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "refusing to run sigma-cli: its {} come from a project config file; allow it with convert.allow_delegation: true in --config, the user or system config, RSIGMA_CONVERT__ALLOW_DELEGATION=true, or --allow-delegation",
+        keys.join(", ")
+    ))
 }
 
 /// Conversion outcomes indexed for matching back to ruleset documents.
@@ -710,6 +768,7 @@ fn write_if_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Merge;
 
     const OWNER: ArtifactOwner<'static> = ArtifactOwner {
         group: "g",
@@ -805,5 +864,33 @@ mod tests {
 
         assert!(write_if_changed(&path, "q", None, &OWNER).unwrap());
         assert!(outside.path().join("q.txt").is_file());
+    }
+
+    fn delegated_group(yaml: &str) -> ConvertGroupPartial {
+        let mut group: ConvertGroupPartial = yaml_serde::from_str(yaml).unwrap();
+        group.mark_project_values();
+        group
+    }
+
+    #[test]
+    fn delegation_is_refused_for_project_values_unless_allowed() {
+        let group = delegated_group("ruleset: r\ntarget: splunk\noutput: build/q.txt\n");
+        let message = refused_delegation(&group, false).unwrap();
+        assert!(
+            message.contains("its target come from a project config file"),
+            "{message}"
+        );
+        assert!(refused_delegation(&group, true).is_none());
+
+        let operator: ConvertGroupPartial =
+            yaml_serde::from_str("ruleset: r\ntarget: splunk\noutput: build/q.txt\n").unwrap();
+        assert!(refused_delegation(&operator, false).is_none());
+        let project_defaults = delegated_group("pipelines: [evil.yml]\noptions:\n  k: v\n");
+        let merged = project_defaults.merge(operator);
+        let message = refused_delegation(&merged, false).unwrap();
+        assert!(
+            message.contains("its pipelines, options.k come from"),
+            "{message}"
+        );
     }
 }

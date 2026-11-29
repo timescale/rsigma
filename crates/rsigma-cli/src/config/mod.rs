@@ -414,6 +414,12 @@ pub(crate) fn discover(explicit: Option<&Path>) -> Vec<PathBuf> {
 /// They are honored from `--config`, the user and system config files,
 /// `RSIGMA_*` environment variables, and flags. A write path a project file
 /// may set is kept only while [`project_write_refusal`] accepts it.
+///
+/// The conversion values sigma-cli receives (`target`, `format`,
+/// `pipelines`, `options`) stay in the merged config, marked in
+/// [`ConvertGroupPartial::project_values`], because native backends may use
+/// them; `backend build` refuses to delegate a group that would pass one on
+/// unless the operator sets `convert.allow_delegation`.
 pub(crate) struct ProtectedKey {
     /// Dotted config path, as printed in warnings and docs.
     pub key: &'static str,
@@ -761,6 +767,16 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
     },
     // Opt-ins only an operator may give.
     ProtectedKey {
+        key: "convert.allow_delegation",
+        strip: |c, _| {
+            take_true(
+                c.convert
+                    .as_mut()
+                    .map(|convert| &mut convert.allow_delegation),
+            )
+        },
+    },
+    ProtectedKey {
         key: "global.allow_project_overwrite",
         strip: |c, _| take_true(c.global.as_mut().map(|g| &mut g.allow_project_overwrite)),
     },
@@ -944,6 +960,7 @@ fn mark_project_values(config: &mut RsigmaConfigPartial, project_dir: &Path) {
         if group.output.is_some() {
             group.output_root = Some(root.clone());
         }
+        group.mark_project_values();
     }
 }
 
@@ -1718,9 +1735,9 @@ daemon:
     }
 
     #[test]
-    fn project_layers_may_not_opt_in_to_overwrites() {
+    fn project_layers_may_not_opt_in_to_delegation_or_overwrites() {
         let dir = tempfile::tempdir().unwrap();
-        let body = "global:\n  allow_project_overwrite: true\n";
+        let body = "global:\n  allow_project_overwrite: true\nconvert:\n  allow_delegation: true\n";
         let path = write_config(dir.path(), ".rsigmarc", body);
         let loaded = load_files(vec![(path.clone(), Layer::ProjectRc)]).unwrap();
         let keys: Vec<&str> = loaded
@@ -1728,14 +1745,14 @@ daemon:
             .iter()
             .map(|(_, k)| k.as_str())
             .collect();
-        assert_eq!(keys, ["global.allow_project_overwrite"]);
+        assert_eq!(
+            keys,
+            ["convert.allow_delegation", "global.allow_project_overwrite"]
+        );
         for layer in [Layer::User, Layer::Explicit] {
             let loaded = load_files(vec![(path.clone(), layer)]).unwrap();
             assert!(loaded.ignored_keys.is_empty());
-            assert_eq!(
-                loaded.config.global.unwrap().allow_project_overwrite,
-                Some(true)
-            );
+            assert_eq!(loaded.config.convert.unwrap().allow_delegation, Some(true));
         }
         let off = write_config(
             dir.path(),
@@ -1789,6 +1806,34 @@ daemon:
         ])
         .unwrap();
         assert_eq!(loaded.config.origin, schema::ProjectOrigin::default());
+    }
+
+    #[test]
+    fn project_convert_values_are_tracked_through_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write_config(
+            dir.path(),
+            "config.yaml",
+            "convert:\n  defaults:\n    options:\n      operator: 'yes'\n  groups:\n    operator:\n      ruleset: r\n      target: splunk\n      output: /srv/q.txt\n",
+        );
+        let project = write_config(
+            dir.path(),
+            "rsigma.yaml",
+            "convert:\n  defaults:\n    pipelines: [evil.yml]\n    options:\n      project: 'yes'\n  groups:\n    project:\n      ruleset: r\n      target: splunk\n      output: build/q.txt\n",
+        );
+        let loaded = load_files(vec![(user, Layer::User), (project, Layer::ProjectYaml)]).unwrap();
+        let convert = loaded.config.convert.unwrap();
+        let groups = convert.groups.as_ref().unwrap();
+        let operator = convert.effective(&groups["operator"]);
+        assert_eq!(
+            operator.delegated_project_values(),
+            ["pipelines", "options.project"]
+        );
+        let project = convert.effective(&groups["project"]);
+        assert_eq!(
+            project.delegated_project_values(),
+            ["target", "pipelines", "options.project"]
+        );
     }
 
     #[cfg(unix)]
