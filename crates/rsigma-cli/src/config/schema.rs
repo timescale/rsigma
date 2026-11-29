@@ -739,6 +739,10 @@ pub(crate) struct EnginePartial {
     /// event fields at match time: `allow`, `warn` (default), or `reject`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_placeholders: Option<String>,
+    /// Steps one runtime placeholder match may take before it stops and
+    /// does not match (default 1000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_placeholder_budget: Option<u64>,
     /// Cross-rule Aho-Corasick pre-filter. Ignored unless built with `daachorse-index`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_rule_ac: Option<bool>,
@@ -766,6 +770,9 @@ impl Merge for EnginePartial {
             allow_remote_include: over.allow_remote_include.or(self.allow_remote_include),
             strict_rules: over.strict_rules.or(self.strict_rules),
             runtime_placeholders: over.runtime_placeholders.or(self.runtime_placeholders),
+            runtime_placeholder_budget: over
+                .runtime_placeholder_budget
+                .or(self.runtime_placeholder_budget),
             cross_rule_ac: over.cross_rule_ac.or(self.cross_rule_ac),
             match_detail: over.match_detail.or(self.match_detail),
             egress_policy: over.egress_policy.or(self.egress_policy),
@@ -1152,6 +1159,10 @@ pub(crate) struct EvalPartial {
     /// (`--runtime-placeholders`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_placeholders: Option<String>,
+    /// Steps one runtime placeholder match may take before it stops and
+    /// does not match (`--runtime-placeholder-budget`, default 1000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_placeholder_budget: Option<u64>,
     /// Finding wire shape: `native` or `ocsf` (`--finding-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_format: Option<String>,
@@ -1183,6 +1194,9 @@ impl Merge for EvalPartial {
             output: over.output.or(self.output),
             fail_on_detection: over.fail_on_detection.or(self.fail_on_detection),
             runtime_placeholders: over.runtime_placeholders.or(self.runtime_placeholders),
+            runtime_placeholder_budget: over
+                .runtime_placeholder_budget
+                .or(self.runtime_placeholder_budget),
             finding_format: over.finding_format.or(self.finding_format),
             ocsf_version: over.ocsf_version.or(self.ocsf_version),
             schema: merge_opt(self.schema, over.schema),

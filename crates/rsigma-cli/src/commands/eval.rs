@@ -214,6 +214,13 @@ pub(crate) struct EvalArgs {
     #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = crate::runtime_placeholders::POLICIES, default_value = "warn")]
     pub runtime_placeholders: String,
 
+    /// Steps one runtime placeholder match may take. A match that runs out
+    /// stops and does not match, and neither does its `neq` form, so a
+    /// filter cannot suppress a detection that way; each run-out is logged,
+    /// naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    #[arg(long = "runtime-placeholder-budget", value_name = "STEPS", default_value_t = rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, value_parser = clap::value_parser!(u64).range(1..))]
+    pub runtime_placeholder_budget: u64,
+
     /// Enable bloom-filter pre-filtering of positive substring matchers.
     /// See `rsigma engine daemon --help` for the trade-off.
     #[arg(long = "bloom-prefilter")]
@@ -466,6 +473,15 @@ fn overlay_eval_config(
         {
             args.runtime_placeholders = v;
         }
+        if !explicit("runtime_placeholder_budget")
+            && let Some(v) = eval.runtime_placeholder_budget
+        {
+            if v == 0 {
+                eprintln!("runtime_placeholder_budget must be at least 1");
+                std::process::exit(crate::exit_code::CONFIG_ERROR);
+            }
+            args.runtime_placeholder_budget = v;
+        }
         if let Some(schema) = eval.schema {
             if !explicit("schema_routing")
                 && let Some(v) = schema.routing
@@ -568,6 +584,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         syslog_strip_bom,
         fail_on_detection: _,
         runtime_placeholders,
+        runtime_placeholder_budget,
         bloom_prefilter,
         bloom_max_bytes,
         #[cfg(feature = "daachorse-index")]
@@ -732,6 +749,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
             &runtime_placeholders,
         ),
+        runtime_placeholder_budget,
         quiet: renderer.ctx().quiet,
         include_event,
         match_detail,
@@ -765,6 +783,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             syslog_strip_bom,
             observe_ref,
         );
+        engine_options.report_budget_run_outs(&router.runtime_placeholder_budget_exceeded_rules());
         renderer.flush();
         if let Some(octx) = observe_ref {
             render_field_report(octx);
@@ -848,6 +867,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         syslog_strip_bom,
         fail_on_detection: _,
         runtime_placeholders,
+        runtime_placeholder_budget,
         bloom_prefilter,
         bloom_max_bytes,
         #[cfg(feature = "daachorse-index")]
@@ -1001,6 +1021,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
             &runtime_placeholders,
         ),
+        runtime_placeholder_budget,
         quiet: renderer.ctx().quiet,
         include_event,
         match_detail,
@@ -1281,6 +1302,12 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
         print_schema_pruning(&engines.schema_pruning_summary());
     }
+    engine_options.report_budget_run_outs(&rsigma_eval::BudgetRunOut::merge(
+        engines
+            .units()
+            .iter()
+            .map(|unit| unit.engine.runtime_placeholder_budget_exceeded_rules()),
+    ));
 
     renderer.flush();
     if let Some(octx) = observe_ref {
@@ -1571,6 +1598,7 @@ fn count_ruleset_match(
 #[derive(Clone)]
 struct EngineOptions {
     runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy,
+    runtime_placeholder_budget: u64,
     quiet: bool,
     include_event: bool,
     match_detail: MatchDetailLevel,
@@ -1584,6 +1612,7 @@ struct EngineOptions {
 impl EngineOptions {
     fn apply_to_engine(&self, engine: &mut Engine) {
         engine.set_reject_runtime_placeholders(self.runtime_placeholders.rejects());
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         engine.set_include_event(self.include_event);
         engine.set_match_detail(self.match_detail);
         if let Some(budget) = self.bloom_max_bytes {
@@ -1601,7 +1630,33 @@ impl EngineOptions {
         self.runtime_placeholders.report(rules, self.quiet);
     }
 
+    /// Name each rule whose runtime placeholder matches ran out of budget.
+    fn report_budget_run_outs(&self, run_outs: &[rsigma_eval::BudgetRunOut]) {
+        if self.quiet {
+            return;
+        }
+        for run_out in run_outs {
+            let id = run_out
+                .id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            let events = if run_out.evaluations == 1 {
+                "1 event".to_string()
+            } else {
+                format!("{} events", run_out.evaluations)
+            };
+            eprintln!(
+                "warning: rule '{}'{id} ran out of its runtime placeholder budget of {} steps on \
+                 {events}; the items that ran out did not match there, so a filter on them did not \
+                 suppress the rule. Raise --runtime-placeholder-budget to let them finish.",
+                run_out.title, self.runtime_placeholder_budget
+            );
+        }
+    }
+
     fn apply_to_router(&self, router: &mut SchemaRouter) {
+        router.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         if let Some(budget) = self.bloom_max_bytes {
             router.set_bloom_max_bytes(budget);
         }
@@ -1612,6 +1667,7 @@ impl EngineOptions {
 
     fn apply_to_correlation(&self, engine: &mut CorrelationEngine) {
         engine.set_reject_runtime_placeholders(self.runtime_placeholders.rejects());
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         engine.set_include_event(self.include_event);
         engine.set_match_detail(self.match_detail);
         if let Some(budget) = self.bloom_max_bytes {
@@ -1804,6 +1860,7 @@ fn cmd_eval_with_correlations(
     if dump_correlation_state {
         dump_correlation_snapshot(&engine);
     }
+    options.report_budget_run_outs(&engine.runtime_placeholder_budget_exceeded_rules());
     had_matches
 }
 
@@ -1854,7 +1911,7 @@ fn cmd_eval_detection_only(
         "Rules loaded",
     );
 
-    match event_source {
+    let had_matches = match event_source {
         EventSource::SingleJson(json_str) => {
             let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
@@ -1962,7 +2019,9 @@ fn cmd_eval_detection_only(
             }
             match_count > 0
         }
-    }
+    };
+    options.report_budget_run_outs(&engine.runtime_placeholder_budget_exceeded_rules());
+    had_matches
 }
 
 // ---------------------------------------------------------------------------
@@ -2449,6 +2508,29 @@ mod tests {
 
     fn partial(yaml: &str) -> config::RsigmaConfigPartial {
         yaml_serde::from_str(yaml).expect("valid partial")
+    }
+
+    #[test]
+    fn runtime_placeholder_budget_flag_beats_config_file() {
+        let (mut args, matches) = parse(&["eval", "--rules", "/r"]);
+        assert_eq!(
+            args.runtime_placeholder_budget,
+            rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
+        );
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholder_budget: 500\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 500);
+        let (mut args, matches) =
+            parse(&["eval", "--rules", "/r", "--runtime-placeholder-budget", "7"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholder_budget: 500\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 7);
     }
 
     #[test]

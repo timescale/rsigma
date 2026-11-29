@@ -3,6 +3,8 @@ use prometheus::{
     Opts, Registry, TextEncoder,
 };
 use rsigma_runtime::MetricsHook;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -15,6 +17,9 @@ pub struct Metrics {
     pub correlation_rules_loaded: IntGauge,
     pub rule_parse_errors: IntGauge,
     pub runtime_placeholder_rules: IntGauge,
+    pub runtime_placeholder_budget_exceeded: IntCounter,
+    /// The engine total last folded into `runtime_placeholder_budget_exceeded`.
+    runtime_placeholder_budget_exceeded_seen: Arc<AtomicU64>,
     pub correlation_state_entries: IntGauge,
     pub correlation_future_events_skipped: IntCounter,
     pub correlation_absence_pending: IntGauge,
@@ -226,6 +231,11 @@ impl Metrics {
         let runtime_placeholder_rules = IntGauge::with_opts(Opts::new(
             "rsigma_runtime_placeholder_rules",
             "Loaded rules that fill expand placeholders from event fields at match time",
+        ))
+        .unwrap();
+        let runtime_placeholder_budget_exceeded = IntCounter::with_opts(Opts::new(
+            "rsigma_runtime_placeholder_budget_exceeded_total",
+            "Runtime placeholder matches that ran out of their step budget and did not match",
         ))
         .unwrap();
         let correlation_state_entries = IntGauge::with_opts(Opts::new(
@@ -522,6 +532,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(runtime_placeholder_rules.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(runtime_placeholder_budget_exceeded.clone()))
             .unwrap();
         registry
             .register(Box::new(correlation_state_entries.clone()))
@@ -1796,6 +1809,8 @@ impl Metrics {
             correlation_rules_loaded,
             rule_parse_errors,
             runtime_placeholder_rules,
+            runtime_placeholder_budget_exceeded,
+            runtime_placeholder_budget_exceeded_seen: Arc::new(AtomicU64::new(0)),
             correlation_state_entries,
             correlation_future_events_skipped,
             correlation_absence_pending,
@@ -2060,6 +2075,18 @@ impl Metrics {
         if ambiguous_total > ambiguous_prev {
             self.events_ambiguous_logsource
                 .inc_by(ambiguous_total - ambiguous_prev);
+        }
+    }
+
+    /// Fold the processor's runtime placeholder budget run-outs, a total
+    /// that survives reloads, into the counter.
+    pub fn update_runtime_placeholder_budget_metrics(&self, total: u64) {
+        let seen = self
+            .runtime_placeholder_budget_exceeded_seen
+            .fetch_max(total, Ordering::Relaxed);
+        if total > seen {
+            self.runtime_placeholder_budget_exceeded
+                .inc_by(total - seen);
         }
     }
 

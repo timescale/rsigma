@@ -228,6 +228,9 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 allow_remote_include: Some(false),
                 strict_rules: Some(false),
                 runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
+                runtime_placeholder_budget: Some(
+                    rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+                ),
                 cross_rule_ac: Some(false),
                 match_detail: Some(MATCH_DETAIL.to_string()),
                 egress_policy: Some(EGRESS_POLICY.to_string()),
@@ -290,6 +293,9 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             output: None,
             fail_on_detection: Some(false),
             runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
+            runtime_placeholder_budget: Some(
+                rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+            ),
             finding_format: None,
             ocsf_version: None,
             schema: Some(SchemaPartial {

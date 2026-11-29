@@ -278,3 +278,89 @@ fn daemon_warns_and_reports_the_metric() {
     let logs = daemon.stderr_lines().join("\n");
     assert!(logs.contains("known_cdcs"), "{logs}");
 }
+
+/// The filter's `known_cdcs` holds 16 values, which a budget of 5 steps
+/// cannot read, so the filter fails open and the rule fires.
+const ARRAY_EVENT: &str = r#"{"EventID": 4886, "Attributes": "cdc:DC07.lab.local", "known_cdcs": ["DC00.lab.local", "DC01.lab.local", "DC02.lab.local", "DC03.lab.local", "DC04.lab.local", "DC05.lab.local", "DC06.lab.local", "DC07.lab.local", "DC08.lab.local", "DC09.lab.local", "DC10.lab.local", "DC11.lab.local", "DC12.lab.local", "DC13.lab.local", "DC14.lab.local", "DC15.lab.local"]}"#;
+
+const BUDGET_WARNING: &str = "rule 'Known DCs' (6b1b0a52-0000-4000-8000-000000000001) ran out of its runtime placeholder budget of 5 steps";
+
+#[test]
+fn eval_budget_fails_the_filter_open_and_warns_naming_the_rule() {
+    let dir = rules_dir();
+    let output = rsigma_isolated()
+        .args(["engine", "eval", "-r"])
+        .arg(dir.path())
+        .args(["--runtime-placeholders", "allow", "-e", ARRAY_EVENT])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Known DCs"), "{stdout}");
+
+    let output = rsigma_isolated()
+        .args(["engine", "eval", "-r"])
+        .arg(dir.path())
+        .args(["--runtime-placeholders", "allow"])
+        .args(["--runtime-placeholder-budget", "5", "-e", ARRAY_EVENT])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Known DCs"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(BUDGET_WARNING), "{stderr}");
+
+    let config_dir = TempDir::new().unwrap();
+    let config = config_dir.path().join("rsigma.yaml");
+    std::fs::write(&config, "eval:\n  runtime_placeholder_budget: 5\n").unwrap();
+    let output = rsigma_isolated()
+        .args(["engine", "eval", "--config"])
+        .arg(&config)
+        .arg("-r")
+        .arg(dir.path())
+        .args(["--runtime-placeholders", "allow", "-e", ARRAY_EVENT])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Known DCs"));
+    rsigma_isolated()
+        .args(["engine", "eval", "-r"])
+        .arg(dir.path())
+        .args(["--runtime-placeholder-budget", "0", "-e", ARRAY_EVENT])
+        .assert()
+        .failure();
+}
+
+#[cfg(feature = "daemon")]
+#[test]
+fn daemon_budget_run_outs_move_the_metric() {
+    let dir = rules_dir();
+    let daemon = common::DaemonProcess::spawn_http_with_args(
+        dir.path().to_str().unwrap(),
+        &["--runtime-placeholder-budget", "5"],
+    );
+    let (_, body) = common::http_get(&daemon.url("/metrics"));
+    assert!(
+        body.lines()
+            .any(|line| line == "rsigma_runtime_placeholder_budget_exceeded_total 0"),
+        "{body}"
+    );
+    let (status, _) = common::http_post(&daemon.url("/api/v1/events"), ARRAY_EVENT);
+    assert_eq!(status, 200);
+    let wait = std::time::Duration::from_secs(10);
+    common::poll_until(wait, || {
+        let (_, body) = common::http_get(&daemon.url("/metrics"));
+        body.lines()
+            .any(|line| line == "rsigma_runtime_placeholder_budget_exceeded_total 1")
+            .then_some(())
+    })
+    .expect("the budget run-out was not counted");
+    common::poll_until(wait, || {
+        daemon
+            .stderr_lines()
+            .join("\n")
+            .contains(BUDGET_WARNING)
+            .then_some(())
+    })
+    .expect("the budget run-out was not logged");
+}

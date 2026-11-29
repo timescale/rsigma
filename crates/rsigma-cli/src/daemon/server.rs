@@ -337,6 +337,8 @@ pub struct DaemonConfig {
     pub strict_rules: bool,
     /// What a rule load does with rules that have runtime placeholders.
     pub runtime_placeholders: rsigma_runtime::RuntimePlaceholderPolicy,
+    /// Steps one runtime placeholder match may take.
+    pub runtime_placeholder_budget: u64,
     /// Enable opt-in bloom-filter pre-filtering of positive substring
     /// matchers. Off by default; benefit is workload-dependent.
     pub bloom_prefilter: bool,
@@ -669,6 +671,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     engine.set_allow_remote_include(config.allow_remote_include);
     engine.set_strict_rules(config.strict_rules);
     engine.set_runtime_placeholder_policy(config.runtime_placeholders);
+    engine.set_runtime_placeholder_budget(config.runtime_placeholder_budget);
     engine.set_follow_external_links(crate::follow_external_links());
     engine.set_match_detail(config.match_detail);
     engine.set_require_tenant(config.tenancy.enabled);
@@ -4419,6 +4422,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
         state.processor.logsource_pruned_total(),
         state.processor.logsource_absent_total(),
         state.processor.logsource_ambiguous_total(),
+    );
+    state.metrics.update_runtime_placeholder_budget_metrics(
+        state.processor.runtime_placeholder_budget_exceeded_total(),
     );
     state
         .metrics
