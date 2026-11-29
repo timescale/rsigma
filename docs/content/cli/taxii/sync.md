@@ -24,6 +24,12 @@ When `--api-root` is omitted, the client runs TAXII discovery and uses the serve
 
 Re-running sync against the same store is idempotent: unchanged objects increment `objects_deduplicated` rather than `objects_added`.
 
+### Network egress
+
+{{ added "unreleased" }} Every request follows the `default` [egress policy](../../reference/security.md#http-egress-policy-ssrf-defense): a server, API root, absolute URL, or redirect that leads to a link-local or cloud-metadata address fails with `destination address rejected` before anything connects to it. Loopback and private addresses stay reachable, so an internal TAXII server works.
+
+The command goes through the proxy `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` names, and `NO_PROXY` hosts go direct. Behind a proxy, each destination is checked before the request reaches the proxy: an IP literal or a cloud-metadata host name (such as `metadata.google.internal`) the policy denies is refused, and so is a host that resolves locally to a denied address. Redirects are followed one hop at a time with the same check per hop, at most 10 hops, never from HTTPS to HTTP, and credentials are sent only to the original scheme, host, and port.
+
 ## Flags
 
 ### Required

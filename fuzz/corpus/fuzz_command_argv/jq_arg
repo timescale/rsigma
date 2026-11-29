@@ -1,0 +1,6 @@
+jq
+-n
+--arg
+h
+${detection.fields.Host}
+$h

@@ -3,8 +3,10 @@
 //!
 //! Modeled on [`StdinSource`](super::StdinSource) but fed by an accept loop, so
 //! co-located log shippers (rsyslog `omuxsock`, syslog-ng `unix-stream`,
-//! Vector, Fluent Bit) can connect concurrently. Each line becomes one
-//! [`RawEvent`]; acks are a no-op (a raw stream has no per-message ack).
+//! Vector, Fluent Bit) can connect concurrently, up to
+//! [`MAX_UNIX_CONNECTIONS`] at once; further clients wait in the kernel
+//! backlog until a connection closes. Each line becomes one [`RawEvent`];
+//! acks are a no-op (a raw stream has no per-message ack).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::time::Instant;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::line_framer::{FramedLine, LineFramer, MAX_LINE_BYTES};
 use super::unix::{UnixSocketGuard, bind_unix_listener};
@@ -27,6 +29,11 @@ const CHANNEL_CAPACITY: usize = 1024;
 
 /// Bytes a connection reader asks for in one read.
 const READ_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Most connections a `unix://` source reads at once. Each holds a read
+/// buffer and up to one partial line, so the cap bounds the memory local
+/// clients can pin.
+const MAX_UNIX_CONNECTIONS: usize = 1024;
 
 /// Reads events from a Unix domain socket, one record per line.
 ///
@@ -50,25 +57,43 @@ impl UnixSocketSource {
         path: &Path,
         metrics: Option<Arc<dyn MetricsHook>>,
     ) -> std::io::Result<Self> {
+        Self::bind_with_limit(path, metrics, MAX_UNIX_CONNECTIONS).await
+    }
+
+    async fn bind_with_limit(
+        path: &Path,
+        metrics: Option<Arc<dyn MetricsHook>>,
+        max_connections: usize,
+    ) -> std::io::Result<Self> {
         let (listener, guard) = bind_unix_listener(path).await?;
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        tokio::spawn(accept_loop(listener, tx, metrics));
+        let slots = Arc::new(Semaphore::new(max_connections.max(1)));
+        tokio::spawn(accept_loop(listener, tx, metrics, slots));
         Ok(Self { rx, _guard: guard })
     }
 }
 
-/// Accept connections, spawning one reader task per connection. Ends when every
-/// reader has dropped the shared sender (the channel receiver closed on
-/// shutdown) or is aborted with the daemon.
+/// Accept connections, spawning one reader task per connection while a
+/// connection slot is free. Ends when every reader has dropped the shared
+/// sender (the channel receiver closed on shutdown) or is aborted with the
+/// daemon.
 async fn accept_loop(
     listener: UnixListener,
     tx: mpsc::Sender<String>,
     metrics: Option<Arc<dyn MetricsHook>>,
+    slots: Arc<Semaphore>,
 ) {
     loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
         match listener.accept().await {
             Ok((stream, _addr)) => {
-                tokio::spawn(read_connection(stream, tx.clone(), metrics.clone()));
+                let (tx, metrics) = (tx.clone(), metrics.clone());
+                tokio::spawn(async move {
+                    read_connection(stream, tx, metrics).await;
+                    drop(slot);
+                });
             }
             Err(e) => {
                 tracing::warn!(error = %e, "unix socket accept failed");
@@ -204,6 +229,35 @@ mod tests {
 
         let event = source.recv().await.unwrap();
         assert_eq!(event.payload, "{\"ok\":true}");
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_cap_wait_for_a_free_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ingest.sock");
+        let mut source = UnixSocketSource::bind_with_limit(&path, None, 1)
+            .await
+            .unwrap();
+
+        let mut first = UnixStream::connect(&path).await.unwrap();
+        first.write_all(b"{\"n\":1}\n").await.unwrap();
+        assert_eq!(source.recv().await.unwrap().payload, "{\"n\":1}");
+
+        let mut second = UnixStream::connect(&path).await.unwrap();
+        second.write_all(b"{\"n\":2}\n").await.unwrap();
+        let waiting =
+            tokio::time::timeout(std::time::Duration::from_millis(200), source.recv()).await;
+        assert!(
+            waiting.is_err(),
+            "the second connection was read past the cap"
+        );
+
+        drop(first);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), source.recv())
+            .await
+            .expect("the second connection is read once the first closes")
+            .unwrap();
+        assert_eq!(event.payload, "{\"n\":2}");
     }
 
     #[tokio::test]

@@ -46,6 +46,8 @@ taxii = [
   "dep:sha2",
   "dep:p12-keystore",
   "dep:tracing",
+  "dep:hyper-util",
+  "dep:http",
 ]
 taxii-store = ["taxii", "store"]
 
@@ -69,9 +71,11 @@ regex = { version = "1", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "query"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"], optional = true }
 secrecy = { version = "0.10", optional = true }
 futures = { version = "0.3", optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"], optional = true }
+http = { version = "1", optional = true }
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config", "dnssec-ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring", "logging"], optional = true }
 rustls-pki-types = { version = "1.9", features = ["std"], optional = true }

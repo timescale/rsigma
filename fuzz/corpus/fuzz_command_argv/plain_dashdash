@@ -1,0 +1,3 @@
+whois
+--
+${detection.fields.Host}

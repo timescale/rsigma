@@ -290,6 +290,28 @@ fn ingest_forwards_the_lines_around_invalid_utf8() {
 }
 
 #[test]
+fn ingest_forwards_every_line_of_a_large_body() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http(rule.path().to_str().unwrap());
+
+    let mut body = Vec::new();
+    for i in 0..20_000 {
+        body.extend_from_slice(format!("{{\"CommandLine\":\"benign {i}\"}}\n").as_bytes());
+    }
+    body.extend_from_slice(b"{\"CommandLine\":\"malware.exe last\"}");
+    let (status, response) = post_bytes(&daemon.url("/api/v1/events"), body);
+    assert_eq!(status, 200, "{response}");
+    let v: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(v["accepted"], 20_001);
+    poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get(&daemon.url("/api/v1/status"));
+        let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+        (v["detection_matches"].as_u64()? >= 1).then_some(())
+    })
+    .expect("the final line without a newline should be evaluated");
+}
+
+#[test]
 fn ingest_with_an_over_long_line_forwards_nothing() {
     let rule = temp_file(".yml", SIMPLE_RULE);
     let daemon = DaemonProcess::spawn_http(rule.path().to_str().unwrap());

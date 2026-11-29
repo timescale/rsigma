@@ -343,13 +343,6 @@ impl WebhookSink {
             }
         }
 
-        // A denied IP-literal URL will not change on retry.
-        if let Err(denial) = self.client.check_url(&url) {
-            return Err(RuntimeError::Permanent(format!(
-                "webhook {}: {denial}",
-                self.id
-            )));
-        }
         let mut req = self
             .client
             .inner()
@@ -360,16 +353,30 @@ impl WebhookSink {
             req = req.body(b.clone());
         }
 
+        let req = req.build().map_err(|e| {
+            RuntimeError::Permanent(format!(
+                "webhook {}: invalid request: {}",
+                self.id,
+                crate::egress::error_chain(&e)
+            ))
+        })?;
         let started = std::time::Instant::now();
-        let resp = match req.send().await {
+        let resp = match self.client.send(req).await {
             Ok(r) => r,
+            // A destination the egress policy refuses will not change on
+            // retry.
+            Err(crate::egress::SendError::Denied(denial)) => {
+                return Err(RuntimeError::Permanent(format!(
+                    "webhook {}: {denial}",
+                    self.id
+                )));
+            }
             // Transport-level failures (connect, DNS/egress block, timeout)
             // heal on retry, so they are retryable, not permanent.
             Err(e) => {
                 return Err(RuntimeError::Io(std::io::Error::other(format!(
-                    "webhook {}: request error: {}",
+                    "webhook {}: request error: {e}",
                     self.id,
-                    crate::egress::error_chain(&e)
                 ))));
             }
         };
@@ -744,16 +751,20 @@ mod tests {
             .mount(&server)
             .await;
         let mut sink = sink_to(format!("{}/hook", server.uri()));
+        let mut parked = park_into_channel(&mut sink);
         let result: ProcessResult = vec![detection("hi")];
-        let err = sink
-            .send(&result, &ctx())
-            .await
-            .expect_err("redirect must be refused");
+        sink.send(&result, &ctx()).await.unwrap();
+        let failure = parked
+            .try_recv()
+            .expect("the refused redirect parks the result");
         assert!(
-            err.to_string()
+            failure
+                .error
                 .contains("egress policy denied link-local address 169.254.169.254"),
-            "{err}"
+            "{}",
+            failure.error
         );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

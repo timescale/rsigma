@@ -8,6 +8,11 @@
 //!
 //! `enrichment_lookup_extract` measures a `lookup` enricher whose extract
 //! reads an event field, in jq, JSONPath, and CEL, over a 100-result batch.
+//!
+//! `enrichment_slow_enricher` measures how long 64 detections that use a
+//! fast enricher take while 64 others wait on an enricher whose upstream
+//! never answers within its 50 ms timeout, each with a request of its own,
+//! run the way the daemon's sink runs them: each batch in its own task.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -20,8 +25,8 @@ use rsigma_eval::pipeline::sources::ExtractExpr;
 use rsigma_eval::{DetectionBody, EvaluationResult, FieldMatch, ResultBody, RuleHeader};
 use rsigma_parser::Level;
 use rsigma_runtime::{
-    EnricherKind, EnrichersFile, EnrichmentPipeline, LookupEnricher, OnError, Scope, SourceCache,
-    build_enrichers,
+    EnrichError, Enricher, EnricherKind, EnrichersFile, EnrichmentPipeline, LookupEnricher,
+    OnError, Scope, SourceCache, build_enrichers,
 };
 
 const BATCH: usize = 1_000;
@@ -160,5 +165,123 @@ fn bench_lookup_extract(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_enrichment, bench_lookup_extract);
+/// Answers at once (`hang` false) or never (`hang` true) for the rules in
+/// its scope, keyed on the detection's `SourceIp`.
+struct Upstream {
+    id: &'static str,
+    hang: bool,
+    scope: Scope,
+}
+
+#[async_trait::async_trait]
+impl Enricher for Upstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn inject_field(&self) -> &str {
+        self.id
+    }
+    fn timeout(&self) -> Duration {
+        Duration::from_millis(50)
+    }
+    fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        serde_json::to_string(&result.as_detection()?.matched_fields).ok()
+    }
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        rsigma_runtime::enrichment::inject_enrichment(result, self.id, serde_json::json!(true));
+        Ok(())
+    }
+}
+
+fn bench_slow_enricher(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let scope = |rule: &str| Scope::new(vec![rule.to_string()], vec![], vec![]).unwrap();
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(
+            vec![
+                Box::new(Upstream {
+                    id: "dead",
+                    hang: true,
+                    scope: scope("slow"),
+                }),
+                Box::new(Upstream {
+                    id: "fast",
+                    hang: false,
+                    scope: scope("fast"),
+                }),
+            ],
+            16,
+        )
+        .with_failure_cache_ttl(Duration::ZERO),
+    );
+    let mut round = 0usize;
+    let mut group = c.benchmark_group("enrichment_slow_enricher");
+    group.sample_size(10);
+    group.bench_function("fast_detections_beside_a_dead_upstream", |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                round += 1;
+                total += rt.block_on(async {
+                    let detection_for = |rule: &str, i: usize| {
+                        let mut result = detection(i);
+                        result.header.rule_id = Some(rule.to_string());
+                        if let ResultBody::Detection(body) = &mut result.body {
+                            body.matched_fields = vec![FieldMatch::new(
+                                "SourceIp",
+                                serde_json::json!(format!("{rule}-{round}-{i}")),
+                            )];
+                        }
+                        result
+                    };
+                    let slow: Vec<_> = (0..64)
+                        .map(|i| {
+                            let pipeline = pipeline.clone();
+                            let mut results = vec![detection_for("slow", i)];
+                            tokio::spawn(async move { pipeline.run(&mut results).await })
+                        })
+                        .collect();
+                    let started = std::time::Instant::now();
+                    let fast: Vec<_> = (0..64)
+                        .map(|i| {
+                            let pipeline = pipeline.clone();
+                            let mut results = vec![detection_for("fast", i)];
+                            tokio::spawn(async move { pipeline.run(&mut results).await })
+                        })
+                        .collect();
+                    for task in fast {
+                        task.await.unwrap();
+                    }
+                    let elapsed = started.elapsed();
+                    for task in slow {
+                        task.abort();
+                    }
+                    elapsed
+                });
+            }
+            total
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_enrichment,
+    bench_lookup_extract,
+    bench_slow_enricher
+);
 criterion_main!(benches);

@@ -11,7 +11,7 @@ use url::Url;
 use crate::model::ParseOptions;
 
 use super::TaxiiError;
-use super::address_filter::{self, AddressFilter};
+use super::address_filter::{self, AddressFilter, ProxyRoutes};
 use super::dns::DnsLookupOptions;
 use super::envelope::parse_envelope;
 use super::error::{parse_error_body, parse_retry_after};
@@ -34,6 +34,9 @@ pub(crate) struct TaxiiHttp {
     pub dns_nameserver: Option<SocketAddr>,
     pub dane_require_dnssec: bool,
     pub address_filter: Option<AddressFilter>,
+    pub routes: ProxyRoutes,
+    /// Whether a redirect may go from `https` to `http`.
+    pub allow_insecure_redirects: bool,
     /// Host the certificate is checked against when it is not the URL host.
     pub tls_identity: Option<String>,
 }
@@ -81,10 +84,18 @@ impl TaxiiHttp {
         accept: &str,
     ) -> Result<TaxiiResponse, TaxiiError> {
         let mut attempt = 0u32;
-        if let Some(filter) = &self.address_filter {
-            address_filter::reject_literal_host(&url, filter)?;
+        let mut method = method;
+        let mut body = body;
+        let mut url = url;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
         }
+        let origin = url.origin();
+        let mut hops = 0usize;
         loop {
+            if let Some(filter) = &self.address_filter {
+                address_filter::check_destination(&url, filter, &self.routes).await?;
+            }
             self.prefetch_dane(&url).await?;
 
             let mut builder = self
@@ -95,21 +106,42 @@ impl TaxiiHttp {
             if method == Method::POST {
                 builder = builder.header(reqwest::header::CONTENT_TYPE, TAXII_CONTENT_TYPE);
             }
-            if let Some(auth) = &self.auth {
+            if let Some(auth) = self.auth.as_ref().filter(|_| url.origin() == origin) {
                 let mut headers = HeaderMap::new();
                 auth.inject_credentials(&mut headers)?;
                 for (name, value) in headers.iter() {
                     builder = builder.header(name, value);
                 }
             }
-            if !query.is_empty() {
-                builder = builder.query(query);
-            }
             if let Some(payload) = &body {
                 builder = builder.body(payload.clone());
             }
 
             match builder.send().await {
+                Ok(response)
+                    if self.address_filter.is_some() && response.status().is_redirection() =>
+                {
+                    let Some(next) = self.redirect_target(&url, &response)? else {
+                        return self.consume(response).await;
+                    };
+                    hops += 1;
+                    if hops > MAX_REDIRECTS {
+                        return Err(TaxiiError::Redirect {
+                            reason: "too many redirects".to_owned(),
+                        });
+                    }
+                    if matches!(
+                        response.status(),
+                        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                    ) && method != Method::GET
+                        && method != Method::HEAD
+                    {
+                        method = Method::GET;
+                        body = None;
+                    }
+                    url = next;
+                    continue;
+                }
                 Ok(response) => match self.consume(response).await {
                     Ok(parsed) if parsed.status.is_success() => return Ok(parsed),
                     Ok(parsed) => {
@@ -155,6 +187,37 @@ impl TaxiiHttp {
                 Err(err) => return Err(TaxiiError::NetworkError(err)),
             }
         }
+    }
+
+    /// Where a redirect response sends the request next, or `None` when it
+    /// is not a redirect the client follows.
+    fn redirect_target(
+        &self,
+        current: &Url,
+        response: &reqwest::Response,
+    ) -> Result<Option<Url>, TaxiiError> {
+        if !matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok(None);
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok(None);
+        };
+        let next = current.join(location).map_err(|err| TaxiiError::Redirect {
+            reason: format!("invalid Location {location}: {err}"),
+        })?;
+        check_redirect_scheme(current, &next, self.allow_insecure_redirects)?;
+        Ok(Some(next))
     }
 
     /// Delay before retry `attempt`, or `None` when the server asked for a
@@ -243,6 +306,26 @@ impl TaxiiHttp {
     }
 }
 
+/// Refuse a redirect to a scheme other than `http` or `https`, and from
+/// `https` to `http` unless insecure HTTP is allowed.
+fn check_redirect_scheme(
+    current: &Url,
+    next: &Url,
+    allow_insecure: bool,
+) -> Result<(), TaxiiError> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(TaxiiError::Redirect {
+            reason: format!("unsupported scheme in {next}"),
+        });
+    }
+    if current.scheme() == "https" && next.scheme() == "http" && !allow_insecure {
+        return Err(TaxiiError::Redirect {
+            reason: format!("refusing a redirect from https to {next}"),
+        });
+    }
+    Ok(())
+}
+
 fn check_content_length(len: Option<u64>, max_response_bytes: usize) -> Result<(), TaxiiError> {
     if let Some(len) = len
         && len > max_response_bytes as u64
@@ -278,6 +361,8 @@ pub(crate) fn default_user_agent() -> String {
 }
 
 pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
+/// Redirect hops followed under an address filter, matching reqwest's default.
+const MAX_REDIRECTS: usize = 10;
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_STATUS_MAX_POLLS: u32 = 120;
@@ -330,6 +415,24 @@ mod tests {
         headers.insert(reqwest::header::CONTENT_TYPE, "text/plain".parse().unwrap());
         let err = validate_success_content_type(&headers).unwrap_err();
         assert!(matches!(err, TaxiiError::InvalidContentType { .. }));
+    }
+
+    #[test]
+    fn redirects_keep_to_http_and_https_and_do_not_downgrade() {
+        let https = Url::parse("https://taxii.example/taxii2/").unwrap();
+        let http = Url::parse("http://taxii.example/taxii2/").unwrap();
+        let file = Url::parse("file:///etc/passwd").unwrap();
+        assert!(check_redirect_scheme(&https, &https, false).is_ok());
+        assert!(check_redirect_scheme(&http, &https, false).is_ok());
+        assert!(matches!(
+            check_redirect_scheme(&https, &http, false),
+            Err(TaxiiError::Redirect { .. })
+        ));
+        assert!(check_redirect_scheme(&https, &http, true).is_ok());
+        assert!(matches!(
+            check_redirect_scheme(&http, &file, true),
+            Err(TaxiiError::Redirect { .. })
+        ));
     }
 
     #[test]

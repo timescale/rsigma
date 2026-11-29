@@ -428,3 +428,99 @@ fn sync_loads_the_rest_of_a_store_with_a_corrupt_file() {
         );
     });
 }
+
+fn sync_command(server: &str, store: &std::path::Path) -> assert_cmd::Command {
+    let mut cmd = rsigma();
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.args([
+        "taxii",
+        "sync",
+        "--server",
+        server,
+        "--api-root",
+        &format!("{}/api1/", server.trim_end_matches('/')),
+        "--collection",
+        "col1",
+        "--store",
+        store.to_str().unwrap(),
+        "--allow-insecure-http",
+        "--no-preflight",
+        "--disable-capability-check",
+        "--output-format",
+        "json",
+    ]);
+    cmd
+}
+
+#[test]
+fn sync_refuses_a_link_local_server() {
+    let store_dir = tempdir().expect("tempdir");
+    sync_command("http://169.254.169.254", store_dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("destination address rejected"));
+}
+
+#[test]
+fn sync_goes_through_a_configured_proxy() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let proxy = MockServer::start().await;
+        mount_objects(&proxy, &[minimal_indicator()]).await;
+        let store_dir = tempdir().expect("tempdir");
+
+        sync_command("http://taxii.rsigma-test.invalid", store_dir.path())
+            .env("HTTP_PROXY", proxy.uri())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"objects_added\":1"));
+
+        let requests = proxy.received_requests().await.expect("recorded");
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.host_str() == Some("taxii.rsigma-test.invalid")),
+            "{:?}",
+            requests
+                .iter()
+                .map(|r| r.url.to_string())
+                .collect::<Vec<_>>()
+        );
+    });
+}
+
+#[test]
+fn sync_refuses_a_metadata_host_even_through_a_proxy() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let proxy = MockServer::start().await;
+        mount_objects(&proxy, &[minimal_indicator()]).await;
+        let store_dir = tempdir().expect("tempdir");
+
+        sync_command("http://metadata.google.internal", store_dir.path())
+            .env("HTTP_PROXY", proxy.uri())
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("destination address rejected"));
+
+        assert!(
+            proxy
+                .received_requests()
+                .await
+                .expect("recorded")
+                .is_empty()
+        );
+    });
+}

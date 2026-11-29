@@ -499,6 +499,12 @@ impl ApiAuth {
         })
     }
 
+    /// Whether every route except `/healthz` and `/readyz` needs a token:
+    /// no `anonymous_permissions` are granted.
+    pub fn requires_token_everywhere(&self) -> bool {
+        self.anonymous.is_empty()
+    }
+
     /// Check an `Authorization` header value (if any) against a required
     /// permission. Every configured token is compared in constant time; a
     /// presented-but-unrecognized token is `Unauthorized` (it never falls
@@ -1074,6 +1080,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("exactly one"), "{err}");
+    }
+
+    #[test]
+    fn anonymous_permissions_leave_routes_open() {
+        let tokens = [TokenSpec {
+            name: "root".into(),
+            role: Some("admin".into()),
+            permissions: None,
+            token_env: "ROOT".into(),
+            tenant: None,
+            all_tenants: false,
+        }];
+        let env = |_: &str| Some("root-secret".to_string());
+        let closed = ApiAuth::build(&[], &tokens, &[], env).unwrap();
+        assert!(closed.requires_token_everywhere());
+        let open = ApiAuth::build(&[], &tokens, &["metrics:read".to_string()], env).unwrap();
+        assert!(!open.requires_token_everywhere());
     }
 
     #[test]

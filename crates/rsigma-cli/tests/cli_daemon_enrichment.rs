@@ -525,18 +525,19 @@ fn reloading_enrichers_that_read_the_event_turns_retention_on() {
 // Slow upstreams
 // ---------------------------------------------------------------------------
 
-/// An `http` enricher keyed by the event's `User`, with a 1s timeout.
-fn owner_enrichers_yaml(http_base: &str) -> String {
+/// An `http` enricher keyed by the event's `User`, with the given timeout.
+fn owner_enrichers_yaml(http_base: &str, timeout: &str, top_level: &str) -> String {
     format!(
         r#"
 max_concurrent_enrichments: 16
+{top_level}
 enrichers:
   - id: owner
     kind: detection
     type: http
     inject_field: owner
     url: "{http_base}/owners/${{detection.event.User}}"
-    timeout: 1s
+    timeout: {timeout}
     on_error: "null"
 "#
     )
@@ -565,12 +566,25 @@ fn owner_upstream(rt: &tokio::runtime::Runtime) -> MockServer {
 /// whose reload resets the failure cache, does not see other tests' files.
 fn spawn_owner_daemon(
     upstream: &MockServer,
+    timeout: &str,
+) -> (DaemonProcess, tempfile::TempDir, tempfile::NamedTempFile) {
+    spawn_owner_daemon_with(upstream, timeout, "")
+}
+
+fn spawn_owner_daemon_with(
+    upstream: &MockServer,
+    timeout: &str,
+    top_level: &str,
 ) -> (DaemonProcess, tempfile::TempDir, tempfile::NamedTempFile) {
     let dir = tempfile::tempdir().unwrap();
     let rule = dir.path().join("rule.yml");
     std::fs::write(&rule, common::SIMPLE_RULE).unwrap();
     let enrichers = dir.path().join("enrichers.yml");
-    std::fs::write(&enrichers, owner_enrichers_yaml(&upstream.uri())).unwrap();
+    std::fs::write(
+        &enrichers,
+        owner_enrichers_yaml(&upstream.uri(), timeout, top_level),
+    )
+    .unwrap();
     let output = tempfile::NamedTempFile::new().unwrap();
     let daemon = DaemonProcess::spawn(&[
         "engine",
@@ -619,7 +633,7 @@ fn timing_out_enrichments_do_not_queue_behind_each_other() {
         .build()
         .unwrap();
     let upstream = owner_upstream(&rt);
-    let (daemon, _files, output) = spawn_owner_daemon(&upstream);
+    let (daemon, _files, output) = spawn_owner_daemon(&upstream, "1s");
 
     let started = std::time::Instant::now();
     for i in 0..6 {
@@ -633,13 +647,82 @@ fn timing_out_enrichments_do_not_queue_behind_each_other() {
         elapsed < Duration::from_secs(4),
         "six 1s timeouts ran one after another: {elapsed:?}"
     );
+    let owners: Vec<&serde_json::Value> =
+        lines.iter().map(|l| &l["enrichments"]["owner"]).collect();
     assert_eq!(
-        lines[6]["enrichments"]["owner"], "fast",
-        "delivery order changed"
+        owners.iter().filter(|o| **o == "fast").count(),
+        1,
+        "{owners:?}"
     );
-    for line in &lines[..6] {
-        assert!(line["enrichments"]["owner"].is_null(), "{line}");
+    assert_eq!(
+        owners.iter().filter(|o| o.is_null()).count(),
+        6,
+        "{owners:?}"
+    );
+}
+
+#[test]
+fn ordered_delivery_keeps_arrival_order() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let upstream = owner_upstream(&rt);
+    let (daemon, _files, output) =
+        spawn_owner_daemon_with(&upstream, "1s", "ordered_delivery: true");
+    std::thread::sleep(Duration::from_millis(1500));
+    for i in 0..3 {
+        post_user(&daemon, &format!("slow-{i}"));
     }
+    post_user(&daemon, "fast");
+    let lines = sink_lines(&output, 4, Duration::from_secs(15));
+    let owners: Vec<&serde_json::Value> =
+        lines.iter().map(|l| &l["enrichments"]["owner"]).collect();
+    assert_eq!(owners[3], "fast", "{owners:?}");
+    assert!(owners[..3].iter().all(|o| o.is_null()), "{owners:?}");
+}
+
+#[test]
+fn a_fast_detection_is_delivered_without_waiting_for_slow_ones() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let upstream = owner_upstream(&rt);
+    let (daemon, _files, output) = spawn_owner_daemon(&upstream, "6s");
+    // A reload builds a fresh pipeline with closed breakers; let the file
+    // watcher's startup reload pass first.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    for i in 0..12 {
+        post_user(&daemon, &format!("slow-{i}.example"));
+    }
+    let started = std::time::Instant::now();
+    post_user(&daemon, "fast");
+    let fast = poll_until(Duration::from_secs(20), || {
+        let text = std::fs::read_to_string(output.path()).ok()?;
+        text.lines()
+            .any(|l| l.contains("\"owner\":\"fast\""))
+            .then(|| started.elapsed())
+    })
+    .expect("the fast detection never reached the sink");
+    assert!(
+        fast < Duration::from_secs(3),
+        "the fast detection waited {fast:?} behind detections whose enrichment times out after 6s"
+    );
+
+    // The twelve distinct requests time out together, which opens the
+    // enricher's circuit breaker.
+    sink_lines(&output, 13, Duration::from_secs(20));
+    let (_, metrics) = common::http_get(&daemon.url("/metrics"));
+    assert!(
+        metrics.contains("rsigma_enrichment_circuit_open{enricher_id=\"owner\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("rsigma_enrichment_circuit_opens_total{enricher_id=\"owner\"} 1"),
+        "{metrics}"
+    );
 }
 
 #[test]
@@ -649,7 +732,7 @@ fn a_timed_out_request_is_not_retried_within_the_failure_cache_ttl() {
         .build()
         .unwrap();
     let upstream = owner_upstream(&rt);
-    let (daemon, _files, output) = spawn_owner_daemon(&upstream);
+    let (daemon, _files, output) = spawn_owner_daemon(&upstream, "1s");
     // A reload builds a fresh pipeline with an empty failure cache; let the
     // file watcher's startup reload pass first.
     std::thread::sleep(Duration::from_millis(1500));

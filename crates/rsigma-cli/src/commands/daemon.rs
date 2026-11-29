@@ -87,10 +87,12 @@ pub(crate) struct DaemonArgs {
 
     /// Accept this `Host` header value (a host name or `host:port`) on a TCP
     /// API listener, in addition to `localhost`, `127.0.0.1`, `::1`, and a
-    /// specific bind IP. Repeatable. `*` accepts every host and needs
-    /// authentication. Without it, an authenticated non-loopback listener
-    /// accepts every host. Requests whose `Origin` names another site are
-    /// refused either way. Config key: `daemon.api.allowed_hosts`.
+    /// specific bind IP. Repeatable. `*` accepts every host and needs every
+    /// route except `/healthz` and `/readyz` to require a token or client
+    /// certificate. Without it, such a non-loopback listener accepts every
+    /// host; one with `anonymous_permissions` accepts only the hosts above.
+    /// Requests whose `Origin` names another site are refused either way.
+    /// Config key: `daemon.api.allowed_hosts`.
     #[arg(long = "api-allowed-host", value_name = "HOST")]
     pub api_allowed_hosts: Vec<String>,
 
@@ -2338,8 +2340,8 @@ fn run_daemon(
         .with_writer(std::io::stderr)
         .init();
 
-    // reqwest honors these, and a proxy resolves hostnames itself, so only
-    // IP-literal URLs and redirect targets stay under the policy.
+    // Outbound clients route through these, and the proxy resolves each
+    // destination again after the local check.
     if egress_policy != "permissive" {
         let proxies: Vec<&str> = [
             "HTTPS_PROXY",
@@ -2356,7 +2358,7 @@ fn run_daemon(
             tracing::warn!(
                 proxies = %proxies.join(","),
                 egress_policy = %egress_policy,
-                "An HTTP proxy is configured: hostnames are resolved by the proxy, so the egress policy checks only IP-literal URLs and redirect targets; enforce the deny list on the proxy too"
+                "An HTTP proxy is configured: each proxied destination is checked against the egress policy as it resolves here before it is sent, but the proxy resolves it again; enforce the deny list on the proxy too"
             );
         }
     }
@@ -2408,10 +2410,17 @@ fn run_daemon(
         allow_plaintext,
         allow_unauthenticated,
     );
+    // Anonymous permissions leave routes open, so only a listener where
+    // every route but the probes needs credentials may skip Host checks.
+    let fully_authenticated = client_certs_required
+        || api_auth
+            .as_ref()
+            .is_some_and(daemon::auth::ApiAuth::requires_token_everywhere);
     let api_listener = resolve_api_listener(
         &addr,
         api_listener,
-        authenticated,
+        fully_authenticated,
+        api_auth.is_some(),
         #[cfg(feature = "daemon-tls")]
         &tls_args.handshake_timeout,
     )
@@ -2650,10 +2659,14 @@ fn enforce_listener_policy(
 
 /// Resolve the API listener protections: the `Host` guard for a TCP
 /// listener, the connection limits, and the TLS handshake timeout.
+/// `authenticated` holds when every route except `/healthz` and `/readyz`
+/// needs a token or a client certificate; `has_auth_block` when
+/// `daemon.api.auth` or `--api-token-env` configures tokens at all.
 fn resolve_api_listener(
     addr: &daemon::listen::ListenAddr,
     args: ApiListenerArgs,
     authenticated: bool,
+    has_auth_block: bool,
     #[cfg(feature = "daemon-tls")] tls_handshake_timeout: &str,
 ) -> Result<daemon::server::ApiListenerSettings, String> {
     let read_timeout = parse_positive_duration("daemon.api.read_timeout", &args.read_timeout)?;
@@ -2662,6 +2675,16 @@ fn resolve_api_listener(
     }
     let host_guard = match addr {
         daemon::listen::ListenAddr::Tcp(bind) => {
+            let any_host = args
+                .allowed_hosts
+                .iter()
+                .any(|h| h.trim() == rsigma_runtime::http_guard::ANY_HOST);
+            if any_host && has_auth_block && !authenticated {
+                return Err(format!(
+                    "Invalid daemon.api.allowed_hosts: allowed host '{}' turns off Host validation and needs every route except /healthz and /readyz to require a token or client certificate, but daemon.api.auth.anonymous_permissions leaves some open",
+                    rsigma_runtime::http_guard::ANY_HOST
+                ));
+            }
             let guard = rsigma_runtime::http_guard::guard_for_listener(
                 *bind,
                 &args.allowed_hosts,

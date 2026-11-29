@@ -64,6 +64,20 @@ impl LineFramer {
         self.take(bytes);
     }
 
+    /// Whether framing `bytes` as a whole stream would report a line longer
+    /// than `max_line_bytes`, found without copying any line.
+    pub fn has_too_long_line(bytes: &[u8], max_line_bytes: usize) -> bool {
+        let mut rest = bytes;
+        while let Some(end) = memchr::memchr(b'\n', rest) {
+            let line = &rest[..end];
+            if line.strip_suffix(b"\r").unwrap_or(line).len() > max_line_bytes {
+                return true;
+            }
+            rest = &rest[end + 1..];
+        }
+        rest.len() > max_line_bytes
+    }
+
     /// End the stream, passing a final line that has no terminator to `emit`.
     pub fn finish(&mut self, emit: &mut impl FnMut(FramedLine)) {
         if self.discarding || !self.pending.is_empty() {
@@ -186,6 +200,26 @@ mod tests {
             frame(2, &[b"ok\nlonger"]),
             [line("ok"), FramedLine::TooLong]
         );
+    }
+
+    #[test]
+    fn the_too_long_check_agrees_with_framing() {
+        for input in [
+            &b"abcd\r\nok\n"[..],
+            b"abcde\nok\n",
+            b"abcd\r\r\n",
+            b"ok\nabcde",
+            b"ok\nabcd\r",
+            b"",
+        ] {
+            let framed = frame(4, &[input]).contains(&FramedLine::TooLong);
+            assert_eq!(
+                LineFramer::has_too_long_line(input, 4),
+                framed,
+                "{:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 
     #[test]

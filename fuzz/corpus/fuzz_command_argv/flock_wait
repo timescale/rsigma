@@ -1,0 +1,7 @@
+flock
+-w
+5
+/tmp/lock
+sh
+-c
+${detection.fields.Host}

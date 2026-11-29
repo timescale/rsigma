@@ -1,0 +1,7 @@
+docker
+exec
+-u
+svc
+web
+lookup
+${detection.fields.Host}

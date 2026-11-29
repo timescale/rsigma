@@ -156,6 +156,13 @@ pub enum TaxiiError {
         /// Host from the request URL.
         host: String,
     },
+    /// A redirect the client follows itself, under an address filter, could
+    /// not be followed.
+    #[error("redirect not followed: {reason}")]
+    Redirect {
+        /// Why the redirect was not followed.
+        reason: String,
+    },
     /// DNS SRV or TLSA lookup failure (non-DNSSEC path, or SRV when not using DANE).
     #[error("DNS lookup failed: {0}")]
     DnsDiscovery(String),

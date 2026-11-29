@@ -97,21 +97,21 @@ pub use dispositions::{
     Verdict, parse_dispositions, triage_feed,
 };
 pub use egress::{
-    EgressDenial, EgressFilteredResolver, EgressPolicy, default_egress_policy,
+    EgressDenial, EgressFilteredResolver, EgressPolicy, ProxyRoutes, default_egress_policy,
     set_default_egress_policy,
 };
 pub use engine::{EngineStats, RoutingSpec, RuntimeEngine, RuntimePlaceholderPolicy, SourceFetch};
 pub use enrichment::config::{
-    EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile, build_enrichers,
-    build_enrichers_full, load_enrichers_file, parse_enrichers_config,
+    CircuitBreakerFile, EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile,
+    build_enrichers, build_enrichers_full, load_enrichers_file, parse_enrichers_config,
 };
 pub use enrichment::{
-    CacheKey, CacheOutcome, CommandEnricher, DEFAULT_FAILURE_CACHE_TTL, EnrichError,
-    EnrichErrorKind, Enricher, EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher,
-    HttpEnricherClient, HttpResponseCache, LookupEnricher, OnError, OutputFormat, Scope,
-    TemplateEnricher, TemplateError, build_default_http_client, env_references, lookup_builtin,
-    register_builtin, render_webhook_body, validate_template_namespace,
-    validate_url_tenant_position,
+    CacheKey, CacheOutcome, CircuitBreakerConfig, CommandEnricher, DEFAULT_FAILURE_CACHE_TTL,
+    DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES, EnrichError, EnrichErrorKind,
+    Enricher, EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher, HttpEnricherClient,
+    HttpResponseCache, LookupEnricher, OnError, OutputFormat, Scope, TemplateEnricher,
+    TemplateError, build_default_http_client, env_references, lookup_builtin, register_builtin,
+    render_webhook_body, validate_template_namespace, validate_url_tenant_position,
 };
 #[cfg(feature = "dns-enrich")]
 pub use enrichment::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DNS_RECORD_TYPES};
@@ -119,6 +119,8 @@ pub use enrichment::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DN
 pub use enrichment::{MIN_TEXT_SEARCH_CHARS, StixEnricher, StixEnricherQuery};
 #[cfg(feature = "mmdb-enrich")]
 pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
+#[doc(hidden)]
+pub use enrichment::{command_argv_render, command_argv_roles};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};

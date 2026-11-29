@@ -1,0 +1,5 @@
+perl
+-lne
+print $ARGV[0]
+--
+${detection.fields.Host}

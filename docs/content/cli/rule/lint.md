@@ -81,7 +81,7 @@ Inline `# rsigma-disable` and `# rsigma-disable-next-line` comments also work; s
 
 | Flag | Description |
 |------|-------------|
-| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. |
+| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. The download follows the `default` [egress policy](../../reference/security.md#cli-downloads) and the environment's proxy settings; a build without the `daemon` (or `ocsf`) feature fetches the fixed SigmaHQ URL directly and follows no redirects. {{ added "unreleased" }} Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. |
 
 ## Examples
 

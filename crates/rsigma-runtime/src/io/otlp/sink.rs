@@ -52,7 +52,7 @@ pub struct OtlpClientTls {
 
 enum Transport {
     Http {
-        client: reqwest::Client,
+        client: crate::enrichment::HttpEnricherClient,
         url: String,
         gzip: bool,
     },
@@ -139,7 +139,11 @@ impl OtlpSink {
                         .tls_config(grpc_tls_config(tls))
                         .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
                 }
-                let mut client = LogsServiceClient::new(endpoint.connect_lazy());
+                let connector = EgressConnector {
+                    policy: crate::egress::default_egress_policy(),
+                };
+                let mut client =
+                    LogsServiceClient::new(endpoint.connect_with_connector_lazy(connector));
                 if gzip {
                     client = client
                         .send_compressed(CompressionEncoding::Gzip)
@@ -406,6 +410,7 @@ impl OtlpSink {
         match &mut self.transport {
             Transport::Http { client, url, gzip } => {
                 let mut builder = client
+                    .inner()
                     .post(url.as_str())
                     .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf");
                 let body = if *gzip {
@@ -414,9 +419,12 @@ impl OtlpSink {
                 } else {
                     request.encode_to_vec()
                 };
-                let response = builder
+                let request = builder
                     .body(body)
-                    .send()
+                    .build()
+                    .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
+                let response = client
+                    .send(request)
                     .await
                     .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
                 if !response.status().is_success() {
@@ -463,13 +471,63 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Build the OTLP/HTTP `reqwest` client, applying TLS material when present.
-fn build_http_client(tls: Option<&OtlpClientTls>) -> Result<reqwest::Client, RuntimeError> {
-    let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
-    let Some(tls) = tls else {
-        return builder
+/// Connects OTLP/gRPC channels only to addresses the egress policy permits.
+#[derive(Clone)]
+struct EgressConnector {
+    policy: crate::egress::EgressPolicy,
+}
+
+impl tonic::codegen::Service<http::Uri> for EgressConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let policy = self.policy;
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .ok_or_else(|| std::io::Error::other("OTLP endpoint has no host"))?
+                .to_owned();
+            let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+                Some("https") => 443,
+                _ => 80,
+            });
+            crate::egress::connect_checked(&host, port, policy)
+                .await
+                .map(hyper_util::rt::TokioIo::new)
+        })
+    }
+}
+
+/// Build the OTLP/HTTP client under the default egress policy, applying TLS
+/// material when present.
+fn build_http_client(
+    tls: Option<&OtlpClientTls>,
+) -> Result<crate::enrichment::HttpEnricherClient, RuntimeError> {
+    let policy = crate::egress::default_egress_policy();
+    let routes = crate::egress::ProxyRoutes::from_env();
+    let finish = |builder: reqwest::ClientBuilder| {
+        builder
             .build()
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)));
+            .map(|c| {
+                crate::enrichment::HttpEnricherClient::with_egress_policy(c, policy, routes.clone())
+            })
+            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))
+    };
+    let mut builder =
+        crate::egress::egress_client_builder(policy, &routes).connect_timeout(CONNECT_TIMEOUT);
+    let Some(tls) = tls else {
+        return finish(builder);
     };
     if let Some(ca) = &tls.ca_pem {
         let cert = reqwest::Certificate::from_pem(ca)
@@ -485,9 +543,7 @@ fn build_http_client(tls: Option<&OtlpClientTls>) -> Result<reqwest::Client, Run
             .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
         builder = builder.identity(identity);
     }
-    builder
-        .build()
-        .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))
+    finish(builder)
 }
 
 /// Build the OTLP/gRPC client TLS config: custom CA (or bundled webpki roots),

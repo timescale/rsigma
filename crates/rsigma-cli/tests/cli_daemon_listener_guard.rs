@@ -268,6 +268,71 @@ fn wildcard_host_needs_authentication() {
     assert!(stderr.contains("needs authentication"), "{stderr}");
 }
 
+const ANONYMOUS_METRICS_CONFIG: &str = "daemon:\n  api:\n    auth:\n      anonymous_permissions: [\"metrics:read\"]\n      tokens:\n        - name: root\n          role: admin\n          token_env: GUARD_ANON_TOKEN\n";
+
+#[test]
+fn anonymous_permissions_keep_host_validation_on_a_public_bind() {
+    let rules = tempfile::tempdir().unwrap();
+    let rule = rules.path().join("rule.yml");
+    std::fs::write(&rule, SIMPLE_RULE).unwrap();
+    let config = temp_file(".yaml", ANONYMOUS_METRICS_CONFIG);
+    let daemon = DaemonProcess::spawn_with_env(
+        &[
+            "engine",
+            "daemon",
+            "-r",
+            rule.to_str().unwrap(),
+            "--input",
+            "http",
+            "--api-addr",
+            "0.0.0.0:0",
+            "--allow-plaintext",
+            "--config",
+            config.path().to_str().unwrap(),
+        ],
+        &[("GUARD_ANON_TOKEN", "guard-anon-secret")],
+    );
+    let (status, body) = request(
+        daemon.api_addr(),
+        "GET",
+        "/metrics",
+        &[("Host", "evil.example")],
+        "",
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("Host header is not allowed"), "{body}");
+
+    let port = daemon.api_addr().rsplit(':').next().unwrap();
+    let host = format!("localhost:{port}");
+    let (status, body) = request(daemon.api_addr(), "GET", "/metrics", &[("Host", &host)], "");
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn wildcard_host_is_refused_with_anonymous_permissions() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let config = temp_file(".yaml", ANONYMOUS_METRICS_CONFIG);
+    let stderr = common::spawn_expect_failure_with_env(
+        &[
+            "engine",
+            "daemon",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "--input",
+            "http",
+            "--api-addr",
+            "127.0.0.1:0",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--api-allowed-host",
+            "*",
+        ],
+        &[("GUARD_ANON_TOKEN", "guard-anon-secret")],
+        Duration::from_secs(5),
+    );
+    assert!(stderr.contains("anonymous_permissions"), "{stderr}");
+}
+
 #[test]
 fn wildcard_host_with_a_token_accepts_any_host_but_not_foreign_origins() {
     let rule = temp_file(".yml", SIMPLE_RULE);

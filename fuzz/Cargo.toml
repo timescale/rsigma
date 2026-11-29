@@ -256,6 +256,11 @@ path = "fuzz_targets/fuzz_otlp_logs_json.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_command_argv"
+path = "fuzz_targets/fuzz_command_argv.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_line_framer"
 path = "fuzz_targets/fuzz_line_framer.rs"
 doc = false

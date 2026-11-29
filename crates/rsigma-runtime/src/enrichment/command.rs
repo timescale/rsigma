@@ -3,8 +3,9 @@
 //! Runs a local command via [`tokio::process::Command`] with a
 //! template-expanded argv and an optional template-expanded environment.
 //! Stdout is captured (capped at 10 MB to mirror the existing
-//! dynamic-source command resolver) and parsed as either a JSON value or
-//! a raw string (the [`OutputFormat`] knob).
+//! dynamic-source command resolver; a command that writes more is killed)
+//! and parsed as either a JSON value or a raw string (the [`OutputFormat`]
+//! knob).
 //!
 //! Non-zero exit codes map to [`EnrichErrorKind::Fetch`]. Stderr is read
 //! into the error message (truncated at 4 KB) so operators can see what
@@ -12,19 +13,21 @@
 //!
 //! The argv runs without a shell, so each rendered element is one argument.
 //! An argv that would hand an event value to a program as code (a shell
-//! script, an interpreter's inline code, the program path itself) fails
-//! every call, and the config loader rejects it. An argument whose template
-//! starts with an event value is refused when the value starts with `-`,
-//! unless an earlier argument is `--`, so a value cannot pose as an option.
+//! script, an interpreter's inline code, the program path itself, an
+//! option of a wrapper) fails every call, and the config loader rejects
+//! it. An argument whose template starts with an event value is refused
+//! when the value starts with `-`, unless a `--` of the program that
+//! receives it comes earlier, so a value cannot pose as an option.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rsigma_eval::EvaluationResult;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use super::command_argv::{command_argv_problem, starts_with_result_ref};
+use super::command_argv::{ArgvAnalysis, analyze, argv_problem, leading_dash_problem};
 use super::{
     EnrichError, EnrichErrorKind, Enricher, EnricherKind, OnError, Scope, inject_enrichment,
     render_enricher_template,
@@ -60,6 +63,7 @@ pub struct CommandEnricher {
     on_error: OnError,
     scope: Scope,
     output: OutputFormat,
+    analysis: ArgvAnalysis,
     argv_problem: Option<String>,
 }
 
@@ -76,7 +80,8 @@ impl CommandEnricher {
         scope: Scope,
         output: OutputFormat,
     ) -> Self {
-        let argv_problem = command_argv_problem(&argv, &env);
+        let analysis = analyze(&argv);
+        let argv_problem = argv_problem(&argv, &env, &analysis);
         Self {
             id,
             kind,
@@ -87,6 +92,7 @@ impl CommandEnricher {
             on_error,
             scope,
             output,
+            analysis,
             argv_problem,
         }
     }
@@ -95,6 +101,33 @@ impl CommandEnricher {
         EnrichError {
             enricher_id: self.id.clone(),
             kind: EnrichErrorKind::Fetch(message),
+        }
+    }
+}
+
+/// Read `reader` to its end, keeping at most `limit` bytes. Returns `None`
+/// when it held more, after reading no further unless `drain` is set, in
+/// which case the rest is read and dropped so the writer never blocks.
+async fn read_capped<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+    drain: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut kept = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut over = false;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok((kept, over));
+        }
+        let room = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(&buf[..n.min(room)]);
+        if n > room {
+            over = true;
+            if !drain {
+                return Ok((kept, over));
+            }
         }
     }
 }
@@ -147,16 +180,8 @@ impl Enricher for CommandEnricher {
             .iter()
             .map(|a| render_enricher_template(a, result))
             .collect();
-        let end_of_options = self.argv.iter().position(|a| a == "--");
-        for (i, (template, value)) in self.argv.iter().zip(&rendered).enumerate().skip(1) {
-            if end_of_options.is_some_and(|end| end < i) {
-                break;
-            }
-            if value.starts_with('-') && starts_with_result_ref(template) {
-                return Err(self.error(format!(
-                    "command[{i}] starts with '-' from an event value, so the program could read it as an option; put \"--\" before it if the program accepts one"
-                )));
-            }
+        if let Some(problem) = leading_dash_problem(&self.argv, &rendered, &self.analysis) {
+            return Err(self.error(problem));
         }
 
         let mut cmd = Command::new(&rendered[0]);
@@ -169,47 +194,57 @@ impl Enricher for CommandEnricher {
                 cmd.env(k, render_enricher_template(v, result));
             }
         }
+        cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
 
-        let output = cmd.output().await.map_err(|e| EnrichError {
-            enricher_id: self.id.clone(),
-            kind: EnrichErrorKind::Fetch(format!("spawn: {e}")),
-        })?;
+        let mut child = cmd.spawn().map_err(|e| self.error(format!("spawn: {e}")))?;
+        let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take())
+        else {
+            return Err(self.error("spawn: no output pipes".to_string()));
+        };
+        let read_stdout = async {
+            match read_capped(&mut stdout, MAX_COMMAND_STDOUT, false).await {
+                Ok((bytes, false)) => Ok(bytes),
+                Ok((_, true)) => {
+                    Err(self.error(format!("stdout exceeded {MAX_COMMAND_STDOUT} bytes")))
+                }
+                Err(e) => Err(self.error(format!("stdout read: {e}"))),
+            }
+        };
+        let read_stderr = async {
+            read_capped(&mut stderr, MAX_COMMAND_STDERR_IN_ERROR, true)
+                .await
+                .map_err(|e| self.error(format!("stderr read: {e}")))
+        };
+        // An over-long stdout ends both reads at once; dropping the child
+        // then kills it.
+        let (stdout, (stderr, stderr_truncated)) = tokio::try_join!(read_stdout, read_stderr)?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| self.error(format!("wait: {e}")))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let mut snippet = stderr
-                .chars()
-                .take(MAX_COMMAND_STDERR_IN_ERROR)
-                .collect::<String>();
-            if stderr.len() > MAX_COMMAND_STDERR_IN_ERROR {
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let mut snippet = stderr.trim().to_string();
+            if stderr_truncated {
                 snippet.push_str("…[truncated]");
             }
             return Err(EnrichError {
                 enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!(
-                    "exit {:?}: {}",
-                    output.status.code(),
-                    snippet.trim()
-                )),
-            });
-        }
-
-        if output.stdout.len() > MAX_COMMAND_STDOUT {
-            return Err(EnrichError {
-                enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!("stdout exceeded {MAX_COMMAND_STDOUT} bytes")),
+                kind: EnrichErrorKind::Fetch(format!("exit {:?}: {snippet}", status.code())),
             });
         }
 
         let value = match self.output {
-            OutputFormat::Json => serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .map_err(|e| EnrichError {
+            OutputFormat::Json => {
+                serde_json::from_slice::<serde_json::Value>(&stdout).map_err(|e| EnrichError {
                     enricher_id: self.id.clone(),
                     kind: EnrichErrorKind::Parse(format!("JSON: {e}")),
-                })?,
+                })?
+            }
             OutputFormat::Raw => {
                 // Strip trailing CR and LF in any combination so that the
                 // Windows CRLF line ending from `cmd /C echo ...` produces
@@ -217,11 +252,27 @@ impl Enricher for CommandEnricher {
                 // echo ...`. We do not call `.trim_end()` because that
                 // would also strip trailing spaces, which a `Raw` capture
                 // is otherwise expected to preserve verbatim.
-                let s = String::from_utf8_lossy(&output.stdout);
+                let s = String::from_utf8_lossy(&stdout);
                 serde_json::Value::String(s.trim_end_matches(['\r', '\n']).to_string())
             }
         };
         inject_enrichment(result, &self.inject_field, value);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reading_stops_at_the_cap() {
+        let data = [b'x'; 100];
+        let (kept, over) = read_capped(&mut &data[..], 10, false).await.unwrap();
+        assert_eq!((kept.len(), over), (10, true));
+        let (kept, over) = read_capped(&mut &data[..], 10, true).await.unwrap();
+        assert_eq!((kept.len(), over), (10, true));
+        let (kept, over) = read_capped(&mut &data[..], 100, false).await.unwrap();
+        assert_eq!((kept.len(), over), (100, false));
     }
 }

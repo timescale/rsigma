@@ -58,8 +58,9 @@ daemon:
     # Extra Host header values a TCP listener accepts, on top of localhost,
     # 127.0.0.1, ::1, and a specific bind IP. Requests for other hosts, or
     # with an Origin from another site, get 403. "*" accepts every host and
-    # needs authentication; an authenticated non-loopback listener accepts
-    # every host by default. A project file may not set this.
+    # needs every route but /healthz and /readyz to require credentials (no
+    # anonymous_permissions); such a non-loopback listener accepts every host
+    # by default. A project file may not set this.
     # allowed_hosts: [rsigma.internal]
     # Open connections served at once; more clients wait in the backlog.
     # max_connections: 1024

@@ -1,0 +1,6 @@
+pwsh
+-NoProfile
+-File
+/opt/lookup.ps1
+-Host
+${detection.fields.Host}

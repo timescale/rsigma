@@ -16,8 +16,10 @@ fn frame(pieces: &[&[u8]]) -> Vec<FramedLine> {
 
 // Stdin, Unix sockets, and `POST /api/v1/events` cut untrusted byte streams
 // into lines with a `LineFramer`. However the stream is split into reads, the
-// lines must come out the same, none may exceed the cap, and the number of
-// lines must match the newlines in the input.
+// lines must come out the same, none may exceed the cap, the number of lines
+// must match the newlines in the input, and the whole-body check that
+// `POST /api/v1/events` runs first must find an over-long line exactly when
+// framing does.
 fuzz_target!(|data: &[u8]| {
     let Some((&seed, input)) = data.split_first() else {
         return;
@@ -34,6 +36,12 @@ fuzz_target!(|data: &[u8]| {
         step = step * 7 % 23 + 1;
     }
     assert_eq!(frame(&pieces), whole, "the read boundaries changed the lines");
+
+    assert_eq!(
+        LineFramer::has_too_long_line(input, MAX),
+        whole.contains(&FramedLine::TooLong),
+        "the whole-body check disagrees with framing"
+    );
 
     let newlines = input.iter().filter(|&&b| b == b'\n').count();
     let trailing = usize::from(!input.is_empty() && input.last() != Some(&b'\n'));

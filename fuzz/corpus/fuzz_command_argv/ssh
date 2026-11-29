@@ -1,0 +1,4 @@
+ssh
+bastion
+lookup
+${detection.fields.Host}

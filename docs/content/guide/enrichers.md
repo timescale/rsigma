@@ -23,11 +23,24 @@ This split keeps the evaluation hot path independent of any external system: a d
 Pass a YAML file to `--enrichers <path>` on `engine daemon`. The file is hot-reloaded on `SIGHUP`, file-watcher changes, and `POST /api/v1/reload`; a reload that fails validation logs the error and keeps the previous pipeline active, so a typo never silently degrades production to "no enrichment".
 
 ```yaml
-# Detections enriched at once. Defaults to 16.
+# http, dns, command, and bespoke enricher calls in flight at once. Defaults to 16.
 max_concurrent_enrichments: 16
+# Calls one such enricher may have in flight. Defaults to
+# max_concurrent_enrichments divided among those enrichers, at least 1.
+max_concurrent_per_enricher: 8
+# How long a call waits for one of those slots before it fails under
+# on_error. Defaults to the enricher's timeout.
+queue_timeout: 2s
+# Deliver detection batches in arrival order instead of as each finishes.
+ordered_delivery: false
 # How long a timed-out or failed http, dns, or command request is remembered.
 # Defaults to 60s; 0s turns it off.
 failure_cache_ttl: 60s
+# When an enricher's circuit breaker opens. failures: 0 turns it off.
+circuit_breaker:
+  failures: 10                     # timeouts or fetch failures within window
+  window: 30s
+  cooldown: 30s                    # calls fail fast this long, then one probe
 
 enrichers:
   - id: <unique-string>            # required, used as a Prometheus label
@@ -50,9 +63,13 @@ Keys that are unknown, or that do not apply to the entry's `type:`, are rejected
 
 {{ added "unreleased" }}
 
-The daemon enriches up to `max_concurrent_enrichments` detections at once, in their own tasks, so a slow or dead upstream holds up neither the alert pipeline's timers nor every detection behind it. The enricher chain of one detection still runs in order, and detections reach the sinks, and their source events are acknowledged, in the order they arrived.
+The daemon enriches detections in their own tasks, so a slow or dead upstream holds up neither the alert pipeline's timers nor the detections behind it. The enricher chain of one detection still runs in order. Each batch of detections reaches the sinks, and its source events are acknowledged, as soon as its own enrichment finishes, so a detection that needs only a fast enricher is not delivered after detections that wait on a slow one; the detections of one event keep their order. Set `ordered_delivery: true` when a sink needs batches in arrival order; each batch then waits for the batches before it, and a slow enricher delays the batches behind it. {{ added "unreleased" }}
 
-For `http`, `dns`, and `command` entries, each distinct request (the rendered URL, body, and headers; the query name and record type; the command line and environment) is made once at a time: detections whose request is already in flight wait for it and take its outcome. A request that times out or fails to fetch (a connection error, an unlisted non-2xx status, a DNS SERVFAIL, a non-zero exit) is remembered for `failure_cache_ttl`, and later detections with the same request get the same failure, under their `on_error` policy, without waiting for the timeout again. Misses are not remembered here; the `http` `miss_status` cache and the `dns` negative cache handle those. Both the in-flight sharing and the failure cache count in `rsigma_enrichment_short_circuits_total`, and a reload starts with an empty failure cache.
+At most `max_concurrent_enrichments` calls to enrichers that wait on something outside the daemon (`http`, `dns`, `command`, and bespoke types) run at once, and one such enricher may hold at most `max_concurrent_per_enricher` of them, by default `max_concurrent_enrichments` divided among those enrichers. A call waits at most `queue_timeout` for a free slot (by default the enricher's `timeout`) and then fails under `on_error`; once it has a slot, the call itself gets the full `timeout`. `template`, `lookup`, `stix`, and `mmdb` read memory and run without waiting. {{ added "unreleased" }}
+
+Each `http`, `dns`, `command`, and bespoke enricher has a circuit breaker that does not depend on the request. After `circuit_breaker.failures` timeouts or fetch failures within `circuit_breaker.window` (10 within 30 seconds by default), it opens: for `circuit_breaker.cooldown` (30 seconds) every call of that enricher fails at once under its `on_error` policy. Then one call goes through as a probe; the breaker closes when it succeeds and stays open for another cooldown when it fails. So an upstream that stops answering costs a few timeouts, even when every detection asks for a different name, as with random subdomains passed to a `dns` enricher. Calls that time out waiting for a free call, rather than in the upstream, do not count. `failures: 0` turns the breakers off. `rsigma_enrichment_circuit_open` shows which breakers are open. {{ added "unreleased" }}
+
+For `http`, `dns`, and `command` entries, each distinct request (the rendered URL, body, and headers; the query name and record type; the command line and environment) is made once at a time: detections whose request is already in flight wait for it and take its outcome. A request that times out or fails to fetch (a connection error, an unlisted non-2xx status, a DNS SERVFAIL, a non-zero exit) is remembered for `failure_cache_ttl`, and later detections with the same request get the same failure, under their `on_error` policy, without waiting for the timeout again. Misses are not remembered here; the `http` `miss_status` cache and the `dns` negative cache handle those. The in-flight sharing, the failure cache, and an open circuit breaker all count in `rsigma_enrichment_short_circuits_total`, and a reload starts with an empty failure cache and closed breakers.
 
 ## Misses and errors
 
@@ -453,6 +470,8 @@ Operational metrics for this primitive:
 
 Per-result `reqwest` request with template-expanded URL, headers, and optional body. Parses the response as JSON, optionally sliced by an `extract` expression. The optional response cache is keyed on the method, the rendered URL, the body, and the rendered headers, with a configurable TTL; mandatory in practice for any rate-limited API. Because the rendered headers are part of the key, a header that carries `${detection.tenant}` or an event field never shares a cached response with another value.
 
+The cache holds at most `cache_max_entries` responses (default 10,000) and `cache_max_bytes` bytes of response bodies (default 64 MiB), and drops the least recently used entry past either bound. A response larger than a sixteenth of `cache_max_bytes` is not cached. Expired entries go as new ones arrive, whether or not anything asks for them again, so a stream of requests built from distinct event values never holds more than the bounds. The same bounds apply to the `miss_status` cache. {{ added "unreleased" }}
+
 ```yaml
 - id: hash_virustotal
   kind: detection
@@ -463,6 +482,8 @@ Per-result `reqwest` request with template-expanded URL, headers, and optional b
   headers:
     x-apikey: "${VIRUSTOTAL_API_KEY}"
   cache_ttl: 1h                    # mandatory for the 4 req/min free tier
+  cache_max_entries: 10000         # default 10000
+  cache_max_bytes: 67108864        # default 64 MiB of response bodies
   extract: ".data.attributes.last_analysis_stats"
   extract_type: jq
   miss_status: [404]               # VirusTotal answers an unknown hash with 404
@@ -494,7 +515,7 @@ Each enricher instance owns its own response cache: two enrichers hitting the sa
 
 ### `command`: per-result local-process execution
 
-Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached.
+Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB; a command that writes more is stopped and the call fails) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached.
 
 ```yaml
 - id: ip_reputation
@@ -511,11 +532,20 @@ Per-result `tokio::process::Command` invocation with template-expanded argv and 
   on_error: skip
 ```
 
-The argv runs without a shell, so each rendered element reaches the program as exactly one argument. Three rules keep an event value from becoming more than data: {{ added "unreleased" }}
+The argv runs without a shell, so each rendered element reaches the program as exactly one argument. These rules keep an event value from becoming more than data: {{ added "unreleased" }}
 
-- The program, `command[0]`, cannot use a `${detection.*}` or `${correlation.*}` reference, and neither can the program that a wrapper (`env`, `timeout`, `nice`, `nohup`, `sudo`, `doas`, `stdbuf`, `setsid`, `time`, `ionice`, `chrt`, `taskset`, `flock`, `chroot`, `xargs`, `busybox`) runs.
-- An argument that a shell or interpreter runs as code cannot use one either: the script or script path of `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, and `csh`; everything after `cmd /c`; every argument to `powershell` and `pwsh` except the parameters after `-File <script>`; the `-c`, `-m`, `-e`, `--eval`, or `-r` code and the script path of Python, Perl, Ruby, Node.js, Bun, Deno, PHP, Lua, Tcl, `osascript`, and `Rscript`; the `awk`, `sed`, and `jq` program; and the `su -c` command. A `cmd` command line also cannot expand an `env` entry that uses one as `%NAME%`, because `cmd` expands it before parsing; `!NAME!` with `/V:ON` expands after parsing. Such an entry fails at load. Pass the value as a separate argument instead, which shells and interpreters read as data: `["sh", "-c", "lookup \"$1\"", "sh", "${detection.fields.Host}"]`, or through `env` for PowerShell (`$env:HOST`).
-- An argument whose template starts with an event value is refused when the value starts with `-`, unless an earlier argument is `--`, so the value cannot pose as an option. The call fails with a fetch error and `on_error` applies.
+- The argv is read the way each program listed below reads its own arguments: short options grouped or with attached values (`-pe`, `-ofile`), long options with separate or `=` values (`--user svc`, `--user=svc`), `--`, and sub-commands. Wrappers are followed into the command they run, and that command is read the same way.
+- A `${detection.*}` or `${correlation.*}` reference may appear only where the program that receives it takes data: an argument a script or inline code receives, an input file of `awk`, `sed`, or `jq`, an argument of a program not listed here, or the value of an option that takes data (`awk -v`, `jq --arg`). Everywhere else in the argv of a listed program, the config fails at load:
+  - The program, `command[0]`, and the program a wrapper runs.
+  - Code: the script or script path of `sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `yash`, `ash`, `fish`, `csh`, and `tcsh`; everything after `cmd /c`, `/k`, or `/r`; every argument to `powershell`, and to `pwsh` except the script after `-File` (or as the first operand) and its parameters, with any unambiguous prefix of a parameter name read as that parameter; the inline code, script path, and loaded modules of Python, Perl, Ruby, Lua, PHP, Node.js, Bun, Deno, Tcl, `expect`, `osascript`, and `Rscript` (`-c`, `-m`, `-e`, `-E`, `-r`, `-p`, `--eval`, `--require`, `--import`, `-M`, `-I`, `-l`, `-W`, `deno eval`, `bun run`, and similar); the `awk`, `sed`, `jq`, and `yq` program, including `-f`, `-e`, `--source`, `--expression`, `-i` and `-l` libraries, `-L` library paths, and the expression after `yq eval`; `env -S` and `--split-string`; and the command line `su -c`, `flock -c`, `sudo -s`, `sudo -i`, `watch` (without `-x`), and `wsl` (without `--exec`) hand to a shell.
+  - Options and operands a wrapper or interpreter reads itself, such as a `sudo` user, a `timeout` duration, a `chroot` directory, a `nice` adjustment, or a `python -X` setting.
+  - Any option or sub-command of a listed program that the parser does not know, and everything after it, because its meaning cannot be checked.
+- Wrappers followed: `env`, `sudo`, `doas`, `su`, `runuser`, `timeout`, `nice`, `nohup`, `setsid`, `unbuffer`, `caffeinate`, `stdbuf`, `time`, `ionice`, `chrt`, `taskset`, `flock`, `chroot`, `xargs`, `pkexec`, `watch -x`, `wsl --exec`, and `busybox`. `ssh`, `script`, `parallel`, `systemd-run`, `nsenter`, `unshare`, `firejail`, `bwrap`, `runas`, `mshta`, `cscript`, and `wscript` run a command from their arguments with grammars of their own, so none of their arguments can use a reference.
+- Container and cluster CLIs: `docker`, `podman`, and `nerdctl` read-only sub-commands (`inspect`, `logs`, `ps`, `images`, `ls`, `top`, `port`, `stats`, `history`, `info`, `version`, `search`, `diff`, also under `container` and `image`) take data as their operands; their `--format` template and global options such as `-H` do not. `exec` is a wrapper: the container name and the `exec` options are its own, `-e`/`--env` follows the environment variable rules below, and the command after the container is read as above. `kubectl` and `oc` read-only sub-commands (`get`, `describe`, `logs`, `top`, `explain`, `api-resources`, `api-versions`, `version`, `cluster-info`, `events`, `auth`) take data as their operands, and `exec POD [--] COMMAND` follows the command it runs. Every other sub-command, such as `run`, `compose`, or `debug`, cannot use a reference. {{ added "unreleased" }}
+- An environment variable that can make a program load code cannot take its value from a reference, in the `env` map or as a `NAME=value` argument of `env` or `sudo`: `PATH`, `LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `BASH_FUNC_*`, `SHELLOPTS`, `PS4`, `IFS`, `PYTHON*`, `NODE_*`, `PERL*`, `RUBY*`, `LUA_*`, `PHP*`, `GIT_*`, `JAVA_TOOL_OPTIONS`, `CLASSPATH`, `EDITOR`, `PAGER`, `LESS*`, `COMSPEC`, `PATHEXT`, and similar, compared without regard to case. Nor can the name of a `NAME=value` argument. A `cmd` command line also cannot expand an `env` entry that uses a reference as `%NAME%`, because `cmd` expands it before parsing; `!NAME!` with `/V:ON` expands after parsing.
+- An argument whose template starts with an event value is refused when the value starts with `-`, unless a `--` of the program that receives it comes earlier, so the value cannot pose as an option. A `--` that belongs to a wrapper, or that a shell script receives as `$0`, does not count. The value of an option that takes one (`jq --arg name VALUE`) is exempt. The call fails with a fetch error and `on_error` applies.
+
+Pass event values as separate arguments, which shells and interpreters read as data: `["sh", "-c", "lookup \"$1\"", "sh", "${detection.fields.Host}"]`, `["python3", "/opt/lookup.py", "--", "${detection.fields.Host}"]`, or through `env` for PowerShell (`$env:HOST`).
 
 Other programs read each argument however they choose. A program that runs one of its arguments as code, and is not listed above, must not receive event values in that argument.
 
@@ -800,7 +830,9 @@ A miss without `default` logs at debug level (`Enricher found no data`), so rout
 | `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`. A miss that is skipped or injected as `null` reports `miss` {{ added "0.28.0" }} |
 | `rsigma_enrichment_duration_seconds` | `enricher_id`, `kind` | Per-enricher latency histogram |
 | `rsigma_enrichment_queue_depth` | none | Pending enrichment calls (sum across both kinds) |
-| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Calls skipped because the same request was in flight or timed out or failed within `failure_cache_ttl` {{ added "unreleased" }} |
+| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Calls skipped because the same request was in flight, timed out or failed within `failure_cache_ttl`, or the enricher's circuit breaker was open {{ added "unreleased" }} |
+| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and failing its calls fast, `0` when closed {{ added "unreleased" }} |
+| `rsigma_enrichment_circuit_opens_total` | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe {{ added "unreleased" }} |
 | `rsigma_enrichment_http_cache_hits_total` | `enricher_id` | HTTP enricher response-cache hits |
 | `rsigma_enrichment_http_cache_misses_total` | `enricher_id` | HTTP enricher response-cache misses |
 | `rsigma_enrichment_http_cache_expirations_total` | `enricher_id` | HTTP enricher response-cache entries evicted on expiry |
@@ -814,7 +846,7 @@ A miss without `default` logs at debug level (`Enricher found no data`), so rout
 
 DNS counters are per query, not per enrichment call: an `IP` lookup counts two queries. A query cut off by the pipeline's outer enricher timeout never completes, so it is not counted in `queries_total`; it shows up in `rsigma_enrichment_total{status="timeout"}` instead. Key errors send no query and are not counted here.
 
-Every `(enricher_id, kind, status)` triple, every HTTP-cache `enricher_id` row, every MMDB hit and miss `enricher_id` row, both MMDB reload `result` values, every DNS cache hit and miss `enricher_id` row, all three DNS query `result` values, and every short-circuit `enricher_id` row are pre-registered at startup, so all fourteen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
+Every `(enricher_id, kind, status)` triple, every HTTP-cache `enricher_id` row, every MMDB hit and miss `enricher_id` row, both MMDB reload `result` values, every DNS cache hit and miss `enricher_id` row, all three DNS query `result` values, and every short-circuit and circuit-breaker `enricher_id` row are pre-registered at startup, so all sixteen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
 
 ## See also
 

@@ -357,8 +357,10 @@ pub(crate) struct ApiPartial {
     pub audit: Option<AuditPartial>,
     /// Extra `Host` header values a TCP listener accepts (host names or
     /// `host:port`), on top of `localhost`, `127.0.0.1`, `::1`, and a
-    /// specific bind IP. `"*"` accepts every host and needs authentication.
-    /// Without it, an authenticated non-loopback listener accepts every host.
+    /// specific bind IP. `"*"` accepts every host and needs every route
+    /// except `/healthz` and `/readyz` to require credentials. Without it, a
+    /// non-loopback listener that requires them everywhere (no
+    /// `anonymous_permissions`) accepts every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_hosts: Option<Vec<String>>,
     /// Open connections the API serves at once. Default: 1024.

@@ -9,7 +9,10 @@ use rsigma_eval::pipeline::sources::{DataFormat, ExtractExpr};
 use super::extract::apply_extract;
 use super::file::parse_data;
 use super::{MAX_SOURCE_RESPONSE_BYTES, ResolvedValue, SourceError, SourceErrorKind};
-use crate::egress::{EgressPolicy, default_egress_policy, egress_client_builder, error_chain};
+use crate::egress::{
+    EgressPolicy, ProxyRoutes, SendError, default_egress_policy, egress_client_builder,
+    send_checked,
+};
 
 /// Process-wide shared HTTP client for source fetches. Built lazily on first
 /// use and reused for every subsequent call so refresh storms (e.g. a
@@ -26,14 +29,16 @@ const DEFAULT_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 struct SourceClient {
     client: Arc<reqwest::Client>,
     policy: EgressPolicy,
+    routes: ProxyRoutes,
 }
 
 /// Return the process-wide HTTP client used by source resolution.
 ///
 /// The first call constructs the client; subsequent calls return the same
 /// `Arc<reqwest::Client>`. The client enforces the [`default_egress_policy`]
-/// on resolved hostnames and on every redirect hop, and [`resolve_http`] also
-/// checks each request URL before sending, so a Sigma rule that points the
+/// on resolved hostnames, routes requests through the proxies the environment
+/// names, and follows no redirects; [`resolve_http`] checks each request's
+/// destination, and each redirect hop's, before sending, so a Sigma rule that points the
 /// daemon at a cloud metadata endpoint, by hostname or by IP literal, cannot
 /// exfiltrate IAM credentials.
 ///
@@ -49,7 +54,8 @@ fn shared_source_client() -> Result<&'static SourceClient, SourceError> {
         return Ok(client);
     }
     let policy = default_egress_policy();
-    let built = egress_client_builder(policy)
+    let routes = ProxyRoutes::from_env();
+    let built = egress_client_builder(policy, &routes)
         .build()
         .map(Arc::new)
         .map_err(|e| SourceError {
@@ -60,6 +66,7 @@ fn shared_source_client() -> Result<&'static SourceClient, SourceError> {
     Ok(DEFAULT_HTTP_SOURCE_CLIENT.get_or_init(|| SourceClient {
         client: built,
         policy,
+        routes,
     }))
 }
 
@@ -102,11 +109,11 @@ pub(crate) async fn resolve_http_with_limit<F>(
 where
     F: FnOnce(&str) -> Result<serde_json::Value, SourceError> + Send + 'static,
 {
-    let SourceClient { client, policy } = shared_source_client()?;
-    policy.check_url(url).map_err(|denial| SourceError {
-        source_id: String::new(),
-        kind: SourceErrorKind::Fetch(format!("HTTP request failed: {denial}")),
-    })?;
+    let SourceClient {
+        client,
+        policy,
+        routes,
+    } = shared_source_client()?;
 
     // A request carrying a body defaults to POST when no method is given; a
     // bodyless request defaults to GET. An explicit method always wins.
@@ -131,19 +138,20 @@ where
         request = request.body(expand_env_vars(body));
     }
 
-    let response = request.send().await.map_err(|e| {
-        if e.is_timeout() {
-            SourceError {
-                source_id: String::new(),
-                kind: SourceErrorKind::Timeout,
-            }
-        } else {
-            SourceError {
-                source_id: String::new(),
-                kind: SourceErrorKind::Fetch(format!("HTTP request failed: {}", error_chain(&e))),
-            }
-        }
+    let request = request.build().map_err(|e| SourceError {
+        source_id: String::new(),
+        kind: SourceErrorKind::Fetch(format!("invalid HTTP request: {e}")),
     })?;
+    let response = send_checked(client, request, *policy, routes)
+        .await
+        .map_err(|e: SendError| SourceError {
+            source_id: String::new(),
+            kind: if e.is_timeout() {
+                SourceErrorKind::Timeout
+            } else {
+                SourceErrorKind::Fetch(format!("HTTP request failed: {e}"))
+            },
+        })?;
 
     let status = response.status();
     if !status.is_success() {

@@ -5,7 +5,10 @@
 //!
 //! Every download follows the daemon's default egress policy: a link-local
 //! or cloud-metadata address is refused whether the URL names it, a hostname
-//! resolves to it, or a redirect leads to it.
+//! resolves to it, or a redirect leads to it, and a cloud-metadata host name
+//! is refused outright. A download goes through the proxy `HTTPS_PROXY`,
+//! `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` name for it; a proxied
+//! destination is refused when its host resolves here to a denied address.
 
 /// Whether `spec` names a remote input (an `http` or `https` URL) rather
 /// than a local path.
@@ -21,11 +24,10 @@ pub(crate) fn is_remote(spec: &str) -> bool {
 pub(crate) fn get_text(url: &str) -> Result<String, String> {
     #[cfg(feature = "ocsf")]
     {
-        http::warn_about_proxy();
         http::get_text(
             url,
             rsigma_runtime::default_egress_policy(),
-            ureq::Proxy::try_from_env(),
+            &rsigma_runtime::ProxyRoutes::from_env(),
         )
     }
     #[cfg(not(feature = "ocsf"))]
@@ -39,7 +41,7 @@ pub(crate) fn get_text(url: &str) -> Result<String, String> {
 mod http {
     use std::io;
 
-    use rsigma_runtime::EgressPolicy;
+    use rsigma_runtime::{EgressPolicy, ProxyRoutes};
     use ureq::config::Config;
     use ureq::http::Uri;
     use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
@@ -50,10 +52,12 @@ mod http {
 
     /// Resolves hostnames and keeps only the addresses `policy` permits, so
     /// the connection goes to an address that passed the check even when DNS
-    /// answers differently on a second lookup.
+    /// answers differently on a second lookup. A configured proxy's own host
+    /// is resolved without filtering.
     #[derive(Debug)]
     struct EgressResolver {
         policy: EgressPolicy,
+        routes: ProxyRoutes,
         inner: DefaultResolver,
     }
 
@@ -65,6 +69,12 @@ mod http {
             timeout: NextTimeout,
         ) -> Result<ResolvedSocketAddrs, ureq::Error> {
             let resolved = self.inner.resolve(uri, config, timeout)?;
+            if uri
+                .host()
+                .is_some_and(|host| self.routes.is_proxy_host(host))
+            {
+                return Ok(resolved);
+            }
             let mut permitted = self.inner.empty();
             let mut denial = None;
             for address in resolved.iter() {
@@ -85,31 +95,39 @@ mod http {
         }
     }
 
-    /// Download `url` under `policy`, following redirects one hop at a time
-    /// so each target is checked before it is requested.
+    /// Download `url` under `policy` through the proxies `routes` names,
+    /// following redirects one hop at a time so each target is checked
+    /// before it is requested.
     pub(super) fn get_text(
         url: &str,
         policy: EgressPolicy,
-        proxy: Option<ureq::Proxy>,
+        routes: &ProxyRoutes,
     ) -> Result<String, String> {
-        let config = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .proxy(proxy)
-            .build();
-        let agent = ureq::Agent::with_parts(
-            config,
-            DefaultConnector::new(),
-            EgressResolver {
-                policy,
-                inner: DefaultResolver::default(),
-            },
-        );
         let mut current = url::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
         for _ in 0..=MAX_REDIRECTS {
             policy
-                .check_url(current.as_str())
+                .check_destination_blocking(current.as_str(), routes)
                 .map_err(|denial| denial.to_string())?;
+            let proxy = match routes.proxy_for(current.as_str()) {
+                Some(proxy) => Some(
+                    ureq::Proxy::new(&proxy).map_err(|error| format!("invalid proxy: {error}"))?,
+                ),
+                None => None,
+            };
+            let config = ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .proxy(proxy)
+                .build();
+            let agent = ureq::Agent::with_parts(
+                config,
+                DefaultConnector::new(),
+                EgressResolver {
+                    policy,
+                    routes: routes.clone(),
+                    inner: DefaultResolver::default(),
+                },
+            );
             let response = agent
                 .get(current.as_str())
                 .call()
@@ -135,31 +153,6 @@ mod http {
                 .map_err(|error| format!("reading the response: {error}"));
         }
         Err("too many redirects".to_string())
-    }
-
-    /// Say once that a configured proxy resolves hostnames itself, so only
-    /// IP-literal URLs and redirect targets stay under the policy.
-    pub(super) fn warn_about_proxy() {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        let proxies: Vec<&str> = [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ]
-        .into_iter()
-        .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-        .collect();
-        if !proxies.is_empty() {
-            WARNED.call_once(|| {
-                eprintln!(
-                    "warning: an HTTP proxy is configured ({}): it resolves hostnames, so the egress policy checks only IP-literal URLs and redirect targets",
-                    proxies.join(",")
-                );
-            });
-        }
     }
 
     #[cfg(test)]
@@ -192,6 +185,40 @@ mod http {
             (format!("127.0.0.1:{port}"), connections)
         }
 
+        /// Serve `responses` in order as a forward proxy on 127.0.0.1,
+        /// answering a `CONNECT` and then the request tunneled through it,
+        /// and record each request line it receives.
+        fn forward_proxy(responses: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            std::thread::spawn(move || {
+                for (stream, response) in listener.incoming().zip(responses) {
+                    let Ok(mut stream) = stream else { break };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            break;
+                        }
+                        let tunnel = line.starts_with("CONNECT ");
+                        seen.lock().unwrap().push(line.trim_end().to_string());
+                        line.clear();
+                        while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                            line.clear();
+                        }
+                        if !tunnel {
+                            break;
+                        }
+                        let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    }
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            (format!("http://localhost:{port}"), requests)
+        }
+
         fn redirect(to: &str) -> String {
             format!(
                 "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -211,7 +238,7 @@ mod http {
             let body = get_text(
                 &format!("http://{addr}/start"),
                 EgressPolicy::default(),
-                None,
+                &ProxyRoutes::direct(),
             )
             .unwrap();
             assert_eq!(body, "payload");
@@ -226,7 +253,8 @@ mod http {
                 "http://100.100.100.200/",
                 "http://[::ffff:169.254.169.254]/",
             ] {
-                let error = get_text(url, EgressPolicy::default(), None).unwrap_err();
+                let error =
+                    get_text(url, EgressPolicy::default(), &ProxyRoutes::direct()).unwrap_err();
                 assert!(error.contains("egress policy denied"), "{url}: {error}");
             }
         }
@@ -239,8 +267,12 @@ mod http {
                 "http://[fe80::1]/",
             ] {
                 let (addr, connections) = serve(vec![redirect(target)]);
-                let error = get_text(&format!("http://{addr}/"), EgressPolicy::default(), None)
-                    .unwrap_err();
+                let error = get_text(
+                    &format!("http://{addr}/"),
+                    EgressPolicy::default(),
+                    &ProxyRoutes::direct(),
+                )
+                .unwrap_err();
                 assert!(error.contains("egress policy denied"), "{target}: {error}");
                 assert_eq!(connections.load(Ordering::SeqCst), 1);
             }
@@ -253,7 +285,7 @@ mod http {
             let error = get_text(
                 &format!("http://localhost:{port}/"),
                 EgressPolicy::default().with_block_loopback(true),
-                None,
+                &ProxyRoutes::direct(),
             )
             .unwrap_err();
             assert!(
@@ -269,16 +301,77 @@ mod http {
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_string(),
             ]);
-            let error =
-                get_text(&format!("http://{addr}/"), EgressPolicy::default(), None).unwrap_err();
+            let error = get_text(
+                &format!("http://{addr}/"),
+                EgressPolicy::default(),
+                &ProxyRoutes::direct(),
+            )
+            .unwrap_err();
             assert_eq!(error, "http status: 404");
+        }
+
+        #[test]
+        fn downloads_through_a_configured_proxy() {
+            let (proxy, requests) = forward_proxy(vec![redirect("/next"), ok("payload")]);
+            let routes = ProxyRoutes::new(Some(&proxy), None, None);
+            let body = get_text(
+                "http://feed.rsigma-test.invalid/start",
+                EgressPolicy::default().with_block_loopback(true),
+                &routes,
+            )
+            .unwrap();
+            assert_eq!(body, "payload");
+            assert_eq!(
+                *requests.lock().unwrap(),
+                [
+                    "CONNECT feed.rsigma-test.invalid:80 HTTP/1.1",
+                    "GET /start HTTP/1.1",
+                    "CONNECT feed.rsigma-test.invalid:80 HTTP/1.1",
+                    "GET /next HTTP/1.1",
+                ]
+            );
+        }
+
+        #[test]
+        fn refuses_metadata_destinations_before_the_proxy_sees_them() {
+            let (proxy, requests) = forward_proxy(vec![ok("never")]);
+            let routes = ProxyRoutes::new(Some(&proxy), None, None);
+            for url in [
+                "http://169.254.169.254/latest/meta-data/",
+                "http://metadata.google.internal/computeMetadata/v1/",
+            ] {
+                let error = get_text(url, EgressPolicy::default(), &routes).unwrap_err();
+                assert!(error.contains("egress policy denied"), "{url}: {error}");
+            }
+            assert!(requests.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn checks_each_redirect_through_the_proxy() {
+            let (proxy, requests) = forward_proxy(vec![
+                redirect("http://169.254.169.254/latest/"),
+                ok("never"),
+            ]);
+            let routes = ProxyRoutes::new(Some(&proxy), None, None);
+            let error = get_text(
+                "http://feed.rsigma-test.invalid/",
+                EgressPolicy::default(),
+                &routes,
+            )
+            .unwrap_err();
+            assert!(error.contains("egress policy denied"), "{error}");
+            assert_eq!(requests.lock().unwrap().len(), 2);
         }
 
         #[test]
         fn stops_after_too_many_redirects() {
             let (addr, _) = serve(vec![redirect("/again"); MAX_REDIRECTS + 1]);
-            let error =
-                get_text(&format!("http://{addr}/"), EgressPolicy::default(), None).unwrap_err();
+            let error = get_text(
+                &format!("http://{addr}/"),
+                EgressPolicy::default(),
+                &ProxyRoutes::direct(),
+            )
+            .unwrap_err();
             assert_eq!(error, "too many redirects");
         }
     }

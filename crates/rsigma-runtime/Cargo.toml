@@ -34,7 +34,9 @@ stix-source = ["dep:rstix", "rstix/taxii", "rstix/pattern"]
 http-server = [
     "dep:axum",
     "dep:hyper",
-    "dep:hyper-util",
+    "hyper-util/server-auto",
+    "hyper-util/server-graceful",
+    "hyper-util/service",
     "dep:tower",
     "dep:tower-http",
     "tokio/net",
@@ -45,7 +47,7 @@ http-server = [
 rsigma-parser = { path = "../rsigma-parser", version = "0.28.0" }
 rstix = { path = "../rstix", version = "0.28.0", optional = true, default-features = false, features = ["serde"] }
 rsigma-eval = { path = "../rsigma-eval", version = "0.28.0", features = ["parallel"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "io-util", "io-std", "process", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "io-util", "io-std", "process", "fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "unbounded_depth"] }
 yaml_serde = "0.10"
@@ -96,12 +98,13 @@ flate2 = { version = "1", optional = true }
 rustls = { version = "0.23", optional = true }
 axum = { version = "0.8", optional = true }
 hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
-hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "tokio", "service"], optional = true }
+hyper-util = { version = "0.1", features = ["client-proxy", "tokio"] }
+http = "1"
 tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.7", features = ["timeout"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
 jsonschema = "0.61"

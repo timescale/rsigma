@@ -14,7 +14,7 @@ use crate::model::{ParseOptions, StixObject};
 
 use super::TaxiiAuthProvider;
 use super::TaxiiError;
-use super::address_filter::{AddressFilter, FilteringResolver};
+use super::address_filter::{AddressFilter, FilteringResolver, ProxyRoutes};
 use super::capability::{
     ensure_api_root_supports_taxii, ensure_collection_accepts_stix, ensure_post_content_type,
 };
@@ -65,6 +65,7 @@ pub struct TaxiiClientConfig {
     dns_nameserver: Option<SocketAddr>,
     dane_require_dnssec: bool,
     address_filter: Option<AddressFilter>,
+    proxies: Option<ProxyRoutes>,
     clock_skew_correction: bool,
     server_identity: Option<String>,
 }
@@ -92,6 +93,7 @@ impl TaxiiClientConfig {
             dns_nameserver: None,
             dane_require_dnssec: true,
             address_filter: None,
+            proxies: None,
             clock_skew_correction: true,
             server_identity: None,
         }
@@ -208,13 +210,36 @@ impl TaxiiClientConfig {
 
     /// Accept only destination addresses for which `filter` returns true.
     ///
-    /// Name resolution drops rejected addresses and fails when none remain. IP
-    /// literals are checked on every request, including absolute URLs advertised
-    /// by the server. Redirects and proxies are disabled so a later hop cannot
-    /// bypass the filter. With no filter, the client keeps its default resolver,
-    /// redirect policy, and proxy behavior.
+    /// Name resolution drops rejected addresses and fails when none remain.
+    /// Before every request, including absolute URLs advertised by the server
+    /// and each redirect hop, an IP-literal host must pass `filter`, and the
+    /// host name of a cloud metadata service (`metadata.google.internal` and
+    /// similar) is checked as `169.254.169.254`. A request that goes through a
+    /// proxy is refused when its host resolves here to an address `filter`
+    /// rejects, because the proxy picks the address it connects to; a host
+    /// that does not resolve here is left to the proxy. The client follows
+    /// redirects itself, one hop at a time, so each hop is checked: a 301,
+    /// 302, or 303 turns a `POST` or `DELETE` into a `GET` without a body, a
+    /// hop to another origin drops the credentials, and a hop from `https` to
+    /// `http` is refused unless [`Self::allow_insecure_http`] is set. Proxies
+    /// come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`
+    /// unless [`Self::proxies`] sets them, and a proxy's own host is never
+    /// filtered. With no filter, the client keeps its default resolver and
+    /// redirect policy.
     pub fn address_filter(mut self, filter: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>) -> Self {
         self.address_filter = Some(filter);
+        self
+    }
+
+    /// Route requests through these proxies instead of the ones the
+    /// environment names. `no_proxy` uses the `NO_PROXY` syntax.
+    pub fn proxies(
+        mut self,
+        http: Option<&str>,
+        https: Option<&str>,
+        no_proxy: Option<&str>,
+    ) -> Self {
+        self.proxies = Some(ProxyRoutes::new(http, https, no_proxy));
         self
     }
 
@@ -352,11 +377,17 @@ impl TaxiiClient {
         let mut builder = reqwest::Client::builder()
             .timeout(config.timeout)
             .use_preconfigured_tls(tls);
+        let routes = config.proxies.clone().unwrap_or_else(ProxyRoutes::from_env);
+        if config.address_filter.is_some() || config.proxies.is_some() {
+            builder = builder.no_proxy().proxy(routes.reqwest_proxy());
+        }
         if let Some(filter) = config.address_filter.clone() {
             builder = builder
                 .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .dns_resolver(FilteringResolver { permit: filter });
+                .dns_resolver(FilteringResolver {
+                    permit: filter,
+                    routes: routes.clone(),
+                });
         }
         let client = builder.build().map_err(TaxiiError::NetworkError)?;
 
@@ -376,6 +407,8 @@ impl TaxiiClient {
                     dns_nameserver: config.dns_nameserver,
                     dane_require_dnssec: config.dane_require_dnssec,
                     address_filter: config.address_filter,
+                    routes,
+                    allow_insecure_redirects: config.allow_insecure_http,
                     tls_identity,
                 },
                 preflight: config.preflight,

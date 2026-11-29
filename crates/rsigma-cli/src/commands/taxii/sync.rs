@@ -221,10 +221,12 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         process::exit(exit_code::CONFIG_ERROR);
     });
 
+    let policy = rsigma_runtime::default_egress_policy();
     let mut config = TaxiiClientConfig::new(&args.server)
         .timeout(timeout)
         .allow_insecure_http(args.allow_insecure_http)
-        .parse_options(ParseOptions::default().allow_custom(args.allow_custom));
+        .parse_options(ParseOptions::default().allow_custom(args.allow_custom))
+        .address_filter(std::sync::Arc::new(move |ip| policy.permit_ip(ip).is_ok()));
 
     if args.no_preflight {
         config = config.preflight(PreflightPolicy::Disabled);

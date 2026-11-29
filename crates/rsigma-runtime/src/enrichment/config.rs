@@ -24,6 +24,7 @@ use rsigma_eval::TenantId;
 use super::dns::{
     DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_DNS_NEGATIVE_CACHE_TTL,
 };
+use super::http_cache::{DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES};
 #[cfg(feature = "mmdb-enrich")]
 use super::mmdb::DEFAULT_MMDB_CHECK_INTERVAL;
 use crate::{
@@ -63,7 +64,14 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 ///
 /// ```yaml
 /// max_concurrent_enrichments: 16
+/// max_concurrent_per_enricher: 8
+/// queue_timeout: 5s
+/// ordered_delivery: false
 /// failure_cache_ttl: 60s
+/// circuit_breaker:
+///   failures: 10
+///   window: 30s
+///   cooldown: 30s
 /// enrichers:
 ///   - id: runbook_det
 ///     kind: detection
@@ -74,11 +82,36 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrichersFile {
-    /// Global concurrency cap shared across both kinds. Defaults to 16
-    /// if omitted; values of 0 are treated as the default to keep the
-    /// pipeline functional even on a malformed config.
+    /// Calls to enrichers that wait on something outside the process
+    /// (`http`, `dns`, `command`, and bespoke types) in flight at once,
+    /// shared across both kinds. Defaults to 16 if omitted; values of 0 are
+    /// treated as the default to keep the pipeline functional even on a
+    /// malformed config.
     #[serde(default)]
     pub max_concurrent_enrichments: Option<usize>,
+
+    /// Calls one such enricher may have in flight at once, so a slow one
+    /// cannot take every permit. Defaults to `max_concurrent_enrichments`
+    /// divided by the number of such enrichers, at least 1.
+    #[serde(default)]
+    pub max_concurrent_per_enricher: Option<usize>,
+
+    /// When an enricher's circuit breaker opens and fails its calls fast.
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerFile>,
+
+    /// How long a call to such an enricher may wait for a free call before
+    /// it fails with a timeout. Defaults to each enricher's own `timeout`.
+    /// The call then has its full `timeout`.
+    #[serde(default, with = "humantime_opt")]
+    pub queue_timeout: Option<Duration>,
+
+    /// Deliver detections, and acknowledge their events, in arrival order,
+    /// so one waiting on a slow enricher holds back the ones behind it.
+    /// Defaults to `false`: each batch goes out as soon as its enrichment
+    /// finishes.
+    #[serde(default)]
+    pub ordered_delivery: bool,
 
     /// How long a timeout or fetch failure of an `http`, `dns`, or `command`
     /// enricher is remembered for the same request, so later detections with
@@ -93,6 +126,43 @@ pub struct EnrichersFile {
     /// enrichers file with an empty list during a rollout.
     #[serde(default)]
     pub enrichers: Vec<EnricherConfig>,
+}
+
+/// The `circuit_breaker` block of an enrichers file. Omitted keys take the
+/// [`CircuitBreakerConfig`](crate::CircuitBreakerConfig) defaults.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerFile {
+    /// Timeouts or fetch failures within `window` that open the breaker.
+    /// `0` turns the breakers off. Defaults to 10.
+    #[serde(default)]
+    pub failures: Option<u32>,
+    /// How far back failures count. Defaults to 30 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub window: Option<Duration>,
+    /// How long an open breaker fails calls fast before one probe call.
+    /// Defaults to 30 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub cooldown: Option<Duration>,
+}
+
+impl CircuitBreakerFile {
+    fn resolve(&self) -> Result<crate::CircuitBreakerConfig, EnrichersConfigError> {
+        let defaults = crate::CircuitBreakerConfig::default();
+        let config = crate::CircuitBreakerConfig {
+            failures: self.failures.unwrap_or(defaults.failures),
+            window: self.window.unwrap_or(defaults.window),
+            cooldown: self.cooldown.unwrap_or(defaults.cooldown),
+        };
+        if config.failures > 0 && (config.window.is_zero() || config.cooldown.is_zero()) {
+            return Err(EnrichersConfigError::InvalidValue {
+                enricher_id: "<global>".to_string(),
+                field: "circuit_breaker",
+                message: "window and cooldown must be greater than 0".to_string(),
+            });
+        }
+        Ok(config)
+    }
 }
 
 /// One enricher's YAML config block.
@@ -239,9 +309,14 @@ pub struct EnricherConfig {
     /// minute.
     #[serde(default, with = "humantime_opt")]
     pub negative_cache_ttl: Option<Duration>,
-    /// `dns`: maximum number of cached responses. Defaults to 10000.
+    /// `http` / `dns`: maximum number of cached responses. Defaults to
+    /// 10000.
     #[serde(default)]
     pub cache_max_entries: Option<u64>,
+    /// `http`: maximum bytes of cached responses, counted as the size of
+    /// the response bodies. Defaults to 64 MiB.
+    #[serde(default)]
+    pub cache_max_bytes: Option<u64>,
 
     /// Keys the built-in schema does not recognize, kept as written so
     /// bespoke factories registered through
@@ -291,6 +366,8 @@ fn type_keys(type_name: &str) -> Option<&'static [&'static str]> {
             "headers",
             "body",
             "cache_ttl",
+            "cache_max_entries",
+            "cache_max_bytes",
             "extract",
             "extract_type",
             "default",
@@ -368,6 +445,7 @@ impl EnricherConfig {
         push(!self.nameservers.is_empty(), "nameservers");
         push(self.negative_cache_ttl.is_some(), "negative_cache_ttl");
         push(self.cache_max_entries.is_some(), "cache_max_entries");
+        push(self.cache_max_bytes.is_some(), "cache_max_bytes");
         keys
     }
 
@@ -705,6 +783,12 @@ pub fn load_enrichers_file(path: &Path) -> Result<EnrichersFile, EnrichersConfig
 /// before building each enricher.
 pub fn parse_enrichers_config(text: &str) -> Result<EnrichersFile, EnrichersConfigError> {
     let parsed: EnrichersFile = yaml_serde::from_str(text).map_err(EnrichersConfigError::Yaml)?;
+    validate_queue_timeout(parsed.queue_timeout)?;
+    parsed
+        .circuit_breaker
+        .clone()
+        .unwrap_or_default()
+        .resolve()?;
     for cfg in &parsed.enrichers {
         validate_entry(cfg)?;
         build_extract_expr(cfg)?;
@@ -761,7 +845,13 @@ pub fn build_enrichers_full(
     let cap = file
         .max_concurrent_enrichments
         .unwrap_or(DEFAULT_MAX_CONCURRENT_ENRICHMENTS);
+    let breaker = file.circuit_breaker.unwrap_or_default().resolve()?;
+    validate_queue_timeout(file.queue_timeout)?;
     let mut pipeline = EnrichmentPipeline::new(enrichers, cap)
+        .with_max_concurrent_per_enricher(file.max_concurrent_per_enricher.unwrap_or(0))
+        .with_circuit_breaker(breaker)
+        .with_queue_timeout(file.queue_timeout)
+        .with_ordered_delivery(file.ordered_delivery)
         .with_failure_cache_ttl(
             file.failure_cache_ttl
                 .unwrap_or(super::DEFAULT_FAILURE_CACHE_TTL),
@@ -769,6 +859,21 @@ pub fn build_enrichers_full(
         .with_metrics(metrics);
     pipeline.set_needs_event(needs_event);
     Ok(pipeline)
+}
+
+fn validate_queue_timeout(queue_timeout: Option<Duration>) -> Result<(), EnrichersConfigError> {
+    if queue_timeout.is_some_and(|t| t.is_zero()) {
+        return Err(EnrichersConfigError::InvalidValue {
+            enricher_id: "<global>".to_string(),
+            field: "queue_timeout",
+            message: "must be greater than 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 /// State shared by every [`build_one`] call in one
@@ -849,6 +954,18 @@ fn validate_values(cfg: &EnricherConfig) -> Result<(), EnrichersConfigError> {
         });
     }
     if cfg.type_name == "http" {
+        for (field, value) in [
+            ("cache_max_entries", cfg.cache_max_entries),
+            ("cache_max_bytes", cfg.cache_max_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(EnrichersConfigError::InvalidValue {
+                    enricher_id: cfg.id.clone(),
+                    field,
+                    message: "must be greater than 0".to_string(),
+                });
+            }
+        }
         if let Some(method) = &cfg.method
             && reqwest::Method::from_bytes(method.as_bytes()).is_err()
         {
@@ -952,8 +1069,13 @@ fn build_one(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let extract = build_extract_expr(&cfg)?;
-            let cache_ttl = cfg.cache_ttl.unwrap_or_default();
-            let cache = HttpResponseCache::new(cache_ttl);
+            let cache = HttpResponseCache::bounded(
+                cfg.cache_ttl.unwrap_or_default(),
+                cfg.cache_max_entries
+                    .map_or(DEFAULT_HTTP_CACHE_MAX_ENTRIES, saturating_usize),
+                cfg.cache_max_bytes
+                    .map_or(DEFAULT_HTTP_CACHE_MAX_BYTES, saturating_usize),
+            );
             let default = cfg.default.clone();
             let miss_status = cfg.miss_status.clone();
             Ok(Box::new(
@@ -1524,6 +1646,9 @@ impl serde::Serialize for EnricherConfig {
         }
         if let Some(max) = &self.cache_max_entries {
             m.serialize_entry("cache_max_entries", max)?;
+        }
+        if let Some(max) = &self.cache_max_bytes {
+            m.serialize_entry("cache_max_bytes", max)?;
         }
         for (k, v) in &self.extra {
             m.serialize_entry(k, v)?;
@@ -2382,7 +2507,7 @@ enrichers:
             ),
             (
                 "http",
-                "url: \"https://example.com/${detection.rule.id}\"\nmethod: POST\nheaders: { X-Token: abc }\nbody: \"{}\"\ncache_ttl: 1m\nextract: \".a\"\nextract_type: jq\ndefault: {}\nmiss_status: [404]\non_miss: skip",
+                "url: \"https://example.com/${detection.rule.id}\"\nmethod: POST\nheaders: { X-Token: abc }\nbody: \"{}\"\ncache_ttl: 1m\ncache_max_entries: 100\ncache_max_bytes: 1048576\nextract: \".a\"\nextract_type: jq\ndefault: {}\nmiss_status: [404]\non_miss: skip",
             ),
             (
                 "command",
@@ -2442,7 +2567,7 @@ enrichers:
 
     #[test]
     fn key_tables_match_the_config_fields() {
-        let all_keys = "template: x\nurl: x\nmethod: x\nheaders: { a: b }\nbody: x\ncache_ttl: 1s\nextract: x\nextract_type: jq\ncommand: [x]\nenv: { a: b }\noutput: json\nsource: x\ndefault: x\nmiss_status: [404]\non_miss: skip\nstix_id: x\ntext_search: x\ntext_match: exact\nattack_technique: true\ntype_filter: [x]\nmax_results: 1\ndb_path: x\nkey: x\nfields: { a: b }\nmmap: true\nrecord_type: A\nnameservers: [x]\nnegative_cache_ttl: 1s\ncache_max_entries: 1";
+        let all_keys = "template: x\nurl: x\nmethod: x\nheaders: { a: b }\nbody: x\ncache_ttl: 1s\nextract: x\nextract_type: jq\ncommand: [x]\nenv: { a: b }\noutput: json\nsource: x\ndefault: x\nmiss_status: [404]\non_miss: skip\nstix_id: x\ntext_search: x\ntext_match: exact\nattack_technique: true\ntype_filter: [x]\nmax_results: 1\ndb_path: x\nkey: x\nfields: { a: b }\nmmap: true\nrecord_type: A\nnameservers: [x]\nnegative_cache_ttl: 1s\ncache_max_entries: 1\ncache_max_bytes: 1";
         let cfg = first_entry(&entry_yaml("template", all_keys));
         assert!(cfg.extra.is_empty(), "unexpected extra: {:?}", cfg.extra);
 
@@ -2608,6 +2733,80 @@ enrichers:
             let parsed = parse_enrichers_config(&yaml).unwrap_err();
             assert_eq!(parsed.to_string(), built.to_string());
         }
+    }
+
+    #[test]
+    fn concurrency_keys_are_read_and_validated() {
+        let yaml = "max_concurrent_enrichments: 12\nmax_concurrent_per_enricher: 5\ncircuit_breaker:\n  failures: 3\n  window: 10s\n  cooldown: 1m\nenrichers:\n  - id: e\n    kind: detection\n    type: http\n    inject_field: out\n    url: \"https://example.com/\"\n";
+        let parsed = parse_enrichers_config(yaml).unwrap();
+        let breaker = parsed.circuit_breaker.clone().unwrap();
+        assert_eq!(breaker.failures, Some(3));
+        assert_eq!(breaker.cooldown, Some(Duration::from_secs(60)));
+        let pipeline = build_enrichers(parsed).unwrap();
+        assert_eq!(pipeline.max_concurrent(), 12);
+        assert_eq!(pipeline.max_concurrent_per_enricher(), 5);
+        assert_eq!(pipeline.queue_timeout(), None);
+        assert!(!pipeline.ordered_delivery());
+
+        let queued =
+            parse_enrichers_config("queue_timeout: 30s\nordered_delivery: true\nenrichers: []\n")
+                .unwrap();
+        let pipeline = build_enrichers(queued).unwrap();
+        assert_eq!(pipeline.queue_timeout(), Some(Duration::from_secs(30)));
+        assert!(pipeline.ordered_delivery());
+        let err = parse_enrichers_config("queue_timeout: 0s\nenrichers: []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("queue_timeout"), "{err}");
+
+        let off = "circuit_breaker:\n  failures: 0\n  window: 0s\nenrichers: []\n";
+        assert!(
+            parse_enrichers_config(off).is_ok(),
+            "a disabled breaker needs no window"
+        );
+        let bad = "circuit_breaker:\n  window: 0s\nenrichers: []\n";
+        let err = parse_enrichers_config(bad).unwrap_err().to_string();
+        assert!(err.contains("circuit_breaker"), "{err}");
+        let unknown = "circuit_breaker:\n  threshold: 3\nenrichers: []\n";
+        assert!(matches!(
+            parse_enrichers_config(unknown),
+            Err(EnrichersConfigError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn http_cache_bounds_are_validated_and_applied() {
+        for field in ["cache_max_entries", "cache_max_bytes"] {
+            let yaml = entry_yaml(
+                "http",
+                &format!("url: \"https://example.com/\"\ncache_ttl: 1m\n{field}: 0"),
+            );
+            let built = build_err(&yaml);
+            assert!(
+                matches!(&built, EnrichersConfigError::InvalidValue { field: f, .. } if *f == field),
+                "{built}"
+            );
+        }
+        let pipeline = build_enrichers(
+            parse_enrichers_config(&entry_yaml(
+                "http",
+                "url: \"https://example.com/\"\ncache_ttl: 1m\ncache_max_entries: 5\ncache_max_bytes: 4096",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pipeline.len(), 1);
+        let err = build_err(&entry_yaml("lookup", "source: users\ncache_max_bytes: 1"));
+        assert!(
+            matches!(
+                err,
+                EnrichersConfigError::InapplicableField {
+                    field: "cache_max_bytes",
+                    ..
+                }
+            ),
+            "got {err}"
+        );
     }
 
     #[test]

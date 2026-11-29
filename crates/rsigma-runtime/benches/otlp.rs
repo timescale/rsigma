@@ -6,6 +6,11 @@
 //! evaluates. This is the ingest-side hot path of `--input http` OTLP and
 //! gRPC ingestion, downstream of transport and protobuf decoding.
 //!
+//! `otlp_budget` measures the work a request the limits reject costs: a
+//! resource whose attributes fit the size estimate but not the per-record
+//! limit once escaped, over 200 records, and 200 records that each pass the
+//! limit only once escaped.
+//!
 //! Requires `--features otlp`.
 
 use std::hint::black_box;
@@ -18,6 +23,7 @@ use opentelemetry_proto::tonic::{
     resource::v1::Resource,
 };
 use rsigma_runtime::io::otlp::logs_request_to_raw_events;
+use rsigma_runtime::{LogRecordConverter, OtlpLimits};
 
 fn kv(key: &str, value: &str) -> KeyValue {
     KeyValue {
@@ -103,5 +109,49 @@ fn bench_otlp_decode(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_otlp_decode);
+/// A string every byte of which JSON escapes to six bytes.
+fn escaped(len: usize) -> String {
+    "\u{1}".repeat(len)
+}
+
+fn escaped_resource_request(records: usize) -> ExportLogsServiceRequest {
+    let mut request = gen_request(records);
+    request.resource_logs[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(kv("service.blob", &escaped(300 * 1024)));
+    request
+}
+
+fn escaped_records_request(records: usize) -> ExportLogsServiceRequest {
+    let mut request = gen_request(records);
+    let body = escaped(200 * 1024);
+    for record in &mut request.resource_logs[0].scope_logs[0].log_records {
+        record.body = Some(AnyValue {
+            value: Some(any_value::Value::StringValue(body.clone())),
+        });
+    }
+    request
+}
+
+fn bench_otlp_budget(c: &mut Criterion) {
+    let mut group = c.benchmark_group("otlp_budget");
+    group.sample_size(10);
+    for (name, request) in [
+        ("escaped_resource", escaped_resource_request(200)),
+        ("escaped_records", escaped_records_request(200)),
+    ] {
+        group.bench_with_input(BenchmarkId::new(name, 200), &request, |b, request| {
+            b.iter(|| {
+                let converter = LogRecordConverter::new(request, None, OtlpLimits::default());
+                black_box(converter.count())
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_otlp_decode, bench_otlp_budget);
 criterion_main!(benches);

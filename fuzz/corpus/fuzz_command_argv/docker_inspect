@@ -1,0 +1,5 @@
+docker
+inspect
+--format
+{{.State.Status}}
+${detection.fields.Host}
