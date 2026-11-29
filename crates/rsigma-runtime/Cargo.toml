@@ -101,7 +101,7 @@ tower = { version = "0.5", features = ["util"], optional = true }
 tower-http = { version = "0.7", features = ["timeout"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
 jsonschema = "0.61"

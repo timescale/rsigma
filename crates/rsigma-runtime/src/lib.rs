@@ -102,16 +102,16 @@ pub use egress::{
 };
 pub use engine::{EngineStats, RoutingSpec, RuntimeEngine, RuntimePlaceholderPolicy, SourceFetch};
 pub use enrichment::config::{
-    EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile, build_enrichers,
-    build_enrichers_full, load_enrichers_file, parse_enrichers_config,
+    CircuitBreakerFile, EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile,
+    build_enrichers, build_enrichers_full, load_enrichers_file, parse_enrichers_config,
 };
 pub use enrichment::{
-    CacheKey, CacheOutcome, CommandEnricher, DEFAULT_FAILURE_CACHE_TTL, EnrichError,
-    EnrichErrorKind, Enricher, EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher,
-    HttpEnricherClient, HttpResponseCache, LookupEnricher, OnError, OutputFormat, Scope,
-    TemplateEnricher, TemplateError, build_default_http_client, env_references, lookup_builtin,
-    register_builtin, render_webhook_body, validate_template_namespace,
-    validate_url_tenant_position,
+    CacheKey, CacheOutcome, CircuitBreakerConfig, CommandEnricher, DEFAULT_FAILURE_CACHE_TTL,
+    DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES, EnrichError, EnrichErrorKind,
+    Enricher, EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher, HttpEnricherClient,
+    HttpResponseCache, LookupEnricher, OnError, OutputFormat, Scope, TemplateEnricher,
+    TemplateError, build_default_http_client, env_references, lookup_builtin, register_builtin,
+    render_webhook_body, validate_template_namespace, validate_url_tenant_position,
 };
 #[cfg(feature = "dns-enrich")]
 pub use enrichment::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DNS_RECORD_TYPES};

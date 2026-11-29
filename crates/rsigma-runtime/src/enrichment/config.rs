@@ -64,7 +64,12 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 ///
 /// ```yaml
 /// max_concurrent_enrichments: 16
+/// max_concurrent_per_enricher: 8
 /// failure_cache_ttl: 60s
+/// circuit_breaker:
+///   failures: 10
+///   window: 30s
+///   cooldown: 30s
 /// enrichers:
 ///   - id: runbook_det
 ///     kind: detection
@@ -75,11 +80,23 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrichersFile {
-    /// Global concurrency cap shared across both kinds. Defaults to 16
-    /// if omitted; values of 0 are treated as the default to keep the
-    /// pipeline functional even on a malformed config.
+    /// Calls to enrichers that wait on something outside the process
+    /// (`http`, `dns`, `command`, and bespoke types) in flight at once,
+    /// shared across both kinds. Defaults to 16 if omitted; values of 0 are
+    /// treated as the default to keep the pipeline functional even on a
+    /// malformed config.
     #[serde(default)]
     pub max_concurrent_enrichments: Option<usize>,
+
+    /// Calls one such enricher may have in flight at once, so a slow one
+    /// cannot take every permit. Defaults to `max_concurrent_enrichments`
+    /// divided by the number of such enrichers, at least 1.
+    #[serde(default)]
+    pub max_concurrent_per_enricher: Option<usize>,
+
+    /// When an enricher's circuit breaker opens and fails its calls fast.
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerFile>,
 
     /// How long a timeout or fetch failure of an `http`, `dns`, or `command`
     /// enricher is remembered for the same request, so later detections with
@@ -94,6 +111,43 @@ pub struct EnrichersFile {
     /// enrichers file with an empty list during a rollout.
     #[serde(default)]
     pub enrichers: Vec<EnricherConfig>,
+}
+
+/// The `circuit_breaker` block of an enrichers file. Omitted keys take the
+/// [`CircuitBreakerConfig`](crate::CircuitBreakerConfig) defaults.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerFile {
+    /// Timeouts or fetch failures within `window` that open the breaker.
+    /// `0` turns the breakers off. Defaults to 10.
+    #[serde(default)]
+    pub failures: Option<u32>,
+    /// How far back failures count. Defaults to 30 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub window: Option<Duration>,
+    /// How long an open breaker fails calls fast before one probe call.
+    /// Defaults to 30 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub cooldown: Option<Duration>,
+}
+
+impl CircuitBreakerFile {
+    fn resolve(&self) -> Result<crate::CircuitBreakerConfig, EnrichersConfigError> {
+        let defaults = crate::CircuitBreakerConfig::default();
+        let config = crate::CircuitBreakerConfig {
+            failures: self.failures.unwrap_or(defaults.failures),
+            window: self.window.unwrap_or(defaults.window),
+            cooldown: self.cooldown.unwrap_or(defaults.cooldown),
+        };
+        if config.failures > 0 && (config.window.is_zero() || config.cooldown.is_zero()) {
+            return Err(EnrichersConfigError::InvalidValue {
+                enricher_id: "<global>".to_string(),
+                field: "circuit_breaker",
+                message: "window and cooldown must be greater than 0".to_string(),
+            });
+        }
+        Ok(config)
+    }
 }
 
 /// One enricher's YAML config block.
@@ -714,6 +768,11 @@ pub fn load_enrichers_file(path: &Path) -> Result<EnrichersFile, EnrichersConfig
 /// before building each enricher.
 pub fn parse_enrichers_config(text: &str) -> Result<EnrichersFile, EnrichersConfigError> {
     let parsed: EnrichersFile = yaml_serde::from_str(text).map_err(EnrichersConfigError::Yaml)?;
+    parsed
+        .circuit_breaker
+        .clone()
+        .unwrap_or_default()
+        .resolve()?;
     for cfg in &parsed.enrichers {
         validate_entry(cfg)?;
         build_extract_expr(cfg)?;
@@ -770,7 +829,10 @@ pub fn build_enrichers_full(
     let cap = file
         .max_concurrent_enrichments
         .unwrap_or(DEFAULT_MAX_CONCURRENT_ENRICHMENTS);
+    let breaker = file.circuit_breaker.unwrap_or_default().resolve()?;
     let mut pipeline = EnrichmentPipeline::new(enrichers, cap)
+        .with_max_concurrent_per_enricher(file.max_concurrent_per_enricher.unwrap_or(0))
+        .with_circuit_breaker(breaker)
         .with_failure_cache_ttl(
             file.failure_cache_ttl
                 .unwrap_or(super::DEFAULT_FAILURE_CACHE_TTL),
@@ -2641,6 +2703,32 @@ enrichers:
             let parsed = parse_enrichers_config(&yaml).unwrap_err();
             assert_eq!(parsed.to_string(), built.to_string());
         }
+    }
+
+    #[test]
+    fn concurrency_keys_are_read_and_validated() {
+        let yaml = "max_concurrent_enrichments: 12\nmax_concurrent_per_enricher: 5\ncircuit_breaker:\n  failures: 3\n  window: 10s\n  cooldown: 1m\nenrichers:\n  - id: e\n    kind: detection\n    type: http\n    inject_field: out\n    url: \"https://example.com/\"\n";
+        let parsed = parse_enrichers_config(yaml).unwrap();
+        let breaker = parsed.circuit_breaker.clone().unwrap();
+        assert_eq!(breaker.failures, Some(3));
+        assert_eq!(breaker.cooldown, Some(Duration::from_secs(60)));
+        let pipeline = build_enrichers(parsed).unwrap();
+        assert_eq!(pipeline.max_concurrent(), 12);
+        assert_eq!(pipeline.max_concurrent_per_enricher(), 5);
+
+        let off = "circuit_breaker:\n  failures: 0\n  window: 0s\nenrichers: []\n";
+        assert!(
+            parse_enrichers_config(off).is_ok(),
+            "a disabled breaker needs no window"
+        );
+        let bad = "circuit_breaker:\n  window: 0s\nenrichers: []\n";
+        let err = parse_enrichers_config(bad).unwrap_err().to_string();
+        assert!(err.contains("circuit_breaker"), "{err}");
+        let unknown = "circuit_breaker:\n  threshold: 3\nenrichers: []\n";
+        assert!(matches!(
+            parse_enrichers_config(unknown),
+            Err(EnrichersConfigError::Yaml(_))
+        ));
     }
 
     #[test]

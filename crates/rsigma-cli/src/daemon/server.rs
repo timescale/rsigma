@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use futures_util::stream::FuturesOrdered;
+use futures_util::stream::FuturesUnordered;
 use rsigma_eval::{
     CorrelationConfig, MatchDetailLevel, OnUnknown, Pipeline, ProcessResult, RoutingPlan, TenantId,
     load_schema_config,
@@ -2962,10 +2962,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let mut alert_tick = tokio::time::interval(tokio::time::Duration::from_secs(1));
         alert_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Enrichment runs in its own tasks, so a slow enricher holds up
-        // neither the tick below nor more results than the pipeline enriches
-        // at once. `FuturesOrdered` keeps delivery, and so acks, in arrival
-        // order.
-        let mut enriching = FuturesOrdered::new();
+        // neither the tick below nor the batches behind it: each batch is
+        // delivered, and its events acknowledged, as soon as its own
+        // enrichment finishes. The results of one batch keep their order.
+        let mut enriching = FuturesUnordered::new();
         let mut input_open = true;
         loop {
             if !input_open && enriching.is_empty() {
@@ -2975,7 +2975,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 .load()
                 .as_ref()
                 .as_ref()
-                .map_or(1, |p| p.max_concurrent());
+                .map_or(1, |p| pending_enrichment_batches(p.max_concurrent()));
             let ready = tokio::select! {
                 maybe = sink_rx.recv(), if input_open && enriching.len() < max_enriching => {
                     match maybe {
@@ -2991,15 +2991,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                                 .clone()
                                 .filter(|p| !p.is_empty());
                             match pipeline {
-                                None if enriching.is_empty() => Some((result, ack_tokens, false)),
-                                None => {
-                                    enriching.push_back(tokio::spawn(async move {
-                                        (result, ack_tokens, false)
-                                    }));
-                                    None
-                                }
+                                None => Some((result, ack_tokens, false)),
                                 Some(pipeline) => {
-                                    enriching.push_back(tokio::spawn(async move {
+                                    enriching.push(tokio::spawn(async move {
                                         let mut result = result;
                                         pipeline.run(&mut result).await;
                                         (result, ack_tokens, true)
@@ -5987,6 +5981,15 @@ fn ingest_tenant(
         )
             .into_response()
     })
+}
+
+/// Batches the sink enriches at once for a pipeline with
+/// `max_concurrent` permits. Batches waiting on a slow enricher's share of
+/// the permits stay under the timeouts and the circuit breaker, so the
+/// headroom over the permit count keeps batches that need other enrichers
+/// flowing while they wait.
+fn pending_enrichment_batches(max_concurrent: usize) -> usize {
+    max_concurrent.saturating_mul(4).max(64)
 }
 
 /// Bytes of a `POST /api/v1/events` body framed between two yields.

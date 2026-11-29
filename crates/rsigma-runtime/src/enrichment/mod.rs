@@ -24,10 +24,26 @@
 //! # Concurrency
 //!
 //! Results are enriched concurrently, within a batch and across concurrent
-//! [`EnrichmentPipeline::run`] calls, bounded by one [`tokio::sync::Semaphore`]
-//! owned by the pipeline (`max_concurrent_enrichments` permits, one per result
-//! being enriched). Within a single result the enricher chain runs in order.
-//! Output order is preserved.
+//! [`EnrichmentPipeline::run`] calls. Calls to enrichers that wait on
+//! something outside the process ([`Enricher::calls_out`]: HTTP, DNS, a child
+//! process) are bounded twice: by one [`tokio::sync::Semaphore`] owned by the
+//! pipeline (`max_concurrent_enrichments` permits, one per call in flight),
+//! and by a per-enricher share of those permits (`max_concurrent_per_enricher`,
+//! by default `max_concurrent_enrichments` divided among such enrichers), so
+//! one slow enricher cannot take every permit. Waiting for a permit counts
+//! against the enricher's timeout. Within a single result the enricher chain
+//! runs in order. Output order is preserved.
+//!
+//! # Circuit breaker
+//!
+//! Each enricher that calls out has a circuit breaker that does not depend
+//! on the request: after [`CircuitBreakerConfig::failures`] timeouts or
+//! fetch failures within [`CircuitBreakerConfig::window`] it opens, and for
+//! [`CircuitBreakerConfig::cooldown`] every call of that enricher fails fast
+//! under its `on_error` policy. Then one call goes through as a probe: if it
+//! succeeds the breaker closes, otherwise it stays open for another cooldown.
+//! A stream of distinct requests to a dead upstream therefore costs a few
+//! timeouts, not one per request.
 //!
 //! # Shared requests and the failure cache
 //!
@@ -96,7 +112,10 @@ pub use http::{
     DEFAULT_ENRICHER_MAX_RESPONSE_BYTES, HttpEnricher, HttpEnricherClient,
     build_default_http_client,
 };
-pub use http_cache::{CacheKey, CacheOutcome, HttpResponseCache};
+pub use http_cache::{
+    CacheKey, CacheOutcome, DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES,
+    HttpResponseCache,
+};
 pub use lookup::LookupEnricher;
 #[cfg(feature = "mmdb-enrich")]
 pub use mmdb::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
@@ -287,6 +306,14 @@ pub trait Enricher: Send + Sync {
         None
     }
 
+    /// Whether [`Self::enrich`] waits on something outside the process: a
+    /// network call, a child process. Such calls take one of the pipeline's
+    /// permits and one of this enricher's own; an enricher that only reads
+    /// memory runs without either. Defaults to `true`.
+    fn calls_out(&self) -> bool {
+        true
+    }
+
     /// Run the enrichment.
     ///
     /// Implementations write into [`RuleHeader::enrichments`](rsigma_eval::RuleHeader::enrichments)
@@ -330,11 +357,150 @@ pub struct EnrichmentPipeline {
     enrichers: Vec<Box<dyn Enricher>>,
     semaphore: Arc<Semaphore>,
     max_concurrent: usize,
+    /// Permits per enricher that calls out, by enricher index.
+    shares: Vec<Option<Arc<Semaphore>>>,
+    max_per_enricher: usize,
+    /// Circuit breakers by enricher index for enrichers that call out, or
+    /// none when turned off.
+    breakers: Vec<Option<Arc<CircuitBreaker>>>,
     metrics: Arc<dyn MetricsHook>,
     needs_event: bool,
     failure_logs: Arc<FailureLogs>,
     failure_cache: Option<Arc<FailureCache>>,
     in_flight: Arc<InFlight>,
+}
+
+/// When an enricher's circuit breaker opens. See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CircuitBreakerConfig {
+    /// Timeouts or fetch failures within `window` that open the breaker.
+    /// Zero turns the breaker off.
+    pub failures: u32,
+    /// How far back failures count.
+    pub window: Duration,
+    /// How long an open breaker fails calls fast before it lets one probe
+    /// call through.
+    pub cooldown: Duration,
+}
+
+impl Default for CircuitBreakerConfig {
+    /// 10 failures within 30 seconds open the breaker for 30 seconds.
+    fn default() -> Self {
+        Self {
+            failures: 10,
+            window: Duration::from_secs(30),
+            cooldown: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What a circuit breaker lets a call do.
+enum Admission {
+    Call,
+    /// The breaker is half-open and this call is the probe.
+    Probe,
+    Reject,
+}
+
+/// One enricher's circuit breaker, keyed on nothing but the enricher.
+struct CircuitBreaker {
+    config: CircuitBreakerConfig,
+    state: Mutex<BreakerState>,
+}
+
+#[derive(Default)]
+struct BreakerState {
+    /// Times of recent failures, oldest first.
+    failures: std::collections::VecDeque<tokio::time::Instant>,
+    open_until: Option<tokio::time::Instant>,
+    probing: bool,
+}
+
+impl CircuitBreaker {
+    fn new(config: CircuitBreakerConfig) -> Self {
+        Self {
+            config,
+            state: Mutex::new(BreakerState::default()),
+        }
+    }
+
+    fn admit(&self, now: tokio::time::Instant) -> Admission {
+        let mut state = self.state.lock();
+        match state.open_until {
+            None => Admission::Call,
+            Some(until) if now < until || state.probing => Admission::Reject,
+            Some(_) => {
+                state.probing = true;
+                Admission::Probe
+            }
+        }
+    }
+
+    /// Record a call's outcome. Returns `Some(open)` when the breaker opened
+    /// (or a probe failed and kept it open) or closed.
+    fn record(&self, failed: bool, probe: bool, now: tokio::time::Instant) -> Option<bool> {
+        let mut state = self.state.lock();
+        if probe {
+            state.probing = false;
+            if failed {
+                state.open_until = Some(now + self.config.cooldown);
+                return Some(true);
+            }
+            state.open_until = None;
+            state.failures.clear();
+            return Some(false);
+        }
+        if !failed || state.open_until.is_some() {
+            return None;
+        }
+        state.failures.push_back(now);
+        while state
+            .failures
+            .front()
+            .is_some_and(|&at| now.duration_since(at) > self.config.window)
+        {
+            state.failures.pop_front();
+        }
+        if state.failures.len() < self.config.failures as usize {
+            return None;
+        }
+        state.failures.clear();
+        state.open_until = Some(now + self.config.cooldown);
+        Some(true)
+    }
+
+    fn is_open(&self, now: tokio::time::Instant) -> bool {
+        self.state
+            .lock()
+            .open_until
+            .is_some_and(|until| now < until)
+    }
+
+    /// A probe that ended without an outcome frees the probe slot.
+    fn abandon_probe(&self) {
+        self.state.lock().probing = false;
+    }
+}
+
+/// The permits one call holds while it runs.
+struct Permits<'a> {
+    _share: Option<tokio::sync::SemaphorePermit<'a>>,
+    _pool: Option<tokio::sync::SemaphorePermit<'a>>,
+}
+
+/// Frees a probe slot if the probing call is dropped before it records an
+/// outcome.
+struct ProbeGuard<'a> {
+    breaker: &'a CircuitBreaker,
+    recorded: bool,
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.breaker.abandon_probe();
+        }
+    }
 }
 
 /// What a finished call produced for its request: the value written under
@@ -538,16 +704,63 @@ impl EnrichmentPipeline {
         } else {
             max_concurrent_enrichments
         };
-        Self {
+        let mut pipeline = Self {
             enrichers,
             semaphore: Arc::new(Semaphore::new(permits)),
             max_concurrent: permits,
+            shares: Vec::new(),
+            max_per_enricher: 0,
+            breakers: Vec::new(),
             metrics: Arc::new(NoopMetrics),
             needs_event: false,
             failure_logs: Arc::default(),
             failure_cache: Some(Arc::new(FailureCache::new(DEFAULT_FAILURE_CACHE_TTL))),
             in_flight: Arc::default(),
+        };
+        pipeline = pipeline
+            .with_max_concurrent_per_enricher(0)
+            .with_circuit_breaker(CircuitBreakerConfig::default());
+        pipeline
+    }
+
+    /// How many calls one enricher that calls out may have in flight. Zero
+    /// picks the default: `max_concurrent_enrichments` divided by the number
+    /// of such enrichers, at least one. Capped at
+    /// `max_concurrent_enrichments`.
+    pub fn with_max_concurrent_per_enricher(mut self, per_enricher: usize) -> Self {
+        let calling = self.enrichers.iter().filter(|e| e.calls_out()).count();
+        let share = if per_enricher == 0 {
+            self.max_concurrent / calling.max(1)
+        } else {
+            per_enricher
         }
+        .clamp(1, self.max_concurrent);
+        self.max_per_enricher = share;
+        self.shares = self
+            .enrichers
+            .iter()
+            .map(|e| e.calls_out().then(|| Arc::new(Semaphore::new(share))))
+            .collect();
+        self
+    }
+
+    /// The calls one enricher that calls out may have in flight.
+    pub fn max_concurrent_per_enricher(&self) -> usize {
+        self.max_per_enricher
+    }
+
+    /// Set when each enricher's circuit breaker opens. A `failures` of zero
+    /// turns the breakers off.
+    pub fn with_circuit_breaker(mut self, config: CircuitBreakerConfig) -> Self {
+        self.breakers = if config.failures == 0 {
+            Vec::new()
+        } else {
+            self.enrichers
+                .iter()
+                .map(|e| e.calls_out().then(|| Arc::new(CircuitBreaker::new(config))))
+                .collect()
+        };
+        self
     }
 
     /// How long a timeout or fetch failure is remembered per enricher and
@@ -558,7 +771,8 @@ impl EnrichmentPipeline {
         self
     }
 
-    /// The number of results this pipeline enriches at once.
+    /// The number of enricher calls that wait on something outside the
+    /// process this pipeline has in flight at once.
     pub fn max_concurrent(&self) -> usize {
         self.max_concurrent
     }
@@ -632,19 +846,19 @@ impl EnrichmentPipeline {
     /// Run every applicable enricher against each result in `results`.
     ///
     /// Results are enriched concurrently. For each result the pipeline:
-    /// 1. Acquires a semaphore permit (bounded concurrency shared by every
-    ///    `run` call on this pipeline).
-    /// 2. Iterates the configured enricher list in order.
-    /// 3. Skips enrichers whose [`EnricherKind`] does not match the
+    /// 1. Iterates the configured enricher list in order.
+    /// 2. Skips enrichers whose [`EnricherKind`] does not match the
     ///    result's body variant.
-    /// 4. Skips enrichers whose [`Scope`] excludes this result.
-    /// 5. Applies a cached failure for the enricher's
-    ///    [`request_key`](Enricher::request_key) without calling
-    ///    it, or wraps the `enrich()` call in [`tokio::time::timeout`] using
-    ///    the enricher's timeout.
-    /// 6. On a miss, applies the enricher's [`Enricher::on_miss`] policy, and
+    /// 3. Skips enrichers whose [`Scope`] excludes this result.
+    /// 4. Applies a cached failure for the enricher's
+    ///    [`request_key`](Enricher::request_key) without calling it, fails
+    ///    fast while the enricher's circuit breaker is open, or wraps the
+    ///    `enrich()` call (and, for an enricher that calls out, the wait for
+    ///    its permits) in [`tokio::time::timeout`] using the enricher's
+    ///    timeout.
+    /// 5. On a miss, applies the enricher's [`Enricher::on_miss`] policy, and
     ///    on any other error its [`Enricher::on_error`] policy.
-    /// 7. If any enricher in the chain returns the internal `Drop`
+    /// 6. If any enricher in the chain returns the internal `Drop`
     ///    outcome (via an enricher whose [`OnError`] policy is set
     ///    to [`OnError::Drop`]), the result is removed from the
     ///    output.
@@ -696,16 +910,43 @@ impl EnrichmentPipeline {
     /// Run the enricher chain on one result. Returns true when the result
     /// must be dropped.
     async fn enrich_one(&self, result: &mut EvaluationResult) -> bool {
-        let Ok(_permit) = self.semaphore.acquire().await else {
-            tracing::debug!("Enrichment semaphore closed, delivering the result unenriched");
-            return false;
-        };
-        for enricher in &self.enrichers {
-            if let EnrichOutcome::Drop = self.run_one(enricher.as_ref(), result).await {
+        for (index, enricher) in self.enrichers.iter().enumerate() {
+            if let EnrichOutcome::Drop = self.run_one(index, enricher.as_ref(), result).await {
                 return true;
             }
         }
         false
+    }
+
+    /// Wait for the permits a call to `enricher` needs, until `deadline`.
+    /// `None` when the deadline passed first.
+    async fn permits(
+        &self,
+        index: usize,
+        enricher: &dyn Enricher,
+        deadline: tokio::time::Instant,
+    ) -> Option<Permits<'_>> {
+        let share = self.shares.get(index).and_then(Option::as_ref);
+        let calls_out = enricher.calls_out();
+        let permits = tokio::time::timeout_at(deadline, async move {
+            let share = match share {
+                Some(share) => share.acquire().await.ok(),
+                None => None,
+            };
+            let pool = if calls_out {
+                self.semaphore.acquire().await.ok()
+            } else {
+                None
+            };
+            Permits {
+                _share: share,
+                _pool: pool,
+            }
+        })
+        .await
+        .ok()?;
+        // Permits freed at the deadline leave no time for the call.
+        (tokio::time::Instant::now() < deadline).then_some(permits)
     }
 
     /// Run a single enricher against a single result, applying the
@@ -716,6 +957,7 @@ impl EnrichmentPipeline {
     /// configured `MetricsHook` for every non-filtered call.
     async fn run_one(
         &self,
+        index: usize,
         enricher: &dyn Enricher,
         result: &mut EvaluationResult,
     ) -> EnrichOutcome {
@@ -728,7 +970,6 @@ impl EnrichmentPipeline {
         }
 
         let inject_field = enricher.inject_field().to_string();
-        let timeout = enricher.timeout();
         let id = enricher.id().to_string();
         let kind_label = enricher.kind().as_str();
 
@@ -771,13 +1012,122 @@ impl EnrichmentPipeline {
                 (err, started.elapsed().as_secs_f64())
             }
             None => {
+                let breaker = self.breakers.get(index).and_then(Option::as_deref);
+                let mut probe = None;
+                match breaker.map(|b| b.admit(tokio::time::Instant::now())) {
+                    Some(Admission::Reject) => {
+                        metrics.on_enrichment_short_circuit(&id);
+                        let kind = EnrichErrorKind::Fetch(
+                            "circuit open: recent calls timed out or failed".to_string(),
+                        );
+                        if let Some(leader) = leader {
+                            leader.publish(Err(kind.clone()));
+                        }
+                        return self.apply_policy(
+                            enricher,
+                            result,
+                            EnrichError {
+                                enricher_id: id,
+                                kind,
+                            },
+                            started.elapsed().as_secs_f64(),
+                        );
+                    }
+                    Some(Admission::Probe) => {
+                        probe = breaker.map(|breaker| ProbeGuard {
+                            breaker,
+                            recorded: false,
+                        });
+                    }
+                    Some(Admission::Call) | None => {}
+                }
+
                 metrics.on_enrichment_queue_depth_change(1);
-                let outcome = tokio::time::timeout(timeout, enricher.enrich(result)).await;
+                let deadline = tokio::time::Instant::now() + enricher.timeout();
+                let permits = if enricher.calls_out() {
+                    self.permits(index, enricher, deadline).await
+                } else {
+                    Some(Permits {
+                        _share: None,
+                        _pool: None,
+                    })
+                };
+                // The breaker may have opened while this call waited.
+                let opened = probe.is_none()
+                    && breaker.is_some_and(|b| b.is_open(tokio::time::Instant::now()));
+                let outcome = match permits {
+                    Some(_) if opened => None,
+                    Some(_permits) => Some(
+                        match tokio::time::timeout_at(deadline, enricher.enrich(result)).await {
+                            Ok(outcome) => outcome,
+                            Err(_) => Err(EnrichError {
+                                enricher_id: id.clone(),
+                                kind: EnrichErrorKind::Timeout,
+                            }),
+                        },
+                    ),
+                    None => None,
+                };
                 let elapsed = started.elapsed().as_secs_f64();
                 metrics.on_enrichment_queue_depth_change(-1);
 
+                let Some(outcome) = outcome else {
+                    // No call was made: the timeout passed while waiting for
+                    // a permit, or the breaker opened meanwhile. Neither says
+                    // anything about this request or the upstream, so the
+                    // failure cache and the breaker leave it out.
+                    let kind = if opened {
+                        metrics.on_enrichment_short_circuit(&id);
+                        EnrichErrorKind::Fetch(
+                            "circuit open: recent calls timed out or failed".to_string(),
+                        )
+                    } else {
+                        EnrichErrorKind::Timeout
+                    };
+                    drop(probe);
+                    if let Some(leader) = leader {
+                        leader.publish(Err(kind.clone()));
+                    }
+                    return self.apply_policy(
+                        enricher,
+                        result,
+                        EnrichError {
+                            enricher_id: id,
+                            kind,
+                        },
+                        elapsed,
+                    );
+                };
+
+                let failed = matches!(
+                    &outcome,
+                    Err(EnrichError {
+                        kind: EnrichErrorKind::Timeout | EnrichErrorKind::Fetch(_),
+                        ..
+                    })
+                );
+                if let Some(breaker) = breaker {
+                    let probing = probe.is_some();
+                    if let Some(guard) = probe.as_mut() {
+                        guard.recorded = true;
+                    }
+                    if let Some(open) = breaker.record(failed, probing, tokio::time::Instant::now())
+                    {
+                        metrics.on_enrichment_circuit(&id, open);
+                        if open {
+                            tracing::warn!(
+                                enricher_id = %id,
+                                cooldown_secs = breaker.config.cooldown.as_secs_f64(),
+                                "Enricher circuit opened after repeated timeouts or failures; failing its calls fast"
+                            );
+                        } else {
+                            tracing::info!(enricher_id = %id, "Enricher circuit closed");
+                        }
+                    }
+                }
+
                 let err = match outcome {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         if let Some(leader) = leader {
                             let injected = result
                                 .header
@@ -790,11 +1140,7 @@ impl EnrichmentPipeline {
                         metrics.on_enrichment_completed(&id, kind_label, "success", elapsed);
                         return EnrichOutcome::Ok;
                     }
-                    Ok(Err(e)) => e,
-                    Err(_) => EnrichError {
-                        enricher_id: id.clone(),
-                        kind: EnrichErrorKind::Timeout,
-                    },
+                    Err(e) => e,
                 };
                 if let (Some(key), Some(cache)) = (request, &self.failure_cache)
                     && matches!(
@@ -810,7 +1156,22 @@ impl EnrichmentPipeline {
                 (err, elapsed)
             }
         };
+        self.apply_policy(enricher, result, err, elapsed)
+    }
 
+    /// Apply the enricher's `on_miss` or `on_error` policy to a failed call,
+    /// logging and counting it.
+    fn apply_policy(
+        &self,
+        enricher: &dyn Enricher,
+        result: &mut EvaluationResult,
+        err: EnrichError,
+        elapsed: f64,
+    ) -> EnrichOutcome {
+        let metrics = self.metrics.as_ref();
+        let id = enricher.id().to_string();
+        let kind_label = enricher.kind().as_str();
+        let inject_field = enricher.inject_field().to_string();
         let is_timeout = matches!(err.kind, EnrichErrorKind::Timeout);
         let is_miss = matches!(err.kind, EnrichErrorKind::Miss(_));
         let policy = if is_miss {
@@ -907,6 +1268,9 @@ impl Clone for EnrichmentPipeline {
             enrichers: Vec::new(),
             semaphore: Arc::clone(&self.semaphore),
             max_concurrent: self.max_concurrent,
+            shares: Vec::new(),
+            max_per_enricher: self.max_per_enricher,
+            breakers: Vec::new(),
             metrics: Arc::clone(&self.metrics),
             needs_event: self.needs_event,
             failure_logs: Arc::clone(&self.failure_logs),

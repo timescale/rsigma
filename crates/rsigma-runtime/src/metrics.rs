@@ -72,6 +72,10 @@ pub trait MetricsHook: Send + Sync {
     /// or failed to fetch within the failure cache TTL. The result still
     /// reports its usual `on_enrichment_completed` status.
     fn on_enrichment_short_circuit(&self, _enricher_id: &str) {}
+    /// An enricher's circuit breaker opened (`open`) after repeated timeouts
+    /// or fetch failures, or a failed probe kept it open, or a successful
+    /// probe closed it (`!open`).
+    fn on_enrichment_circuit(&self, _enricher_id: &str, _open: bool) {}
     /// HTTP enrichment cache lookup hit a live entry.
     fn on_enrichment_http_cache_hit(&self, _enricher_id: &str) {}
     /// HTTP enrichment cache lookup missed (no entry).

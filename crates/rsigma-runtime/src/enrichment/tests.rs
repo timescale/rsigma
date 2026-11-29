@@ -13,11 +13,14 @@ use rsigma_eval::{
 use rsigma_parser::{CorrelationType, Level};
 
 use super::{
-    EnrichError, EnrichErrorKind, Enricher, EnricherKind, EnrichmentPipeline, OnError, Scope,
-    TemplateEnricher, TemplateError, empty_key_message, register_builtin, render_enricher_template,
-    render_template, render_webhook_body, validate_template_namespace,
+    Admission, CircuitBreaker, CircuitBreakerConfig, EnrichError, EnrichErrorKind, Enricher,
+    EnricherKind, EnrichmentPipeline, OnError, ProbeGuard, Scope, TemplateEnricher, TemplateError,
+    empty_key_message, register_builtin, render_enricher_template, render_template,
+    render_webhook_body, validate_template_namespace,
 };
-use crate::{EnricherResources, EnrichersFile, NoopMetrics, SourceCache, build_enrichers_full};
+use crate::{
+    EnricherResources, EnrichersFile, MetricsHook, NoopMetrics, SourceCache, build_enrichers_full,
+};
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -1224,28 +1227,35 @@ async fn timing_out_results_do_not_delay_a_fast_one() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_runs_share_the_concurrency_bound() {
     let timeout = Duration::from_millis(200);
-    let (enricher, _) = keyed(timeout);
+    let (enricher, calls) = keyed(timeout);
     let pipeline =
         Arc::new(EnrichmentPipeline::new(vec![enricher], 2).with_failure_cache_ttl(Duration::ZERO));
     assert_eq!(pipeline.max_concurrent(), 2);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let runs = (0..4).map(|i| {
         let pipeline = pipeline.clone();
         tokio::spawn(async move {
             let mut results = vec![detection_for(&format!("slow-{i}"))];
             pipeline.run(&mut results).await;
+            results
         })
     });
     for run in runs.collect::<Vec<_>>() {
-        run.await.unwrap();
+        let results = run.await.unwrap();
+        assert!(results[0].header.enrichments.as_ref().unwrap()["owner"].is_null());
     }
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= timeout * 2,
-        "more than two enrichments ran at once: {elapsed:?}"
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "only two calls run at once; the others time out waiting for a permit"
+    );
+    assert_eq!(
+        started.elapsed(),
+        timeout,
+        "waiting counts against the timeout"
     );
 }
 
@@ -1906,4 +1916,284 @@ enrichers:
     assert_eq!(raw["type"], "passive_dns");
     assert_eq!(raw["timeout_ms"], 3000);
     assert!(raw.get("timeout").is_none());
+}
+
+/// Never answers within its timeout, for every key, and counts calls.
+struct DeadUpstream {
+    id: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    scope: Scope,
+}
+
+#[async_trait::async_trait]
+impl Enricher for DeadUpstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn inject_field(&self) -> &str {
+        "dead"
+    }
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+    fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    fn on_error(&self) -> OnError {
+        OnError::Null
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, _result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// Answers at once for rules it is scoped to.
+struct FastUpstream {
+    scope: Scope,
+}
+
+#[async_trait::async_trait]
+impl Enricher for FastUpstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        "fast"
+    }
+    fn inject_field(&self) -> &str {
+        "fast"
+    }
+    fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        super::inject_enrichment(result, "fast", serde_json::json!(true));
+        Ok(())
+    }
+}
+
+fn detection_for_rule(rule: &str, user: &str) -> EvaluationResult {
+    let mut result = detection_for(user);
+    result.header.rule_id = Some(rule.to_string());
+    result
+}
+
+#[derive(Default)]
+struct CircuitMetrics {
+    changes: parking_lot::Mutex<Vec<(String, bool)>>,
+    short_circuits: std::sync::atomic::AtomicUsize,
+}
+
+impl MetricsHook for CircuitMetrics {
+    fn on_parse_error(&self) {}
+    fn on_events_processed(&self, _: u64) {}
+    fn on_detection_matches(&self, _: u64) {}
+    fn on_correlation_matches(&self, _: u64) {}
+    fn observe_processing_latency(&self, _: f64) {}
+    fn on_input_queue_depth_change(&self, _: i64) {}
+    fn on_back_pressure(&self) {}
+    fn observe_batch_size(&self, _: u64) {}
+    fn on_output_queue_depth_change(&self, _: i64) {}
+    fn observe_pipeline_latency(&self, _: f64) {}
+    fn set_correlation_state_entries(&self, _: u64) {}
+    fn on_enrichment_circuit(&self, enricher_id: &str, open: bool) {
+        self.changes.lock().push((enricher_id.to_string(), open));
+    }
+    fn on_enrichment_short_circuit(&self, _enricher_id: &str) {
+        self.short_circuits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Distinct keys against a dead upstream, interleaved with detections that
+/// use a fast enricher, run the way the daemon's sink runs them: each batch
+/// in its own task, handed back as it finishes.
+#[tokio::test(start_paused = true)]
+async fn a_dead_upstream_does_not_delay_detections_that_do_not_use_it() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead = DeadUpstream {
+        id: "dns",
+        calls: calls.clone(),
+        scope: Scope::new(vec!["slow-rule".into()], vec![], vec![]).unwrap(),
+    };
+    let fast = FastUpstream {
+        scope: Scope::new(vec!["fast-rule".into()], vec![], vec![]).unwrap(),
+    };
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(vec![Box::new(dead), Box::new(fast)], 16)
+            .with_metrics(metrics.clone()),
+    );
+    assert_eq!(pipeline.max_concurrent_per_enricher(), 8);
+
+    let started = tokio::time::Instant::now();
+    let mut batches = futures_util::stream::FuturesUnordered::new();
+    for i in 0..60 {
+        let (rule, user) = if i % 2 == 0 {
+            ("slow-rule", format!("random-{i}.example"))
+        } else {
+            ("fast-rule", format!("user-{i}"))
+        };
+        let pipeline = pipeline.clone();
+        let sent = tokio::time::Instant::now();
+        batches.push(tokio::spawn(async move {
+            let mut results = vec![detection_for_rule(rule, &user)];
+            pipeline.run(&mut results).await;
+            (rule, sent.elapsed(), results)
+        }));
+        tokio::time::sleep(Duration::from_millis(330)).await;
+    }
+    use futures_util::StreamExt;
+    let mut fast_delays = Vec::new();
+    while let Some(done) = batches.next().await {
+        let (rule, delay, results) = done.unwrap();
+        if rule == "fast-rule" {
+            assert_eq!(
+                results[0].header.enrichments.as_ref().unwrap()["fast"],
+                serde_json::json!(true)
+            );
+            fast_delays.push(delay);
+        }
+    }
+    assert_eq!(fast_delays.len(), 30);
+    assert!(
+        fast_delays.iter().all(|d| *d < Duration::from_secs(1)),
+        "a fast detection waited behind the dead upstream: {fast_delays:?}"
+    );
+    let changes = metrics.changes.lock().clone();
+    assert_eq!(
+        changes.first(),
+        Some(&("dns".to_string(), true)),
+        "{changes:?}"
+    );
+    assert!(
+        metrics
+            .short_circuits
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) < 30,
+        "the open breaker stops calls to the dead upstream"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_lets_one_probe_through_after_the_cooldown() {
+    let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+        failures: 2,
+        window: Duration::from_secs(10),
+        cooldown: Duration::from_secs(30),
+    });
+    let now = tokio::time::Instant::now();
+    assert!(matches!(breaker.admit(now), Admission::Call));
+    assert_eq!(breaker.record(true, false, now), None);
+    assert_eq!(
+        breaker.record(true, false, now + Duration::from_secs(11)),
+        None,
+        "a failure outside the window does not count"
+    );
+    let opened = now + Duration::from_secs(12);
+    assert_eq!(breaker.record(true, false, opened), Some(true));
+    assert!(matches!(breaker.admit(opened), Admission::Reject));
+
+    let later = opened + Duration::from_secs(30);
+    assert!(matches!(breaker.admit(later), Admission::Probe));
+    assert!(
+        matches!(breaker.admit(later), Admission::Reject),
+        "one probe at a time"
+    );
+    assert_eq!(breaker.record(true, true, later), Some(true));
+    assert!(matches!(breaker.admit(later), Admission::Reject));
+
+    let again = later + Duration::from_secs(30);
+    assert!(matches!(breaker.admit(again), Admission::Probe));
+    assert_eq!(breaker.record(false, true, again), Some(false));
+    assert!(matches!(breaker.admit(again), Admission::Call));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_probe_frees_the_probe_slot() {
+    let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+        failures: 1,
+        window: Duration::from_secs(10),
+        cooldown: Duration::from_secs(1),
+    });
+    let now = tokio::time::Instant::now();
+    breaker.record(true, false, now);
+    let later = now + Duration::from_secs(1);
+    assert!(matches!(breaker.admit(later), Admission::Probe));
+    drop(ProbeGuard {
+        breaker: &breaker,
+        recorded: false,
+    });
+    assert!(matches!(breaker.admit(later), Admission::Probe));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_enricher_holds_at_most_its_share_of_the_pool() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead = DeadUpstream {
+        id: "dead",
+        calls: calls.clone(),
+        scope: Scope::default(),
+    };
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(vec![Box::new(dead)], 16)
+            .with_max_concurrent_per_enricher(3)
+            .with_circuit_breaker(CircuitBreakerConfig {
+                failures: 0,
+                ..CircuitBreakerConfig::default()
+            })
+            .with_failure_cache_ttl(Duration::ZERO),
+    );
+    let runs: Vec<_> = (0..10)
+        .map(|i| {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let mut results = vec![detection_for(&format!("key-{i}"))];
+                pipeline.run(&mut results).await;
+            })
+        })
+        .collect();
+    for run in runs {
+        run.await.unwrap();
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn the_default_share_divides_the_pool_among_enrichers_that_call_out() {
+    let dead = |id| -> Box<dyn Enricher> {
+        Box::new(DeadUpstream {
+            id,
+            calls: Arc::default(),
+            scope: Scope::default(),
+        })
+    };
+    let template: Box<dyn Enricher> = Box::new(TemplateEnricher::new(
+        "t".into(),
+        EnricherKind::Detection,
+        "t".into(),
+        "x".into(),
+        Duration::from_secs(1),
+        OnError::Skip,
+        Scope::default(),
+    ));
+    let pipeline = EnrichmentPipeline::new(vec![dead("a"), dead("b"), template], 16);
+    assert_eq!(pipeline.max_concurrent_per_enricher(), 8);
+    let pipeline =
+        EnrichmentPipeline::new(vec![dead("a")], 16).with_max_concurrent_per_enricher(64);
+    assert_eq!(pipeline.max_concurrent_per_enricher(), 16);
 }

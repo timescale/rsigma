@@ -939,6 +939,9 @@ impl Enricher for TemplateEnricher {
     fn on_error(&self) -> OnError {
         self.on_error
     }
+    fn calls_out(&self) -> bool {
+        false
+    }
 
     async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
         let rendered = render_enricher_template(&self.template, result);

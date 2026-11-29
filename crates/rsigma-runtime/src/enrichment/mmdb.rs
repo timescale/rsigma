@@ -584,6 +584,9 @@ impl Enricher for MmdbEnricher {
     fn on_error(&self) -> OnError {
         self.on_error
     }
+    fn calls_out(&self) -> bool {
+        false
+    }
     fn on_miss(&self) -> OnError {
         self.on_miss
     }
