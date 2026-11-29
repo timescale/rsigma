@@ -70,9 +70,10 @@ pub struct DispositionConfig {
     /// Ceiling on the idempotency seen-id set of each tenant (and of the
     /// untenanted set), so one tenant's volume cannot evict another's ids.
     pub max_seen_ids: usize,
-    /// Ceiling on the `(tenant, rule)` pairs counted. A disposition for a new
-    /// pair is refused once it is reached; pairs already counted keep
-    /// counting.
+    /// Ceiling on the rules counted for each tenant (and for the untenanted
+    /// set), so one tenant's rules cannot crowd out another's. A disposition
+    /// for a rule its tenant does not count yet is refused once the tenant is
+    /// at the ceiling; rules already counted keep counting.
     pub max_rules: usize,
 }
 
@@ -137,7 +138,8 @@ pub enum IngestOutcome {
     /// The disposition could not be counted; carries a reason.
     Rejected(String),
     /// The disposition names a `(tenant, rule)` pair the store does not count
-    /// yet, and it already counts [`DispositionConfig::max_rules`] pairs.
+    /// yet, and the tenant already counts [`DispositionConfig::max_rules`]
+    /// rules.
     RuleCapReached,
 }
 
@@ -167,6 +169,9 @@ pub struct DispositionStore {
     /// The tenants with counts for each rule id, so a cross-tenant ratio
     /// reads only that rule's entries.
     rule_tenants: HashMap<String, HashSet<Option<TenantId>>>,
+    /// How many rules each tenant has counts for, checked against
+    /// [`DispositionConfig::max_rules`].
+    tenant_rule_counts: HashMap<Option<TenantId>, usize>,
     /// Idempotency sets keyed by the tenant prefix of the dedup key.
     seen: HashMap<String, SeenIds>,
     /// `(tenant, rule)` entries read by aggregations, for tests that check
@@ -213,6 +218,7 @@ impl DispositionStore {
             config,
             rules: HashMap::new(),
             rule_tenants: HashMap::new(),
+            tenant_rule_counts: HashMap::new(),
             seen: HashMap::new(),
             #[cfg(test)]
             entries_read: std::cell::Cell::new(0),
@@ -229,7 +235,17 @@ impl DispositionStore {
             .entry(key.1.clone())
             .or_default()
             .insert(key.0.clone());
+        if !self.rules.contains_key(&key) {
+            *self.tenant_rule_counts.entry(key.0.clone()).or_default() += 1;
+        }
         self.rules.insert(key, buckets);
+    }
+
+    /// Whether `tenant` is at [`DispositionConfig::max_rules`] and does not
+    /// count `key` yet.
+    fn over_rule_cap(&self, key: &(Option<TenantId>, String)) -> bool {
+        !self.rules.contains_key(key)
+            && self.tenant_rule_counts.get(&key.0).copied().unwrap_or(0) >= self.config.max_rules
     }
 
     /// The store's configuration.
@@ -246,7 +262,7 @@ impl DispositionStore {
     /// Returns [`IngestOutcome::Rejected`] for an unresolved incident-scoped
     /// record (no `rule_id`) or one whose timestamp is already outside the
     /// window, [`IngestOutcome::Duplicate`] for a redelivery,
-    /// [`IngestOutcome::RuleCapReached`] for a new `(tenant, rule)` pair past
+    /// [`IngestOutcome::RuleCapReached`] for a rule new to a tenant already at
     /// [`DispositionConfig::max_rules`], and [`IngestOutcome::Accepted`]
     /// otherwise. The affected rule's bucket map is pruned to the window on
     /// each apply.
@@ -273,7 +289,7 @@ impl DispositionStore {
             return IngestOutcome::Duplicate;
         }
         let rule_key = (disposition.tenant.clone(), rule_id);
-        if !self.rules.contains_key(&rule_key) && self.rules.len() >= self.config.max_rules {
+        if self.over_rule_cap(&rule_key) {
             return IngestOutcome::RuleCapReached;
         }
         // Order the seen entry by the disposition's own timestamp so the
@@ -331,6 +347,12 @@ impl DispositionStore {
         });
         let mut gone = Vec::new();
         for (tenant, rule_id) in emptied {
+            if let Some(count) = self.tenant_rule_counts.get_mut(&tenant) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.tenant_rule_counts.remove(&tenant);
+                }
+            }
             if let Some(tenants) = self.rule_tenants.get_mut(&rule_id) {
                 tenants.remove(&tenant);
                 if tenants.is_empty() {
@@ -518,7 +540,7 @@ impl DispositionStore {
             let key = (rule.tenant, rule.rule_id);
             if key.1.is_empty()
                 || key.1.len() > super::record::MAX_DISPOSITION_ID_BYTES
-                || (!self.rules.contains_key(&key) && self.rules.len() >= self.config.max_rules)
+                || self.over_rule_cap(&key)
             {
                 over_limit += 1;
                 continue;
@@ -735,6 +757,43 @@ mod tests {
         let stats = untenanted.restore_detailed(snap, 1000, false).unwrap();
         assert_eq!(stats.restored, 1);
         assert_eq!(stats.discarded_tenanted, 1);
+    }
+
+    #[test]
+    fn one_tenant_at_max_rules_does_not_block_another() {
+        let mut store = DispositionStore::new(DispositionConfig {
+            min_sample: 1,
+            max_rules: 2,
+            ..Default::default()
+        });
+        for (rule, ts) in [("a", 10), ("b", 11)] {
+            assert_eq!(
+                store.apply(&disp_tenant(rule, "true_positive", ts, "t1"), ts),
+                IngestOutcome::Accepted
+            );
+        }
+        assert_eq!(
+            store.apply(&disp_tenant("c", "true_positive", 12, "t1"), 12),
+            IngestOutcome::RuleCapReached
+        );
+        for (rule, ts) in [("a", 13), ("c", 14)] {
+            assert_eq!(
+                store.apply(&disp_tenant(rule, "true_positive", ts, "t2"), ts),
+                IngestOutcome::Accepted
+            );
+        }
+        assert_eq!(
+            store.apply(&disp("z", "true_positive", 15), 15),
+            IngestOutcome::Accepted
+        );
+        let snapshot = store.snapshot();
+        let mut restored = DispositionStore::new(DispositionConfig {
+            min_sample: 1,
+            max_rules: 2,
+            ..Default::default()
+        });
+        let stats = restored.restore_detailed(snapshot, 20, true).unwrap();
+        assert_eq!(stats.restored, 4);
     }
 
     #[test]

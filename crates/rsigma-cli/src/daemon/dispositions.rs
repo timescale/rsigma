@@ -304,7 +304,7 @@ impl DispositionState {
                         source,
                         "rule_cap",
                         format!(
-                            "the disposition store already counts {max} (tenant, rule) pairs; raise daemon.dispositions.max_rules"
+                            "the disposition store already counts {max} rules for this tenant; raise daemon.dispositions.max_rules"
                         ),
                         summary,
                     );
