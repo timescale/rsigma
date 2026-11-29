@@ -131,8 +131,9 @@ const NEW_HASH: &str = "644bf17e482f";
 const NEW_INDICATOR_ID: &str = "indicator--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 /// An indicator written to the store after start-up is found once the
-/// daemon reloads, and `text_match: token` does not match the stored
-/// indicator whose hash only starts with the event's.
+/// daemon reloads, even with a corrupt file written beside it, and
+/// `text_match: token` does not match the stored indicator whose hash only
+/// starts with the event's.
 #[test]
 fn stix_store_reload_picks_up_new_indicators_for_token_searches() {
     let store_dir = tempdir().expect("tempdir");
@@ -184,6 +185,11 @@ fn stix_store_reload_picks_up_new_indicators_for_token_searches() {
         .expect("open store")
         .upsert(&indicator)
         .expect("upsert");
+    std::fs::write(
+        store_dir.path().join("objects").join("broken.json"),
+        "{not json",
+    )
+    .expect("write corrupt file");
     // 429 means a reload is already pending, which reloads the store too.
     let reload = || {
         let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");
