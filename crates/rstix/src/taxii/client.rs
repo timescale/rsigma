@@ -154,6 +154,9 @@ impl TaxiiClientConfig {
     }
 
     /// STIX parse options for envelope objects.
+    ///
+    /// Each objects page must parse within the [`timeout`](Self::timeout),
+    /// and within [`ParseOptions::deadline`] when that is earlier.
     pub fn parse_options(mut self, options: ParseOptions) -> Self {
         self.parse_options = options;
         self
@@ -401,6 +404,7 @@ impl TaxiiClient {
                     retry: config.retry,
                     max_response_bytes: config.max_response_bytes,
                     parse_options: config.parse_options,
+                    parse_timeout: config.timeout,
                     clock_skew: Arc::new(std::sync::RwLock::new(None)),
                     server_trust: config.server_trust,
                     tlsa_cache: config.tlsa_cache,
@@ -469,15 +473,15 @@ impl TaxiiClient {
     /// GET `/taxii2/` discovery resource.
     pub async fn discover(&self) -> Result<TaxiiDiscovery, TaxiiError> {
         let url = discovery_url(&self.base_url, self.inner.https_policy)?;
-        let response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
-        self.inner.http.decode_json(&response)
+        let mut response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
+        self.inner.http.decode_json(&mut response).await
     }
 
     /// GET `{api_root}/` information resource.
     pub async fn api_root(&self, api_root_url: &str) -> Result<TaxiiApiRoot, TaxiiError> {
         let url = join_api_root(api_root_url, "", self.inner.https_policy)?;
-        let response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
-        self.inner.http.decode_json(&response)
+        let mut response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
+        self.inner.http.decode_json(&mut response).await
     }
 
     /// GET `{api_root}/collections/`.
@@ -486,8 +490,8 @@ impl TaxiiClient {
         api_root_url: &str,
     ) -> Result<Vec<TaxiiCollection>, TaxiiError> {
         let url = join_api_root(api_root_url, "collections/", self.inner.https_policy)?;
-        let response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
-        let parsed: CollectionsResponse = self.inner.http.decode_json(&response)?;
+        let mut response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
+        let parsed: CollectionsResponse = self.inner.http.decode_json(&mut response).await?;
         Ok(parsed.collections)
     }
 
@@ -502,8 +506,8 @@ impl TaxiiClient {
             &format!("collections/{collection_id}/"),
             self.inner.https_policy,
         )?;
-        let response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
-        self.inner.http.decode_json(&response)
+        let mut response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
+        self.inner.http.decode_json(&mut response).await
     }
 
     /// GET `{api_root}/collections/{id}/objects/` with filtering.
@@ -834,13 +838,13 @@ impl TaxiiClient {
             &format!("collections/{collection_id}/objects/"),
             self.inner.https_policy,
         )?;
-        let response = self.inner.http.post(url, body).await?;
+        let mut response = self.inner.http.post(url, body).await?;
         if response.status.as_u16() != 202 {
             return Err(TaxiiError::MalformedResponse {
                 reason: format!("expected HTTP 202, got {}", response.status),
             });
         }
-        let status: TaxiiStatus = self.inner.http.decode_json(&response)?;
+        let status: TaxiiStatus = self.inner.http.decode_json(&mut response).await?;
         match self.inner.post_submit {
             PostSubmitPolicy::ReturnInitial => Ok(status),
             PostSubmitPolicy::PollUntilComplete => {
@@ -888,8 +892,8 @@ impl TaxiiClient {
         )?;
         let query =
             with_clock_skew_versions_filter(&filter, self.clock_skew(false)).to_query_pairs()?;
-        let response = self.inner.http.get(url, &query, TAXII_ACCEPT).await?;
-        let parsed: VersionsResponse = self.inner.http.decode_json(&response)?;
+        let mut response = self.inner.http.get(url, &query, TAXII_ACCEPT).await?;
+        let parsed: VersionsResponse = self.inner.http.decode_json(&mut response).await?;
         Ok(TaxiiPaged::new(parsed, &response))
     }
 
@@ -973,8 +977,8 @@ impl TaxiiClient {
             &format!("status/{status_id}/"),
             self.inner.https_policy,
         )?;
-        let response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
-        self.inner.http.decode_json(&response)
+        let mut response = self.inner.http.get(url, &[], TAXII_ACCEPT).await?;
+        self.inner.http.decode_json(&mut response).await
     }
 
     /// Poll status until complete or [`TaxiiError::StatusPollTimeout`].
@@ -1014,8 +1018,8 @@ impl TaxiiClient {
             self.inner.https_policy,
         )?;
         let query = with_clock_skew_filter(&filter, self.clock_skew(false)).to_query_pairs()?;
-        let response = self.inner.http.get(url, &query, MANIFEST_ACCEPT).await?;
-        let parsed: ManifestResponse = self.inner.http.decode_json(&response)?;
+        let mut response = self.inner.http.get(url, &query, MANIFEST_ACCEPT).await?;
+        let parsed: ManifestResponse = self.inner.http.decode_json(&mut response).await?;
         Ok(TaxiiPaged::new(parsed, &response))
     }
 
@@ -1164,8 +1168,8 @@ impl TaxiiClient {
         )?;
         let query =
             with_clock_skew_filter(filter, self.clock_skew(server_cursor)).to_query_pairs()?;
-        let response = self.inner.http.get(url, &query, MANIFEST_ACCEPT).await?;
-        let parsed: ManifestResponse = self.inner.http.decode_json(&response)?;
+        let mut response = self.inner.http.get(url, &query, MANIFEST_ACCEPT).await?;
+        let parsed: ManifestResponse = self.inner.http.decode_json(&mut response).await?;
         Ok((parsed, response))
     }
 
@@ -1190,8 +1194,8 @@ impl TaxiiClient {
         )?;
         let query = with_clock_skew_versions_filter(filter, self.clock_skew(server_cursor))
             .to_query_pairs()?;
-        let response = self.inner.http.get(url, &query, TAXII_ACCEPT).await?;
-        let parsed: VersionsResponse = self.inner.http.decode_json(&response)?;
+        let mut response = self.inner.http.get(url, &query, TAXII_ACCEPT).await?;
+        let parsed: VersionsResponse = self.inner.http.decode_json(&mut response).await?;
         Ok((parsed, response))
     }
 
@@ -1320,6 +1324,7 @@ fn with_clock_skew_versions_filter(
 
 #[cfg(test)]
 mod tests {
+    use super::super::request::TaxiiResponse;
     use super::*;
     use crate::core::TaxiiTimestamp;
 
@@ -1329,6 +1334,72 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "added_after" && v == expected),
             "missing added_after={expected} in {pairs:?}"
+        );
+    }
+
+    fn client_with_timeout(timeout: Duration) -> TaxiiClient {
+        TaxiiClient::new(TaxiiClientConfig::new("https://taxii.example").timeout(timeout))
+            .expect("client")
+    }
+
+    #[tokio::test]
+    async fn an_objects_page_must_parse_within_the_client_timeout() {
+        let indicator = include_str!("../../tests/fixtures/spec/sdo/indicator-minimal.json");
+        let body = format!(r#"{{"more": false, "objects": [{indicator}]}}"#).into_bytes();
+        let err = client_with_timeout(Duration::ZERO)
+            .inner
+            .http
+            .decode_envelope(body.clone())
+            .await
+            .expect_err("no time left");
+        assert!(
+            matches!(
+                err,
+                TaxiiError::StixParseError(crate::ParseError::DeadlineExceeded)
+            ),
+            "{err:?}"
+        );
+        let envelope = client_with_timeout(DEFAULT_TIMEOUT)
+            .inner
+            .http
+            .decode_envelope(body)
+            .await
+            .expect("parses");
+        assert_eq!(envelope.objects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn json_responses_parse_inline_or_on_the_blocking_pool() {
+        let client = client_with_timeout(DEFAULT_TIMEOUT);
+        for len in [2, 100_000] {
+            let values = vec!["v"; len];
+            let mut response = TaxiiResponse {
+                status: reqwest::StatusCode::OK,
+                headers: reqwest::header::HeaderMap::new(),
+                body: serde_json::to_vec(&values).expect("json"),
+            };
+            let parsed: Vec<String> = client
+                .inner
+                .http
+                .decode_json(&mut response)
+                .await
+                .expect("parses");
+            assert_eq!(parsed.len(), len);
+        }
+        let mut broken = TaxiiResponse {
+            status: reqwest::StatusCode::OK,
+            headers: reqwest::header::HeaderMap::new(),
+            body: vec![b'['; 100_000],
+        };
+        let err = client
+            .inner
+            .http
+            .decode_json::<Vec<String>>(&mut broken)
+            .await
+            .expect_err("malformed");
+        assert!(
+            matches!(err, TaxiiError::MalformedResponse { .. }),
+            "{err:?}"
         );
     }
 

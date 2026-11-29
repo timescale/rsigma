@@ -186,6 +186,7 @@ pub fn deserialize_stix_object_from_value(
     value: serde_json::Value,
     opts: &ParseOptions,
 ) -> Result<(StixObject, BTreeMap<String, serde_json::Value>), crate::ParseError> {
+    opts.check_deadline()?;
     let mut map = value.as_object().cloned().ok_or_else(|| {
         crate::ParseError::Json(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

@@ -105,6 +105,7 @@ impl Bundle {
         mut root: serde_json::Value,
         opts: &ParseOptions,
     ) -> Result<Self, crate::ParseError> {
+        opts.check_deadline()?;
         validate_value_limits(&root, opts)?;
 
         let map = root.as_object_mut().ok_or_else(|| {
@@ -201,6 +202,7 @@ impl Bundle {
             allow_custom: opts.allow_custom,
             exempt_predefined_tlp_marking_refs: opts.exempt_predefined_tlp_marking_refs,
         };
+        opts.check_deadline()?;
         bundle.validate_refs()?;
         Ok(bundle)
     }

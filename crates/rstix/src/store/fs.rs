@@ -65,14 +65,17 @@ impl FsStore {
     /// Stored values are already decoded, so loading never applies RFC 2047
     /// decoding whatever
     /// [`decode_email_encoded_words`](ParseOptions::decode_email_encoded_words)
-    /// says. Files that fail to load are listed in [`FsStore::load_report`].
+    /// says. A [`deadline`](ParseOptions::deadline) is dropped, since every
+    /// later reload and write check would pass it. Files that fail to load
+    /// are listed in [`FsStore::load_report`].
     pub fn open_with_parse_options(
         root: impl AsRef<Path>,
         parse_options: ParseOptions,
     ) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join(OBJECTS_DIR)).map_err(|err| StoreError::io(&root, err))?;
-        let parse_options = parse_options.decode_email_encoded_words(false);
+        let mut parse_options = parse_options.decode_email_encoded_words(false);
+        parse_options.deadline = None;
         let (memory, report) = Self::read_memory_from_disk(&root, &parse_options)?;
         Ok(Self {
             root,

@@ -101,6 +101,9 @@ pub enum ParseError {
     /// A STIX id string failed to parse (`type--uuid` / UUID shape).
     #[error(transparent)]
     InvalidStixId(#[from] core::StixIdError),
+    /// Parsing passed [`ParseOptions::deadline`](model::ParseOptions::deadline).
+    #[error("parse did not finish before its deadline")]
+    DeadlineExceeded,
 }
 
 #[cfg(feature = "pattern")]

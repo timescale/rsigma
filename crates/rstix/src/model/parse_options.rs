@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::time::Instant;
 
 #[cfg(feature = "serde")]
 type CustomDeserializeFn =
@@ -85,6 +86,11 @@ pub struct ParseOptions {
     /// JSON whose values are already decoded, such as output this crate serialized,
     /// so a value that itself looks like an encoded-word is kept as written.
     pub decode_email_encoded_words: bool,
+    /// When set, parsing stops with [`ParseError::DeadlineExceeded`](crate::ParseError::DeadlineExceeded)
+    /// once this instant has passed. It is checked before each object and
+    /// before bundle reference validation, so a parse overruns it by at most
+    /// one of those steps.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for ParseOptions {
@@ -98,6 +104,7 @@ impl Default for ParseOptions {
             type_registry: TypeRegistry::new(),
             exempt_predefined_tlp_marking_refs: false,
             decode_email_encoded_words: true,
+            deadline: None,
         }
     }
 }
@@ -134,6 +141,23 @@ impl ParseOptions {
     pub fn decode_email_encoded_words(mut self, value: bool) -> Self {
         self.decode_email_encoded_words = value;
         self
+    }
+
+    /// Stop parsing once `deadline` has passed (see [`deadline`](Self::deadline)).
+    pub fn deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Fail with [`ParseError::DeadlineExceeded`](crate::ParseError::DeadlineExceeded)
+    /// when the [`deadline`](Self::deadline) has passed.
+    pub(crate) fn check_deadline(&self) -> Result<(), crate::ParseError> {
+        match self.deadline {
+            Some(deadline) if Instant::now() >= deadline => {
+                Err(crate::ParseError::DeadlineExceeded)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Parse options aligned with STIX 2.1 Interoperability bundle closure (§2.3.4).
