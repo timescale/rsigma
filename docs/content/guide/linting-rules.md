@@ -135,7 +135,7 @@ tag_namespaces:
   - internal
 ```
 
-The walk stops after the root of the repository (a directory holding `.git`, `.hg`, or `.svn`), after your home directory, and before it would cross into another filesystem, so a file above the checkout is never read. A discovered file must also pass the same [ownership check](../reference/configuration.md#file-ownership) as a project `rsigma.yaml`; one that another account could have written is skipped with a warning. Pass `--config` to read a file as given. {{ added "unreleased" }}
+A relative target path is searched no higher than the working directory, and an absolute one no higher than your home directory or the filesystem it is on. A lint config inside the checkout you lint (up to its repository root, a directory holding `.git`, `.hg`, or `.svn`) is used as is, like the rules next to it. One above the checkout, such as a config shared by several repositories, must pass the same [ownership check](../reference/configuration.md#file-ownership) as a project `rsigma.yaml`; one that another account could have written is skipped with a warning. Pass `--config` to read a file as given. {{ added "unreleased" }}
 
 `severity_overrides` lets you keep a rule active but change how loud it is. Setting `title_too_long: info` keeps the check but stops it from failing `--fail-level warning` builds.
 

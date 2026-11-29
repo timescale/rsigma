@@ -57,7 +57,7 @@ The extension activates on any `.yml` or `.yaml` workspace; you do not have to m
 | `rsigma.serverPath` | `rsigma-lsp` | Path to the `rsigma-lsp` binary. Resolved against `$PATH` if not absolute. Override this if you keep `rsigma-lsp` in a non-standard location. Set it in user settings, or remote settings for a remote window; VS Code ignores it in a workspace or folder `.vscode/settings.json`, so a cloned repository cannot choose which program the extension runs. The value is not carried by Settings Sync. {{ added "0.27.0" }} |
 | `rsigma.trace.server` | `off` | LSP wire-trace level: `off`, `messages`, or `verbose`. Set to `verbose` only when filing a bug; it prints every JSON-RPC frame to the `rsigma` output channel. |
 
-The extension respects the same `.rsigma-lint.yml` files and `# rsigma-disable` inline suppressions that the CLI uses. Drop one in your workspace root or any directory between it and your rules. The language server reads a lint config only from inside an open workspace folder, and stops looking at the repository root. {{ added "unreleased" }}
+The extension respects the same `.rsigma-lint.yml` files and `# rsigma-disable` inline suppressions that the CLI uses. Drop one in your workspace root or any directory between it and your rules. The language server reads a lint config only from inside an open workspace folder. {{ added "unreleased" }}
 
 ## Recommended workspace settings
 
