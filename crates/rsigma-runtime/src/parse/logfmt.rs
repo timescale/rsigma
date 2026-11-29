@@ -32,8 +32,10 @@
 /// Empty values (`key=`) are mapped to `""`.
 /// Returns an empty vec for blank input.
 pub fn parse(input: &str) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
     let bytes = input.as_bytes();
+    // Every pair but a bare key has an `=`, so this is close to the pair
+    // count and spares the vector its regrowth.
+    let mut pairs = Vec::with_capacity(bytes.iter().filter(|&&b| b == b'=').count());
     let len = bytes.len();
     let mut pos = 0;
 
