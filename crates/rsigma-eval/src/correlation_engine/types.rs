@@ -126,17 +126,18 @@ pub struct CorrelationConfig {
     pub max_state_entries: usize,
 
     /// Maximum number of retained entries within a single group's window
-    /// state (timestamps for `event_count`, `(timestamp, value)` pairs for
-    /// `value_count` and the numeric aggregations, per-rule hits for
-    /// temporal types). Bounds the within-window growth that
-    /// `max_state_entries` does not: a group's deque otherwise grows with
-    /// `timespan` x event rate.
+    /// state (timestamps for `event_count`, distinct values for
+    /// `value_count`, `(timestamp, value)` pairs for the numeric
+    /// aggregations, per-rule hit seconds for temporal types). Bounds the
+    /// within-window growth that `max_state_entries` does not: a group's
+    /// state otherwise grows with `timespan` x event rate.
     ///
     /// When the cap is exceeded the oldest entries are dropped, which can
     /// only under-count (aggregates saturate; correlations that would have
-    /// fired on evicted entries may not). Session windows always keep their
-    /// oldest entry as the span anchor so truncation cannot silently extend
-    /// the `timespan` cap.
+    /// fired on evicted entries may not). The engine counts those drops,
+    /// drained by [`crate::CorrelationEngine::take_window_truncations`].
+    /// Session windows always keep their oldest entry as the span anchor so
+    /// truncation cannot silently extend the `timespan` cap.
     ///
     /// `None` (default) applies [`DEFAULT_MAX_GROUP_ENTRIES`] (10,000). For
     /// `event_count` and `value_count` that default rises to one more than

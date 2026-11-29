@@ -110,10 +110,10 @@ fn test_window_event_count_eviction() {
 #[test]
 fn test_window_value_count() {
     let mut state = WindowState::new_for(CorrelationType::ValueCount);
-    state.push_value_count(1000, "user1".to_string());
-    state.push_value_count(1001, "user2".to_string());
-    state.push_value_count(1002, "user1".to_string()); // duplicate
-    state.push_value_count(1003, "user3".to_string());
+    state.push_value_count(1000, "user1");
+    state.push_value_count(1001, "user2");
+    state.push_value_count(1002, "user1"); // duplicate
+    state.push_value_count(1003, "user3");
 
     let cond = CompiledCondition {
         field: Some(vec!["User".to_string()]),
@@ -1464,7 +1464,7 @@ fn test_pushes_keep_every_deque_ordered() {
         timestamps.iter().copied().collect::<Vec<_>>(),
         [1, 3, 5, 5, 9]
     );
-    let WindowState::ValueCount { entries } = &values else {
+    let WindowState::ValueCount(entries) = &values else {
         unreachable!()
     };
     assert!(entries.iter().map(|(t, _)| t).is_sorted());
@@ -1712,7 +1712,7 @@ fn test_truncate_oldest_preserve_front_cap_one_keeps_anchor() {
 fn test_truncate_oldest_value_count_drops_oldest_values() {
     let mut state = WindowState::new_for(CorrelationType::ValueCount);
     for (ts, v) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
-        state.push_value_count(ts, v.to_string());
+        state.push_value_count(ts, v);
     }
     state.truncate_oldest(2, false);
     let cond = CompiledCondition {

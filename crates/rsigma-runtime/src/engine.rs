@@ -439,6 +439,17 @@ impl RuntimeEngine {
         }
     }
 
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, summed across engine variants.
+    pub fn take_correlation_window_truncations(&mut self) -> u64 {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.take_window_truncations(),
+            EngineVariant::Routed(router) => router.take_window_truncations(),
+            EngineVariant::Rulesets(engines) => engines.take_window_truncations(),
+        }
+    }
+
     /// Events skipped by `require_tenant` since the previous call, summed across
     /// engine variants.
     pub fn take_untenanted_skipped(&mut self) -> u64 {

@@ -962,6 +962,108 @@ level: medium
     assert_eq!(fired, 0);
 }
 
+const VALUE_COUNT_SPRAY: &str = r#"
+title: Login
+id: base-vc-spray
+logsource:
+    category: test
+detection:
+    selection:
+        action: login
+    condition: selection
+---
+title: Password Spray
+id: corr-vc-spray
+correlation:
+    type: value_count
+    rules:
+        - base-vc-spray
+    group-by:
+        - Host
+    timespan: 1h
+    condition:
+        field: User
+        gte: 50
+level: high
+"#;
+
+#[test]
+fn test_value_count_duplicates_do_not_fill_the_group_cap() {
+    let collection = parse_sigma_yaml(VALUE_COUNT_SPRAY).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+
+    // 50 distinct users, with 300 more logins by the first one after each:
+    // 14,700 duplicates in one window, more than the default 10,000 cap.
+    let noisy = json!({"action": "login", "Host": "srv01", "User": "user0"});
+    let mut fired = Vec::new();
+    let mut ts = 1_000;
+    for user in 0..49 {
+        let v = json!({"action": "login", "Host": "srv01", "User": format!("user{user}")});
+        fired.push(
+            engine
+                .process_event_at(&JsonEvent::borrow(&v), ts)
+                .correlation_count(),
+        );
+        for _ in 0..300 {
+            engine.process_event_at(&JsonEvent::borrow(&noisy), ts);
+        }
+        ts += 1;
+    }
+    assert_eq!(fired.iter().sum::<usize>(), 0, "49 distinct users so far");
+    let last = json!({"action": "login", "Host": "srv01", "User": "user49"});
+    let result = engine.process_event_at(&JsonEvent::borrow(&last), ts);
+    assert_eq!(
+        result.correlation_count(),
+        1,
+        "the 50th distinct user fires"
+    );
+    assert_eq!(
+        result
+            .correlations()
+            .next()
+            .unwrap()
+            .as_correlation()
+            .unwrap()
+            .aggregated_value,
+        50.0
+    );
+    assert_eq!(engine.take_window_truncations(), 0);
+}
+
+#[test]
+fn test_window_truncation_is_counted() {
+    let yaml = VALUE_COUNT_SPRAY.replace(
+        "id: corr-vc-spray",
+        "id: corr-vc-spray\nrsigma.max_group_entries: '3'",
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    for (ts, user) in [(1, "a"), (2, "b"), (3, "a"), (4, "c"), (5, "d"), (6, "e")] {
+        let v = json!({"action": "login", "Host": "srv01", "User": user});
+        engine.process_event_at(&JsonEvent::borrow(&v), ts);
+    }
+    assert_eq!(engine.take_window_truncations(), 2, "b, then a, fell out");
+    assert_eq!(engine.take_window_truncations(), 0, "the counter drains");
+
+    let mut engine = windowed_engine_with_group_cap("    timespan: 100s", 2);
+    let v = json!({"action": "click", "User": "admin"});
+    for ts in 0..5 {
+        engine.process_event_at(&JsonEvent::borrow(&v), ts);
+    }
+    assert_eq!(engine.take_window_truncations(), 3);
+}
+
+#[test]
+fn test_temporal_hits_in_one_second_are_one_entry() {
+    let mut state = WindowState::new_for(CorrelationType::Temporal);
+    for ts in [5, 5, 3, 5, 3, 7] {
+        state.push_temporal(ts, "a");
+    }
+    assert_eq!(state.entry_count(), 3);
+}
+
 // =========================================================================
 // Value count correlation
 // =========================================================================

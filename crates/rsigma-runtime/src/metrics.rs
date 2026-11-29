@@ -258,6 +258,9 @@ pub trait MetricsHook: Send + Sync {
     /// `count` correlation windows were dropped because the state store hit
     /// `max_state_entries`.
     fn on_correlation_cap_evictions(&self, _count: u64) {}
+    /// `count` in-window correlation entries were dropped because a group
+    /// reached its per-group entry cap (`max_group_entries`).
+    fn on_correlation_window_truncated(&self, _count: u64) {}
     /// A result could not open a new entry because a global alert-pipeline
     /// cap was full, and passed through without one. `store` is
     /// `active_alerts` (`dedup.max_active_alerts`) or `incidents`

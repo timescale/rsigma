@@ -29,6 +29,7 @@ pub struct Metrics {
     pub correlation_absence_evicted_total: IntCounterVec,
     pub correlation_absence_late_negatives_total: IntCounter,
     pub correlation_state_evictions_total: IntCounter,
+    pub correlation_window_truncated_total: IntCounter,
     pub reloads_total: IntCounter,
     pub reloads_failed: IntCounter,
     pub api_auth_failures: IntCounterVec,
@@ -299,6 +300,12 @@ impl Metrics {
         let correlation_state_evictions_total = IntCounter::with_opts(Opts::new(
             "rsigma_correlation_state_evictions_total",
             "Correlation windows dropped because the state store hit max_state_entries",
+        ))
+        .unwrap();
+        let correlation_window_truncated_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_window_truncated_total",
+            "In-window correlation entries dropped because a group reached its per-group \
+             entry cap (max_group_entries)",
         ))
         .unwrap();
         let reloads_total = IntCounter::with_opts(Opts::new(
@@ -577,6 +584,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(correlation_state_evictions_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(correlation_window_truncated_total.clone()))
             .unwrap();
         registry.register(Box::new(reloads_total.clone())).unwrap();
         registry.register(Box::new(reloads_failed.clone())).unwrap();
@@ -1860,6 +1870,7 @@ impl Metrics {
             correlation_absence_evicted_total,
             correlation_absence_late_negatives_total,
             correlation_state_evictions_total,
+            correlation_window_truncated_total,
             reloads_total,
             reloads_failed,
             api_auth_failures,
@@ -2209,6 +2220,10 @@ impl MetricsHook for Metrics {
 
     fn on_correlation_absence_late_negatives(&self, count: u64) {
         self.correlation_absence_late_negatives_total.inc_by(count);
+    }
+
+    fn on_correlation_window_truncated(&self, count: u64) {
+        self.correlation_window_truncated_total.inc_by(count);
     }
 
     fn on_correlation_cap_evictions(&self, count: u64) {
