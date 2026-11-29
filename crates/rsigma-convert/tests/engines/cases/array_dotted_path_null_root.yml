@@ -1,0 +1,18 @@
+description: A root key equal to the whole dotted path takes precedence over the walk even when it holds null, so the path's value is null.
+rule:
+  title: array dotted path null root
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    selection:
+      a.b: 'x'
+    condition: selection
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+  postgres-columns: "a column holds a null value and a missing field as the same SQL NULL, so a present null root key cannot be stored"
+events:
+  - {a.b: null, a: {b: 'x'}}
+  - {a: [{b: 'x'}]}
+matches: [1]

@@ -1,0 +1,25 @@
+description: A positional index selects one element of an array and finds nothing in a scalar, an object, or a missing field.
+rule:
+  title: positional index scalar
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    first:
+      args[0]: 'cmd.exe'
+    last:
+      tail[-1]: 'x'
+    condition: first or last
+unsupported: [fibratus, fibratus-nomacros]
+unrepresentable:
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+  test-pysigma: "pySigma does not implement positional indexes and reads args[0] as a field name, so the rule has no meaning there"
+events:
+  - {args: ['cmd.exe', '/c']}
+  - {args: 'cmd.exe'}
+  - {args: {'0': 'cmd.exe'}}
+  - {args: [['cmd.exe']]}
+  - {args: ['/c', 'cmd.exe']}
+  - {tail: ['a', 'x']}
+  - {tail: 'x'}
+  - {tail: []}
+matches: [0, 3, 5]

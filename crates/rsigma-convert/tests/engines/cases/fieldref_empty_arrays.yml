@@ -1,0 +1,17 @@
+description: fieldref never matches when either field has no scalar value, so two empty arrays do not match.
+rule:
+  title: fieldref empty arrays
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref: QueryName
+    condition: selection
+unsupported: [lynxdb, fibratus, fibratus-nomacros]
+events:
+  - {QueryResults: [], QueryName: []}
+  - {QueryResults: [], QueryName: 'x'}
+  - {QueryResults: 'x', QueryName: []}
+  - {QueryResults: [null], QueryName: [null]}
+  - {QueryResults: [[]], QueryName: [[]]}
+  - {QueryResults: ['x'], QueryName: ['x']}
+matches: [5]

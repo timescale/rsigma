@@ -1,0 +1,16 @@
+description: fieldref skips nulls, so two null fields, a null and its text, and missing fields never match.
+rule:
+  title: fieldref null both
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref: QueryName
+    condition: selection
+unsupported: [lynxdb, fibratus, fibratus-nomacros]
+events:
+  - {QueryResults: null, QueryName: null}
+  - {QueryResults: null, QueryName: 'null'}
+  - {QueryResults: 'x'}
+  - {Image: 'x'}
+  - {QueryResults: 'x', QueryName: 'x'}
+matches: [4]

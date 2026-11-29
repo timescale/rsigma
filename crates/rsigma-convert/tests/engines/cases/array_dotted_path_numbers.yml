@@ -1,0 +1,23 @@
+description: Numeric matches and null tests on a dotted path follow the same walk, so a path that crosses an array has several values and is not null.
+rule:
+  title: array dotted path numbers
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    big:
+      a.n|gte: 10
+    nothing:
+      a.m: null
+    condition: big or not nothing
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {a: [{n: 1}, {n: '12'}], m: 'x'}
+  - {a: {n: 9, m: null}}
+  - {a: [{m: null}, {m: null}]}
+  - {a: [{m: null}]}
+  - {a: {m: 5}}
+  - {a: 'x'}
+matches: [0, 2, 4]

@@ -1,0 +1,23 @@
+description: A dotted path visits every element of the arrays it crosses at any depth, and a root key equal to the whole path takes precedence over the walk.
+rule:
+  title: array dotted path
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    selection:
+      a.b: 'x'
+    condition: selection
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {a: {b: 'x'}}
+  - {a: [{b: 'z'}, {b: 'x'}]}
+  - {a: [[{b: ['x']}]]}
+  - {a.b: 'z', a: {b: 'x'}}
+  - {a: 'x'}
+  - {a: [{c: 1}, 'x', {b: 5}]}
+  - {a: {b: {c: 'x'}}}
+  - {a.b: ['y', 'x']}
+matches: [0, 1, 2, 7]

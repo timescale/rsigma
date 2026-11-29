@@ -1,0 +1,28 @@
+description: fieldref with contains, startswith, and endswith matches when any value of the field satisfies the operator with any value of the referenced field, case-insensitively, with % and _ literal.
+rule:
+  title: fieldref substr arrays
+  logsource: {category: test}
+  detection:
+    has:
+      A|fieldref|contains: B
+    starts:
+      C|fieldref|startswith: D
+    ends:
+      E|fieldref|endswith: F
+    condition: has or starts or ends
+unsupported: [lynxdb]
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+events:
+  - {A: ['nope', 'Hello World'], B: ['zzz', 'WORLD']}
+  - {A: ['abc'], B: ['d']}
+  - {A: '50%_off', B: ['%_']}
+  - {A: '50 off', B: '%_'}
+  - {A: '', B: ['']}
+  - {A: 'x', B: []}
+  - {C: ['C:\Windows\cmd.exe', 'x'], D: ['c:\windows']}
+  - {C: ['cmd'], D: ['cmdx']}
+  - {E: [['a.EXE']], F: ['.exe']}
+  - {E: ['a.exe.bak'], F: '.exe'}
+matches: [0, 2, 4, 6, 8]

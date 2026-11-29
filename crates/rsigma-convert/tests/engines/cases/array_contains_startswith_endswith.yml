@@ -1,0 +1,26 @@
+description: contains, startswith, and endswith match when any scalar of an array satisfies them, and each test applies to one element at a time.
+rule:
+  title: array substrings
+  logsource: {category: dns_query, product: windows}
+  detection:
+    has:
+      QueryResults|contains: 'mal'
+    starts:
+      QueryName|startswith: 'www.'
+    ends:
+      Image|endswith: '.exe'
+    condition: has or starts or ends
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryResults: ['good.example', 'MALWARE.example']}
+  - {QueryResults: ['ma', 'l.example']}
+  - {QueryName: ['example.com', 'WWW.example.com']}
+  - {QueryName: ['example.www.', 'x']}
+  - {Image: [['a.EXE'], 'b']}
+  - {Image: ['a.exe.bak', '.ex']}
+  - {QueryResults: [{name: 'malware'}], QueryName: {host: 'www.x'}, Image: [{p: 'a.exe'}]}
+  - {QueryResults: [], QueryName: [], Image: []}
+matches: [0, 2, 4]

@@ -1,0 +1,29 @@
+description: Numeric comparisons match when any element of an array compares as a number, reading numeric strings, inf, and float values the way the evaluator does; NaN and words never match.
+rule:
+  title: array numeric
+  logsource: {category: dns_query, product: windows}
+  detection:
+    above:
+      QueryResults|gt: 4
+    exact:
+      QueryName: 12
+    small:
+      QueryStatus|lt: 0.5
+    condition: above or exact or small
+unsupported: [fibratus, fibratus-nomacros]
+unrepresentable:
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryResults: [1, '7', true]}
+  - {QueryResults: ['inf']}
+  - {QueryResults: ['NaN', 'abc', 4]}
+  - {QueryResults: [[4.5]]}
+  - {QueryResults: ['4.0000000000000001']}
+  - {QueryName: ['+12', 'x']}
+  - {QueryName: [' 12', '12.5']}
+  - {QueryName: ['12.']}
+  - {QueryStatus: ['-Infinity']}
+  - {QueryStatus: ['.5', 'nan']}
+  - {QueryStatus: [0.49999999999999994]}
+  - {QueryStatus: ['1e99999', '1e-99999']}
+matches: [0, 1, 3, 5, 7, 8, 10, 11]

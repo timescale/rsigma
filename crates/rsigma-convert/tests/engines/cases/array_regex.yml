@@ -1,0 +1,22 @@
+description: A regex matches when any scalar of an array matches it, with numbers and booleans matched as their text.
+rule:
+  title: array regex
+  logsource: {category: dns_query, product: windows}
+  detection:
+    cased:
+      QueryResults|re: '^evil[0-9]+$'
+    caseless:
+      QueryName|re|i: '^true$'
+    condition: cased or caseless
+unsupported: [fibratus, fibratus-nomacros]
+unrepresentable:
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryResults: ['good', 'evil42']}
+  - {QueryResults: ['EVIL42']}
+  - {QueryResults: [['evil7']]}
+  - {QueryName: [false, true]}
+  - {QueryName: ['TRUE']}
+  - {QueryName: [{v: 'true'}]}
+  - {QueryResults: 'evil1', QueryName: 'false'}
+matches: [0, 2, 3, 4, 6]

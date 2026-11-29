@@ -1,0 +1,23 @@
+description: fieldref compares numbers as the evaluator prints them, with floats in their shortest round-trip digits and no exponent.
+rule:
+  title: fieldref numbers text
+  logsource: {category: test}
+  detection:
+    selection:
+      A|fieldref: B
+    condition: selection
+unsupported: [lynxdb]
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+events_json: |
+  {"A": 1.0, "B": "1"}
+  {"A": 1e300, "B": "1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}
+  {"A": 1.5e-7, "B": "0.00000015"}
+  {"A": 9223372036854775808, "B": "9223372036854776000"}
+  {"A": 1.5, "B": "1.50"}
+  {"A": 9007199254740993, "B": "9007199254740993"}
+  {"A": 9.007199254740993e15, "B": 9007199254740993}
+  {"A": -0.0, "B": "0"}
+  {"A": 1e300, "B": "1e+300"}
+matches: [0, 1, 2, 3, 5, 6, 7]

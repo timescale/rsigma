@@ -1,0 +1,16 @@
+description: fieldref compares scalars at any array depth, with numbers and booleans as their text.
+rule:
+  title: fieldref nested mixed
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref: QueryName
+    condition: selection
+unsupported: [lynxdb, fibratus, fibratus-nomacros]
+events:
+  - {QueryResults: [['x']], QueryName: [[['x']]]}
+  - {QueryResults: ['x', 5, true], QueryName: '5'}
+  - {QueryResults: ['x', 5, true], QueryName: 'TRUE'}
+  - {QueryResults: [false], QueryName: 'true'}
+  - {QueryResults: [[1.5]], QueryName: ['1.50']}
+matches: [0, 1, 2]

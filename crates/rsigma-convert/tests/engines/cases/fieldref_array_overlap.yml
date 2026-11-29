@@ -1,0 +1,16 @@
+description: fieldref between two arrays matches when the arrays share a value, case-insensitively, whatever their order and length.
+rule:
+  title: fieldref array overlap
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref: QueryName
+    condition: selection
+unsupported: [lynxdb, fibratus, fibratus-nomacros]
+events:
+  - {QueryResults: ['a', 'b'], QueryName: ['b', 'c']}
+  - {QueryResults: ['a'], QueryName: ['c']}
+  - {QueryResults: ['a'], QueryName: ['a', 'b']}
+  - {QueryResults: ['A', 'x'], QueryName: ['y', 'a']}
+  - {QueryResults: ['a', 'b'], QueryName: ['ab']}
+matches: [0, 2, 3]

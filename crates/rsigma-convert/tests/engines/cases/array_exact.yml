@@ -1,0 +1,24 @@
+description: An equality matches a scalar or any scalar of an array at any depth, case-insensitively, and never matches nulls, objects, or objects inside arrays.
+rule:
+  title: array exact
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults: 'evil.example'
+    condition: selection
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryResults: 'evil.example'}
+  - {QueryResults: ['good.example', 'EVIL.example']}
+  - {QueryResults: [['Evil.Example']]}
+  - {QueryResults: [{name: 'evil.example'}]}
+  - {QueryResults: {name: 'evil.example'}}
+  - {QueryResults: null}
+  - {QueryName: 'evil.example'}
+  - {QueryResults: []}
+  - {QueryResults: [null, 'good.example']}
+  - {QueryResults: ['evil.example.net']}
+matches: [0, 1, 2]

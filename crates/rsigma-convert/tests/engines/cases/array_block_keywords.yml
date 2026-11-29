@@ -1,0 +1,21 @@
+description: Keywords inside an array block match the member itself as substrings, not the whole event.
+rule:
+  title: array block keywords
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    selection:
+      items[any]:
+        condition: words
+        words:
+          - alpha
+          - beta
+    condition: selection
+unsupported: [lynxdb, fibratus, fibratus-nomacros, test-pysigma]
+events:
+  - {items: ['xALPHAx', 'z']}
+  - {items: ['z'], note: 'alpha'}
+  - {items: [['beta']]}
+  - {items: [{k: 'alpha'}]}
+  - {items: 'BETAMAX'}
+matches: [0, 2, 4]
