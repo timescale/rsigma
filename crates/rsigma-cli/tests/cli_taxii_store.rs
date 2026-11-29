@@ -288,3 +288,64 @@ fn store_with_allow_custom_reopens_its_custom_objects() {
         .stderr(predicate::str::contains("skipped store file"))
         .stderr(predicate::str::contains("x-acme-widget"));
 }
+
+/// The objects of the rstix custom-properties fixture without their
+/// predefined TLP refs, which a default parse requires to be in the bundle.
+fn custom_properties_objects() -> Vec<serde_json::Value> {
+    let fixture: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture_bundle("custom-properties.json")).expect("fixture"),
+    )
+    .expect("json");
+    fixture["objects"]
+        .as_array()
+        .expect("objects")
+        .iter()
+        .map(|object| {
+            let mut object = object.clone();
+            let map = object.as_object_mut().expect("object");
+            map.remove("object_marking_refs");
+            map.remove("granular_markings");
+            object
+        })
+        .collect()
+}
+
+#[test]
+fn store_keeps_custom_and_extension_properties() {
+    let store_dir = tempdir().expect("tempdir");
+    let objects = custom_properties_objects();
+    let bundle = store_dir.path().join("custom-properties.json");
+    fs::write(
+        &bundle,
+        serde_json::json!({
+            "type": "bundle",
+            "id": "bundle--44444444-4444-4444-8444-444444444444",
+            "objects": objects
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rsigma()
+        .args([
+            "taxii",
+            "store",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--store",
+            store_dir.path().join("store").to_str().unwrap(),
+            "--allow-custom",
+        ])
+        .assert()
+        .success();
+
+    let store = FsStore::open_with_parse_options(
+        store_dir.path().join("store"),
+        rstix::model::ParseOptions::default().allow_custom(true),
+    )
+    .expect("reopen");
+    for wire in objects {
+        let id = StixId::parse(wire["id"].as_str().unwrap()).unwrap();
+        let stored = store.get(&id).expect("get").expect("stored");
+        assert_eq!(serde_json::to_value(&stored).unwrap(), wire, "{id}");
+    }
+}

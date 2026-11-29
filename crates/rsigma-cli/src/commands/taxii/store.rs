@@ -241,7 +241,7 @@ fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool
         objects_to_import: Vec::with_capacity(bundle.objects().len()),
     };
 
-    for object in bundle.objects() {
+    for object in bundle.objects_with_extra_properties() {
         run.objects_validated += 1;
         let one_object = Bundle::from_objects(wrapper_id.clone(), vec![object.clone()]);
         let report = validator.validate_bundle(&one_object);
@@ -255,7 +255,7 @@ fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool
                 continue;
             }
         }
-        run.objects_to_import.push(object.clone());
+        run.objects_to_import.push(object);
     }
 
     run
