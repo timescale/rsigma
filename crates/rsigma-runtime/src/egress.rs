@@ -759,8 +759,16 @@ pub(crate) fn redact_url_parts(text: &str, url: &reqwest::Url) -> String {
 
 /// `url` as it can be shown in a log: scheme, host, port, and path, without
 /// the user name, password, query, or fragment, which can carry credentials.
-/// A string that does not parse as a URL is shown as `<unparseable URL>`.
+/// A comma-separated server list is shown entry by entry, and an entry that
+/// does not parse as a URL is shown as `<unparseable URL>`.
 pub fn display_url(url: &str) -> String {
+    if url.contains(',') {
+        return url
+            .split(',')
+            .map(|entry| display_url(entry.trim()))
+            .collect::<Vec<_>>()
+            .join(",");
+    }
     match reqwest::Url::parse(url) {
         Ok(mut parsed) => {
             let _ = parsed.set_username("");
@@ -1136,6 +1144,10 @@ mod tests {
             "nats://nats.example:4222/x"
         );
         assert_eq!(display_url("not a url"), "<unparseable URL>");
+        assert_eq!(
+            display_url("nats://u:p@a:4222, nats://b:4222"),
+            "nats://a:4222,nats://b:4222"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
