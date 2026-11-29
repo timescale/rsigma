@@ -923,6 +923,17 @@ mod tests {
         for c in (0u32..0x3000).filter_map(char::from_u32) {
             let escaped = escape_controls(&c.to_string()).into_owned();
             assert!(!escaped.contains(is_terminal_control), "{c:?}");
+            for text in [
+                c.to_string(),
+                format!("{}{c}", "a".repeat(40)),
+                format!("{}é{c}", "a".repeat(31)),
+            ] {
+                assert_eq!(
+                    super::escape::has_terminal_control(&text),
+                    text.contains(is_terminal_control),
+                    "{c:?}"
+                );
+            }
         }
     }
 

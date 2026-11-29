@@ -36,16 +36,17 @@ fn is_hidden(c: char) -> bool {
 /// in a run (`--`) and at the start (a list marker or rule). `:` does at the
 /// start (a definition) and anywhere a word follows it (a URL scheme or an
 /// emoji shortcode). Everything else always may.
-fn is_markup(chars: &[char], i: usize) -> bool {
+fn is_markup(chars: &[char], i: usize, leading_digits: usize) -> bool {
     let prev = i.checked_sub(1).map(|p| chars[p]);
     let next = chars.get(i + 1).copied();
+    let after_leading_digits = i > 0 && i == leading_digits;
     match chars[i] {
         ',' | ';' | '/' | '?' | '(' => false,
-        ')' => i > 0 && chars[..i].iter().all(char::is_ascii_digit),
+        ')' => after_leading_digits,
         '.' => {
             prev == Some('.')
                 || next == Some('.')
-                || (i > 0 && chars[..i].iter().all(char::is_ascii_digit))
+                || after_leading_digits
                 || (i >= 3 && chars[i - 3..i].iter().all(|c| c.eq_ignore_ascii_case(&'w')))
         }
         '-' => i == 0 || prev == Some('-') || next == Some('-'),
@@ -70,6 +71,7 @@ pub(crate) fn inline(value: &str) -> String {
         .collect();
     let first = chars.iter().position(|c| *c != ' ');
     let last = chars.iter().rposition(|c| *c != ' ');
+    let leading_digits = chars.iter().take_while(|c| c.is_ascii_digit()).count();
     let mut out = String::with_capacity(value.len() + value.len() / 4);
     for (i, &c) in chars.iter().enumerate() {
         let edge = match (first, last) {
@@ -84,9 +86,9 @@ pub(crate) fn inline(value: &str) -> String {
             // `\[` opens LaTeX math in some readers.
             '[' => out.push_str("&#91;"),
             ']' => out.push_str("&#93;"),
-            ')' if is_markup(&chars, i) => out.push_str("&#41;"),
+            ')' if is_markup(&chars, i, leading_digits) => out.push_str("&#41;"),
             '\0' => out.push('\u{FFFD}'),
-            c if c.is_ascii_punctuation() && is_markup(&chars, i) => {
+            c if c.is_ascii_punctuation() && is_markup(&chars, i, leading_digits) => {
                 out.push('\\');
                 out.push(c);
             }
@@ -422,11 +424,22 @@ mod tests {
             "Detects whoami execution, a common discovery step. See /tmp/x?y=z;w",
             "(paren) [a](b) ](c) \\(x\\) \\[y\\] 1)",
             "12)",
+            "1x)",
+            "123",
             "`".repeat(88).as_str(),
             format!("x{}y", "`".repeat(31)).as_str(),
         ] {
             check(value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn escaping_stays_linear_in_the_value_length() {
+        let value = format!("{}{}", "1".repeat(50_000), ").".repeat(50_000));
+        let started = std::time::Instant::now();
+        let escaped = inline(&value);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(escaped.matches("&#41;").count(), 1);
     }
 
     #[test]

@@ -186,7 +186,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
 ] }
 
+[[bench]]
+name = "output_escape"
+harness = false
+
 [dev-dependencies]
+criterion = "0.8"
 comrak = { version = "1.2", default-features = false, features = ["attributes"] }
 csv = "1"
 rstix = { path = "../rstix", features = ["taxii-store", "store-fs", "validate"] }
