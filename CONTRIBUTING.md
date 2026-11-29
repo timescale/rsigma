@@ -88,12 +88,18 @@ matches: [0, 2]          # indexes of the events the rule must match
 pipeline: |              # optional: processing pipeline YAML applied before the engine's own pipelines
   ...
 unsupported: [lynxdb]    # optional: engines whose backend must reject the rule
+unrepresentable:         # optional: engine label to why the case cannot exist there
+  lynxdb: LynxDB reads a JSON array field as null, so an array value cannot be stored
 known_failures:          # optional: engine label to a confirmed defect
   postgres-jsonb:
     type: match-mismatch
     reason: why the result is wrong
     actual: [1]
 ```
+
+Instead of `events:`, a case can give `events_json:`, a block string with one JSON object per line. Engines receive each line as written, with the index field added without reparsing its numbers, and eval parses it with `rsigma_eval::event::parse_json`. YAML rounds number literals before any engine sees them, so a case about how numbers are read, such as `9.007199254740993e15` or `-0.0`, uses `events_json:`. The two keys are mutually exclusive.
+
+An engine listed under `unrepresentable` skips the case, because its events or rule cannot exist in that engine's data model: LynxDB cannot store an array value, a PostgreSQL column cannot hold a present `null` apart from a missing field, and pySigma has no array selectors. This is not a mismatch entry, so it records no outcome and needs only the reason. An engine cannot be both `unrepresentable` and `unsupported` or a known failure for one case. In column mode the PostgreSQL run creates a `bigint`, `double precision`, `boolean`, or `text` column for a field whose values share that type, and a `jsonb` column for arrays, objects, and mixed types, which it declares in the backend's `array_fields` option.
 
 The engine labels are `eval`, `postgres-jsonb`, `postgres-columns`, `lynxdb`, `fibratus`, `fibratus-nomacros`, and `test-pysigma`. Known failures use `type: match-mismatch` with the exact matched indexes, `type: engine-error` with a required error substring, `type: output-difference` with the exact rsigma and reference queries, or `type: reference-error` with the exact rsigma queries and a required substring of the error from a reference that rejects the rule. A failure that changes outcome or starts passing fails the test, so a fix must update or remove its entry. Prefer cases that probe edge behavior (missing fields, escapes, grouping, case) over happy paths. pySigma rejects the `apply_modifiers` pipeline key and always applies modifiers first, so the `test-pysigma` run sends a case's pipeline without it.
 

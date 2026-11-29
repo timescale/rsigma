@@ -22,7 +22,7 @@ const IMAGE: &str = "rsigma-engine-pysigma:2.1.0";
 fn test_backend_matches_pysigma() {
     engines::require_docker();
     let image = engines::docker_build("pysigma", IMAGE);
-    let cases = engines::load_cases();
+    let cases = engines::representable(engines::load_cases(), "test-pysigma");
 
     let request: Vec<Value> = cases
         .iter()

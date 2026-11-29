@@ -15,10 +15,6 @@ events:
   - {ProcessId: true}
 matches: [0, 2, 4]
 known_failures:
-  postgres-columns:
-    type: engine-error
-    reason: "the first event types the column as text, and a text column compared with a number is a SQL type error"
-    contains: "operator does not exist: text > integer"
   lynxdb:
     type: match-mismatch
     reason: "segments store a column with mixed types as one type, so a boolean value turns every value in the column into 0 or 1"

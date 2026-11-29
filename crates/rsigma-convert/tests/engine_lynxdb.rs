@@ -36,11 +36,7 @@ fn prepare(dir: &Path, n: usize, case: &Case) -> Result<usize, String> {
     )?;
     let case_dir = dir.join(n.to_string());
     std::fs::create_dir_all(&case_dir).unwrap();
-    let events: Vec<String> = case
-        .indexed_events()
-        .iter()
-        .map(|e| e.to_string())
-        .collect();
+    let events = case.indexed_event_texts();
     std::fs::write(case_dir.join("events.ndjson"), events.join("\n") + "\n").unwrap();
     for (k, q) in queries.iter().enumerate() {
         std::fs::write(case_dir.join(format!("q{k}.txt")), q).unwrap();
@@ -122,7 +118,10 @@ fn run_cases(label: &str, cases: Vec<Case>) -> Vec<(Case, Result<Outcome, String
 #[test]
 #[ignore = "engine test: needs Docker; run by the LynxDB engine workflow"]
 fn lynxdb_executes_cases() {
-    let results = run_cases("cases", engines::load_cases());
+    let results = run_cases(
+        "cases",
+        engines::representable(engines::load_cases(), "lynxdb"),
+    );
     engines::assert_outcomes("lynxdb", &results);
 }
 
