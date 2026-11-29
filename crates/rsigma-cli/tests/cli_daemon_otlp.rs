@@ -498,6 +498,81 @@ fn otlp_http_too_many_records_are_refused_before_decoding() {
     );
 }
 
+#[test]
+fn otlp_http_array_encoded_json_counts_against_the_record_limit() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &["--otlp-max-records", "2"],
+    );
+    // The request, a ResourceLogs, and a ScopeLogs written as arrays of
+    // their fields, which serde decodes by position.
+    let body = br#"[[[null,[[null,[{},{},{}]]]]]]"#;
+    match ureq::post(&daemon.url("/v1/logs"))
+        .header("Content-Type", "application/json")
+        .send(&body[..])
+    {
+        Err(ureq::Error::StatusCode(413)) => {}
+        other => panic!("expected 413, got {other:?}"),
+    }
+    let (_, metrics) = http_get(&daemon.url("/metrics"));
+    assert_eq!(
+        metric_value(&metrics, "rsigma_otlp_log_records_total"),
+        Some(0)
+    );
+}
+
+#[test]
+fn otlp_http_trickling_clients_do_not_block_other_requests() {
+    use std::io::Write;
+
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http(rule.path().to_str().unwrap());
+    let request = make_otlp_request(vec![kv("CommandLine", string_val("benign"))]).encode_to_vec();
+    let head = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+        daemon.api_addr(),
+        request.len()
+    );
+    let mut trickling: Vec<std::net::TcpStream> = (0..16)
+        .map(|_| {
+            let mut stream = std::net::TcpStream::connect(daemon.api_addr()).unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&request[..1]).unwrap();
+            stream
+        })
+        .collect();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keep_trickling = {
+        let stop = stop.clone();
+        let mut sent = 1;
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) && sent < request.len() - 1 {
+                for stream in &mut trickling {
+                    let _ = stream.write_all(&request[sent..=sent]);
+                }
+                sent += 1;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+
+    let started = std::time::Instant::now();
+    let body = make_otlp_request(vec![kv("CommandLine", string_val("benign"))]).encode_to_vec();
+    let response = ureq::post(&daemon.url("/v1/logs"))
+        .header("Content-Type", "application/x-protobuf")
+        .send(&body[..]);
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    keep_trickling.join().unwrap();
+    assert!(response.is_ok(), "{response:?}");
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "the request waited {elapsed:?} behind trickling clients"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // OTLP/gRPC
 // ---------------------------------------------------------------------------

@@ -133,8 +133,10 @@ fn read_varint(buf: &mut &[u8]) -> Option<u64> {
 /// decoding it into records.
 ///
 /// Walks `resourceLogs[].scopeLogs[].logRecords[]` and skips everything else
-/// without allocating. Returns `None` when the body is not valid JSON. For a
-/// request that decodes, the count is at least the number of decoded records.
+/// without allocating. An object written as an array is read by field
+/// position, as serde decodes it. Returns `None` when the body is not valid
+/// JSON. For a request that decodes, the count is at least the number of
+/// decoded records.
 pub fn count_log_records_json(request: &[u8]) -> Option<usize> {
     use serde::de::DeserializeSeed;
     let mut de = serde_json::Deserializer::from_slice(request);
@@ -195,9 +197,27 @@ mod json_count {
             Ok(count)
         }
 
+        /// serde decodes a struct from an array by field position: the
+        /// request's first field is `resourceLogs`, and the second field of
+        /// `ResourceLogs` and `ScopeLogs` holds the next level down.
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(0)
+            let (_, child) = self.child();
+            let position = match self {
+                Level::Request => 0,
+                Level::ResourceLogs | Level::ScopeLogs => 1,
+            };
+            let mut count = 0usize;
+            for index in 0.. {
+                if index == position {
+                    match seq.next_element_seed(Elements(child))? {
+                        Some(n) => count = count.saturating_add(n),
+                        None => break,
+                    }
+                } else if seq.next_element::<IgnoredAny>()?.is_none() {
+                    break;
+                }
+            }
+            Ok(count)
         }
 
         fn visit_bool<E: de::Error>(self, _: bool) -> Result<usize, E> {
@@ -353,12 +373,16 @@ pub fn log_record_count(request: &ExportLogsServiceRequest) -> usize {
 /// Flattens the log records of one request into [`RawEvent`]s one at a time,
 /// within [`OtlpLimits`].
 ///
-/// The resource attributes of each `ResourceLogs` are converted once and
-/// copied into its events. A record whose event would be larger than
-/// [`OtlpLimits::max_record_bytes`] is rejected, mostly before its event is
-/// built, and once the events produced so far plus the next one would pass
-/// [`OtlpLimits::max_request_bytes`], every remaining record is rejected.
-/// [`Self::rejected`] reports both after the iteration.
+/// The resource attributes of each `ResourceLogs` are converted and measured
+/// once and copied into its events; when they alone are larger than
+/// [`OtlpLimits::max_record_bytes`], every record under them is rejected
+/// without building its event. Any other record whose event would be larger
+/// is rejected, mostly before its event is built. Every byte built, for
+/// accepted and rejected records alike, counts against
+/// [`OtlpLimits::max_request_bytes`], and once the next record would pass it,
+/// that record and every remaining one are rejected, so the work one request
+/// causes stays proportional to that limit. [`Self::rejected`] reports the
+/// rejections after the iteration.
 pub struct LogRecordConverter<'a> {
     request: &'a ExportLogsServiceRequest,
     tenant: Option<TenantId>,
@@ -369,7 +393,7 @@ pub struct LogRecordConverter<'a> {
     prepared: Option<PreparedResource>,
     total_records: usize,
     seen_records: usize,
-    produced_bytes: usize,
+    spent_bytes: usize,
     rejected: RejectedRecords,
 }
 
@@ -379,8 +403,30 @@ struct PreparedResource {
     /// `resource.`-prefixed attributes, or `None` when they alone exceed the
     /// per-record limit, so every record under them is rejected.
     attributes: Option<Vec<(String, Value)>>,
-    /// A lower bound on the bytes the attributes add to an event.
+    /// The bytes the attributes add to an event: exact once they are built,
+    /// a lower bound when they were rejected without building them.
     bytes: usize,
+}
+
+/// Counts the bytes written to it.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The length of `value` serialized as JSON.
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 impl<'a> LogRecordConverter<'a> {
@@ -400,7 +446,7 @@ impl<'a> LogRecordConverter<'a> {
             prepared: None,
             total_records: log_record_count(request),
             seen_records: 0,
-            produced_bytes: 0,
+            spent_bytes: 0,
             rejected: RejectedRecords::default(),
         }
     }
@@ -410,36 +456,17 @@ impl<'a> LogRecordConverter<'a> {
         self.rejected
     }
 
-    fn prepare(&self, resource_logs: &ResourceLogs) -> PreparedResource {
-        let attrs = resource_logs
-            .resource
-            .as_ref()
-            .map(|r| &r.attributes[..])
-            .unwrap_or_default();
-        let bytes = attributes_len(attrs, "resource.".len());
-        if bytes > self.limits.max_record_bytes {
-            return PreparedResource {
-                attributes: None,
-                bytes,
-            };
-        }
-        let mut attributes = Vec::with_capacity(attrs.len());
-        for kv in attrs {
-            if let Some(v) = &kv.value {
-                attributes.push((format!("resource.{}", kv.key), any_value_to_json(v)));
-            }
-        }
-        PreparedResource {
-            attributes: Some(attributes),
-            bytes,
-        }
+    /// Bytes built so far, for accepted and rejected records alike, as
+    /// charged to [`OtlpLimits::max_request_bytes`].
+    pub fn spent_bytes(&self) -> usize {
+        self.spent_bytes
     }
-}
 
-impl Iterator for LogRecordConverter<'_> {
-    type Item = RawEvent;
-
-    fn next(&mut self) -> Option<RawEvent> {
+    /// Settle the next record: `Some(Some(event))` when it is accepted,
+    /// `Some(None)` when it is rejected, and `None` once every record is
+    /// settled. Unlike the iterator, this returns after each rejected
+    /// record, so a caller can yield between records.
+    pub fn next_record(&mut self) -> Option<Option<RawEvent>> {
         loop {
             let resource_logs = self.request.resource_logs.get(self.resource)?;
             let Some(scope_logs) = resource_logs.scope_logs.get(self.scope) else {
@@ -456,16 +483,23 @@ impl Iterator for LogRecordConverter<'_> {
             self.record += 1;
             self.seen_records += 1;
             if self.prepared.is_none() {
-                self.prepared = Some(self.prepare(resource_logs));
+                if self.spent_bytes > self.limits.max_request_bytes {
+                    let remaining = self.total_records - self.seen_records + 1;
+                    self.rejected.over_budget += remaining as u64;
+                    self.resource = self.request.resource_logs.len();
+                    return None;
+                }
+                let prepared = self.prepare(resource_logs);
+                self.prepared = Some(prepared);
             }
             let prepared = self.prepared.as_ref()?;
             let scope = scope_logs.scope.as_ref();
-            let estimate = prepared.bytes + record_len(record, scope);
-            if estimate > self.limits.max_record_bytes {
+            let estimate = prepared.bytes.saturating_add(record_len(record, scope));
+            if prepared.attributes.is_none() || estimate > self.limits.max_record_bytes {
                 self.rejected.too_large += 1;
-                continue;
+                return Some(None);
             }
-            if self.produced_bytes + estimate > self.limits.max_request_bytes {
+            if self.spent_bytes.saturating_add(estimate) > self.limits.max_request_bytes {
                 let remaining = self.total_records - self.seen_records + 1;
                 self.rejected.over_budget += remaining as u64;
                 self.resource = self.request.resource_logs.len();
@@ -474,17 +508,60 @@ impl Iterator for LogRecordConverter<'_> {
             let resource = prepared.attributes.as_deref().unwrap_or_default();
             let json = log_record_to_json(record, resource, scope);
             let payload = serde_json::to_string(&json).unwrap_or_default();
+            self.spent_bytes += payload.len();
             if payload.len() > self.limits.max_record_bytes {
                 self.rejected.too_large += 1;
-                continue;
+                return Some(None);
             }
-            self.produced_bytes += payload.len();
-            return Some(RawEvent {
+            return Some(Some(RawEvent {
                 payload,
                 ack_token: AckToken::Noop,
                 tenant: self.tenant.clone(),
                 format: Some(crate::input::InputFormat::Json),
-            });
+            }));
+        }
+    }
+
+    fn prepare(&mut self, resource_logs: &ResourceLogs) -> PreparedResource {
+        let attrs = resource_logs
+            .resource
+            .as_ref()
+            .map(|r| &r.attributes[..])
+            .unwrap_or_default();
+        let estimate = attributes_len(attrs, "resource.".len());
+        if estimate > self.limits.max_record_bytes {
+            return PreparedResource {
+                attributes: None,
+                bytes: estimate,
+            };
+        }
+        let mut attributes = Vec::with_capacity(attrs.len());
+        let mut bytes = 0usize;
+        for kv in attrs {
+            if let Some(v) = &kv.value {
+                let key = format!("resource.{}", kv.key);
+                let value = any_value_to_json(v);
+                // `"key":value,`
+                bytes = bytes.saturating_add(json_len(&key) + json_len(&value) + 2);
+                attributes.push((key, value));
+            }
+        }
+        self.spent_bytes = self.spent_bytes.saturating_add(bytes);
+        PreparedResource {
+            attributes: (bytes <= self.limits.max_record_bytes).then_some(attributes),
+            bytes,
+        }
+    }
+}
+
+impl Iterator for LogRecordConverter<'_> {
+    type Item = RawEvent;
+
+    fn next(&mut self) -> Option<RawEvent> {
+        loop {
+            if let Some(event) = self.next_record()? {
+                return Some(event);
+            }
         }
     }
 }
@@ -1512,6 +1589,104 @@ mod tests {
         let mut converter = LogRecordConverter::new(&request, None, OtlpLimits::default());
         assert_eq!(converter.by_ref().count(), 0);
         assert_eq!(converter.rejected().too_large, 1);
+    }
+
+    #[test]
+    fn the_json_count_reads_objects_written_as_arrays() {
+        // The request, a ResourceLogs, and a ScopeLogs each written as an
+        // array of their fields in declaration order.
+        let body = br#"[[[null,[[null,[{},{},{}]],[{"name":"s"},[{}],""]],""],{"scopeLogs":[{"logRecords":[{},{}]}]}]]"#;
+        let decoded: ExportLogsServiceRequest = serde_json::from_slice(body).unwrap();
+        assert_eq!(log_record_count(&decoded), 6);
+        assert_eq!(count_log_records_json(body), Some(6));
+    }
+
+    #[test]
+    fn a_resource_whose_estimate_fits_but_whose_size_does_not_costs_one_pass() {
+        // Every byte is escaped in JSON, so the attributes serialize to six
+        // times the size the estimate assumes.
+        let control = "\u{1}".repeat(300 * 1024);
+        let limits = OtlpLimits::default();
+        let request = make_request(
+            vec![kv("service.blob", string_val(&control))],
+            None,
+            records(limits.max_records),
+        );
+        let mut converter = LogRecordConverter::new(&request, None, limits);
+        assert_eq!(converter.by_ref().count(), 0);
+        assert_eq!(converter.rejected().too_large, limits.max_records as u64);
+        assert!(
+            converter.spent_bytes() <= 2 * limits.max_record_bytes,
+            "{} bytes built",
+            converter.spent_bytes()
+        );
+    }
+
+    #[test]
+    fn bytes_built_for_rejected_records_count_against_the_request_budget() {
+        let control = "\u{1}".repeat(200 * 1024);
+        let limits = OtlpLimits::default();
+        let log_records = (0..limits.max_records)
+            .map(|_| LogRecord {
+                body: Some(string_val(&control)),
+                ..Default::default()
+            })
+            .collect();
+        let request = make_request(vec![], None, log_records);
+        let mut converter = LogRecordConverter::new(&request, None, limits);
+        assert_eq!(converter.by_ref().count(), 0);
+        let rejected = converter.rejected();
+        assert!(rejected.over_budget > 0, "{rejected:?}");
+        assert_eq!(rejected.total(), limits.max_records as u64);
+        // The last record built may pass the budget by what escaping adds
+        // to its estimate, at most six times its size.
+        assert!(
+            converter.spent_bytes() <= limits.max_request_bytes + 6 * limits.max_record_bytes,
+            "{} bytes built",
+            converter.spent_bytes()
+        );
+    }
+
+    #[test]
+    fn resources_measured_and_rejected_count_against_the_request_budget() {
+        let control = "\u{1}".repeat(300 * 1024);
+        let limits = OtlpLimits::default();
+        let resource_logs = (0..100)
+            .map(|_| ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![kv("service.blob", string_val(&control))],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: records(1),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let request = ExportLogsServiceRequest { resource_logs };
+        let mut converter = LogRecordConverter::new(&request, None, limits);
+        assert_eq!(converter.by_ref().count(), 0);
+        let rejected = converter.rejected();
+        assert!(rejected.over_budget > 0, "{rejected:?}");
+        assert_eq!(rejected.total(), 100);
+        assert!(
+            converter.spent_bytes() <= limits.max_request_bytes + 12 * limits.max_record_bytes,
+            "{} bytes built",
+            converter.spent_bytes()
+        );
+    }
+
+    #[test]
+    fn next_record_settles_every_record_one_at_a_time() {
+        let mut log_records = records(3);
+        log_records[1].attributes = vec![kv("blob", string_val(&"x".repeat(2 * 1024 * 1024)))];
+        let request = make_request(vec![], None, log_records);
+        let mut converter = LogRecordConverter::new(&request, None, OtlpLimits::default());
+        let steps: Vec<bool> = std::iter::from_fn(|| converter.next_record())
+            .map(|step| step.is_some())
+            .collect();
+        assert_eq!(steps, [true, false, true]);
     }
 
     #[test]

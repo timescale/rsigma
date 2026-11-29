@@ -236,6 +236,9 @@ struct AppState {
     /// Limits on how far one OTLP request may expand.
     #[cfg(feature = "daemon-otlp")]
     otlp_limits: rsigma_runtime::OtlpLimits,
+    /// Request slots shared by both OTLP transports.
+    #[cfg(feature = "daemon-otlp")]
+    otlp_permits: Arc<tokio::sync::Semaphore>,
     /// The daemon-wide source registry for API endpoints.
     source_registry: Arc<rsigma_runtime::sources::registry::DaemonSourceRegistry>,
     /// Opt-in field observer. `Some` when the daemon was started with
@@ -1582,6 +1585,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         }));
     }
 
+    // One set of request slots for both OTLP transports.
+    #[cfg(feature = "daemon-otlp")]
+    let otlp_permits = Arc::new(tokio::sync::Semaphore::new(
+        super::otlp::MAX_CONCURRENT_REQUESTS,
+    ));
+
     let app_state = AppState {
         processor: processor.clone(),
         metrics: metrics.clone(),
@@ -1595,6 +1604,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         otlp_event_tx,
         #[cfg(feature = "daemon-otlp")]
         otlp_limits: config.otlp_limits,
+        #[cfg(feature = "daemon-otlp")]
+        otlp_permits: otlp_permits.clone(),
         source_registry,
         field_observer: field_observer.clone(),
         schema_observer: schema_observer.clone(),
@@ -1657,19 +1668,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         .route("/api/v1/audit", get(list_audit))
         .merge(super::watchlist_api::routes());
 
-    // One set of request slots for both OTLP transports.
     #[cfg(feature = "daemon-otlp")]
-    let otlp_permits = Arc::new(tokio::sync::Semaphore::new(
-        super::otlp::MAX_CONCURRENT_REQUESTS,
-    ));
-    #[cfg(feature = "daemon-otlp")]
-    let app = app.route(
-        "/v1/logs",
-        post(otlp_http_logs).route_layer(axum::middleware::from_fn_with_state(
-            otlp_permits.clone(),
-            super::otlp::admit,
-        )),
-    );
+    let app = app.route("/v1/logs", post(otlp_http_logs));
 
     // Control-plane audit trail (opt-in via `--state-db`). Mounted before auth
     // so auth stays outermost and can reject before body buffering.
@@ -6106,8 +6106,11 @@ async fn ingest_events(
 /// encoded like the request. When no Content-Type is provided, protobuf is
 /// assumed (spec default). Gzip content encoding is supported and
 /// transparently decompressed. A request with more log records than
-/// `OtlpLimits::max_records` is refused before it is decoded, and records
-/// rejected during conversion are reported as a partial success.
+/// `OtlpLimits::max_records` is refused, before it is decoded and again from
+/// the decoded request, and records rejected during conversion are reported
+/// as a partial success. Decoding runs on the blocking pool once the whole
+/// body has arrived; the request then waits up to `otlp::SLOT_WAIT` for one
+/// of the shared OTLP slots and is refused with 503 when none frees up.
 #[cfg(feature = "daemon-otlp")]
 async fn otlp_http_logs(
     State(state): State<AppState>,
@@ -6153,101 +6156,38 @@ async fn otlp_http_logs(
                 .into_response();
         }
 
-        let body = match otlp_maybe_decompress(&headers, body) {
-            Ok(b) => b,
-            Err(OtlpDecompressError::TooLarge) => {
-                state
-                    .metrics
-                    .otlp_errors
-                    .with_label_values(&["http", "body_too_large"])
-                    .inc();
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "decompressed body exceeds {OTLP_HTTP_MAX_DECOMPRESSED_BYTES} bytes"
-                        )
-                    })),
-                )
-                    .into_response();
-            }
-            Err(OtlpDecompressError::Io(e)) => {
-                state
-                    .metrics
-                    .otlp_errors
-                    .with_label_values(&["http", "decompression"])
-                    .inc();
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("decompression error: {e}")
-                    })),
-                )
-                    .into_response();
+        let limits = state.otlp_limits;
+        let gzip = headers
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            == Some("gzip");
+        let decode_metrics = state.metrics.clone();
+        #[allow(clippy::result_large_err)]
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode_otlp_http(&body, gzip, is_proto, limits, &decode_metrics)
+        })
+        .await;
+        let request = match decoded {
+            Ok(Ok(request)) => request,
+            Ok(Err(response)) => return response,
+            Err(e) => {
+                tracing::error!(error = %e, "OTLP decode task failed");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
 
-        let limits = state.otlp_limits;
-        let records = if is_proto {
-            rsigma_runtime::count_log_records(&body)
-        } else {
-            rsigma_runtime::count_log_records_json(&body)
-        };
-        if let Some(records) = records
-            && records > limits.max_records
-        {
+        let Some(_slot) = super::otlp::acquire_slot(&state.otlp_permits).await else {
             state
                 .metrics
                 .otlp_errors
-                .with_label_values(&["http", "too_many_records"])
+                .with_label_values(&["http", "busy"])
                 .inc();
             return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({
-                    "error": super::otlp::too_many_records_message(records, limits.max_records),
-                    "max_records": limits.max_records,
-                })),
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                Json(serde_json::json!({ "error": super::otlp::busy_message() })),
             )
                 .into_response();
-        }
-
-        let request = if is_proto {
-            use prost::Message;
-            match rsigma_runtime::ExportLogsServiceRequest::decode(body) {
-                Ok(req) => req,
-                Err(e) => {
-                    state
-                        .metrics
-                        .otlp_errors
-                        .with_label_values(&["http", "decode"])
-                        .inc();
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("protobuf decode error: {e}")
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        } else {
-            match serde_json::from_slice::<rsigma_runtime::ExportLogsServiceRequest>(&body) {
-                Ok(req) => req,
-                Err(e) => {
-                    state
-                        .metrics
-                        .otlp_errors
-                        .with_label_values(&["http", "decode"])
-                        .inc();
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("JSON decode error: {e}")
-                        })),
-                    )
-                        .into_response();
-                }
-            }
         };
 
         state
@@ -6313,6 +6253,100 @@ async fn otlp_http_logs(
     .await
 }
 
+/// Decompress, count, and decode an OTLP/HTTP body, or the error response
+/// that refuses it. Refuses a request with more than
+/// `OtlpLimits::max_records` records before decoding it, and again after,
+/// so an encoding the count reads differently cannot slip past the limit.
+#[cfg(feature = "daemon-otlp")]
+#[allow(clippy::result_large_err)]
+fn decode_otlp_http(
+    body: &[u8],
+    gzip: bool,
+    is_proto: bool,
+    limits: rsigma_runtime::OtlpLimits,
+    metrics: &Metrics,
+) -> Result<rsigma_runtime::ExportLogsServiceRequest, Response> {
+    let error = |reason: &str, status: StatusCode, body: serde_json::Value| {
+        metrics
+            .otlp_errors
+            .with_label_values(&["http", reason])
+            .inc();
+        (status, Json(body)).into_response()
+    };
+    let too_many = |records: usize| {
+        error(
+            "too_many_records",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": super::otlp::too_many_records_message(records, limits.max_records),
+                "max_records": limits.max_records,
+            }),
+        )
+    };
+    let inflated;
+    let body = if gzip {
+        inflated = match otlp_gunzip_bounded(body, OTLP_HTTP_MAX_DECOMPRESSED_BYTES) {
+            Ok(inflated) => inflated,
+            Err(OtlpDecompressError::TooLarge) => {
+                return Err(error(
+                    "body_too_large",
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({
+                        "error": format!(
+                            "decompressed body exceeds {OTLP_HTTP_MAX_DECOMPRESSED_BYTES} bytes"
+                        )
+                    }),
+                ));
+            }
+            Err(OtlpDecompressError::Io(e)) => {
+                return Err(error(
+                    "decompression",
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("decompression error: {e}") }),
+                ));
+            }
+        };
+        &inflated[..]
+    } else {
+        body
+    };
+
+    let counted = if is_proto {
+        rsigma_runtime::count_log_records(body)
+    } else {
+        rsigma_runtime::count_log_records_json(body)
+    };
+    if let Some(records) = counted
+        && records > limits.max_records
+    {
+        return Err(too_many(records));
+    }
+
+    let request = if is_proto {
+        use prost::Message;
+        rsigma_runtime::ExportLogsServiceRequest::decode(body).map_err(|e| {
+            error(
+                "decode",
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("protobuf decode error: {e}") }),
+            )
+        })?
+    } else {
+        serde_json::from_slice::<rsigma_runtime::ExportLogsServiceRequest>(body).map_err(|e| {
+            error(
+                "decode",
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("JSON decode error: {e}") }),
+            )
+        })?
+    };
+    let records = rsigma_runtime::log_record_count(&request);
+    if records > limits.max_records {
+        return Err(too_many(records));
+    }
+    Ok(request)
+}
+
 /// Upper bound on a gzip-decoded OTLP/HTTP body, the same as the gRPC
 /// decoded-message limit.
 #[cfg(feature = "daemon-otlp")]
@@ -6334,23 +6368,6 @@ fn warn_skipped_stix_files(report: &rstix::store::LoadReport) {
             reason = %skipped.reason,
             "Skipped unreadable STIX store file"
         );
-    }
-}
-
-#[cfg(feature = "daemon-otlp")]
-fn otlp_maybe_decompress(
-    headers: &axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<axum::body::Bytes, OtlpDecompressError> {
-    let content_encoding = headers
-        .get(axum::http::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if content_encoding == "gzip" {
-        otlp_gunzip_bounded(&body, OTLP_HTTP_MAX_DECOMPRESSED_BYTES).map(axum::body::Bytes::from)
-    } else {
-        Ok(body)
     }
 }
 
