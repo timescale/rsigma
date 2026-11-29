@@ -18,7 +18,7 @@ rsigma:
   # Referenced as {{ rsigma.metrics.names }} etc. Keep in sync with
   # crates/rsigma-cli/src/daemon/metrics.rs and docs/content/reference/metrics.md.
   metrics:
-    names: 148 # total metric names in the definition catalogue
+    names: 151 # total metric names in the definition catalogue
     always: 138 # registered without feature gates (names - otlp - tls - stix)
     otlp: 4 # daemon-otlp
     tls: 3 # daemon-tls

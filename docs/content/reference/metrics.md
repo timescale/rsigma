@@ -39,6 +39,9 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_api_auth_failures_total` | counter | `reason` (`unauthorized`, `forbidden`) | API requests rejected by [bearer-token authentication](http-api.md#authentication): `unauthorized` is a missing or unrecognized token, `forbidden` a recognized token without the required permission. Each label value surfaces after its first rejection. Stays absent while authentication is disabled. |
 | `rsigma_audit_records_total` | counter | none | Control-plane API calls recorded in the [audit trail](http-api-state.md#audit-trail). Stays absent when audit is disabled (no `--state-db`). |
 | `rsigma_audit_write_errors_total` | counter | none | Audit trail SQLite insert or optional sink emission failures. |
+| `rsigma_audit_evicted_total` | counter | `reason` (`max_age`, `max_entries`) | Audit trail rows removed by retention: `max_age` for rows past the age limit, `max_entries` for rows past their principal's share of the row cap. Both label values are present from the first scrape. {{ added "unreleased" }} |
+| `rsigma_audit_rate_limited_total` | counter | none | Audited API writes refused with `429` by the per-token `daemon.api.audit.rate_limit`. {{ added "unreleased" }} |
+| `rsigma_audit_sink_dropped_total` | counter | none | Audit lines not sent to `daemon.api.audit.sink` because its queue was full. The state database still keeps them. {{ added "unreleased" }} |
 | `rsigma_uptime_seconds` | gauge | none | Daemon uptime in seconds. |
 | `rsigma_input_queue_depth` | gauge | none | Events currently buffered in the source→engine channel. Tracked for every input, including the HTTP and OTLP push receivers. |
 | `rsigma_output_queue_depth` | gauge | none | Results currently buffered in the engine→sink channel. |

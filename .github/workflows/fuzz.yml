@@ -185,6 +185,16 @@ jobs:
             max_len: 8192
           - target: fuzz_parse_json_event
             max_len: 16384
+          - target: fuzz_terminal_escape
+            max_len: 4096
+          - target: fuzz_markdown_escape
+            max_len: 2048
+          - target: fuzz_mcp_confine
+            max_len: 512
+          - target: fuzz_incident_route
+            max_len: 1024
+          - target: fuzz_fix_key_rename
+            max_len: 512
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

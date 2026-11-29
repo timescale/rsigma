@@ -163,11 +163,13 @@ Every API route has a tenancy class. Tenant tokens get `403` on operator-only ro
 
 Silences and dispositions written by a tenant token are bound to its tenant. A body `tenant` naming another tenant is `403`. An `all_tenants` token must send `tenant` on a write, or it is `400`.
 
-An MCP bridge (`rsigma mcp serve --daemon-url`) acts with the reach of its daemon token, and incident content carries event fields that a tenant's sources control. Give each tenant's agent its own bridge with a token bound to that tenant. Keep a bridge that holds an `all_tenants` token read-only: give it a `reader` token and leave out `--allow-operate-writes`, so text injected through one tenant's events cannot steer the agent into silencing another tenant's alerts.
+An MCP bridge (`rsigma mcp serve --daemon-url`) acts with the reach of its daemon token, and incident content carries event fields that a tenant's sources control. Give each tenant's agent its own bridge with a token bound to that tenant. Keep a bridge that holds an `all_tenants` token read-only: give it a token with only `incidents:read`, `incident-bundles:read`, `risk:read`, `dispositions:read`, and `silences:read` and leave out `--allow-operate-writes`, so text injected through one tenant's events cannot steer the agent into silencing another tenant's alerts.
 
 ## Ruleset bindings
 
 A `daemon.rulesets` entry can list `tenants` next to `when`. A bound ruleset receives only events whose tenant is listed. An unbound ruleset receives every tenant's events, with its state still keyed per tenant. Path mode (`--rules`) means every rule is shared.
+
+A tenant reader sees the rules and correlation definitions of the unbound rulesets and of those bound to its tenant, on `GET /api/v1/rules`, `GET /api/v1/correlations`, and `GET /api/v1/correlations/state` alike, with or without `?id=` and `?group=`. An incident bundle documents its rules only from the rulesets that evaluate the incident's tenant, so two tenants with differently overlaid copies of one rule each see their own copy. {{ added "unreleased" }}
 
 ## Quotas
 
@@ -175,7 +177,9 @@ A `daemon.rulesets` entry can list `tenants` next to `when`. A bound ruleset rec
 
 Three more quotas refuse new entries instead of evicting, so a tenant cannot take another tenant's share of a shared control. `silences` caps a tenant's dynamic silences, and `POST /api/v1/silences` returns `429` at the cap. `inhibition_sources` caps a tenant's inhibition sources; a new source over the cap is not tracked, counts in `rsigma_inhibit_sources_refused_total`, and a restore or reload trims each tenant to the quota. `stream_sessions` caps a tenant's concurrent sessions on `GET /api/v1/tap` and on `GET /api/v1/detections/stream`, and a new session returns `409` at the cap. `capture_spool_bytes` caps a tenant's completed capture bundles on disk; a tenant over it evicts its own oldest bundles first (see [Verdict-Driven Corpora](verdict-to-corpus.md#tenancy)). {{ added "unreleased" }} Sessions and silences of an `all_tenants` token that names no tenant count only against the global caps.
 
-Disposition idempotency ids are kept per tenant, and `max_seen_ids` applies to each tenant's set, so one tenant's volume cannot evict another tenant's ids and let a redelivered disposition count twice. Ingest itself is a shared queue: the daemon has no per-tenant ingest rate limit, so put one in front of the push receivers, or give each tenant its own NATS subject with broker-side limits.
+Disposition idempotency ids are kept per tenant, and `max_seen_ids` applies to each tenant's set, so one tenant's volume cannot evict another tenant's ids and let a redelivered disposition count twice. `daemon.dispositions.max_rules` likewise caps the rules each tenant counts, so one tenant posting dispositions for many rules cannot refuse another tenant's. {{ added "unreleased" }}
+
+The audit trail shares `daemon.api.audit.max_entries` among principals (one token within one tenant), and each keeps at least `min_entries_per_principal` rows, so a tenant writing far more than `max_entries` evicts only its own records, never another tenant's or an `all_tenants` token's. `daemon.api.audit.rate_limit` limits each token's audited writes. See [HTTP API: Audit trail](../reference/http-api-state.md#audit-trail). {{ added "unreleased" }} Ingest itself is a shared queue: the daemon has no per-tenant ingest rate limit, so put one in front of the push receivers, or give each tenant its own NATS subject with broker-side limits.
 
 ## Sink routing
 

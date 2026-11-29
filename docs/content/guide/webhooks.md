@@ -148,7 +148,7 @@ Each webhook is driven by one bounded queue and worker. The worker owns the queu
 
 Webhooks use the daemon's egress-filtered HTTP client, so they honor `--egress-policy`. The `strict` policy blocks RFC1918 ranges, so a webhook targeting an internal relay needs `default` (the default) or `permissive`. Outbound proxies follow the standard `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` environment variables. TLS uses rustls with the system root store.
 
-Keep secrets in the environment and reference them with `${ENV_VAR}`; do not put tokens or signing URLs in the webhook YAML. The HMAC signing key follows the same rule: name it with `signing.secret_env` rather than embedding it (see [Signing requests](#signing-requests)).
+Keep secrets in the environment and reference them with `${ENV_VAR}`; do not put tokens or signing URLs in the webhook YAML. The rendered URL never appears in an error: a transport failure is reported by its kind (`request timed out`, `connection failed`, `redirect failed`, `HTTP <status>`, ...) and its cause, with any part of the URL a cause still quotes (host, user name, password, path, query, fragment) replaced by `<redacted>`, in the retry log, the DLQ `error` field, and the dropped-failure warning at every log level. A redirect failure does not echo the `Location` header. HTTP enrichers and HTTP dynamic sources report their request errors the same way. {{ added "unreleased" }} The HMAC signing key follows the same rule: name it with `signing.secret_env` rather than embedding it (see [Signing requests](#signing-requests)).
 
 ## TLS to internal endpoints
 
