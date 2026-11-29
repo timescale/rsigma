@@ -1,0 +1,8 @@
+kubectl
+exec
+web-0
+-c
+app
+--
+lookup
+${detection.fields.Host}

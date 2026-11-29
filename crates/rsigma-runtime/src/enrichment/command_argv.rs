@@ -252,6 +252,8 @@ fn parse_program(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next {
         "flock" => parse_flock(args, at, a),
         "su" | "runuser" => parse_su(args, at, a),
         "wsl" => parse_wsl(args, at, a),
+        "docker" | "podman" | "nerdctl" => parse_container_cli(args, at, a),
+        "kubectl" | "oc" => parse_kubectl(args, at, a),
         "busybox" => match args.get(at + 1) {
             Some(applet) if !applet.starts_with('-') => Next::Wrap(at + 1),
             _ => {
@@ -2509,6 +2511,329 @@ fn parse_wsl(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next {
 }
 
 // ---------------------------------------------------------------------------
+// Container and cluster CLIs
+// ---------------------------------------------------------------------------
+
+const CONTAINER_GLOBAL: Grammar = Grammar {
+    short: |c| match c {
+        'c' | 'H' | 'l' => Some(Arity::Value(Role::Own)),
+        c => flags("Dvhr", c),
+    },
+    long: |name| match name {
+        "config" | "context" | "host" | "log-level" | "tlscacert" | "tlscert" | "tlskey"
+        | "connection" | "url" | "identity" | "root" | "runroot" | "storage-driver"
+        | "storage-opt" | "cgroup-manager" | "events-backend" | "module" | "ssh" | "tmpdir"
+        | "volumepath" | "imagestore" | "network-cmd-path" | "network-config-dir" | "out"
+        | "hooks-dir" | "conmon" | "runtime" | "runtime-flag" | "cdi-spec-dir" | "db-backend"
+        | "registries-conf" | "namespace" | "address" | "snapshotter" => {
+            Some(Arity::Value(Role::Own))
+        }
+        name => long_flags(
+            &[
+                "debug",
+                "tls",
+                "tlsverify",
+                "version",
+                "help",
+                "remote",
+                "syslog",
+                "transient-store",
+            ],
+            name,
+        ),
+    },
+    cluster: true,
+    whole: NO_WHOLE,
+    plus: false,
+    permute: false,
+    attached_long_is_own: false,
+};
+
+const CONTAINER_EXEC: Grammar = Grammar {
+    short: |c| match c {
+        'e' => Some(Arity::Value(Role::Data)),
+        'u' | 'w' => Some(Arity::Value(Role::Own)),
+        c => flags("ditl", c),
+    },
+    long: |name| match name {
+        "env" => Some(Arity::Value(Role::Data)),
+        "env-file" | "user" | "workdir" | "detach-keys" | "preserve-fds" => {
+            Some(Arity::Value(Role::Own))
+        }
+        name => long_flags(
+            &[
+                "detach",
+                "interactive",
+                "tty",
+                "privileged",
+                "latest",
+                "help",
+            ],
+            name,
+        ),
+    },
+    cluster: true,
+    whole: NO_WHOLE,
+    plus: false,
+    permute: false,
+    attached_long_is_own: false,
+};
+
+/// Read-only sub-commands whose operands are names and filters.
+const CONTAINER_DATA_COMMANDS: &[&str] = &[
+    "inspect", "logs", "ps", "images", "ls", "top", "port", "stats", "history", "info", "version",
+    "search", "diff",
+];
+
+const CONTAINER_DATA: Grammar = Grammar {
+    short: |c| match c {
+        'f' | 'n' => Some(Arity::Value(Role::Own)),
+        c => flags("asqltHh", c),
+    },
+    long: |name| match name {
+        "format" | "filter" | "type" | "since" | "until" | "tail" | "last" | "limit" => {
+            Some(Arity::Value(Role::Own))
+        }
+        name => long_flags(
+            &[
+                "all",
+                "size",
+                "quiet",
+                "latest",
+                "details",
+                "follow",
+                "timestamps",
+                "digests",
+                "no-trunc",
+                "no-stream",
+                "human",
+                "help",
+            ],
+            name,
+        ),
+    },
+    cluster: true,
+    whole: NO_WHOLE,
+    plus: false,
+    permute: true,
+    attached_long_is_own: false,
+};
+
+/// `docker`, `podman`, and `nerdctl`: `exec` runs its command directly in a
+/// container, so the command is followed like a wrapper's; read-only
+/// sub-commands take names as data; any other sub-command (`run`, `build`,
+/// `compose`, `cp`, …) is not modelled.
+fn parse_container_cli(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next {
+    let n = args.len();
+    let mut g = Getopt::new(args, at, at + 1, &CONTAINER_GLOBAL);
+    let mut subcommand = None;
+    while let Some(event) = g.next(a) {
+        match event {
+            Event::Option { .. } | Event::End(_) => {}
+            Event::Operand(i) if i < n => {
+                if matches!(args[i].as_str(), "container" | "image") && subcommand.is_none() {
+                    a.set(i, Role::Own, at);
+                    g = Getopt::new(args, at, i + 1, &CONTAINER_GLOBAL);
+                    subcommand = Some(i);
+                    continue;
+                }
+                subcommand = Some(i);
+                break;
+            }
+            Event::Operand(_) => break,
+            Event::Unknown => return Next::Done(n),
+        }
+    }
+    let Some(i) =
+        subcommand.filter(|&i| i < n && !matches!(args[i].as_str(), "container" | "image"))
+    else {
+        return Next::Done(n);
+    };
+    a.set(i, Role::Own, at);
+    match args[i].as_str() {
+        "exec" => {
+            let mut g = Getopt::new(args, at, i + 1, &CONTAINER_EXEC);
+            let mut container_seen = false;
+            while let Some(event) = g.next(a) {
+                match event {
+                    Event::Option { name, value } => {
+                        if name.is("e", &["env"])
+                            && let Some(value) = value
+                        {
+                            a.set(value, assignment_role(&args[value]), at);
+                        }
+                    }
+                    Event::Operand(j) if j < n => {
+                        if container_seen {
+                            return Next::Wrap(j);
+                        }
+                        a.set(j, Role::Own, at);
+                        container_seen = true;
+                    }
+                    Event::Operand(_) | Event::End(_) => {}
+                    Event::Unknown => return Next::Done(n),
+                }
+            }
+            Next::Done(n)
+        }
+        command if CONTAINER_DATA_COMMANDS.contains(&command) => {
+            let mut g = Getopt::new(args, at, i + 1, &CONTAINER_DATA);
+            while let Some(event) = g.next(a) {
+                match event {
+                    Event::Operand(j) if j < n => a.set(j, Role::Data, at),
+                    Event::Unknown => return Next::Done(n),
+                    _ => {}
+                }
+            }
+            Next::Done(i + 1)
+        }
+        _ => {
+            a.rest(i, Role::Unknown, at);
+            Next::Done(n)
+        }
+    }
+}
+
+const KUBECTL: Grammar = Grammar {
+    short: |c| match c {
+        'n' | 's' | 'v' | 'l' | 'o' | 'c' | 'f' | 'k' | 'L' => Some(Arity::Value(Role::Own)),
+        c => flags("AwpitqRh", c),
+    },
+    long: |name| match name {
+        "namespace"
+        | "context"
+        | "cluster"
+        | "user"
+        | "kubeconfig"
+        | "server"
+        | "token"
+        | "as"
+        | "as-group"
+        | "as-uid"
+        | "certificate-authority"
+        | "client-certificate"
+        | "client-key"
+        | "request-timeout"
+        | "tls-server-name"
+        | "cache-dir"
+        | "v"
+        | "vmodule"
+        | "log-file"
+        | "username"
+        | "password"
+        | "selector"
+        | "output"
+        | "field-selector"
+        | "sort-by"
+        | "template"
+        | "since"
+        | "since-time"
+        | "tail"
+        | "limit-bytes"
+        | "container"
+        | "chunk-size"
+        | "label-columns"
+        | "filename"
+        | "kustomize"
+        | "subresource"
+        | "max-log-requests"
+        | "raw"
+        | "pod-running-timeout"
+        | "profile"
+        | "profile-output" => Some(Arity::Value(Role::Own)),
+        name => long_flags(
+            &[
+                "all-namespaces",
+                "watch",
+                "watch-only",
+                "show-labels",
+                "no-headers",
+                "previous",
+                "timestamps",
+                "stdin",
+                "tty",
+                "quiet",
+                "insecure-skip-tls-verify",
+                "ignore-not-found",
+                "all-containers",
+                "show-kind",
+                "show-managed-fields",
+                "recursive",
+                "prefix",
+                "ignore-errors",
+                "warnings-as-errors",
+                "match-server-version",
+                "disable-compression",
+                "follow",
+                "help",
+            ],
+            name,
+        ),
+    },
+    cluster: true,
+    whole: NO_WHOLE,
+    plus: false,
+    permute: true,
+    attached_long_is_own: false,
+};
+
+/// Read-only `kubectl` sub-commands whose operands are names.
+const KUBECTL_DATA_COMMANDS: &[&str] = &[
+    "get",
+    "describe",
+    "logs",
+    "top",
+    "explain",
+    "api-resources",
+    "api-versions",
+    "version",
+    "cluster-info",
+    "events",
+    "auth",
+];
+
+/// `kubectl` and `oc`: `exec POD -- COMMAND` runs its command directly in a
+/// container, so the command is followed like a wrapper's; read-only
+/// sub-commands take names as data; any other sub-command or plugin is not
+/// modelled. Flags may appear anywhere.
+fn parse_kubectl(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next {
+    let n = args.len();
+    let mut g = Getopt::new(args, at, at + 1, &KUBECTL);
+    let mut subcommand: Option<usize> = None;
+    let mut pod_seen = false;
+    let mut after_end = false;
+    while let Some(event) = g.next(a) {
+        match event {
+            Event::Option { .. } => {}
+            Event::End(_) => after_end = true,
+            Event::Operand(i) if i < n => {
+                let Some(command) = subcommand.map(|c| args[c].as_str()) else {
+                    a.set(i, Role::Own, at);
+                    subcommand = Some(i);
+                    if args[i] != "exec" && !KUBECTL_DATA_COMMANDS.contains(&args[i].as_str()) {
+                        a.rest(i, Role::Unknown, at);
+                        return Next::Done(n);
+                    }
+                    continue;
+                };
+                if command != "exec" {
+                    a.set(i, Role::Data, at);
+                    continue;
+                }
+                if after_end || pod_seen {
+                    return Next::Wrap(i);
+                }
+                a.set(i, Role::Own, at);
+                pod_seen = true;
+            }
+            Event::Operand(_) => break,
+            Event::Unknown => return Next::Done(n),
+        }
+    }
+    Next::Done(subcommand.map_or(n, |c| c + 1))
+}
+
+// ---------------------------------------------------------------------------
 // Environment
 // ---------------------------------------------------------------------------
 
@@ -3012,6 +3337,47 @@ mod tests {
         accepted(&["stdbuf", "-o", "L", "lookup", V]);
         accepted(&["busybox", "nslookup", V]);
         accepted(&["nohup", "lookup", V]);
+    }
+
+    #[test]
+    fn container_and_cluster_clis_are_modelled() {
+        accepted(&["docker", "inspect", "--format", "{{.State.Status}}", V]);
+        accepted(&["docker", "logs", "--tail", "50", V]);
+        accepted(&["podman", "container", "inspect", V]);
+        accepted(&["docker", "exec", "-u", "svc", "web", "lookup", V]);
+        accepted(&[
+            "docker",
+            "exec",
+            "-e",
+            &format!("HOST={V}"),
+            "web",
+            "lookup",
+        ]);
+        accepted(&["kubectl", "get", "pod", V, "-n", "prod", "-o", "json"]);
+        accepted(&["kubectl", "-n", "prod", "describe", "node", V]);
+        accepted(&["kubectl", "exec", "web-0", "-c", "app", "--", "lookup", V]);
+        accepted(&["oc", "logs", V, "--tail", "20"]);
+
+        rejected(&["docker", "exec", "web", "sh", "-c", V]);
+        rejected(&["docker", "exec", V, "lookup"]);
+        rejected(&[
+            "docker",
+            "exec",
+            "-e",
+            &format!("LD_PRELOAD={V}"),
+            "web",
+            "lookup",
+        ]);
+        rejected(&["docker", "-H", V, "ps"]);
+        rejected(&["docker", "run", "--rm", "alpine", "echo", V]);
+        rejected(&["docker", "compose", "run", "app", V]);
+        rejected(&["docker", "inspect", "--format", V, "web"]);
+        rejected(&["kubectl", "exec", "web-0", "--", "sh", "-c", V]);
+        rejected(&["kubectl", "exec", V, "--", "lookup"]);
+        rejected(&["kubectl", "get", "pod", "--server", V]);
+        rejected(&["kubectl", "run", "x", "--image", "alpine", "--", V]);
+        rejected(&["kubectl", "debug", "node/x", "--", V]);
+        rejected(&["kubectl", "frobnicate", V]);
     }
 
     #[test]
