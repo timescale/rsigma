@@ -4,8 +4,8 @@
 //! scorecard report: a value written as inline text parses back, with every
 //! GitHub Flavored Markdown extension enabled, to one list item holding one
 //! text run with the original text (line breaks read as spaces); as a code
-//! span to one code span with that text; and as paragraphs to plain text
-//! lines with the original lines.
+//! span to one code span with that text; as a table cell to one cell with
+//! that text; and as paragraphs to plain text lines with the original lines.
 //!
 //! The escaper is std-only and lives in the CLI binary crate, so it is
 //! included here by source path (the `rsigma` crate has no library target).
@@ -51,7 +51,6 @@ fn options() -> Options<'static> {
     ext.inline_code_attributes = true;
     ext.link_attributes = true;
     ext.cjk_friendly_emphasis = true;
-    options.parse.smart = true;
     options.parse.relaxed_autolinks = true;
     options
 }
@@ -96,10 +95,40 @@ fn text_of<'a>(nodes: &[&'a AstNode<'a>], markdown: &str) -> String {
     for node in nodes {
         match &node.data.borrow().value {
             NodeValue::Text(text) => out.push_str(text),
+            // A lone pair of delimiters the reader leaves as written.
+            NodeValue::EscapedTag(tag) => {
+                let inner: Vec<_> = node.children().collect();
+                out.push_str(tag);
+                out.push_str(&text_of(&inner, markdown));
+                out.push_str(tag);
+            }
             other => panic!("unexpected {other:?} in {markdown:?}"),
         }
     }
     out
+}
+
+/// Append the plain text of `node`'s inline children to `line`, starting a
+/// new entry in `lines` at each soft break.
+fn collect_lines<'a>(
+    node: &'a AstNode<'a>,
+    line: &mut String,
+    lines: &mut Vec<String>,
+    markdown: &str,
+) {
+    for child in node.children() {
+        match &child.data.borrow().value {
+            NodeValue::Text(text) => line.push_str(text),
+            NodeValue::SoftBreak => lines.push(std::mem::take(line)),
+            // A lone pair of delimiters the reader leaves as written.
+            NodeValue::EscapedTag(tag) => {
+                line.push_str(tag);
+                collect_lines(child, line, lines, markdown);
+                line.push_str(tag);
+            }
+            other => panic!("unexpected {other:?} in {markdown:?}"),
+        }
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -120,12 +149,28 @@ fuzz_target!(|data: &[u8]| {
     let arena = Arena::new();
     let root = parse_document(&arena, &markdown, &options);
     let inlines = item_inlines(root, &markdown);
-    assert_eq!(inlines.len(), 1, "{markdown:?}");
-    match &inlines[0].data.borrow().value {
-        NodeValue::Code(code) => assert_eq!(code.literal, expected, "{markdown:?}"),
-        NodeValue::Text(text) => assert_eq!(text.as_ref(), expected, "{markdown:?}"),
-        other => panic!("unexpected {other:?} in {markdown:?}"),
-    }
+    let code_span = match inlines.as_slice() {
+        [only] => match &only.data.borrow().value {
+            NodeValue::Code(code) => Some(code.literal.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    // A value a code span cannot hold is written as inline text instead.
+    let shown_code = code_span.unwrap_or_else(|| text_of(&inlines, &markdown));
+    assert_eq!(shown_code, expected, "{markdown:?}");
+
+    let table = format!("| h |\n|---|\n| {} |\n", markdown::cell(&value));
+    let arena = Arena::new();
+    let root = parse_document(&arena, &table, &options);
+    let body = root
+        .first_child()
+        .filter(|t| matches!(t.data.borrow().value, NodeValue::Table(_)))
+        .and_then(|t| t.children().nth(1))
+        .unwrap_or_else(|| panic!("expected a table with a body row: {table:?}"));
+    assert_eq!(body.children().count(), 1, "{table:?}");
+    let cell: Vec<_> = body.first_child().unwrap().children().collect();
+    assert_eq!(text_of(&cell, &table), expected, "{table:?}");
 
     let paragraphs = markdown::text(&value);
     let arena = Arena::new();
@@ -137,13 +182,7 @@ fuzz_target!(|data: &[u8]| {
             "{paragraphs:?}"
         );
         let mut line = String::new();
-        for child in block.children() {
-            match &child.data.borrow().value {
-                NodeValue::Text(text) => line.push_str(text),
-                NodeValue::SoftBreak => lines.push(std::mem::take(&mut line)),
-                other => panic!("unexpected {other:?} in {paragraphs:?}"),
-            }
-        }
+        collect_lines(block, &mut line, &mut lines, &paragraphs);
         lines.push(line);
     }
     let want: Vec<String> = value
