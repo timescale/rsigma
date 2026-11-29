@@ -6,9 +6,13 @@ unmaintained = "workspace"
 # chrono was marked unmaintained on 2026-11-17 and has no replacement.
 # humantime is listed only because it wraps chrono.
 # https://github.com/chronotope/chrono/issues/1768
+# curve25519-dalek 4.x (through nkeys, the latest of which needs it) has a bug
+# in its AVX-512 backend, which it compiles only on a nightly compiler; the
+# pinned stable toolchain never builds it. Fixed only in 5.x.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained replacement" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained because it wraps chrono" },
+    { id = "RUSTSEC-2026-0620", reason = "the affected AVX-512 backend is compiled only on nightly; nkeys has no release on curve25519-dalek 5" },
 ]
 
 [licenses]

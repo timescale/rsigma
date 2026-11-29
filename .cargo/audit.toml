@@ -1,0 +1,6 @@
+# curve25519-dalek 4.x (through nkeys, the latest of which needs it) has a bug
+# in its AVX-512 backend, which it compiles only on a nightly compiler; the
+# pinned stable toolchain never builds it. Fixed only in 5.x. Keep in step
+# with the ignore list in deny.toml.
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]
