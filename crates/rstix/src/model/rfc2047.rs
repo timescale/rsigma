@@ -122,7 +122,9 @@ fn decode_encoded_word(input: &str) -> Option<DecodedWord> {
     } else {
         return None;
     };
-    let (decoded, _, _) = encoding_rs.decode(&bytes);
+    // The word names its charset, so a leading byte-order mark is text, and
+    // must not be stripped or switch the decoder to UTF-16.
+    let (decoded, _) = encoding_rs.decode_without_bom_handling(&bytes);
     Some(DecodedWord {
         decoded: decoded.into_owned(),
         consumed,
@@ -293,7 +295,8 @@ mod tests {
             } else {
                 return None;
             };
-            Some((encoding_rs.decode(&bytes).0.into_owned(), consumed))
+            let decoded = encoding_rs.decode_without_bom_handling(&bytes).0;
+            Some((decoded.into_owned(), consumed))
         }
         let mut out = String::new();
         let mut rest = value;
@@ -370,6 +373,16 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_in_a_word_is_text() {
+        assert_eq!(decode_header_value("=?UTF-8?B?77u/aGk=?="), "\u{feff}hi");
+        assert_eq!(
+            decode_header_value("=?UTF-8?Q?a?= =?UTF-8?Q?=EF=BB=BFb?="),
+            "a\u{feff}b"
+        );
+        assert_eq!(decode_header_value("=?ISO-8859-1?Q?=FF=FEa?="), "ÿþa");
     }
 
     #[test]
