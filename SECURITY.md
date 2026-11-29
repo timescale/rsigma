@@ -35,9 +35,10 @@ rsigma ships with several built-in protections:
 - **Input validation**: SQL identifiers are validated against an allowlist pattern before interpolation into queries.
 - **Recursion limits**: YAML deep-merge and condition parsing enforce depth and length caps.
 - **Event size caps**: The daemon rejects individual event lines exceeding 1 MB.
-- **Dependency auditing**: `cargo-deny` and `cargo audit` run in CI on every push. Dependabot monitors for known vulnerabilities weekly.
-- **Container image signing**: Docker images are signed with keyless cosign (Sigstore/Fulcio OIDC) and include SBOM and SLSA Build L3 provenance attestations.
-- **Binary provenance**: Release binaries are built with SLSA Build L3 provenance via `actions/attest-build-provenance`.
+- **Dependency auditing**: `cargo-deny` and `cargo audit` run in CI on every change to a Cargo manifest, lockfile, or `deny.toml`, and daily on `main`. Dependabot monitors for known vulnerabilities weekly.
+- **Container image signing**: Docker images are signed with keyless cosign (Sigstore/Fulcio OIDC) by the `docker.yml` workflow at the release tag, and include an SBOM and a signed SLSA build provenance attestation. See [Docker: Verify the signature](https://rsigma.io/deployment/docker/#verify-the-signature) for the commands that check the exact signer.
+- **Binary provenance**: Release archives and their `SHA256SUMS` carry signed SLSA build provenance from the `release-binaries.yml` workflow at the release tag, via `actions/attest-build-provenance`. See [Installation](https://rsigma.io/getting-started/installation/#prebuilt-binaries) for verifying an archive.
+- **Pinned build inputs**: Third-party GitHub Actions are pinned by commit SHA, Docker base images by digest, and CI tools and downloads by version or checksum. Advisories ignored by `cargo audit` and `cargo deny` are listed with their reasons in the [security reference](https://rsigma.io/reference/security/#ignored-advisories).
 
 When running the daemon in production, we recommend the following Docker flags:
 

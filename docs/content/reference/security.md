@@ -489,10 +489,14 @@ The repo runs `cargo audit` and `cargo deny` in CI on every `Cargo.toml`, `Cargo
 Supply-chain signal:
 
 - The `cargo deny` configuration tracks deprecated and yanked crates.
-- The Docker image (`ghcr.io/timescale/rsigma`) is signed with keyless cosign via the GitHub OIDC issuer and ships SLSA Build L3 provenance.
-- Release archives carry SLSA build provenance attestations (verifiable with `gh attestation verify`).
-- The base Docker image is pinned by digest, not tag.
-- Grype scans block the Docker push on any critical CVE.
+- The Docker image (`ghcr.io/timescale/rsigma`) is signed with keyless cosign via the GitHub OIDC issuer and ships a signed SLSA build provenance attestation (SLSA v1.0 Build Level 2). The signing identity is the `docker.yml` workflow at a `vX.Y.Z` tag, and the workflow refuses to publish from any other ref. Verify it as shown in [Docker: Verify the signature](../deployment/docker.md#verify-the-signature).
+- Release archives and their `SHA256SUMS` carry signed SLSA build provenance attestations from the `release-binaries.yml` workflow at the release tag. Verify them as shown in [Installation: Prebuilt binaries](../getting-started/installation.md#prebuilt-binaries).
+- Both release workflows verify their own signatures and attestations with the documented commands before they finish, and the docs catalogue check rejects a documented verification command that is not pinned to the release workflow.
+- crates.io releases are published by `publish.yml` with crates.io trusted publishing (a short-lived OIDC token, no stored API token); a manual rehearsal run never requests the token.
+- The Docker base images and the Dockerfile frontend are pinned by digest, not tag, and so are the container images the test suites start.
+- Third-party GitHub Actions are pinned by commit SHA, and the tools CI installs (`cargo-audit`, `cargo-nextest`, `cargo-llvm-cov`, `wasmtime`, `cargo-fuzz`) and the data it downloads are pinned by version or checksum.
+- The weekly fuzz workflow restores its corpus only from its own scheduled or dispatched runs on the default branch, never from a pull request's run, and extracts it under file-type and size checks (see [Fuzzing: Corpus](../developers/fuzzing.md#corpus)).
+- Grype scans stop a release on any critical CVE before the image is tagged or signed.
 
 See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/docker.yml) and [`.github/workflows/release-binaries.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/release-binaries.yml) for the full pipelines.
 

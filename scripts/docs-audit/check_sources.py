@@ -15,6 +15,7 @@ Exits 0 when every check passes, 1 otherwise.
 from __future__ import annotations
 
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -211,6 +212,128 @@ def check_native_backends() -> list[str]:
     return errors
 
 
+SIGNER_PREFIX = "https://github.com/timescale/rsigma/.github/workflows/"
+SIGNER_EXACT = re.compile(
+    r"https://github\.com/timescale/rsigma/\.github/workflows/(docker|release-binaries)\.yml"
+    r"@refs/tags/v(\{\{ rsigma\.version \}\}|[0-9]+\.[0-9]+\.[0-9]+)"
+)
+OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+
+
+def signer_identities(workflow: str) -> tuple[list[str], list[str]]:
+    """Identities a documented pattern for `workflow` must accept and reject."""
+    good = f"{SIGNER_PREFIX}{workflow}@refs/tags/v0.28.0"
+    accept = [good, f"{SIGNER_PREFIX}{workflow}@refs/tags/v10.200.3000"]
+    reject = [
+        good.replace("/timescale/rsigma/", "/other/rsigma/"),
+        good.replace("/timescale/rsigma/", "/timescale/rsigma-fork/"),
+        good.replace("/timescale/rsigma/", "/timescale/rsigmax/"),
+        good.replace("/timescale/rsigma/", "/timescale-fork/rsigma/"),
+        good.replace("github.com", "githubXcom"),
+        good.replace("github.com", "github.com.evil.example"),
+        "https://evil.example/" + good,
+        good + "/extra",
+        good.replace(f"/{workflow}@", "/ci.yml@"),
+        good.replace(f"/{workflow}@", f"/{workflow.replace('.', 'X')}@"),
+        good.replace(f"/{workflow}@", f"/{workflow}.evil.yml@"),
+        good.replace(f"/{workflow}@", f"/evil-{workflow}@"),
+        good.replace("/.github/workflows/", "/.github/workflows/sub/"),
+        good.replace("@refs/tags/v0.28.0", "@refs/heads/main"),
+        good.replace("@refs/tags/v0.28.0", "@refs/heads/v0.28.0"),
+        good.replace("@refs/tags/v0.28.0", "@refs/pull/1/merge"),
+        good.replace("@refs/tags/v0.28.0", "@refs/tags/v0.28.0-rc.1"),
+        good.replace("@refs/tags/v0.28.0", "@refs/tags/v0.28.0.1"),
+        good.replace("@refs/tags/v0.28.0", "@refs/tags/0.28.0"),
+        good.replace("@refs/tags/v0.28.0", "@refs/tags/latest"),
+    ]
+    return accept, reject
+
+
+def verification_commands(text: str) -> list[list[str]]:
+    """Every `cosign verify` and `gh attestation verify` command in a fenced code block."""
+    commands = []
+    fenced = False
+    pending = ""
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            pending = ""
+            continue
+        if not fenced:
+            continue
+        pending += line.rstrip()
+        if pending.endswith("\\"):
+            pending = pending[:-1] + " "
+            continue
+        logical, pending = pending, ""
+        if "cosign verify" not in logical and "attestation verify" not in logical:
+            continue
+        for part in re.split(r"&&|;", logical):
+            words = shlex.split(part, comments=True)
+            if words[:2] == ["cosign", "verify"] or words[:3] == ["gh", "attestation", "verify"]:
+                commands.append(words)
+    return commands
+
+
+def flag_values(words: list[str], flag: str) -> list[str]:
+    values = []
+    for index, word in enumerate(words):
+        if word == flag and index + 1 < len(words):
+            values.append(words[index + 1])
+        elif word.startswith(flag + "="):
+            values.append(word.split("=", 1)[1])
+    return values
+
+
+def check_signature_verification() -> list[str]:
+    docker_yml = read(ROOT / ".github" / "workflows" / "docker.yml")
+    workflow_regexp = re.search(r"^\s*SIGNER_IDENTITY_REGEXP:\s*'([^']+)'", docker_yml, re.M)
+    if not workflow_regexp:
+        return ["docker.yml has no SIGNER_IDENTITY_REGEXP to verify its own signature with"]
+    errors = []
+    found = 0
+    for path in markdown_files():
+        if path.name == "CHANGELOG.md":
+            continue
+        name = path.relative_to(ROOT)
+        for words in verification_commands(read(path)):
+            found += 1
+            cosign = words[0] == "cosign"
+            joined = " ".join(words)
+            image = cosign or any(marker in joined for marker in ("ghcr.io/", "oci://", "rsigma.docker_image"))
+            workflow = "docker.yml" if image else "release-binaries.yml"
+            exact_flag, regexp_flag = ("--certificate-identity", "--certificate-identity-regexp") if cosign else ("--cert-identity", "--cert-identity-regex")
+            exact = flag_values(words, exact_flag)
+            patterns = flag_values(words, regexp_flag)
+            label = f"{name}: `{' '.join(words[:3])}`"
+            if len(exact) + len(patterns) != 1:
+                errors.append(f"{label} must pin the signer with exactly one of {exact_flag} or {regexp_flag}")
+                continue
+            if cosign and flag_values(words, "--certificate-oidc-issuer") != [OIDC_ISSUER]:
+                errors.append(f"{label} must pass --certificate-oidc-issuer {OIDC_ISSUER}")
+            if not cosign:
+                if flag_values(words, "--repo") != ["timescale/rsigma"] or "--owner" in words:
+                    errors.append(f"{label} must look up attestations with --repo timescale/rsigma")
+                if "--deny-self-hosted-runners" not in words:
+                    errors.append(f"{label} must pass --deny-self-hosted-runners")
+            for value in exact:
+                match = SIGNER_EXACT.fullmatch(value)
+                if not match or match.group(1) + ".yml" != workflow:
+                    errors.append(f"{label} pins {value!r}, not the {workflow} workflow at a vX.Y.Z tag")
+            for pattern in patterns:
+                if workflow == "docker.yml" and pattern != workflow_regexp.group(1):
+                    errors.append(f"{label} pattern differs from SIGNER_IDENTITY_REGEXP in docker.yml")
+                if not (pattern.startswith("^") and pattern.endswith("$")):
+                    errors.append(f"{label} pattern {pattern!r} is not anchored with ^ and $")
+                compiled = re.compile(pattern)
+                accept, reject = signer_identities(workflow)
+                errors += [f"{label} pattern does not match the release identity {s!r}" for s in accept if not compiled.search(s)]
+                errors += [f"{label} pattern matches the foreign identity {s!r}" for s in reject if compiled.search(s)]
+    if not found:
+        errors.append("no cosign or gh attestation verification commands found in the docs")
+    return errors
+
+
 def check_ignored_advisories() -> list[str]:
     ignored = set(re.findall(r'id\s*=\s*"(RUSTSEC-\d{4}-\d{4})"', read(ROOT / "deny.toml")))
     ignored |= set(re.findall(r'"(RUSTSEC-\d{4}-\d{4})"', read(ROOT / ".cargo" / "audit.toml")))
@@ -236,6 +359,7 @@ CHECKS = [
     check_features,
     check_protected_config_keys,
     check_native_backends,
+    check_signature_verification,
     check_ignored_advisories,
 ]
 
