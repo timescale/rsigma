@@ -5989,6 +5989,9 @@ fn ingest_tenant(
     })
 }
 
+/// Bytes of a `POST /api/v1/events` body framed between two yields.
+const EVENTS_FRAME_PIECE_BYTES: usize = 64 * 1024;
+
 /// Accept events via HTTP POST for processing.
 /// Each non-empty line in the request body is parsed using the configured
 /// `--input-format` and forwarded to the engine. A line that is not valid
@@ -6019,21 +6022,7 @@ async fn ingest_events(
         }
     };
 
-    let mut lines = Vec::new();
-    let mut too_long = false;
-    let mut framer = rsigma_runtime::LineFramer::default();
-    let mut take = |line| match line {
-        rsigma_runtime::FramedLine::Line { text, invalid_utf8 } => {
-            if invalid_utf8 {
-                state.metrics.on_input_invalid_utf8("http");
-            }
-            lines.push(text);
-        }
-        rsigma_runtime::FramedLine::TooLong => too_long = true,
-    };
-    framer.push(&body, &mut take);
-    framer.finish(&mut take);
-    if too_long {
+    if rsigma_runtime::LineFramer::has_too_long_line(&body, rsigma_runtime::MAX_LINE_BYTES) {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({
@@ -6044,37 +6033,50 @@ async fn ingest_events(
             .into_response();
     }
 
+    // Frame and forward the body a piece at a time, yielding between
+    // pieces, so a body of many short lines neither holds every line in
+    // memory at once nor keeps the worker thread from other requests.
     let mut accepted = 0u64;
-    for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let raw_event = RawEvent {
-            payload: line,
-            ack_token: AckToken::Noop,
-            tenant: tenant.clone(),
-            format: None,
-        };
-        // Mirror `spawn_source`'s accounting so the input-queue-depth and
-        // back-pressure metrics are accurate for the HTTP push source too,
-        // not just the pull sources (stdin/NATS).
-        match event_tx.try_send(raw_event) {
-            Ok(()) => state.metrics.on_input_queue_depth_change(1),
-            Err(mpsc::error::TrySendError::Full(ev)) => {
-                state.metrics.on_back_pressure();
-                if event_tx.send(ev).await.is_err() {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "error": "event channel closed",
-                            "accepted": accepted,
-                        })),
-                    )
-                        .into_response();
-                }
-                state.metrics.on_input_queue_depth_change(1);
+    let mut framer = rsigma_runtime::LineFramer::default();
+    let mut lines = Vec::new();
+    let mut pieces = body.chunks(EVENTS_FRAME_PIECE_BYTES);
+    let mut finished = false;
+    while !finished {
+        match pieces.next() {
+            Some(piece) => framer.push(piece, &mut |line| lines.push(line)),
+            None => {
+                framer.finish(&mut |line| lines.push(line));
+                finished = true;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+        }
+        for line in lines.drain(..) {
+            let rsigma_runtime::FramedLine::Line { text, invalid_utf8 } = line else {
+                continue;
+            };
+            if invalid_utf8 {
+                state.metrics.on_input_invalid_utf8("http");
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            let raw_event = RawEvent {
+                payload: text,
+                ack_token: AckToken::Noop,
+                tenant: tenant.clone(),
+                format: None,
+            };
+            // Mirror `spawn_source`'s accounting so the input-queue-depth and
+            // back-pressure metrics are accurate for the HTTP push source too,
+            // not just the pull sources (stdin/NATS).
+            let sent = match event_tx.try_send(raw_event) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    state.metrics.on_back_pressure();
+                    event_tx.send(ev).await.is_ok()
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            };
+            if !sent {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
@@ -6084,8 +6086,10 @@ async fn ingest_events(
                 )
                     .into_response();
             }
+            state.metrics.on_input_queue_depth_change(1);
+            accepted += 1;
         }
-        accepted += 1;
+        tokio::task::yield_now().await;
     }
 
     (
