@@ -9,7 +9,7 @@
 //! TLS key password) are deliberately absent: they stay env/flag-only so that
 //! a version-controlled config file never carries secrets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use rsigma_parser::ruleset::RulesetSpec;
@@ -89,11 +89,73 @@ pub(crate) struct RsigmaConfigPartial {
     /// `rsigma backend build` conversion groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convert: Option<ConvertPartial>,
+    /// Which values came from a project file. Never read from or written to
+    /// YAML.
+    #[serde(skip)]
+    pub origin: ProjectOrigin,
+}
+
+/// The values a project file (`.rsigmarc`, `./rsigma.yaml`) supplied, each
+/// with the directory holding that file. A value from a higher layer clears
+/// the mark, since the merged value then no longer comes from the project.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectOrigin {
+    /// `eval.output`.
+    pub eval_output: Option<PathBuf>,
+    /// `backtest.findings`.
+    pub backtest_findings: Option<PathBuf>,
+    /// `scorecard.report`.
+    pub scorecard_report: Option<PathBuf>,
+    /// Named rulesets a project file defined.
+    pub rulesets: BTreeMap<String, PathBuf>,
+}
+
+impl ProjectOrigin {
+    fn merge(self, over: Self, over_config: &RsigmaConfigPartial) -> Self {
+        let pick = |base: Option<PathBuf>, over_root: Option<PathBuf>, set: bool| {
+            if set { over_root } else { base }
+        };
+        let mut rulesets = self.rulesets;
+        for name in over_config.rulesets.iter().flatten().map(|(name, _)| name) {
+            rulesets.remove(name);
+        }
+        rulesets.extend(over.rulesets);
+        Self {
+            eval_output: pick(
+                self.eval_output,
+                over.eval_output,
+                over_config
+                    .eval
+                    .as_ref()
+                    .is_some_and(|e| e.output.is_some()),
+            ),
+            backtest_findings: pick(
+                self.backtest_findings,
+                over.backtest_findings,
+                over_config
+                    .backtest
+                    .as_ref()
+                    .is_some_and(|b| b.findings.is_some()),
+            ),
+            scorecard_report: pick(
+                self.scorecard_report,
+                over.scorecard_report,
+                over_config
+                    .scorecard
+                    .as_ref()
+                    .is_some_and(|s| s.report.is_some()),
+            ),
+            rulesets,
+        }
+    }
 }
 
 impl Merge for RsigmaConfigPartial {
-    fn merge(self, over: Self) -> Self {
+    fn merge(mut self, mut over: Self) -> Self {
+        let origin =
+            std::mem::take(&mut self.origin).merge(std::mem::take(&mut over.origin), &over);
         Self {
+            origin,
             version: over.version.or(self.version),
             global: merge_opt(self.global, over.global),
             daemon: merge_opt(self.daemon, over.daemon),
@@ -124,6 +186,10 @@ pub(crate) struct GlobalPartial {
     /// `tsv` (maps to `--output-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
+    /// Let outputs a project file names replace existing files rsigma did
+    /// not write. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_project_overwrite: Option<bool>,
 }
 
 impl Merge for GlobalPartial {
@@ -132,6 +198,9 @@ impl Merge for GlobalPartial {
             log_format: over.log_format.or(self.log_format),
             color: over.color.or(self.color),
             output_format: over.output_format.or(self.output_format),
+            allow_project_overwrite: over
+                .allow_project_overwrite
+                .or(self.allow_project_overwrite),
         }
     }
 }
@@ -1000,6 +1069,10 @@ pub(crate) struct ConvertPartial {
     /// Named conversion groups, keyed by group name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<BTreeMap<String, ConvertGroupPartial>>,
+    /// Let groups that delegate to sigma-cli use a target, format, pipeline,
+    /// or option a project file set. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_delegation: Option<bool>,
 }
 
 impl Merge for ConvertPartial {
@@ -1007,6 +1080,7 @@ impl Merge for ConvertPartial {
         Self {
             defaults: merge_opt(self.defaults, over.defaults),
             groups: merge_named(self.groups, over.groups),
+            allow_delegation: over.allow_delegation.or(self.allow_delegation),
         }
     }
 }
@@ -1096,15 +1170,99 @@ pub(crate) struct ConvertGroupPartial {
     /// from a project file. Never read from or written to YAML.
     #[serde(skip)]
     pub output_root: Option<PathBuf>,
+    /// The keys of this group a project file set, among those sigma-cli
+    /// receives: `target`, `format`, `pipelines`, and `options.<key>`. Never
+    /// read from or written to YAML.
+    #[serde(skip)]
+    pub project_values: BTreeSet<String>,
+}
+
+impl ConvertGroupPartial {
+    /// Mark every value this group sets that sigma-cli would receive as
+    /// coming from a project file.
+    pub(crate) fn mark_project_values(&mut self) {
+        let mut marked = BTreeSet::new();
+        for (key, set) in [
+            ("target", self.target.is_some()),
+            ("format", self.format.is_some()),
+            ("pipelines", self.pipelines.is_some()),
+        ] {
+            if set {
+                marked.insert(key.to_string());
+            }
+        }
+        for key in self.options.iter().flatten().map(|(key, _)| key) {
+            marked.insert(format!("options.{key}"));
+        }
+        self.project_values = marked;
+    }
+
+    /// The project-file values sigma-cli would receive for this group, as
+    /// dotted keys. A key counts only when it is set in the merged group.
+    pub(crate) fn delegated_project_values(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for (key, set) in [
+            ("target", self.target.is_some()),
+            ("format", self.format.is_some()),
+            (
+                "pipelines",
+                self.pipelines.as_ref().is_some_and(|p| !p.is_empty()),
+            ),
+        ] {
+            if set && self.project_values.contains(key) {
+                keys.push(key.to_string());
+            }
+        }
+        for key in self.options.iter().flatten().map(|(key, _)| key) {
+            let dotted = format!("options.{key}");
+            if self.project_values.contains(&dotted) {
+                keys.push(dotted);
+            }
+        }
+        keys
+    }
 }
 
 impl Merge for ConvertGroupPartial {
     fn merge(self, over: Self) -> Self {
+        let mut project_values = BTreeSet::new();
+        for (key, over_set) in [
+            ("target", over.target.is_some()),
+            ("format", over.format.is_some()),
+            ("pipelines", over.pipelines.is_some()),
+        ] {
+            let from = if over_set {
+                &over.project_values
+            } else {
+                &self.project_values
+            };
+            if from.contains(key) {
+                project_values.insert(key.to_string());
+            }
+        }
+        for key in self
+            .options
+            .iter()
+            .flatten()
+            .chain(over.options.iter().flatten())
+            .map(|(key, _)| key)
+        {
+            let dotted = format!("options.{key}");
+            let from = if over.options.as_ref().is_some_and(|o| o.contains_key(key)) {
+                &over.project_values
+            } else {
+                &self.project_values
+            };
+            if from.contains(&dotted) {
+                project_values.insert(dotted);
+            }
+        }
         let (output, output_root) = match over.output {
             Some(output) => (Some(output), over.output_root),
             None => (self.output, self.output_root),
         };
         Self {
+            project_values,
             ruleset: over.ruleset.or(self.ruleset),
             target: over.target.or(self.target),
             format: over.format.or(self.format),

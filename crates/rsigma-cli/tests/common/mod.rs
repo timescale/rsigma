@@ -22,7 +22,8 @@ pub fn rsigma_isolated() -> Command {
     let mut command = rsigma();
     command
         .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"));
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".local").join("state"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("RSIGMA_") {
             command.env_remove(key);

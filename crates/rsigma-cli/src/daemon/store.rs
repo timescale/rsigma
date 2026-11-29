@@ -40,6 +40,181 @@ fn parse_watchlist_stamp(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .map(|time| time.with_timezone(&chrono::Utc))
 }
 
+/// The tables and index the state store creates.
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS rsigma_correlation_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    snapshot TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rsigma_alert_pipeline_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    snapshot TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rsigma_disposition_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    snapshot TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rsigma_risk_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    snapshot TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rsigma_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    token TEXT,
+    tenant TEXT,
+    payload_digest TEXT,
+    status INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rsigma_audit_ts ON rsigma_audit_log(ts);
+CREATE TABLE IF NOT EXISTS rsigma_watchlist_indicators (
+    source_id TEXT NOT NULL,
+    value TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    expires_at TEXT,
+    PRIMARY KEY (source_id, value)
+);
+"#;
+
+/// The audit table as builds before tenant binding created it; `migrate`
+/// appends the `tenant` column.
+const AUDIT_LOG_WITHOUT_TENANT: &str = "CREATE TABLE rsigma_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    token TEXT,
+    payload_digest TEXT,
+    status INTEGER NOT NULL
+)";
+
+/// Every definition of an rsigma table or index this or an earlier build
+/// leaves in `sqlite_master`, normalized with
+/// [`crate::fsutil::project_files::normalize_sql`], by object name.
+fn expected_definitions() -> std::collections::HashMap<String, Vec<String>> {
+    use crate::fsutil::project_files::normalize_sql;
+    let append = |base: &str, columns: &str| {
+        let mut sql = base.to_string();
+        sql.pop();
+        format!("{sql},{columns})")
+    };
+    let mut expected: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for statement in SCHEMA.split(';') {
+        let statement = normalize_sql(&statement.replace("IF NOT EXISTS ", ""));
+        let Some(name) = statement
+            .strip_prefix("create table ")
+            .or_else(|| statement.strip_prefix("create index "))
+            .and_then(|rest| rest.split(['(', ' ']).next())
+        else {
+            continue;
+        };
+        expected.insert(name.to_string(), vec![statement.clone()]);
+    }
+    if let Some(forms) = expected.get_mut("rsigma_correlation_state") {
+        let base = forms[0].clone();
+        forms.push(append(&base, "source_sequence integer"));
+        forms.push(append(
+            &base,
+            "source_sequence integer,source_timestamp integer",
+        ));
+    }
+    if let Some(forms) = expected.get_mut("rsigma_audit_log") {
+        let old = normalize_sql(AUDIT_LOG_WITHOUT_TENANT);
+        forms.push(append(&old, "tenant text"));
+        forms.push(old);
+    }
+    expected
+}
+
+/// Refuse a database whose schema could change what rsigma reads or writes
+/// (see [`SqliteStateStore::open`]).
+fn verify_schema(conn: &rusqlite::Connection) -> Result<(), String> {
+    let expected = expected_definitions();
+    let mut stmt = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master")
+        .map_err(|e| format!("read schema: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| format!("read schema: {e}"))?;
+    for row in rows {
+        let (kind, name, table, sql) = row.map_err(|e| format!("read schema: {e}"))?;
+        let ours = |object: &str| object.to_ascii_lowercase().starts_with("rsigma_");
+        match kind.as_str() {
+            "trigger" | "view" => {
+                return Err(format!(
+                    "it has a {kind} named '{name}'; the state database holds only rsigma's tables"
+                ));
+            }
+            "table" if ours(&name) => {
+                let matches = sql.as_deref().is_some_and(|sql| {
+                    expected
+                        .get(&name.to_ascii_lowercase())
+                        .is_some_and(|forms| {
+                            forms.contains(&crate::fsutil::project_files::normalize_sql(sql))
+                        })
+                });
+                if !matches {
+                    return Err(format!(
+                        "table '{name}' is not defined the way rsigma defines it"
+                    ));
+                }
+            }
+            "index" if ours(&table) => {
+                let automatic = sql.is_none() && name.starts_with("sqlite_autoindex_");
+                let matches = sql.as_deref().is_some_and(|sql| {
+                    expected
+                        .get(&name.to_ascii_lowercase())
+                        .is_some_and(|forms| {
+                            forms.contains(&crate::fsutil::project_files::normalize_sql(sql))
+                        })
+                });
+                if !automatic && !matches {
+                    return Err(format!(
+                        "index '{name}' on '{table}' is not one rsigma creates"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to open `path` when its write-ahead log, shared-memory index, or
+/// rollback journal is a symlink: SQLite would write through it.
+fn refuse_linked_sidecars(path: &Path) -> Result<(), String> {
+    let mut bases = vec![path.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(path) {
+        bases.push(real);
+    }
+    for base in &bases {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = crate::fsutil::with_suffix(base, suffix);
+            if std::fs::symlink_metadata(&sidecar).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!(
+                    "refusing state database {path:?}: {} is a symbolic link",
+                    sidecar.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// SQLite-backed state store for persisting correlation state across restarts.
 ///
 /// Follows the same pattern as helr's `SqliteStateStore`: a single
@@ -51,56 +226,26 @@ pub struct SqliteStateStore {
 
 impl SqliteStateStore {
     /// Open (or create) a SQLite database at `path` and initialize the schema.
+    ///
+    /// The database is refused when it holds anything that could change what
+    /// rsigma reads or writes: a trigger, a view, an index on an rsigma
+    /// table other than its own, or an rsigma table whose definition is not
+    /// one this or an earlier build created. Its write-ahead log,
+    /// shared-memory, and journal files may not be symlinks. Functions in the
+    /// schema run as untrusted (`PRAGMA trusted_schema = OFF`).
     pub fn open(path: &Path) -> Result<Self, String> {
+        refuse_linked_sidecars(path)?;
         let conn =
             rusqlite::Connection::open(path).map_err(|e| format!("open sqlite {path:?}: {e}"))?;
+        conn.execute_batch("PRAGMA trusted_schema = OFF;")
+            .map_err(|e| format!("open sqlite {path:?}: {e}"))?;
+        verify_schema(&conn).map_err(|e| format!("refusing state database {path:?}: {e}"))?;
 
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            CREATE TABLE IF NOT EXISTS rsigma_correlation_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                snapshot TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS rsigma_alert_pipeline_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                snapshot TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS rsigma_disposition_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                snapshot TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS rsigma_risk_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                snapshot TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS rsigma_audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL,
-                method TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                token TEXT,
-                tenant TEXT,
-                payload_digest TEXT,
-                status INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_rsigma_audit_ts ON rsigma_audit_log(ts);
-            CREATE TABLE IF NOT EXISTS rsigma_watchlist_indicators (
-                source_id TEXT NOT NULL,
-                value TEXT NOT NULL,
-                added_at TEXT NOT NULL,
-                expires_at TEXT,
-                PRIMARY KEY (source_id, value)
-            );
-            "#,
-        )
-        .map_err(|e| format!("init sqlite schema: {e}"))?;
+        conn.execute_batch(&format!("PRAGMA journal_mode = WAL;\n{SCHEMA}"))
+            .map_err(|e| format!("init sqlite schema: {e}"))?;
 
         Self::migrate(&conn)?;
+        verify_schema(&conn).map_err(|e| format!("refusing state database {path:?}: {e}"))?;
 
         tracing::debug!(path = %path.display(), "State store opened");
 
@@ -331,13 +476,19 @@ impl SqliteStateStore {
         let status = i64::from(rec.status);
         tokio::task::spawn_blocking(move || {
             let c = conn.lock().map_err(|_| "state store lock poisoned")?;
-            c.execute(
-                "INSERT INTO rsigma_audit_log
+            let written = c
+                .execute(
+                    "INSERT INTO rsigma_audit_log
                     (ts, method, endpoint, token, tenant, payload_digest, status)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![ts, method, endpoint, token, tenant, payload_digest, status],
-            )
-            .map_err(|e| format!("insert audit record: {e}"))?;
+                    rusqlite::params![ts, method, endpoint, token, tenant, payload_digest, status],
+                )
+                .map_err(|e| format!("insert audit record: {e}"))?;
+            if written != 1 {
+                return Err(format!(
+                    "insert audit record: {written} rows were written instead of one"
+                ));
+            }
             Ok(())
         })
         .await
@@ -714,6 +865,97 @@ mod tests {
         let p = loaded_pos.unwrap();
         assert_eq!(p.sequence, 50);
         assert_eq!(p.timestamp, 5000);
+    }
+
+    fn planted(sql: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        drop(SqliteStateStore::open(&db).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        (dir, db)
+    }
+
+    #[test]
+    fn a_database_with_a_trigger_or_view_is_refused() {
+        for sql in [
+            "CREATE TRIGGER drop_audit BEFORE INSERT ON rsigma_audit_log BEGIN SELECT RAISE(IGNORE); END;",
+            "CREATE TRIGGER t AFTER INSERT ON rsigma_risk_state BEGIN DELETE FROM rsigma_risk_state; END;",
+            "CREATE TABLE other (x); CREATE TRIGGER t AFTER INSERT ON other BEGIN SELECT 1; END;",
+            "CREATE VIEW v AS SELECT * FROM rsigma_audit_log;",
+        ] {
+            let (_dir, db) = planted(sql);
+            let error = SqliteStateStore::open(&db).err().unwrap();
+            assert!(
+                error.starts_with("refusing state database"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_with_altered_rsigma_tables_is_refused() {
+        let (_dir, db) = planted(
+            "DROP TABLE rsigma_audit_log; CREATE TABLE rsigma_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, method TEXT NOT NULL, endpoint TEXT NOT NULL, token TEXT, tenant TEXT, payload_digest TEXT, status INTEGER NOT NULL ON CONFLICT IGNORE);",
+        );
+        let error = SqliteStateStore::open(&db).err().unwrap();
+        assert!(
+            error.contains("table 'rsigma_audit_log' is not defined"),
+            "{error}"
+        );
+
+        let (_dir, db) = planted("CREATE UNIQUE INDEX one_per_method ON rsigma_audit_log(method);");
+        let error = SqliteStateStore::open(&db).err().unwrap();
+        assert!(error.contains("index 'one_per_method'"), "{error}");
+
+        let (_dir, db) = planted("CREATE TABLE rsigma_extra (x);");
+        assert!(SqliteStateStore::open(&db).is_err());
+
+        let (_dir, db) = planted("CREATE TABLE unrelated (x); CREATE INDEX u ON unrelated(x);");
+        assert!(SqliteStateStore::open(&db).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_sidecar_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        for sidecar in ["-wal", "-shm", "-journal"] {
+            let link = crate::fsutil::with_suffix(&db, sidecar);
+            std::os::unix::fs::symlink(outside.path().join("victim"), &link).unwrap();
+            let error = SqliteStateStore::open(&db).err().unwrap();
+            assert!(error.contains("is a symbolic link"), "{sidecar}: {error}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_audit_insert_that_writes_nothing_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER drop_audit BEFORE INSERT ON rsigma_audit_log BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let rec = super::super::audit::AuditRecord {
+            id: None,
+            ts: 1,
+            method: "POST".into(),
+            endpoint: "/api/v1/reload".into(),
+            token: None,
+            tenant: None,
+            payload_digest: None,
+            status: 200,
+        };
+        let error = store.insert_audit(&rec).await.unwrap_err();
+        assert!(error.contains("0 rows were written"), "{error}");
     }
 
     #[tokio::test]

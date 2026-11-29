@@ -24,6 +24,10 @@ Pipelines come only from the group or from `convert.defaults`, never from the ru
 
 An `output` from a project file (`./rsigma.yaml`, `./rsigma.yml`, or `.rsigmarc`) must stay inside the directory holding that file, so building in a cloned repository cannot write elsewhere. When the output or its manifest resolves outside the project through `..`, an absolute path, or a symlinked directory, the key is ignored with a warning naming it (`convert.defaults.output` or `convert.groups.<name>.output`), and a group left without an output fails with exit `3`. At write time the command checks the path again, creates missing directories inside the project, and replaces a symlink at the output or manifest path instead of following it. Outputs from `--config`, the user or system config, and environment variables can point anywhere. See [Project config trust](../../reference/configuration.md#project-config-trust). {{ added "unreleased" }}
 
+A project output may also not lie in version-control metadata (`.git`, `.hg`, `.svn`, or a repository a `gitdir:` pointer names), and the command writes it through directories held open from the project directory down, so a directory swapped for a symlink during the build cannot redirect it. It replaces an existing query file or manifest only when a manifest `backend build` wrote sits next to it (or it is one), so the file came from an earlier build, under whichever group name or output path; any other existing file fails the group with `refusing to replace <path>` and is left alone, unless the operator sets `global.allow_project_overwrite: true`. {{ added "unreleased" }}
+
+A group whose target has no native backend runs sigma-cli. When a project file supplied the `target`, `format`, `pipelines`, or any `options` key sigma-cli would receive (in the group or through `convert.defaults`), the group fails with exit `3` and `refusing to run sigma-cli` before anything is spawned, under `--check` as well. `--allow-delegation`, `convert.allow_delegation: true` in an operator config layer, or `RSIGMA_CONVERT__ALLOW_DELEGATION=true` allows it. [`config validate`](../config/validate.md) and [`config show`](../config/show.md) list the groups a build would refuse under `refused_delegations`. {{ added "unreleased" }}
+
 ## Flags
 
 | Flag | Description |
@@ -31,6 +35,7 @@ An `output` from a project file (`./rsigma.yaml`, `./rsigma.yml`, or `.rsigmarc`
 | `--config <PATH>` | Path to an rsigma config file. Overrides config-file discovery. |
 | `--group <NAME>` | Convert only this group. Repeatable. Unknown names exit `3`. |
 | `--check` | Compare both files with what a build would write, without writing. Exits `1` on drift. |
+| `--allow-delegation` | Let groups that delegate to sigma-cli use a target, format, pipeline, or option a project config file set. {{ added "unreleased" }} |
 
 ## Configuration
 

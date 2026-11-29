@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use crate::config::{ConvertGroupPartial, manifest_path};
 use crate::exit_code::{CONFIG_ERROR, FINDINGS, RULE_ERROR};
-use crate::fsutil::{atomic_write, path_within, write_confined};
+use crate::fsutil::project_files::is_manifest;
+use crate::fsutil::{ProjectTarget, atomic_write};
 use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{ManifestDocument, manifest_documents};
 
@@ -42,6 +43,17 @@ pub(crate) struct BackendBuildArgs {
     /// differs from what a build would write.
     #[arg(long)]
     pub check: bool,
+
+    /// Let groups that delegate to sigma-cli use a target, format, pipeline,
+    /// or option set by a project config file (`./rsigma.yaml`, `.rsigmarc`).
+    #[arg(long)]
+    pub allow_delegation: bool,
+}
+
+/// What the operator allowed, from flags and operator config layers.
+struct BuildPolicy {
+    allow_delegation: bool,
+    allow_overwrite: bool,
 }
 
 /// Manifest written next to each group's query output.
@@ -161,6 +173,14 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
         process::exit(CONFIG_ERROR);
     }
     let specs = config.rulesets.clone().unwrap_or_default();
+    let policy = BuildPolicy {
+        allow_delegation: args.allow_delegation || convert.allow_delegation.unwrap_or(false),
+        allow_overwrite: config
+            .global
+            .as_ref()
+            .and_then(|g| g.allow_project_overwrite)
+            .unwrap_or(false),
+    };
 
     let selected: BTreeSet<String> = if args.groups.is_empty() {
         groups.keys().cloned().collect()
@@ -187,7 +207,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
     for name in selected {
         let group = &groups[&name];
         let effective = convert.effective(group);
-        match build_group(&name, &effective, &specs, &ctx) {
+        match build_group(&name, &effective, &specs, &ctx, &policy) {
             GroupResult::Converted(output) => {
                 let status = if args.check {
                     let drifted = check_group(&output);
@@ -203,7 +223,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
                         "drifted".to_string()
                     }
                 } else {
-                    match write_group(&output) {
+                    match write_group(&output, &policy) {
                         Ok(written) => {
                             if written {
                                 "written".to_string()
@@ -238,7 +258,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
                             path,
                         });
                     }
-                } else if let Err(error) = write_group(&output) {
+                } else if let Err(error) = write_group(&output, &policy) {
                     eprintln!("error: group '{name}': {error}");
                     config_failed = true;
                 }
@@ -318,6 +338,7 @@ fn build_group(
     group: &ConvertGroupPartial,
     specs: &BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
     ctx: &OutputCtx,
+    policy: &BuildPolicy,
 ) -> GroupResult {
     let Some(ruleset_name) = group.ruleset.as_deref() else {
         return GroupResult::ConfigFailed("no ruleset is set".to_string());
@@ -452,6 +473,10 @@ fn build_group(
         };
     }
 
+    if let Some(message) = refused_delegation(group, policy.allow_delegation) {
+        return GroupResult::ConfigFailed(message);
+    }
+
     // Delegated targets are materialized so sigma-cli reads a stable tree.
     let materialized = match crate::ruleset::build::materialize_temp(&resolved, spec) {
         Ok(dir) => dir,
@@ -518,6 +543,52 @@ fn build_group(
         output_root: group.output_root.clone(),
         query_text: delegated.raw,
     })
+}
+
+/// Every configured group a build would refuse to hand to sigma-cli, as
+/// `(group, message)` in group name order. `allowed` is the operator's
+/// `--allow-delegation`, which `config validate` and `config show` lack.
+pub(crate) fn refused_delegations(
+    config: &crate::config::RsigmaConfigPartial,
+    allowed: bool,
+) -> Vec<(String, String)> {
+    let Some(convert) = config.convert.as_ref() else {
+        return Vec::new();
+    };
+    let allowed = allowed || convert.allow_delegation.unwrap_or(false);
+    convert
+        .groups
+        .iter()
+        .flatten()
+        .filter_map(|(name, group)| {
+            let effective = convert.effective(group);
+            let target = effective.target.as_deref()?;
+            let options: HashMap<String, String> = effective
+                .options
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if try_native_backend(target, &options).is_some() {
+                return None;
+            }
+            refused_delegation(&effective, allowed).map(|message| (name.clone(), message))
+        })
+        .collect()
+}
+
+/// Why `group`, which delegates to sigma-cli, may not run: sigma-cli would
+/// receive a target, format, pipeline, or option from a project config file
+/// and the operator has not allowed that. `None` when it may run.
+pub(crate) fn refused_delegation(group: &ConvertGroupPartial, allowed: bool) -> Option<String> {
+    let keys = group.delegated_project_values();
+    if allowed || keys.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "refusing to run sigma-cli: its {} come from a project config file; allow it with convert.allow_delegation: true in --config, the user or system config, RSIGMA_CONVERT__ALLOW_DELEGATION=true, or --allow-delegation",
+        keys.join(", ")
+    ))
 }
 
 /// Conversion outcomes indexed for matching back to ruleset documents.
@@ -610,7 +681,7 @@ fn check_group(output: &GroupOutput) -> Vec<String> {
 }
 
 /// Write the query output and manifest. Returns whether anything changed.
-fn write_group(output: &GroupOutput) -> Result<bool, String> {
+fn write_group(output: &GroupOutput, policy: &BuildPolicy) -> Result<bool, String> {
     let manifest = manifest_path(&output.output);
     let contents = manifest_contents(&output.manifest);
     let mut changed = false;
@@ -618,18 +689,34 @@ fn write_group(output: &GroupOutput) -> Result<bool, String> {
         (&output.output, output.query_text.as_str()),
         (&manifest, contents.as_str()),
     ] {
-        if write_if_changed(path, text, output.output_root.as_deref())? {
+        if write_if_changed(
+            path,
+            text,
+            output.output_root.as_deref(),
+            policy.allow_overwrite,
+        )? {
             changed = true;
         }
     }
     Ok(changed)
 }
 
+/// Largest manifest read back to recognize an earlier build's files.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Write `text` to `path` unless it already holds it. A path from a project
-/// file goes through [`write_confined`], so it cannot leave `root` through
-/// `..`, an absolute path, or a symlinked directory, and a symlink at the
-/// path itself is replaced rather than followed.
-fn write_if_changed(path: &Path, text: &str, root: Option<&Path>) -> Result<bool, String> {
+/// file goes through a [`ProjectTarget`]: it cannot leave `root` or reach
+/// version-control metadata, a symlink at the path itself is replaced rather
+/// than followed, and an existing file is replaced only when it is an
+/// earlier build's output (it is a manifest, or a manifest sits next to it)
+/// or `allow_overwrite` is set. Any group's manifest counts, so renaming a
+/// group or its output path keeps working.
+fn write_if_changed(
+    path: &Path,
+    text: &str,
+    root: Option<&Path>,
+    allow_overwrite: bool,
+) -> Result<bool, String> {
     let Some(root) = root else {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -644,12 +731,31 @@ fn write_if_changed(path: &Path, text: &str, root: Option<&Path>) -> Result<bool
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         return Ok(true);
     };
-    let unchanged = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && fs::read(path).is_ok_and(|existing| existing == text.as_bytes());
-    if unchanged && path_within(path, root) {
+    let target = ProjectTarget::open(path, root)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    if target
+        .read_sibling(target.name(), text.len() as u64)
+        .is_some_and(|existing| existing == text.as_bytes())
+    {
         return Ok(false);
     }
-    write_confined(path, text, root)
+    target.check_replace(allow_overwrite, |target, file| {
+        let mut own = Vec::new();
+        let own_is_manifest = std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_MANIFEST_BYTES),
+            &mut own,
+        )
+        .is_ok()
+            && is_manifest(&own);
+        let mut manifest = target.name().to_os_string();
+        manifest.push(crate::config::MANIFEST_SUFFIX);
+        own_is_manifest
+            || target
+                .read_sibling(&manifest, MAX_MANIFEST_BYTES)
+                .is_some_and(|contents| is_manifest(&contents))
+    })?;
+    target
+        .replace(text.as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(true)
 }
@@ -657,14 +763,22 @@ fn write_if_changed(path: &Path, text: &str, root: Option<&Path>) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Merge;
 
     #[test]
     fn a_rooted_write_creates_missing_directories_and_skips_unchanged_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("build/deep/q.txt");
-        assert!(write_if_changed(&path, "q", Some(dir.path())).unwrap());
-        assert!(!write_if_changed(&path, "q", Some(dir.path())).unwrap());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "q");
+        fs::create_dir_all(dir.path().join("build/deep")).unwrap();
+        fs::write(
+            manifest_path(&path),
+            r#"{"manifest_version":1,"group":"g","output":"build/q.txt","rules":[]}"#,
+        )
+        .unwrap();
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
+        assert!(!write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
+        assert!(write_if_changed(&path, "q2", Some(dir.path()), false).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "q2");
     }
 
     #[test]
@@ -672,9 +786,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         fs::create_dir(&root).unwrap();
-        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root)).unwrap_err();
+        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root), false).unwrap_err();
         assert!(error.contains("resolves outside"), "{error}");
         assert!(!dir.path().join("q.txt").exists());
+    }
+
+    #[test]
+    fn a_rooted_write_refuses_to_replace_a_file_no_build_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "mine").unwrap();
+        let error = write_if_changed(&path, "q", Some(dir.path()), false).unwrap_err();
+        assert!(error.starts_with("refusing to replace"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+
+        fs::write(
+            manifest_path(&path),
+            r#"{"group":"g","output":"notes.txt"}"#,
+        )
+        .unwrap();
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).is_err());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), true).unwrap());
+
+        let renamed = dir.path().join("renamed.txt");
+        fs::write(&renamed, "old query").unwrap();
+        fs::write(
+            manifest_path(&renamed),
+            r#"{"manifest_version":1,"group":"old_name","output":"elsewhere.txt","rules":[]}"#,
+        )
+        .unwrap();
+        assert!(write_if_changed(&renamed, "q", Some(dir.path()), false).unwrap());
+        assert!(write_if_changed(&manifest_path(&renamed), "{}", Some(dir.path()), false).unwrap());
+    }
+
+    #[test]
+    fn a_rooted_write_never_touches_version_control_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        for target in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/../.git/x",
+            ".GIT/x",
+        ] {
+            let path = dir.path().join(target);
+            assert!(
+                write_if_changed(&path, "q", Some(dir.path()), true).is_err(),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
     }
 
     #[cfg(unix)]
@@ -684,10 +850,38 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("build")).unwrap();
         let path = dir.path().join("build/q.txt");
-        assert!(write_if_changed(&path, "q", Some(dir.path())).is_err());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).is_err());
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
 
-        assert!(write_if_changed(&path, "q", None).unwrap());
+        assert!(write_if_changed(&path, "q", None, false).unwrap());
         assert!(outside.path().join("q.txt").is_file());
+    }
+
+    fn delegated_group(yaml: &str) -> ConvertGroupPartial {
+        let mut group: ConvertGroupPartial = yaml_serde::from_str(yaml).unwrap();
+        group.mark_project_values();
+        group
+    }
+
+    #[test]
+    fn delegation_is_refused_for_project_values_unless_allowed() {
+        let group = delegated_group("ruleset: r\ntarget: splunk\noutput: build/q.txt\n");
+        let message = refused_delegation(&group, false).unwrap();
+        assert!(
+            message.contains("its target come from a project config file"),
+            "{message}"
+        );
+        assert!(refused_delegation(&group, true).is_none());
+
+        let operator: ConvertGroupPartial =
+            yaml_serde::from_str("ruleset: r\ntarget: splunk\noutput: build/q.txt\n").unwrap();
+        assert!(refused_delegation(&operator, false).is_none());
+        let project_defaults = delegated_group("pipelines: [evil.yml]\noptions:\n  k: v\n");
+        let merged = project_defaults.merge(operator);
+        let message = refused_delegation(&merged, false).unwrap();
+        assert!(
+            message.contains("its pipelines, options.k come from"),
+            "{message}"
+        );
     }
 }

@@ -639,7 +639,7 @@ fn build_lint_config(
                 process::exit(crate::exit_code::CONFIG_ERROR);
             }
         }
-    } else if let Some(found) = LintConfig::find_in_ancestors(path) {
+    } else if let Some(found) = crate::config::discovered_lint_config(path) {
         match LintConfig::load(&found) {
             Ok(c) => {
                 if ctx.show_progress() {

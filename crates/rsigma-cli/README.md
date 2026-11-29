@@ -151,7 +151,7 @@ rsigma config reload
 
 `engine daemon`, `engine eval`, `rule backtest`, `rule coverage`, `rule scorecard`, `rule visibility`, `rule doc`, and `rule hygiene` also support `--config <PATH>` (load only that file) and `--dry-run` (print the effective section and exit `0`).
 
-Discovery walks: `/etc/rsigma/config.yaml` (`%ProgramData%\rsigma\config.yaml` on Windows) → `~/.config/rsigma/config.yaml` → nearest `.rsigmarc` (walked up from CWD, no further than `$HOME` or the current filesystem) → `./rsigma.yaml`. A discovered file is read only when it and its directory belong to you or an administrator and other accounts cannot write it; otherwise it is skipped with a warning. Override with `--config`, which is read as given. `rsigma config path` lists every location searched. The project files (`.rsigmarc` and `./rsigma.yaml`) cannot set security-sensitive keys such as `daemon.enrichers`, `daemon.output.sinks`, `daemon.api.auth`, or `mcp.daemon_url`; rsigma ignores them with a warning, and they resolve from `--config`, the user or system file, environment variables, or flags. The full schema, environment-variable scheme (`RSIGMA_<SECTION>__<KEY>`), and secrets policy live in the [Configuration Reference](https://rsigma.io/reference/configuration/).
+Discovery walks: `/etc/rsigma/config.yaml` (`%ProgramData%\rsigma\config.yaml` on Windows) → `~/.config/rsigma/config.yaml` → nearest `.rsigmarc` (walked up from CWD, no further than the repository root, `$HOME`, or the current filesystem) → `./rsigma.yaml`. A discovered file is read only when it and its directory belong to you or an administrator and other accounts cannot write it; otherwise it is skipped with a warning. Override with `--config`, which is read as given. `rsigma config path` lists every location searched. The project files (`.rsigmarc` and `./rsigma.yaml`) cannot set security-sensitive keys such as `daemon.enrichers`, `daemon.output.sinks`, `daemon.api.auth`, `daemon.state.db`, or `mcp.daemon_url`; rsigma ignores them with a warning, and they resolve from `--config`, the user or system file, environment variables, or flags. Outputs a project file names stay inside the project and out of `.git`, replace only files that already hold rsigma output, and cannot make `backend build` run sigma-cli with values the project chose unless the operator allows it. The full schema, environment-variable scheme (`RSIGMA_<SECTION>__<KEY>`), and secrets policy live in the [Configuration Reference](https://rsigma.io/reference/configuration/).
 
 ### `rule parse`: Parse a single rule
 
@@ -1190,7 +1190,7 @@ rsigma rule migrate-sources -p pipeline.yml -o sources.yml --dry-run         # p
 All subcommands that accept a directory path scan recursively for `.yml` and `.yaml` files only.
 
 - **Rule loading:** Files are parsed individually; parse errors are accumulated (not fatal). Rules, correlations, and filters from all files are merged into a single collection.
-- **Lint config discovery:** Walks ancestor directories from the target path upward, looking for `.rsigma-lint.yml` or `.rsigma-lint.yaml`. The `--config` flag overrides auto-discovery.
+- **Lint config discovery:** Walks ancestor directories from the target path upward, looking for `.rsigma-lint.yml` or `.rsigma-lint.yaml`, no higher than the working directory for a relative path or `$HOME` and the current filesystem for an absolute one. A config above the checkout being linted is skipped when another account could have written it. The `--config` flag overrides auto-discovery.
 
 ## Event Input Modes
 

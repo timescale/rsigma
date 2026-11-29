@@ -1,6 +1,7 @@
 //! Ruleset build planning, writing, and drift checks.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,9 @@ use super::lock::{
     LOCK_VERSION, LockedDocument, LockedOverlayFile, LockedSource, Lockfile, content_sha256,
     lock_path, sha256_hex, source_digest, spec_digest,
 };
-use crate::fsutil::write_no_follow;
+use crate::fsutil::project_files::is_lockfile;
+use crate::fsutil::{ConfinedDir, EntryKind, entry_holds, open_output_dir, replace_entry};
+use crate::output::ProjectOutput;
 
 /// One file a build would write, relative to the output directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +340,20 @@ fn lockfile_contents(lock: &Lockfile) -> String {
     text
 }
 
+/// The generated `.yml` files in `dir` (one of [`GENERATED_DIRS`], named
+/// `name`) that the plan no longer lists, relative to the output directory.
+fn stale_in(dir: &ConfinedDir, name: &str, desired: &BTreeSet<PathBuf>) -> Vec<OsString> {
+    let Ok(entries) = dir.names() else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|entry| Path::new(entry).extension().and_then(|e| e.to_str()) == Some("yml"))
+        .filter(|entry| matches!(dir.kind(entry), Ok(EntryKind::File | EntryKind::Symlink)))
+        .filter(|entry| !desired.contains(&Path::new(name).join(entry)))
+        .collect()
+}
+
 fn stale_outputs(dir: &Path, desired: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut stale = Vec::new();
     for name in GENERATED_DIRS {
@@ -370,6 +387,9 @@ fn stale_outputs(dir: &Path, desired: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
 /// The subdirectories a build generates documents into.
 const GENERATED_DIRS: [&str; 3] = ["rules", "correlations", "filters"];
 
+/// The lockfile's name inside the output directory.
+const LOCK_FILE: &str = "ruleset.lock.json";
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
@@ -380,47 +400,71 @@ fn holds(path: &Path, contents: &str) -> bool {
         && fs::read(path).is_ok_and(|existing| existing == contents.as_bytes())
 }
 
+/// Largest lockfile read back to recognize an earlier build of a ruleset.
+const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Write the planned files and lockfile into `dir`.
 ///
 /// Refuses a non-empty directory without a lockfile unless `force` is set, and
 /// only deletes stale `.yml` files inside the three generated subdirectories.
-/// Every entry it touches is physically inside `dir`: a generated
-/// subdirectory that is a symlink is refused, and a symlink where a file
-/// goes is replaced rather than followed.
+/// The directory and its generated subdirectories are held open while they
+/// are written (see [`ConfinedDir`]), so every entry the build touches is
+/// physically inside `dir` even if the tree changes during the build: a
+/// generated subdirectory that is a symlink is refused, and a symlink where a
+/// file goes is replaced rather than followed.
+///
+/// With `project` (a project config file named `dir`), `dir` must also stay
+/// inside that project and out of version-control metadata at the moment it
+/// is opened, and a non-empty `dir` is written into only when it holds a
+/// lockfile `ruleset build` wrote (for this ruleset or under an earlier
+/// name), `force` is set, or the operator allowed overwrites.
 pub(crate) fn write_output(
     dir: &Path,
     plan: &[PlannedFile],
     lock: &Lockfile,
     force: bool,
+    project: Option<&ProjectOutput>,
 ) -> Result<WriteSummary, String> {
-    if dir.exists() {
-        let non_empty = fs::read_dir(dir)
-            .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
-            .next()
-            .is_some();
-        let has_lock = fs::symlink_metadata(lock_path(dir)).is_ok_and(|m| m.is_file());
-        if non_empty && !has_lock && !force {
-            return Err(format!(
+    let out = open_output_dir(dir, project.map(|p| p.root.as_path()))
+        .map_err(|error| format!("cannot write {}: {error}", dir.display()))?;
+    let lock_name = OsStr::new(LOCK_FILE);
+    let non_empty = !out
+        .names()
+        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
+        .is_empty();
+    let has_lock = matches!(out.kind(lock_name), Ok(EntryKind::File));
+    let lock_matches = has_lock
+        && project.is_none_or(|_| {
+            read_capped(&out, lock_name, MAX_LOCK_BYTES)
+                .is_some_and(|contents| is_lockfile(&contents))
+        });
+    let allowed = force || project.is_some_and(|p| p.allow_overwrite);
+    if non_empty && !lock_matches && !allowed {
+        return Err(if has_lock {
+            format!(
+                "{} holds a ruleset.lock.json that ruleset build did not write; pass --force to write into it",
+                dir.display()
+            )
+        } else {
+            format!(
                 "{} is not empty and has no ruleset.lock.json; pass --force to write into it",
                 dir.display()
-            ));
-        }
+            )
+        });
     }
 
-    fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-    let real_dir = dir
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve {}: {error}", dir.display()))?;
+    let mut subdirs: BTreeMap<&str, ConfinedDir> = BTreeMap::new();
     for name in GENERATED_DIRS {
-        let path = real_dir.join(name);
-        if is_symlink(&path) {
+        if matches!(out.kind(OsStr::new(name)), Ok(EntryKind::Symlink)) {
             return Err(format!(
                 "refusing to write through {}: it is a symlink",
                 dir.join(name).display()
             ));
         }
-        fs::create_dir_all(&path)
+        let sub = out
+            .child(OsStr::new(name), true)
             .map_err(|error| format!("cannot create {}: {error}", dir.join(name).display()))?;
+        subdirs.insert(name, sub);
     }
 
     let mut summary = WriteSummary {
@@ -431,35 +475,59 @@ pub(crate) fn write_output(
     };
 
     for file in plan {
-        let path = real_dir.join(&file.rel);
-        if holds(&path, &file.contents) {
+        let (Some(sub), Some(name)) = (
+            file.rel
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .and_then(|parent| subdirs.get(parent)),
+            file.rel.file_name(),
+        ) else {
+            return Err(format!(
+                "cannot write {}: not in a generated directory",
+                dir.join(&file.rel).display()
+            ));
+        };
+        if entry_holds(sub, name, file.contents.as_bytes()) {
             summary.unchanged += 1;
             continue;
         }
-        write_no_follow(&path, &file.contents)
+        replace_entry(sub, name, file.contents.as_bytes())
             .map_err(|error| format!("cannot write {}: {error}", dir.join(&file.rel).display()))?;
         summary.written += 1;
     }
 
     let desired: BTreeSet<PathBuf> = plan.iter().map(|file| file.rel.clone()).collect();
-    for rel in stale_outputs(&real_dir, &desired) {
-        let path = real_dir.join(&rel);
-        fs::remove_file(&path)
-            .map_err(|error| format!("cannot remove {}: {error}", dir.join(&rel).display()))?;
-        summary.removed += 1;
+    for (name, sub) in &subdirs {
+        for stale in stale_in(sub, name, &desired) {
+            sub.remove_file(&stale).map_err(|error| {
+                format!(
+                    "cannot remove {}: {error}",
+                    dir.join(name).join(&stale).display()
+                )
+            })?;
+            summary.removed += 1;
+        }
     }
 
-    let lock_file = lock_path(&real_dir);
     let contents = lockfile_contents(lock);
-    if holds(&lock_file, &contents) {
+    if entry_holds(&out, lock_name, contents.as_bytes()) {
         summary.unchanged += 1;
     } else {
-        write_no_follow(&lock_file, &contents)
+        replace_entry(&out, lock_name, contents.as_bytes())
             .map_err(|error| format!("cannot write {}: {error}", lock_path(dir).display()))?;
         summary.written += 1;
     }
 
     Ok(summary)
+}
+
+/// Read the regular file `name` in `dir`, up to `limit` bytes. `None` when it
+/// is missing, a link, or larger.
+fn read_capped(dir: &ConfinedDir, name: &OsStr, limit: u64) -> Option<Vec<u8>> {
+    let file = dir.open_regular(name).ok()??;
+    let mut contents = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut contents).ok()?;
+    (contents.len() as u64 <= limit).then_some(contents)
 }
 
 /// Paths whose contents differ from what a build would write, including stale
@@ -499,7 +567,7 @@ pub(crate) fn materialize_temp(
     let dir = tempfile::tempdir()
         .map_err(|error| format!("cannot create a temporary directory: {error}"))?;
     let (plan, lock) = plan_output(resolved, spec)?;
-    write_output(dir.path(), &plan, &lock, true)?;
+    write_output(dir.path(), &plan, &lock, true, None)?;
     Ok(dir)
 }
 
@@ -579,6 +647,128 @@ mod tests {
             "{}",
             files[0].contents
         );
+    }
+
+    fn one_rule_plan() -> (tempfile::TempDir, Vec<PlannedFile>, Lockfile) {
+        let (dir, resolved, spec) = resolve_one(
+            "title: Whoami\nid: aaaaaaaa-0000-4000-8000-000000000004\nlogsource:\n    product: windows\ndetection:\n    selection:\n        Image: x\n    condition: selection\n",
+        );
+        let (plan, lock) = plan_output(&resolved, &spec).unwrap();
+        (dir, plan, lock)
+    }
+
+    fn project(root: &Path) -> ProjectOutput {
+        ProjectOutput {
+            root: root.to_path_buf(),
+            allow_overwrite: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_output_linked_outside_after_loading_is_refused() {
+        let (_rules, plan, lock) = one_rule_plan();
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("build")).unwrap();
+        let project = project(root.path());
+        let error = write_output(
+            &root.path().join("build"),
+            &plan,
+            &lock,
+            true,
+            Some(&project),
+        )
+        .unwrap_err();
+        assert!(error.contains("resolves outside"), "{error}");
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_project_output_in_version_control_metadata_is_refused() {
+        let (_rules, plan, lock) = one_rule_plan();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        let project = project(root.path());
+        let error = write_output(
+            &root.path().join(".git/build"),
+            &plan,
+            &lock,
+            true,
+            Some(&project),
+        )
+        .unwrap_err();
+        assert!(error.contains("version-control metadata"), "{error}");
+        assert!(!root.path().join(".git/build").exists());
+    }
+
+    #[test]
+    fn a_project_output_needs_a_lockfile_ruleset_build_wrote() {
+        let (_rules, plan, lock) = one_rule_plan();
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("build");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("ruleset.lock.json"), r#"{"name":"package"}"#).unwrap();
+        let project = project(root.path());
+        let error = write_output(&out, &plan, &lock, false, Some(&project)).unwrap_err();
+        assert!(
+            error.contains("that ruleset build did not write"),
+            "{error}"
+        );
+        assert!(write_output(&out, &plan, &lock, false, None).is_ok());
+        assert!(write_output(&out, &plan, &lock, false, Some(&project)).is_ok());
+
+        std::fs::write(
+            out.join("ruleset.lock.json"),
+            r#"{"lock_version":1,"ruleset":"renamed_from","documents":[]}"#,
+        )
+        .unwrap();
+        assert!(write_output(&out, &plan, &lock, false, Some(&project)).is_ok());
+
+        let allowed = ProjectOutput {
+            allow_overwrite: true,
+            ..project
+        };
+        std::fs::write(out.join("ruleset.lock.json"), "{}").unwrap();
+        assert!(write_output(&out, &plan, &lock, false, Some(&allowed)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_changing_during_builds_never_receives_writes_outside() {
+        let (_rules, plan, lock) = one_rule_plan();
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out = root.path().join("build");
+        let project = project(root.path());
+        write_output(&out, &plan, &lock, false, Some(&project)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let (rules, parked, outside) = (
+                out.join("rules"),
+                out.join("parked"),
+                outside.path().to_path_buf(),
+            );
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if std::fs::rename(&rules, &parked).is_ok() {
+                        let _ = std::os::unix::fs::symlink(&outside, &rules);
+                        std::thread::yield_now();
+                        let _ = std::fs::remove_file(&rules);
+                        let _ = std::fs::rename(&parked, &rules);
+                    }
+                }
+            })
+        };
+        for _ in 0..300 {
+            let _ =
+                std::fs::remove_file(out.join("rules/aaaaaaaa-0000-4000-8000-000000000004.yml"));
+            let _ = write_output(&out, &plan, &lock, false, Some(&project));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
     }
 
     #[test]

@@ -111,6 +111,11 @@ pub(crate) struct BacktestArgs {
     #[arg(long = "findings", value_name = "PATH")]
     pub findings: Option<PathBuf>,
 
+    /// The project `findings` came from, when `backtest.findings` in a
+    /// project config file set it.
+    #[arg(skip)]
+    pub findings_project: Option<crate::output::ProjectOutput>,
+
     /// Finding wire shape written to `--findings`: `native` (default) or `ocsf`.
     #[arg(long = "finding-format", value_parser = ["native", "ocsf"])]
     pub finding_format: Option<String>,
@@ -145,6 +150,8 @@ fn overlay_backtest_config(
         )
     };
 
+    let origin = base.origin;
+    let global = base.global;
     if let Some(bt) = base.backtest {
         let cli_rules = explicit("rules");
         let cli_ruleset = explicit("ruleset");
@@ -219,6 +226,10 @@ fn overlay_backtest_config(
             && let Some(v) = bt.findings
         {
             args.findings = Some(v);
+            args.findings_project = crate::output::ProjectOutput::from_origin(
+                origin.backtest_findings.clone(),
+                global.as_ref(),
+            );
         }
         if !explicit("finding_format")
             && let Some(v) = bt.finding_format
@@ -262,7 +273,10 @@ pub(crate) fn cmd_backtest(args: BacktestArgs, ctx: OutputCtx) -> i32 {
         if let Some(code) = findings_path_collision(findings, &args) {
             return code;
         }
-        Some(crate::output::OutputFile::create(findings.clone()))
+        Some(crate::output::OutputFile::open(
+            findings.clone(),
+            args.findings_project.as_ref(),
+        ))
     } else {
         None
     };

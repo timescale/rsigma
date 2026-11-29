@@ -14,7 +14,7 @@ From highest to lowest:
 
 1. **CLI flags** on the command line (e.g. `--rules /tmp/r`).
 2. **Environment variables**: uniform `RSIGMA_<SECTION>__<KEY>` (see [Environment layer](#environment-layer)) plus the legacy clap-bound names listed in [Environment Variables](environment-variables.md).
-3. **Project config**: `./rsigma.yaml` (or `./rsigma.yml`) in the current directory, then the nearest `.rsigmarc` found by walking up from the current directory. The walk stops after `$HOME` and does not leave the filesystem the current directory is on. {{ added "unreleased" }} Project files cannot set the security-sensitive keys listed in [Project config trust](#project-config-trust); those are ignored with a warning and resolve from the other layers. {{ added "0.27.0" }}
+3. **Project config**: `./rsigma.yaml` (or `./rsigma.yml`) in the current directory, then the nearest `.rsigmarc` found by walking up from the current directory. The walk stops after `$HOME` and does not leave the filesystem the current directory is on. {{ added "unreleased" }} It also stops after the root of the checkout, a directory holding `.git` (a directory, or the file a worktree or submodule has), `.hg`, or `.svn`, so a `.rsigmarc` above the repository is never read. {{ added "unreleased" }} Project files cannot set the security-sensitive keys listed in [Project config trust](#project-config-trust); those are ignored with a warning and resolve from the other layers. {{ added "0.27.0" }}
 4. **User config**: `$XDG_CONFIG_HOME/rsigma/config.yaml` (defaulting to `~/.config/rsigma/config.yaml`).
 5. **System config**: `/etc/rsigma/config.yaml` on Linux and macOS, `%ProgramData%\rsigma\config.yaml` (usually `C:\ProgramData\rsigma\config.yaml`) on Windows. {{ added "unreleased" }}
 6. **Compiled defaults** baked into the binary.
@@ -84,13 +84,21 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `daemon.input.nats_tenants` | Declares the tenant of each NATS subscription. {{ added "0.28.0" }} |
 | `daemon.nats.consumer_group` | Joins another deployment's durable consumer and pulls its messages. |
 | `daemon.api.addr` | Unless it is a loopback `host:port` (`127.0.0.1`, `::1`, `localhost`) or a `unix://` path inside the project. Client commands such as `engine incidents export` send the API token to this address, and the daemon binds it. |
-| `daemon.state.db` | Only when it resolves outside the project. The daemon creates and writes the SQLite file there. The SQLite `-wal`, `-shm`, and `-journal` files next to it must resolve inside the project too. {{ added "unreleased" }} |
+| `daemon.state.db` | Always, even inside the project. The daemon restores correlation, alert, and risk state from the database and keeps the audit trail in it, and a database a checkout ships could carry triggers or altered tables. {{ added "unreleased" }} |
+| `daemon.alert_pipeline` | The alert-pipeline file sets the NATS subject incidents are published to and the limits on silences. {{ added "unreleased" }} |
+| `daemon.risk` | The risk file sets the NATS subjects risk events and incidents are published to. {{ added "unreleased" }} |
+| `daemon.api.tls.cert` | A certificate and key a checkout ships are known to whoever wrote them, who could then impersonate the API to its clients. {{ added "unreleased" }} |
+| `daemon.api.tls.key` | The same, for the private key. {{ added "unreleased" }} |
+| `daemon.stix_store` | `type: stix` enrichers read indicators and their markings from this store. {{ added "unreleased" }} |
+| `daemon.stix_store_allow_custom` | Widens what the STIX store loads. {{ added "unreleased" }} |
 | `eval.output` | Only when it resolves outside the project. `engine eval` creates or truncates the file. |
 | `backtest.findings` | Only when it resolves outside the project. `rule backtest` creates or truncates the file. {{ added "unreleased" }} |
 | `scorecard.report` | Only when it resolves outside the project. `rule scorecard` creates or truncates the file. |
 | `convert.defaults.output` | Only when it, or the `<output>.manifest.json` written next to it, resolves outside the project. `backend build` creates or replaces both files. {{ added "unreleased" }} |
 | `convert.groups.*.output` | The same check for each group's `output`. The warning names the group, such as `convert.groups.linux_edge.output`. {{ added "unreleased" }} |
 | `rulesets.*.output` | Only when it resolves outside the project. `ruleset build` writes the directory and deletes stale generated files in it. The warning names the ruleset. {{ added "unreleased" }} |
+| `convert.allow_delegation` | Lets `backend build` hand sigma-cli a target, format, pipeline, or option a project file set. {{ added "unreleased" }} |
+| `global.allow_project_overwrite` | Lets an output a project file names replace a file rsigma did not write. {{ added "unreleased" }} |
 | `daemon.api.auth` | A planted token could name any environment variable, such as `HOME`, as its secret, and a project `auth` block replaces the operator's. |
 | `daemon.api.allowed_hosts` | Widens the `Host` headers the API accepts, which reopens the API to DNS-rebinding pages. {{ added "unreleased" }} |
 | `daemon.api.allow_unauthenticated` | Serves the API without authentication on a non-loopback address. |
@@ -109,11 +117,17 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `scorecard.metrics` | Only when it is a URL, which `rule scorecard` fetches. A local exposition snapshot is kept. {{ added "unreleased" }} |
 | `hygiene.metrics` | Only when it is a URL, which `rule hygiene` fetches. A local exposition snapshot is kept. {{ added "unreleased" }} |
 
-The boolean opt-ins in the table (`mcp.allow_unconfined_paths`, `mcp.allow_sigma_cli`, `mcp.allow_operate_writes`, `daemon.api.allow_unauthenticated`, `daemon.api.tls.allow_plaintext`, `daemon.tap.enabled`, `daemon.tail.enabled`, `daemon.capture.enabled`, and `daemon.engine.allow_remote_include`) are ignored only when a project file sets them to `true`. A project file may still set them to `false`. {{ added "0.27.0" }}
+The boolean opt-ins in the table (`mcp.allow_unconfined_paths`, `mcp.allow_sigma_cli`, `mcp.allow_operate_writes`, `daemon.api.allow_unauthenticated`, `daemon.api.tls.allow_plaintext`, `daemon.tap.enabled`, `daemon.tail.enabled`, `daemon.capture.enabled`, and `daemon.engine.allow_remote_include`) are ignored only when a project file sets them to `true`. A project file may still set them to `false`. {{ added "0.27.0" }} The same holds for `daemon.stix_store_allow_custom`, `convert.allow_delegation`, and `global.allow_project_overwrite`. {{ added "unreleased" }}
 
 A path is inside the project when it resolves under the directory holding the project file. Relative paths resolve against the working directory, as the commands that open them do. Every existing component is resolved as it is reached, so `..`, absolute paths, and symlinks (or Windows junctions) anywhere along the path count, and `..` after a directory that does not exist yet folds back into its parent the way it will once the directory is created. On Windows the path is first normalized the way Win32 opens it, so another drive, a drive-relative path such as `D:out`, a `\\?\` or `\\.\` prefix, and legacy device names such as `NUL` are judged by what they name. {{ added "unreleased" }}
 
-`backend build` checks a project-sourced output again when it writes: it refuses a query file or manifest whose directory leads outside the project, creates missing directories inside it, and replaces a symlink at the output path instead of writing through it. {{ added "unreleased" }}
+A symlink whose target does not exist yet counts as its target, so a dangling link inside the project that points outside it is outside. A path is also refused when it lies in version-control metadata: any directory or file name below the project directory that is `.git`, `.hg`, or `.svn` (in any letter case, and on Windows with trailing dots or spaces or an alternate data stream such as `.git::$INDEX_ALLOCATION`), a directory that holds a Git repository under another name (a `HEAD` file next to an `objects` directory or a worktree's `commondir` file), or the target of a `gitdir:` line in a `.git` file above the path. These keys are ignored with the usual warning. {{ added "unreleased" }}
+
+Outputs a project file named (`eval.output`, `backtest.findings`, `scorecard.report`, `convert.*.output` and its manifest, and `rulesets.*.output`) are checked again when they are written, and written through directories held open from the project directory down: on Unix through directory descriptors opened without following links, on Windows through handles that keep each directory from being renamed or replaced. A directory swapped for a symlink after the check therefore cannot redirect the write, and a symlink or hard link at the output path is replaced instead of written through. {{ added "unreleased" }}
+
+Such an output also does not replace an existing file that is not an earlier run's output. `backend build` replaces a query file or manifest when a manifest `backend build` wrote sits next to it (whichever group or output path wrote it, so renaming either keeps working), and `ruleset build` writes into a non-empty directory when it holds a `ruleset.lock.json` that `ruleset build` wrote, under any ruleset name (or with `--force`). `eval.output`, `backtest.findings`, and `scorecard.report` are replaced when it holds output of the same kind: an empty file; for `eval.output` and `backtest.findings`, a table, CSV, or TSV that starts with the header row `engine eval` prints, or JSON values (one per line or pretty-printed) that are each an rsigma detection, correlation, or OCSF finding, with a cut-off last value accepted when a complete one precedes it or it opens with `rule_title`; for `scorecard.report`, a Markdown or HTML scorecard report, or the start of one. So a committed output regenerated in CI, or one an interrupted run left half-written, is replaced, while source files, dotfiles, and documents are not. rsigma also records a SHA-256 of each such file it writes in `$XDG_STATE_HOME/rsigma/artifacts` (default `~/.local/state/rsigma/artifacts`, or the local application data folder on Windows) and replaces a file whose bytes it recorded. Anything else fails with `refusing to replace <path>` and leaves the file alone. To let project outputs replace any file, set `global.allow_project_overwrite: true` in `--config`, the user or system config, or `RSIGMA_GLOBAL__ALLOW_PROJECT_OVERWRITE=true`. Outputs from flags and operator layers are written as before. {{ added "unreleased" }}
+
+A `backend build` group whose target has no native backend runs sigma-cli. When sigma-cli would receive a `target`, `format`, `pipelines`, or `options` value a project file set (in the group or through `convert.defaults`), the group fails with `refusing to run sigma-cli` before anything is spawned, in `build` and `build --check` alike. Native targets are unaffected. To allow it, set `convert.allow_delegation: true` in `--config`, the user or system config, or `RSIGMA_CONVERT__ALLOW_DELEGATION=true`, or pass `--allow-delegation`. [`rsigma config validate`](../cli/config/validate.md) and [`rsigma config show`](../cli/config/show.md) list such groups under `refused_delegations`. {{ added "unreleased" }}
 
 Each ignored key prints a warning naming the file:
 
@@ -137,6 +151,7 @@ global:
   log_format: text         # text | json (maps to --log-format)
   output_format: json      # json | ndjson | table | csv | tsv (maps to --output-format)
   color: auto              # auto | always | never (maps to --color)
+  # allow_project_overwrite: false   # let project-file outputs replace files rsigma did not write
 
 rulesets:
   linux_edge:
@@ -152,6 +167,7 @@ rulesets:
     output: ./build/linux_edge
 
 convert:
+  # allow_delegation: false   # let sigma-cli receive target/format/pipelines/options from project files
   defaults:
     format: default
     skip_unsupported: true
@@ -343,9 +359,9 @@ Run [`rsigma config init`](../cli/config/init.md) to scaffold a full, commented 
 
 | Section | Used by | Notes |
 |---------|---------|-------|
-| `global` | every subcommand | `global.log_format`, `global.output_format`, and `global.color`. See [Output Formats](output.md) for the format/color semantics. |
+| `global` | every subcommand | `global.log_format`, `global.output_format`, and `global.color`. See [Output Formats](output.md) for the format/color semantics. `global.allow_project_overwrite` lets outputs a project file names replace files rsigma did not write (see [Project config trust](#project-config-trust)). {{ added "unreleased" }} |
 | `rulesets` | `ruleset`, `--ruleset` commands, MCP tools | Named curation of Sigma rules: sources, selectors, dependency policy, overlays, pipelines, and build output. File-only; environment variables are ignored. See [Rulesets](../guide/rulesets.md). {{ added "0.28.0" }} |
-| `convert` | `backend build` | Named conversion groups: `ruleset`, `target`, `format`, `pipelines`, `options`, `skip_unsupported`, `without_pipeline`, `output`, and opaque `metadata` copied into the manifest. `defaults` fills unset group fields. Groups are file-only; `RSIGMA_CONVERT__DEFAULTS__*` works, but `convert.groups.*` is ignored. See [`backend build`](../cli/backend/build.md). {{ added "0.28.0" }} |
+| `convert` | `backend build` | Named conversion groups: `ruleset`, `target`, `format`, `pipelines`, `options`, `skip_unsupported`, `without_pipeline`, `output`, and opaque `metadata` copied into the manifest. `defaults` fills unset group fields. Groups are file-only; `RSIGMA_CONVERT__DEFAULTS__*` works, but `convert.groups.*` is ignored. See [`backend build`](../cli/backend/build.md). {{ added "0.28.0" }} `convert.allow_delegation` lets sigma-cli receive a target, format, pipeline, or option a project file set (see [Project config trust](#project-config-trust)). {{ added "unreleased" }} |
 | `daemon` | `engine daemon` | Mirrors every non-secret daemon flag. |
 | `daemon.rulesets` | `engine daemon` | Several named rulesets evaluated side by side. Each entry is a name or `{name, when: {schemas: [...]}}`. Conflicts with `daemon.rules`. Read once at startup. See [Rulesets](../guide/rulesets.md#several-rulesets-side-by-side). {{ added "0.28.0" }} |
 | `daemon.api.tls` | `engine daemon` | Inert unless the binary is built with the `daemon-tls` feature; otherwise `config validate` warns. |

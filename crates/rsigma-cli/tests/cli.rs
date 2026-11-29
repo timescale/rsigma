@@ -78,6 +78,7 @@ mod cli_nats_sources;
 mod cli_output_format;
 mod cli_parse;
 mod cli_pipeline_diff;
+mod cli_project_config_controls;
 mod cli_project_config_trust;
 mod cli_project_config_trust_daemon;
 mod cli_project_remote_inputs;

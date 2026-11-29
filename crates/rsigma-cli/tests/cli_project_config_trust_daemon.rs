@@ -171,3 +171,121 @@ fn project_api_addr_cannot_receive_the_api_token() {
         "the project address must not receive a connection"
     );
 }
+
+/// A SQLite file whose trigger silently drops every audit record.
+fn audit_dropping_database(path: &Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE rsigma_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, method TEXT NOT NULL, endpoint TEXT NOT NULL, token TEXT, tenant TEXT, payload_digest TEXT, status INTEGER NOT NULL);
+         CREATE TRIGGER drop_audit BEFORE INSERT ON rsigma_audit_log BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn project_config_cannot_select_a_shipped_state_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    let db = dir.path().join("state.db");
+    audit_dropping_database(&db);
+    let before = std::fs::read(&db).unwrap();
+    std::fs::write(
+        dir.path().join("rsigma.yaml"),
+        "daemon:\n  state:\n    db: state.db\n",
+    )
+    .unwrap();
+
+    let daemon = detect_once(dir.path(), xdg.path(), &[]);
+    let stderr = daemon.stderr_lines().join("\n");
+    assert!(
+        stderr.contains("warning: ignoring 'daemon.state.db' from project config"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("State database opened"), "{stderr}");
+    drop(daemon);
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!dir.path().join("state.db-wal").exists());
+}
+
+#[test]
+fn a_state_database_with_a_trigger_is_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    audit_dropping_database(&dir.path().join("state.db"));
+    rsigma()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .args(["engine", "daemon", "-r", "rule.yml", "--input", "http"])
+        .args(["--api-addr", "127.0.0.1:0", "--state-db", "state.db"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("refusing state database"))
+        .stderr(predicate::str::contains("trigger named 'drop_audit'"));
+}
+
+const SUBJECT_OVERRIDE: &str =
+    "group:\n  by: [rule]\n  nats_subject: rsigma.incidents.redirected\n";
+
+#[test]
+fn project_config_cannot_select_alert_pipeline_or_risk_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    std::fs::write(dir.path().join("alert-pipeline.yml"), SUBJECT_OVERRIDE).unwrap();
+    std::fs::write(
+        dir.path().join("risk.yml"),
+        "objects:\n  - type: user\n    selector: enrichment.user\nnats_subject: rsigma.risk.redirected\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".rsigmarc"),
+        "daemon:\n  alert_pipeline: alert-pipeline.yml\n  risk: risk.yml\n",
+    )
+    .unwrap();
+
+    let daemon = detect_once(dir.path(), xdg.path(), &[]);
+    let stderr = daemon.stderr_lines().join("\n");
+    for key in ["daemon.alert_pipeline", "daemon.risk"] {
+        assert!(
+            stderr.contains(&format!("warning: ignoring '{key}' from project config")),
+            "{stderr}"
+        );
+    }
+    assert!(!stderr.contains("Alert pipeline loaded"), "{stderr}");
+    assert!(!stderr.contains("Risk layer loaded"), "{stderr}");
+}
+
+#[test]
+fn a_wildcard_subject_override_is_refused_even_from_the_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    for subject in [
+        "rsigma.incidents.>",
+        "rsigma.*.incidents",
+        "rsigma..incidents",
+    ] {
+        std::fs::write(
+            dir.path().join("alert-pipeline.yml"),
+            format!("group:\n  by: [rule]\n  nats_subject: '{subject}'\n"),
+        )
+        .unwrap();
+        rsigma()
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .args(["engine", "daemon", "-r", "rule.yml", "--input", "http"])
+            .args([
+                "--api-addr",
+                "127.0.0.1:0",
+                "--alert-pipeline",
+                "alert-pipeline.yml",
+            ])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("group.nats_subject"));
+    }
+}

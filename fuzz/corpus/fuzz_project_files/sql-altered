@@ -1,0 +1,4 @@
+CREATE TABLE rsigma_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status INTEGER NOT NULL
+, tenant TEXT)

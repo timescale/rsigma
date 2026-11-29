@@ -404,6 +404,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subject_overrides_must_be_literal() {
+        for subject in ["risk.*", "risk.>", "risk..events", "risk events"] {
+            for yaml in [
+                format!(
+                    "objects:\n  - type: user\n    selector: enrichment.user\nnats_subject: '{subject}'\n"
+                ),
+                format!(
+                    "objects:\n  - type: user\n    selector: enrichment.user\nincident:\n  score_threshold: 10\n  nats_subject: '{subject}'\n"
+                ),
+            ] {
+                let error = parse_risk_config(&yaml).err();
+                assert!(
+                    matches!(error, Some(RiskConfigError::NatsSubject(_))),
+                    "{yaml}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn minimal_config_builds() {
         let yaml = "objects:\n  - type: user\n    selector: enrichment.user\n";
         parse_risk_config(yaml).unwrap();

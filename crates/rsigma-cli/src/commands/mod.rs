@@ -1,4 +1,4 @@
-mod backend_build;
+pub(crate) mod backend_build;
 mod backtest;
 mod classify;
 mod convert;

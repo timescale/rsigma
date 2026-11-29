@@ -10,7 +10,7 @@ use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{
     check_output, ensure_unique, plan_output, portable_path, write_output,
 };
-use crate::ruleset::{load_named, resolve_or_exit};
+use crate::ruleset::{load_named_with_origin, resolve_or_exit};
 
 #[derive(Debug, Serialize)]
 struct SummaryRow {
@@ -44,7 +44,7 @@ impl Tabular for DriftRow {
 }
 
 pub(crate) fn cmd_build(args: super::BuildArgs, ctx: OutputCtx) {
-    let (name, spec) = load_named(&args.name, args.config.as_deref());
+    let (name, spec, project) = load_named_with_origin(&args.name, args.config.as_deref());
     let resolved = resolve_or_exit(&name, &spec, &ctx);
 
     let errors = resolved.collection.error_count();
@@ -64,6 +64,7 @@ pub(crate) fn cmd_build(args: super::BuildArgs, ctx: OutputCtx) {
         process::exit(CONFIG_ERROR);
     }
 
+    let project = if args.output.is_some() { None } else { project };
     let output = args
         .output
         .clone()
@@ -101,7 +102,7 @@ pub(crate) fn cmd_build(args: super::BuildArgs, ctx: OutputCtx) {
         process::exit(FINDINGS);
     }
 
-    let summary = match write_output(&output, &plan, &lock, args.force) {
+    let summary = match write_output(&output, &plan, &lock, args.force, project.as_ref()) {
         Ok(summary) => summary,
         Err(error) => {
             eprintln!("error: {error}");

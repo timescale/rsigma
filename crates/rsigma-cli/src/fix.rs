@@ -37,7 +37,9 @@ fn collect_fixable_warnings(results: &[FileLintResult]) -> HashMap<&Path, Vec<&L
 ///
 /// For each file with fixable warnings:
 /// 1. Skips it when it resolves outside `root`, the linted file or
-///    directory, so a symlink in the tree cannot redirect the write.
+///    directory, so a symlink in the tree cannot redirect the write, and
+///    writes it through directories held open below `root`, so one swapped
+///    for a symlink during the run cannot either.
 /// 2. Reads the file source.
 /// 3. Applies all safe fixes via [`apply_fixes_to_source`].
 /// 4. Writes the modified source back only if it actually changed.
@@ -53,10 +55,13 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
     let mut by_file: Vec<_> = by_file.into_iter().collect();
     by_file.sort_by_key(|(path, _)| *path);
     for (file_path, warnings) in &by_file {
-        let inside = real_root.as_ref().is_some_and(|real_root| {
-            std::fs::canonicalize(file_path).is_ok_and(|real| real.starts_with(real_root))
+        let inside = real_root.as_ref().and_then(|real_root| {
+            std::fs::canonicalize(file_path)
+                .ok()
+                .filter(|real| real.starts_with(real_root))
+                .map(|real| (real, real_root))
         });
-        if !inside {
+        let Some((real, real_root)) = inside else {
             eprintln!(
                 "  not fixing {}: it resolves outside {}",
                 file_path.display(),
@@ -64,8 +69,8 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
             );
             files_skipped += 1;
             continue;
-        }
-        let source = match std::fs::read_to_string(file_path) {
+        };
+        let source = match std::fs::read_to_string(&real) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("  cannot read {}: {e}", file_path.display());
@@ -78,7 +83,12 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
         total_failed += outcome.failed;
 
         if outcome.fixed_source != source {
-            if let Err(e) = std::fs::write(file_path, &outcome.fixed_source) {
+            let beneath = if real_root.is_file() {
+                real_root.parent().unwrap_or(real_root)
+            } else {
+                real_root.as_path()
+            };
+            if let Err(e) = crate::fsutil::write_beneath(&real, &outcome.fixed_source, beneath) {
                 eprintln!("  cannot write {}: {e}", file_path.display());
                 total_failed += outcome.applied;
             } else {

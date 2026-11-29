@@ -611,6 +611,39 @@ fn watch_dir_for_file(path: &Path) -> PathBuf {
     }
 }
 
+/// Load and build the alert pipeline at `path`, refusing a subject override
+/// that overlaps the daemon's input.
+fn checked_alert_pipeline(
+    path: &Path,
+    input: &super::tenancy::InputSubjects,
+) -> Result<AlertPipeline, String> {
+    let pipeline = load_alert_pipeline_file(path)
+        .and_then(build_alert_pipeline)
+        .map_err(|e| e.to_string())?;
+    if let Some(subject) = pipeline.incident_nats_subject() {
+        input.check("group.nats_subject", subject)?;
+    }
+    Ok(pipeline)
+}
+
+/// Load and build the risk layer at `path`, refusing a subject override that
+/// overlaps the daemon's input.
+fn checked_risk_layer(
+    path: &Path,
+    input: &super::tenancy::InputSubjects,
+) -> Result<RiskLayer, String> {
+    let layer = load_risk_file(path)
+        .and_then(build_risk_layer)
+        .map_err(|e| e.to_string())?;
+    if let Some(subject) = layer.risk_event_nats_subject() {
+        input.check("nats_subject", subject)?;
+    }
+    if let Some(subject) = layer.incident_nats_subject() {
+        input.check("incident.nats_subject", subject)?;
+    }
+    Ok(layer)
+}
+
 pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let batch = config.runs_batch();
     let metrics = Arc::new(Metrics::new());
@@ -1095,10 +1128,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         }
     }
 
+    let input_subjects =
+        super::tenancy::InputSubjects::new(&config.input, &config.nats_tenants, &config.output);
+
     // Build the alert pipeline. Failures exit cleanly because no I/O has
     // started yet.
     if let Some(path) = config.alert_pipeline_path.as_ref() {
-        match load_alert_pipeline_file(path).and_then(build_alert_pipeline) {
+        match checked_alert_pipeline(path, &input_subjects) {
             Ok(mut pipeline) => {
                 pipeline.set_tenant_quotas(config.tenancy.quotas.alert_pipeline());
                 tracing::info!(path = %path.display(), "Alert pipeline loaded");
@@ -1232,7 +1268,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // Build the risk layer. Failures exit cleanly because no I/O has started yet.
     if let Some(path) = config.risk_path.as_ref() {
-        match load_risk_file(path).and_then(build_risk_layer) {
+        match checked_risk_layer(path, &input_subjects) {
             Ok(mut layer) => {
                 layer.set_max_open_entities_per_tenant(config.tenancy.quotas.risk_entities);
                 tracing::info!(path = %path.display(), "Risk layer loaded");
@@ -1855,6 +1891,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let reload_risk_swap = risk_swap.clone();
     let reload_risk_state = risk_state.clone();
     let reload_risk_path = config.risk_path.clone();
+    let reload_input_subjects = input_subjects.clone();
     let reload_tenant_quotas = config.tenancy.quotas;
     #[cfg(feature = "daemon-tls")]
     let reload_tls_state = tls_state.clone();
@@ -2061,7 +2098,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             // swap; stale entries age out via the new pipeline's
             // resolve_timeout, and anything above its caps is trimmed now.
             if let Some(path) = reload_alert_pipeline_path.as_deref() {
-                match load_alert_pipeline_file(path).and_then(build_alert_pipeline) {
+                match checked_alert_pipeline(path, &reload_input_subjects) {
                     Ok(mut new_pipeline) => {
                         new_pipeline.set_tenant_quotas(reload_tenant_quotas.alert_pipeline());
                         // Re-seed static silences (replacing the previous static
@@ -2096,7 +2133,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             // per-entity accumulators are owned by the sink task and survive a
             // config swap; stale entries age out via the new window.
             if let Some(path) = reload_risk_path.as_deref() {
-                match load_risk_file(path).and_then(build_risk_layer) {
+                match checked_risk_layer(path, &reload_input_subjects) {
                     Ok(mut new_layer) => {
                         new_layer
                             .set_max_open_entities_per_tenant(reload_tenant_quotas.risk_entities);

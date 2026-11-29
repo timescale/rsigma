@@ -69,6 +69,8 @@ rsigma reads the rules before it runs sigma-cli:
 
 `backend build` groups and the MCP `convert_rules` tool apply the same checks; MCP reports the warnings under `rule_warnings`.
 
+A `backend build` group is not delegated when sigma-cli would receive a `target`, `format`, `pipelines`, or `options` value from a project config file (`./rsigma.yaml`, `.rsigmarc`), because those values choose the pySigma backend and pipelines that run. The group fails with exit `3` before sigma-cli starts unless the operator passes `--allow-delegation` or sets `convert.allow_delegation: true`. See [`backend build`](../../cli/backend/build.md). {{ added "unreleased" }}
+
 ## Output
 
 sigma-cli's stdout is captured and routed through rsigma's normal output handling, so `-o <file>` and `--output-format json`/`ndjson` behave as they do for native backends. With an explicit `--output-format json`, delegated queries are wrapped as a single object `{ "target", "format", "engine": "sigma-cli", "queries": [ { "query": ... }, ... ] }`. With `--output-format ndjson`, each query is one line `{ "target", "format", "engine": "sigma-cli", "query": ... }`.

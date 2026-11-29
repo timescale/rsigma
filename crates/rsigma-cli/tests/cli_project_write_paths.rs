@@ -433,7 +433,11 @@ fn ruleset_build_refuses_a_linked_subdirectory() {
     let layout = layout();
     let out = layout.project.join("build");
     fs::create_dir_all(&out).unwrap();
-    fs::write(out.join("ruleset.lock.json"), "{}\n").unwrap();
+    fs::write(
+        out.join("ruleset.lock.json"),
+        "{\"lock_version\":1,\"ruleset\":\"local\",\"documents\":[]}\n",
+    )
+    .unwrap();
     link_dir(&layout.outside, &out.join("rules"));
     fs::write(
         layout.project.join("rsigma.yaml"),

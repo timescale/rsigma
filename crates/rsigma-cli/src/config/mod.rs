@@ -3,11 +3,11 @@
 //! Configuration is resolved with the precedence (low to high):
 //! compiled defaults < `/etc/rsigma` (`%ProgramData%\rsigma` on Windows) <
 //! `~/.config/rsigma` < nearest `.rsigmarc` (walked up from CWD, no further
-//! than `$HOME` or the filesystem the walk started on) < `./rsigma.yaml` <
-//! environment variables < CLI flags. A discovered file is read only when
-//! it and its directory belong to the invoking user or an administrator
-//! (see [`trust`]). An explicit `--config <path>` replaces the file-discovery
-//! set entirely (only that file is loaded), mirroring
+//! than the repository root, `$HOME`, or the filesystem the walk started on)
+//! < `./rsigma.yaml` < environment variables < CLI flags. A discovered file
+//! is read only when it and its directory belong to the invoking user or an
+//! administrator (see [`trust`]). An explicit `--config <path>` replaces the
+//! file-discovery set entirely (only that file is loaded), mirroring
 //! `rsigma rule lint --config`.
 //!
 //! This module owns the file layer: discovery, layered loading, and
@@ -25,13 +25,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::fsutil::{path_within, with_suffix};
+use crate::fsutil::{path_within, project_write_refusal, with_suffix};
 
 #[cfg(feature = "daemon")]
 pub(crate) use schema::TenantQuotasPartial;
 pub(crate) use schema::{
-    ConvertGroupPartial, Merge, RsigmaConfigPartial, RulesetEntryPartial, WhenPartial,
-    manifest_path,
+    ConvertGroupPartial, GlobalPartial, MANIFEST_SUFFIX, Merge, RsigmaConfigPartial,
+    RulesetEntryPartial, WhenPartial, manifest_path,
 };
 
 /// Load the config files and fold them with the compiled defaults and the
@@ -240,21 +240,133 @@ fn first_existing(dir: &Path, stem: &str) -> Option<PathBuf> {
 }
 
 /// Walk up from `start` looking for a project `.rsigmarc`. The walk ends
-/// after `home`, and before it would leave the filesystem `start` is on.
+/// after a repository root (see [`is_repository_root`]) or `home`, and
+/// before it would leave the filesystem `start` is on.
 fn find_rsigmarc(start: &Path, home: Option<&Path>, probe: &dyn trust::Probe) -> Option<PathBuf> {
+    walk_up(start, home, probe, |dir| {
+        let candidate = dir.join(".rsigmarc");
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+/// Visit `start` and its ancestors until `found` returns a file. The walk
+/// ends after a repository root or `home`, and before it would leave the
+/// filesystem `start` is on.
+fn walk_up(
+    start: &Path,
+    home: Option<&Path>,
+    probe: &dyn trust::Probe,
+    mut found: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let home = home.and_then(|home| std::fs::canonicalize(home).ok());
     let device = probe.device(start);
     let mut current = start.to_path_buf();
     loop {
-        let candidate = current.join(".rsigmarc");
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(file) = found(&current) {
+            return Some(file);
         }
-        if home.is_some() && std::fs::canonicalize(&current).ok() == home {
+        if is_repository_root(&current)
+            || (home.is_some() && std::fs::canonicalize(&current).ok() == home)
+        {
             return None;
         }
         if !current.pop() || probe.device(&current) != device {
             return None;
+        }
+    }
+}
+
+/// Whether `dir` is the root of a checkout: it holds `.git` (a directory, or
+/// the file a worktree or submodule has), `.hg`, or `.svn`. Configuration
+/// above it belongs to whatever contains the checkout, not to the project.
+pub(crate) fn is_repository_root(dir: &Path) -> bool {
+    [".git", ".hg", ".svn"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+/// Find the `.rsigma-lint.yml` (or `.rsigma-lint.yaml`) that applies to
+/// `start`, a linted file or directory: the nearest one in `start` or an
+/// ancestor. A relative `start` is searched no higher than the working
+/// directory, and an absolute one no higher than `$HOME` or the filesystem it
+/// is on. A file inside the checkout being linted (up to its repository root,
+/// or the linted directory itself outside a repository) is as trusted as the
+/// rules it lints; one above it is used only when no other account could have
+/// written it, and is otherwise returned as skipped with the reason.
+pub(crate) fn find_lint_config(start: &Path) -> LintConfigSearch {
+    find_lint_config_in(start, dirs::home_dir().as_deref(), &trust::SystemProbe)
+}
+
+/// The lint config [`find_lint_config`] found for `start`, printing the
+/// skipped-file warning when the nearest one was not read.
+pub(crate) fn discovered_lint_config(start: &Path) -> Option<PathBuf> {
+    match find_lint_config(start) {
+        LintConfigSearch::Found(path) => Some(path),
+        LintConfigSearch::Skipped(path, reason) => {
+            warn_once(format!(
+                "warning: skipping lint config {}: {reason}; pass it with --lint-config to read it anyway",
+                path.display()
+            ));
+            None
+        }
+        LintConfigSearch::Missing => None,
+    }
+}
+
+/// The outcome of [`find_lint_config`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LintConfigSearch {
+    Found(PathBuf),
+    Skipped(PathBuf, String),
+    Missing,
+}
+
+fn find_lint_config_in(
+    start: &Path,
+    home: Option<&Path>,
+    probe: &dyn trust::Probe,
+) -> LintConfigSearch {
+    let on_disk = |dir: &Path| -> PathBuf {
+        if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir.to_path_buf()
+        }
+    };
+    let dir = if start.is_file() {
+        start.parent().unwrap_or(Path::new("")).to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    let absolute = |dir: &Path| std::path::absolute(on_disk(dir)).unwrap_or_else(|_| on_disk(dir));
+    let start_dir = absolute(&dir);
+    let checkout = start_dir
+        .ancestors()
+        .find(|ancestor| is_repository_root(ancestor))
+        .unwrap_or(&start_dir)
+        .to_path_buf();
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    let device = probe.device(&on_disk(&dir));
+    let mut current = dir;
+    loop {
+        let found = [".rsigma-lint.yml", ".rsigma-lint.yaml"]
+            .iter()
+            .map(|name| current.join(name))
+            .find(|candidate| candidate.is_file());
+        if let Some(path) = found {
+            if absolute(&current).starts_with(&checkout) {
+                return LintConfigSearch::Found(path);
+            }
+            return match trust::untrusted_reason(&path, false, probe) {
+                Some(reason) => LintConfigSearch::Skipped(path, reason),
+                None => LintConfigSearch::Found(path),
+            };
+        }
+        if home.is_some() && std::fs::canonicalize(on_disk(&current)).ok() == home {
+            return LintConfigSearch::Missing;
+        }
+        if !current.pop() || probe.device(&on_disk(&current)) != device {
+            return LintConfigSearch::Missing;
         }
     }
 }
@@ -409,10 +521,17 @@ pub(crate) fn discover(explicit: Option<&Path>) -> Vec<PathBuf> {
 /// `./rsigma.yaml`) may not set.
 ///
 /// Each of these opens a gate (a listener, a write path, a subprocess, a
-/// network client) or weakens a guard that a repository could otherwise
-/// change just by being the current directory. They are honored from
-/// `--config`, the user and system config files, `RSIGMA_*` environment
-/// variables, and flags.
+/// network client, a state store, a publish subject) or weakens a guard that
+/// a repository could otherwise change just by being the current directory.
+/// They are honored from `--config`, the user and system config files,
+/// `RSIGMA_*` environment variables, and flags. A write path a project file
+/// may set is kept only while [`project_write_refusal`] accepts it.
+///
+/// The conversion values sigma-cli receives (`target`, `format`,
+/// `pipelines`, `options`) stay in the merged config, marked in
+/// [`ConvertGroupPartial::project_values`], because native backends may use
+/// them; `backend build` refuses to delegate a group that would pass one on
+/// unless the operator sets `convert.allow_delegation`.
 pub(crate) struct ProtectedKey {
     /// Dotted config path, as printed in warnings and docs.
     pub key: &'static str,
@@ -686,16 +805,45 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
         key: "daemon.engine.allow_remote_include",
         strip: |c, _| take_true(engine(c).map(|e| &mut e.allow_remote_include)),
     },
-    // Files the CLI creates or truncates. SQLite writes its write-ahead log,
-    // shared-memory index, and rollback journal next to the database.
+    // The state database restores correlation, alert, and risk state and
+    // holds the audit trail, so a checkout may not choose it, even inside
+    // the project: a database it ships could carry triggers or altered
+    // tables.
     ProtectedKey {
         key: "daemon.state.db",
-        strip: |c, project_dir| {
-            daemon(c).and_then(|d| d.state.as_mut()).is_some_and(|s| {
-                take_outside_with(&mut s.db, project_dir, &["-wal", "-shm", "-journal"])
-            })
-        },
+        strip: |c, _| take(daemon(c).and_then(|d| d.state.as_mut()).map(|s| &mut s.db)),
     },
+    // Alert-pipeline and risk files set NATS subjects incidents are
+    // published to and the limits on silences.
+    ProtectedKey {
+        key: "daemon.alert_pipeline",
+        strip: |c, _| take(daemon(c).map(|d| &mut d.alert_pipeline)),
+    },
+    ProtectedKey {
+        key: "daemon.risk",
+        strip: |c, _| take(daemon(c).map(|d| &mut d.risk)),
+    },
+    // The listener's certificate and key: a key pair shipped in a checkout
+    // is known to whoever wrote it.
+    ProtectedKey {
+        key: "daemon.api.tls.cert",
+        strip: |c, _| take(api(c).and_then(|a| a.tls.as_mut()).map(|t| &mut t.cert)),
+    },
+    ProtectedKey {
+        key: "daemon.api.tls.key",
+        strip: |c, _| take(api(c).and_then(|a| a.tls.as_mut()).map(|t| &mut t.key)),
+    },
+    // The STIX store `type: stix` enrichers read indicators and markings
+    // from.
+    ProtectedKey {
+        key: "daemon.stix_store",
+        strip: |c, _| take(daemon(c).map(|d| &mut d.stix_store)),
+    },
+    ProtectedKey {
+        key: "daemon.stix_store_allow_custom",
+        strip: |c, _| daemon(c).is_some_and(|d| std::mem::take(&mut d.stix_store_allow_custom)),
+    },
+    // Files the CLI creates or truncates.
     ProtectedKey {
         key: "eval.output",
         strip: |c, project_dir| {
@@ -728,6 +876,21 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
                 .and_then(|convert| convert.defaults.as_mut())
                 .is_some_and(|defaults| take_convert_output(defaults, project_dir))
         },
+    },
+    // Opt-ins only an operator may give.
+    ProtectedKey {
+        key: "convert.allow_delegation",
+        strip: |c, _| {
+            take_true(
+                c.convert
+                    .as_mut()
+                    .map(|convert| &mut convert.allow_delegation),
+            )
+        },
+    },
+    ProtectedKey {
+        key: "global.allow_project_overwrite",
+        strip: |c, _| take_true(c.global.as_mut().map(|g| &mut g.allow_project_overwrite)),
     },
     // Inputs the CLI downloads when they are URLs. A project may still name
     // local files.
@@ -843,14 +1006,15 @@ fn take_outside(path: &mut Option<PathBuf>, project_dir: &Path) -> bool {
     take_outside_with(path, project_dir, &[])
 }
 
-/// Clear `path` when it, or a sibling file `<path><suffix>` written along
-/// with it, lies outside `project_dir`. Returns whether it did.
+/// Clear `path`, a file rsigma writes, when it or a sibling file
+/// `<path><suffix>` written along with it may not be written inside
+/// `project_dir` (see [`project_write_refusal`]). Returns whether it did.
 fn take_outside_with(path: &mut Option<PathBuf>, project_dir: &Path, suffixes: &[&str]) -> bool {
     let outside = path.as_deref().is_some_and(|p| {
-        !path_within(p, project_dir)
+        project_write_refusal(p, project_dir).is_some()
             || suffixes
                 .iter()
-                .any(|suffix| !path_within(&with_suffix(p, suffix), project_dir))
+                .any(|suffix| project_write_refusal(&with_suffix(p, suffix), project_dir).is_some())
     });
     if outside {
         *path = None;
@@ -874,13 +1038,32 @@ fn strip_untrusted(config: &mut RsigmaConfigPartial, project_dir: &Path) -> Vec<
     stripped
 }
 
-/// Record `project_dir` as the root every conversion output kept from a
-/// project file must stay inside when `backend build` writes it.
-fn pin_convert_outputs(config: &mut RsigmaConfigPartial, project_dir: &Path) {
+/// Record which values a project file kept after [`strip_untrusted`], with
+/// `project_dir` as the root every output it names must stay inside when it
+/// is written.
+fn mark_project_values(config: &mut RsigmaConfigPartial, project_dir: &Path) {
+    let root = std::path::absolute(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let set = |present: bool| present.then(|| root.clone());
+    config.origin = schema::ProjectOrigin {
+        eval_output: set(config.eval.as_ref().is_some_and(|e| e.output.is_some())),
+        backtest_findings: set(config
+            .backtest
+            .as_ref()
+            .is_some_and(|b| b.findings.is_some())),
+        scorecard_report: set(config
+            .scorecard
+            .as_ref()
+            .is_some_and(|s| s.report.is_some())),
+        rulesets: config
+            .rulesets
+            .iter()
+            .flatten()
+            .map(|(name, _)| (name.clone(), root.clone()))
+            .collect(),
+    };
     let Some(convert) = config.convert.as_mut() else {
         return;
     };
-    let root = std::path::absolute(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
     let groups = convert
         .groups
         .iter_mut()
@@ -889,6 +1072,7 @@ fn pin_convert_outputs(config: &mut RsigmaConfigPartial, project_dir: &Path) {
         if group.output.is_some() {
             group.output_root = Some(root.clone());
         }
+        group.mark_project_values();
     }
 }
 
@@ -995,7 +1179,7 @@ fn load_files(files: Vec<(PathBuf, Layer)>) -> Result<LoadedConfig, ConfigError>
             for key in strip_untrusted(&mut partial, project_dir) {
                 loaded.ignored_keys.push((path.clone(), key));
             }
-            pin_convert_outputs(&mut partial, project_dir);
+            mark_project_values(&mut partial, project_dir);
         }
         loaded.config = std::mem::take(&mut loaded.config).merge(partial);
         loaded.sources.push(path);
@@ -1255,6 +1439,10 @@ daemon:
   rules: rules/
   sources: [sources.yml]
   enrichers: enrich.yml
+  alert_pipeline: alert-pipeline.yml
+  risk: risk.yml
+  stix_store: stix/
+  stix_store_allow_custom: true
   dispositions:
     enabled: true
     source: dispositions.yml
@@ -1285,6 +1473,9 @@ daemon:
     tls:
       allow_plaintext: true
       client_ca: ca.pem
+      cert: cert.pem
+      key: key.pem
+      min_version: "1.3"
     audit:
       enabled: false
   tap:
@@ -1330,6 +1521,10 @@ daemon:
         assert!(api.allowed_hosts.is_none());
         let tls = api.tls.unwrap();
         assert!(tls.allow_plaintext.is_none() && tls.client_ca.is_none());
+        assert!(tls.cert.is_none() && tls.key.is_none());
+        assert_eq!(tls.min_version.as_deref(), Some("1.3"));
+        assert!(daemon.alert_pipeline.is_none() && daemon.risk.is_none());
+        assert!(daemon.stix_store.is_none() && !daemon.stix_store_allow_custom);
         assert!(daemon.tap.unwrap().enabled.is_none());
         assert!(daemon.tail.unwrap().enabled.is_none());
         let capture = daemon.capture.unwrap();
@@ -1420,14 +1615,10 @@ daemon:
             let path = write_config(dir.path(), "rsigma.yaml", &body);
             let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
             let config = loaded.config;
-            assert_eq!(
-                config.daemon.unwrap().state.unwrap().db.is_some(),
-                kept,
-                "{t}"
-            );
+            assert!(config.daemon.unwrap().state.unwrap().db.is_none(), "{t}");
             assert_eq!(config.eval.unwrap().output.is_some(), kept, "{t}");
             assert_eq!(config.scorecard.unwrap().report.is_some(), kept, "{t}");
-            assert_eq!(loaded.ignored_keys.len(), if kept { 0 } else { 3 }, "{t}");
+            assert_eq!(loaded.ignored_keys.len(), if kept { 1 } else { 3 }, "{t}");
         }
     }
 
@@ -1532,23 +1723,229 @@ daemon:
         assert!(operator.output_root.is_none());
     }
 
+    #[test]
+    fn a_project_state_db_is_ignored_even_inside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shipped.db"), "").unwrap();
+        for db in ["shipped.db", "new.db", "./state/new.db"] {
+            let body = format!("daemon:\n  state:\n    db: '{db}'\n    save_interval: 5\n");
+            let path = write_config(dir.path(), "rsigma.yaml", &body);
+            let loaded = load_files(vec![(path.clone(), Layer::ProjectYaml)]).unwrap();
+            let state = loaded.config.daemon.unwrap().state.unwrap();
+            assert!(state.db.is_none(), "{db}");
+            assert_eq!(state.save_interval, Some(5));
+            assert_eq!(loaded.ignored_keys, [(path, "daemon.state.db".to_string())]);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn project_state_db_sidecars_must_stay_inside_the_project() {
+    fn project_outputs_through_a_dangling_link_outside_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        for sidecar in ["-wal", "-shm", "-journal"] {
-            let db = dir.path().join(format!("state{sidecar}.db"));
-            let victim = outside.path().join(format!("victim{sidecar}"));
-            std::fs::write(&victim, "").unwrap();
-            std::os::unix::fs::symlink(&victim, with_suffix(&db, sidecar)).unwrap();
-            let body = format!("daemon:\n  state:\n    db: '{}'\n", db.display());
+        let mut body = String::new();
+        for (section, key, name) in [
+            ("eval", "output", "out.ndjson"),
+            ("backtest", "findings", "findings.ndjson"),
+            ("scorecard", "report", "report.md"),
+        ] {
+            std::os::unix::fs::symlink(outside.path().join(name), dir.path().join(name)).unwrap();
+            body.push_str(&format!(
+                "{section}:\n  {key}: '{}'\n",
+                dir.path().join(name).display()
+            ));
+        }
+        std::os::unix::fs::symlink(outside.path().join("missing/dir"), dir.path().join("deep"))
+            .unwrap();
+        body.push_str(&format!(
+            "rulesets:\n  r:\n    sources: [rules]\n    output: '{}'\n",
+            dir.path().join("deep/out").display()
+        ));
+        let path = write_config(dir.path(), "rsigma.yaml", &body);
+        let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
+        let keys: Vec<&str> = loaded
+            .ignored_keys
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "eval.output",
+                "backtest.findings",
+                "scorecard.report",
+                "rulesets.r.output"
+            ]
+        );
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn project_outputs_in_version_control_metadata_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join(".git/hooks"), dir.path().join("hooks"))
+            .unwrap();
+        let targets = [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/../.git/x",
+            ".GIT/x",
+            ".hg/hgrc",
+            "deep/.svn/entries",
+        ]
+        .into_iter()
+        .chain(cfg!(unix).then_some("hooks/pre-commit"));
+        for target in targets {
+            let target = dir.path().join(target);
+            let target = target.display();
+            let body = format!(
+                "eval:\n  output: '{target}'\nbacktest:\n  findings: '{target}'\nscorecard:\n  report: '{target}'\nrulesets:\n  r:\n    sources: [rules]\n    output: '{target}'\nconvert:\n  groups:\n    g:\n      ruleset: r\n      target: test\n      output: '{target}'\n"
+            );
             let path = write_config(dir.path(), "rsigma.yaml", &body);
             let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
-            let state = loaded.config.daemon.unwrap().state.unwrap();
-            assert!(state.db.is_none(), "{sidecar}");
-            assert_eq!(loaded.ignored_keys.len(), 1, "{sidecar}");
+            assert_eq!(
+                loaded.ignored_keys.len(),
+                5,
+                "{target}: {:?}",
+                loaded.ignored_keys
+            );
         }
+        let inside = dir.path().join("build/out.txt");
+        let body = format!("eval:\n  output: '{}'\n", inside.display());
+        let path = write_config(dir.path(), "rsigma.yaml", &body);
+        assert!(
+            load_files(vec![(path, Layer::ProjectYaml)])
+                .unwrap()
+                .ignored_keys
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn project_outputs_inside_a_gitdir_target_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("checkout/meta/hooks")).unwrap();
+        std::fs::write(dir.path().join("checkout/.git"), "gitdir: meta\n").unwrap();
+        let body = format!(
+            "eval:\n  output: '{}'\nbacktest:\n  findings: '{}'\n",
+            dir.path().join("checkout/meta/hooks/pre-commit").display(),
+            dir.path().join("checkout/findings.ndjson").display()
+        );
+        let path = write_config(dir.path(), "rsigma.yaml", &body);
+        let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
+        let keys: Vec<&str> = loaded
+            .ignored_keys
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect();
+        assert_eq!(keys, ["eval.output"]);
+        assert!(loaded.config.backtest.unwrap().findings.is_some());
+    }
+
+    #[test]
+    fn project_layers_may_not_opt_in_to_delegation_or_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "global:\n  allow_project_overwrite: true\nconvert:\n  allow_delegation: true\n";
+        let path = write_config(dir.path(), ".rsigmarc", body);
+        let loaded = load_files(vec![(path.clone(), Layer::ProjectRc)]).unwrap();
+        let keys: Vec<&str> = loaded
+            .ignored_keys
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            ["convert.allow_delegation", "global.allow_project_overwrite"]
+        );
+        for layer in [Layer::User, Layer::Explicit] {
+            let loaded = load_files(vec![(path.clone(), layer)]).unwrap();
+            assert!(loaded.ignored_keys.is_empty());
+            assert_eq!(loaded.config.convert.unwrap().allow_delegation, Some(true));
+        }
+        let off = write_config(
+            dir.path(),
+            "rsigma.yaml",
+            "global:\n  allow_project_overwrite: false\n",
+        );
+        assert!(
+            load_files(vec![(off, Layer::ProjectYaml)])
+                .unwrap()
+                .ignored_keys
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn project_origin_follows_the_layer_that_set_each_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write_config(
+            dir.path(),
+            "config.yaml",
+            "backtest:\n  findings: /srv/findings.ndjson\nrulesets:\n  vendor:\n    sources: [/srv/rules]\n",
+        );
+        let project = write_config(
+            dir.path(),
+            "rsigma.yaml",
+            &format!(
+                "eval:\n  output: '{}'\nrulesets:\n  local:\n    sources: [rules]\n",
+                dir.path().join("out.ndjson").display()
+            ),
+        );
+        let root = std::path::absolute(dir.path()).unwrap();
+        let loaded = load_files(vec![
+            (user.clone(), Layer::User),
+            (project.clone(), Layer::ProjectYaml),
+        ])
+        .unwrap();
+        let origin = &loaded.config.origin;
+        assert_eq!(origin.eval_output, Some(root.clone()));
+        assert_eq!(origin.backtest_findings, None);
+        assert_eq!(origin.rulesets.keys().collect::<Vec<_>>(), ["local"]);
+
+        let over = write_config(
+            dir.path(),
+            "over.yaml",
+            "eval:\n  output: /srv/out.ndjson\nrulesets:\n  local:\n    sources: [/srv/local]\n",
+        );
+        let loaded = load_files(vec![
+            (user, Layer::User),
+            (project, Layer::ProjectYaml),
+            (over, Layer::Explicit),
+        ])
+        .unwrap();
+        assert_eq!(loaded.config.origin, schema::ProjectOrigin::default());
+    }
+
+    #[test]
+    fn project_convert_values_are_tracked_through_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = write_config(
+            dir.path(),
+            "config.yaml",
+            "convert:\n  defaults:\n    options:\n      operator: 'yes'\n  groups:\n    operator:\n      ruleset: r\n      target: splunk\n      output: /srv/q.txt\n",
+        );
+        let project = write_config(
+            dir.path(),
+            "rsigma.yaml",
+            "convert:\n  defaults:\n    pipelines: [evil.yml]\n    options:\n      project: 'yes'\n  groups:\n    project:\n      ruleset: r\n      target: splunk\n      output: build/q.txt\n",
+        );
+        let loaded = load_files(vec![(user, Layer::User), (project, Layer::ProjectYaml)]).unwrap();
+        let convert = loaded.config.convert.unwrap();
+        let groups = convert.groups.as_ref().unwrap();
+        let operator = convert.effective(&groups["operator"]);
+        assert_eq!(
+            operator.delegated_project_values(),
+            ["pipelines", "options.project"]
+        );
+        let project = convert.effective(&groups["project"]);
+        assert_eq!(
+            project.delegated_project_values(),
+            ["target", "pipelines", "options.project"]
+        );
     }
 
     #[cfg(unix)]
@@ -1797,6 +2194,81 @@ daemon:
         );
         let in_home = write_config(&home, ".rsigmarc", "version: 1\n");
         assert_eq!(find_rsigmarc(&cwd, Some(&home), &probe), Some(in_home));
+    }
+
+    #[test]
+    fn the_rsigmarc_walk_stops_at_a_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let cwd = checkout.join("rules/windows");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_config(dir.path(), ".rsigmarc", "version: 1\n");
+        let probe = trust::FakeProbe::default();
+        assert_eq!(
+            find_rsigmarc(&cwd, None, &probe),
+            Some(dir.path().join(".rsigmarc"))
+        );
+        for marker in [".git", ".hg", ".svn"] {
+            std::fs::create_dir(checkout.join(marker)).unwrap();
+            assert_eq!(find_rsigmarc(&cwd, None, &probe), None, "{marker}");
+            std::fs::remove_dir(checkout.join(marker)).unwrap();
+        }
+        std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(find_rsigmarc(&cwd, None, &probe), None);
+        let in_root = write_config(&checkout, ".rsigmarc", "version: 1\n");
+        assert_eq!(find_rsigmarc(&cwd, None, &probe), Some(in_root));
+    }
+
+    #[test]
+    fn lint_config_discovery_checks_ownership_only_above_the_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let rules = checkout.join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("r.yml"), "title: t\n").unwrap();
+        let shared = write_config(dir.path(), ".rsigma-lint.yml", "disabled_rules: [x]\n");
+        let mut foreign = trust::FakeProbe::default();
+        foreign
+            .facts
+            .insert(std::fs::canonicalize(&shared).unwrap(), other_owner());
+        let probe = trust::FakeProbe::default();
+
+        assert_eq!(
+            find_lint_config_in(&rules.join("r.yml"), None, &probe),
+            LintConfigSearch::Found(shared.clone())
+        );
+        assert!(matches!(
+            find_lint_config_in(&rules, None, &foreign),
+            LintConfigSearch::Skipped(..)
+        ));
+        assert_eq!(
+            find_lint_config_in(&rules, Some(&checkout), &probe),
+            LintConfigSearch::Missing
+        );
+
+        std::fs::create_dir(checkout.join(".git")).unwrap();
+        assert_eq!(
+            find_lint_config_in(&rules, None, &probe),
+            LintConfigSearch::Found(shared.clone()),
+            "a config shared above several checkouts is still found"
+        );
+        let LintConfigSearch::Skipped(path, reason) = find_lint_config_in(&rules, None, &foreign)
+        else {
+            panic!("a lint config another account owns above the checkout was used");
+        };
+        assert_eq!(path, shared);
+        assert!(reason.contains("owned by uid 1001"), "{reason}");
+
+        let own = write_config(&checkout, ".rsigma-lint.yaml", "disabled_rules: [x]\n");
+        let mut checkout_owner = trust::FakeProbe::default();
+        checkout_owner
+            .facts
+            .insert(std::fs::canonicalize(&own).unwrap(), other_owner());
+        assert_eq!(
+            find_lint_config_in(&rules, None, &checkout_owner),
+            LintConfigSearch::Found(own),
+            "a config inside the checkout is trusted like the rules it lints"
+        );
     }
 
     #[test]
