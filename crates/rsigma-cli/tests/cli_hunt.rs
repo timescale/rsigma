@@ -89,7 +89,8 @@ fn emit_sql_jsonb_mode_extracts_from_the_json_column() {
         .success()
         .stdout(predicate::str::contains("-- json_field: data\n"))
         .stdout(predicate::str::contains(
-            "FROM events WHERE (((jsonb_typeof(data->'Image') = 'string' AND data->>'Image' ILIKE '/usr/bin/curl')",
+            "FROM events WHERE ((jsonb_typeof(data->'Image') = 'string' AND data->>'Image' ILIKE '/usr/bin/curl') \
+             OR (jsonb_typeof(data->'Image') IN ('boolean','array') AND (CASE WHEN jsonb_path_exists(data->'Image', ",
         ));
 }
 

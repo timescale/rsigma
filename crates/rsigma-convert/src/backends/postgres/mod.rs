@@ -9,6 +9,7 @@
 mod correlation;
 mod functions;
 mod jsonb;
+mod jsonpath;
 mod select;
 mod template;
 #[cfg(test)]
@@ -698,6 +699,10 @@ impl PostgresBackend {
                 Ok(format!("({inline} OR ({rest_guard} AND {subquery}))"))
             }
             MatchParts::Whole(sql) => self.subquery_predicate(state, &[src], |_, _| Ok(sql)),
+            MatchParts::Inline(sql) => {
+                self.note_refs(src, state);
+                Ok(sql)
+            }
         }
     }
 

@@ -13,8 +13,9 @@ use rsigma_eval::pipeline::state::PipelineState;
 // block, a rule name in a correlation, and a rule title in an escape-constant
 // template, in column mode, JSONB mode, and with `array_fields`. Under both
 // settings every query's constants and quoted identifiers close where they
-// open, outside them there is no `;`, `--`, or `/*`, and the template's title
-// constant reads back as the title. In the `continuous_aggregate` format each
+// open, outside them there is no `;`, `--`, or `/*`, the strings of an
+// SQL/JSON path constant close inside it with a `like_regex` pattern that
+// compiles, and the template's title constant reads back as the title. In the `continuous_aggregate` format each
 // `;` ends a helper function whose dollar-quoted body is one such query, and
 // the view comes last.
 
@@ -184,8 +185,53 @@ fn scan(sql: &str, standard: bool) -> Scan {
 
 fn check(sql: &str) {
     for standard in [true, false] {
-        constants(sql, standard);
+        for constant in constants(sql, standard) {
+            check_path(&constant);
+        }
     }
+}
+
+/// In an SQL/JSON path constant every string closes with valid escapes, a
+/// `like_regex` pattern compiles, and outside the strings there is no
+/// quote, backslash, or `;`.
+fn check_path(constant: &str) {
+    if !(constant.starts_with("lax $") || constant.starts_with("strict $")) {
+        return;
+    }
+    let mut chars = constant.chars();
+    let mut skeleton = String::new();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            skeleton.push(c);
+            continue;
+        }
+        let mut s = String::new();
+        loop {
+            match chars.next() {
+                Some('"') => break,
+                Some('\\') => match chars.next() {
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                        s.push(c.unwrap_or_else(|| panic!("bad \\u escape in {constant:?}")));
+                    }
+                    other => panic!("bad escape {other:?} in {constant:?}"),
+                },
+                Some(c) => s.push(c),
+                None => panic!("unterminated path string in {constant:?}"),
+            }
+        }
+        if skeleton.ends_with("like_regex ") {
+            assert!(
+                regex::Regex::new(&format!("(?s){s}")).is_ok(),
+                "{s:?} in {constant:?}"
+            );
+        }
+        skeleton.push_str("\"\"");
+    }
+    assert!(!skeleton.contains(['\'', '\\', ';']), "{constant:?}");
 }
 
 /// A continuous aggregate: a helper function statement per dollar-quoted
@@ -195,7 +241,12 @@ fn check_continuous_aggregate(sql: &str) {
         let scan = scan(sql, standard);
         assert_eq!(scan.statements.len(), scan.bodies.len(), "{sql:?}");
         for body in &scan.bodies {
-            constants(body, standard);
+            for constant in constants(body, standard) {
+                check_path(&constant);
+            }
+        }
+        for constant in scan.constants {
+            check_path(&constant);
         }
         let view = &sql[scan.statements.last().copied().unwrap_or(0)..];
         assert!(

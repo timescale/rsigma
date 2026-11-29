@@ -12,7 +12,7 @@
 use rsigma_ir::{IrPattern, IrStrOp, NumericLiteral};
 
 use super::jsonb::FieldOp;
-use super::{cidr_predicate, str_predicate, string_literal};
+use super::{cidr_predicate, jsonpath, str_predicate, string_literal};
 
 /// The `jsonb_typeof` names of the values a matcher can match.
 pub(super) const SCALAR_TYPES: &str = "('string','number','boolean')";
@@ -534,6 +534,9 @@ impl Source {
 /// Whether a value matcher list on `src` needs a subquery, which a
 /// continuous aggregate cannot hold.
 pub(super) fn match_values_parts(src: &Source, matchers: &[ValueMatcher<'_>]) -> MatchParts {
+    if let Some(parts) = path_parts(src, matchers) {
+        return parts;
+    }
     let needs = matchers.iter().fold(Needs::default(), |acc, m| {
         let n = m.needs();
         Needs {
@@ -632,6 +635,37 @@ pub(super) fn match_values_parts(src: &Source, matchers: &[ValueMatcher<'_>]) ->
     }
 }
 
+/// The value matchers on `src` without a subquery: a string value tested on
+/// its text, any other value through [`jsonpath::any_element`]. `None` for
+/// a walked path, which a path predicate cannot follow (lax mode unwraps
+/// only one array level at a key step, and strict `.**` enters objects),
+/// and for matchers without a path predicate.
+fn path_parts(src: &Source, matchers: &[ValueMatcher<'_>]) -> Option<MatchParts> {
+    if matches!(src, Source::Path { .. }) {
+        return None;
+    }
+    let (x, _) = src.direct();
+    let any = jsonpath::any_element(&x, matchers)?;
+    if !matchers.iter().all(ValueMatcher::is_textual) {
+        return Some(MatchParts::Inline(any));
+    }
+    let text = src.direct_text();
+    let mut preds: Vec<String> = matchers.iter().map(|m| m.on_text(&text)).collect();
+    let on_text = if preds.len() == 1 {
+        preds.remove(0)
+    } else {
+        format!("({})", preds.join(" OR "))
+    };
+    // A textual matcher with a path predicate cannot match a number.
+    Some(MatchParts::Inline(match src {
+        Source::Key { .. } => format!(
+            "((jsonb_typeof({x}) = 'string' AND {on_text}) OR \
+             (jsonb_typeof({x}) IN ('boolean','array') AND {any}))"
+        ),
+        _ => format!("(CASE WHEN jsonb_typeof({x}) = 'string' THEN {on_text} ELSE {any} END)"),
+    }))
+}
+
 /// Integer literal comparisons on the exact `numeric` `n`, any of them.
 fn integer_predicate(n: &str, ints: &[(NumOp, i64)]) -> String {
     let eq: Vec<String> = ints
@@ -666,6 +700,8 @@ pub(super) enum MatchParts {
     },
     /// One expression that needs a subquery.
     Whole(String),
+    /// One expression without a subquery.
+    Inline(String),
 }
 
 /// A field-to-field comparison of every scalar candidate of `a` with every

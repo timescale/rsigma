@@ -13,9 +13,14 @@ use std::collections::HashMap;
 use rsigma_convert::backends::postgres::PostgresBackend;
 use rsigma_convert::convert_collection;
 use rsigma_parser::parse_sigma_yaml;
+use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use tokio_postgres::NoTls;
+
+/// JSONB mode needs PostgreSQL 12 or later for SQL/JSON path predicates.
+const POSTGRES_TAG: &str =
+    "18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873";
 
 const SCHEMA: &str = r#"
 CREATE TABLE okta_events (
@@ -144,6 +149,7 @@ async fn setup_db() -> (
 ) {
     let container = Postgres::default()
         .with_init_sql(SCHEMA.to_string().into_bytes())
+        .with_tag(POSTGRES_TAG)
         .start()
         .await
         .expect("Failed to start Postgres container");
@@ -489,8 +495,6 @@ async fn check_formats(client: &tokio_postgres::Client, backend: &PostgresBacken
 #[tokio::test]
 #[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
 async fn every_format_runs_on_timescaledb() {
-    use testcontainers::ImageExt;
-
     engines::require_docker();
     let container = Postgres::default()
         .with_name("timescale/timescaledb")

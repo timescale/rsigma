@@ -282,7 +282,7 @@ RSigma's evaluator (`rsigma engine eval`/`engine daemon`) implements all three c
 
 | Construct | Evaluator | PostgreSQL / TimescaleDB (JSONB) | Other backends |
 |-----------|-----------|----------------------------------|----------------|
-| Implicit any-member | Yes | Yes (an `EXISTS` over every scalar of the arrays a path reaches, JSONB mode or `array_fields` columns) {{ added "unreleased" }} | Backend-dependent (native on Splunk/KQL multivalue fields) |
+| Implicit any-member | Yes | Yes (an SQL/JSON path predicate where one matches exactly, otherwise an `EXISTS` over every scalar of the arrays a path reaches, JSONB mode or `array_fields` columns) {{ added "unreleased" }} | Backend-dependent (native on Splunk/KQL multivalue fields) |
 | `[any]`/`[all]` block | Yes | Yes (`jsonb_array_elements` + `EXISTS`/`NOT EXISTS`, JSONB mode) | Unsupported (`UnsupportedArrayMatching`) |
 | `[all_or_empty]`/`[none]` block | Yes | Yes (`NOT EXISTS`, with a missing or null value as no members, JSONB mode) {{ added "unreleased" }} | Unsupported (`UnsupportedArrayMatching`) |
 | Extended block body (`condition:` + named sub-selections) | Yes | Yes (same primitive as the basic block, with a boolean inner predicate `OR`/`NOT`) | Unsupported (`UnsupportedArrayMatching`) |

@@ -60,7 +60,7 @@ fn index_steps_are_guarded_by_an_array_check() {
 
 #[test]
 fn a_top_level_key_keeps_the_text_predicate_as_its_string_arm() {
-    let pattern = plain("x");
+    let pattern = plain("1");
     let m = ValueMatcher::Str {
         op: IrStrOp::Contains,
         pattern: &pattern,
@@ -72,16 +72,16 @@ fn a_top_level_key_keeps_the_text_predicate_as_its_string_arm() {
         subquery,
     } = match_values_parts(&key("F"), &[m])
     else {
-        panic!("a textual matcher on a top-level key splits");
+        panic!("a matcher that can match a number's text on a top-level key splits");
     };
     let i64 =
         format!("scale((data->'F')::numeric) = 0 AND (data->'F')::numeric BETWEEN {I64_RANGE}");
     assert_eq!(
         inline,
         format!(
-            "((jsonb_typeof(data->'F') = 'string' AND data->>'F' ILIKE '%x%') OR \
+            "((jsonb_typeof(data->'F') = 'string' AND data->>'F' ILIKE '%1%') OR \
              (jsonb_typeof(data->'F') = 'number' AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
-             THEN {i64} AND (data->'F')::numeric::text ILIKE '%x%' END)))"
+             THEN {i64} AND (data->'F')::numeric::text ILIKE '%1%' END)))"
         )
     );
     assert_eq!(
@@ -94,7 +94,57 @@ fn a_top_level_key_keeps_the_text_predicate_as_its_string_arm() {
     assert!(
         subquery.starts_with("EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT data->'F' UNION ALL")
     );
-    assert!(subquery.ends_with("AND (__sigma_s.t ILIKE '%x%'), false))"));
+    assert!(subquery.ends_with("AND (__sigma_s.t ILIKE '%1%'), false))"));
+}
+
+#[test]
+fn a_matcher_with_a_path_predicate_needs_no_subquery() {
+    let pattern = plain("x");
+    let m = ValueMatcher::Str {
+        op: IrStrOp::Contains,
+        pattern: &pattern,
+        case_insensitive: true,
+    };
+    let MatchParts::Inline(sql) = match_values_parts(&key("F"), std::slice::from_ref(&m)) else {
+        panic!("a string matcher that cannot match a number's text needs no subquery");
+    };
+    assert!(
+        sql.starts_with(
+            "((jsonb_typeof(data->'F') = 'string' AND data->>'F' ILIKE '%x%') OR \
+             (jsonb_typeof(data->'F') IN ('boolean','array') AND (CASE WHEN jsonb_path_exists(data->'F', "
+        ),
+        "{sql}"
+    );
+    assert!(!sql.contains("EXISTS ("), "{sql}");
+    let MatchParts::Inline(sql) = match_values_parts(&Source::Value("v".into()), &[m]) else {
+        panic!("a value source takes the path predicate too");
+    };
+    assert!(
+        sql.starts_with("(CASE WHEN jsonb_typeof(v) = 'string' THEN (v) #>> '{}' ILIKE '%x%' ELSE (CASE WHEN jsonb_path_exists(v, "),
+        "{sql}"
+    );
+    let MatchParts::Inline(sql) = match_values_parts(&key("F"), &[ValueMatcher::Bool(false)])
+    else {
+        panic!("a boolean matcher takes the path predicate");
+    };
+    assert!(
+        sql.starts_with("(CASE WHEN jsonb_path_exists(data->'F', "),
+        "{sql}"
+    );
+    let src = path(
+        vec![FieldOp::Key("a".into()), FieldOp::Key("b".into())],
+        None,
+        false,
+    );
+    let m = ValueMatcher::Str {
+        op: IrStrOp::Contains,
+        pattern: &pattern,
+        case_insensitive: true,
+    };
+    assert!(matches!(
+        match_values_parts(&src, &[m]),
+        MatchParts::Whole(_)
+    ));
 }
 
 #[test]
