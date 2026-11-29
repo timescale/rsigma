@@ -284,13 +284,9 @@ mod keys {
         let mut node = node;
         while matches!(node.kind(), "document" | "block_node" | "flow_node") {
             let mut cursor = node.walk();
-            let inner = node
+            node = node
                 .named_children(&mut cursor)
-                .find(|child| !is_decoration(child));
-            match inner {
-                Some(inner) => node = inner,
-                None => return None,
-            }
+                .find(|child| !is_decoration(child))?;
         }
         Some(node)
     }

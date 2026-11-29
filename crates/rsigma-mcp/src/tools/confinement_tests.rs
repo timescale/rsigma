@@ -663,3 +663,32 @@ fn symlinks_out_of_the_root_hide_whether_files_exist() {
         }
     }
 }
+
+#[test]
+fn existing_and_missing_files_outside_the_root_fail_alike_in_every_tool() {
+    let fx = Fixture::new();
+    let s = &fx.server;
+    let outside_name = fx.outside.path().file_name().unwrap().to_string_lossy();
+    for file in ["rule.yml", "events.ndjson", "enrichers.yml", "pipeline.yml"] {
+        for prefix in [
+            format!("../{outside_name}"),
+            fx.outside.path().display().to_string(),
+        ] {
+            let normalized = |name: &str| -> Vec<(String, String)> {
+                let path = format!("{prefix}/{name}");
+                path_errors(s, &path, file)
+                    .into_iter()
+                    .map(|(tool, error)| (tool, error.replace(&path, "PATH")))
+                    .collect()
+            };
+            let existing = normalized(file);
+            assert!(
+                existing
+                    .iter()
+                    .all(|(_, error)| error.contains("escapes the configured --rules-dir")),
+                "{existing:?}"
+            );
+            assert_eq!(existing, normalized("missing.yml"), "{prefix}/{file}");
+        }
+    }
+}
