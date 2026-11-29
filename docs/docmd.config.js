@@ -287,6 +287,7 @@ export default {
             { title: "reload", path: "/cli/config/reload" },
           ],
         },
+        { title: "completions", path: "/cli/completions" },
       ],
     },
     {

@@ -157,6 +157,18 @@ rsigma --help
 
 You should see `rsigma {{ rsigma.version }}`, the Cargo features compiled into that binary, and a list of the top-level command groups (`engine`, `rule`, `backend`, `pipeline`, `ruleset`, `hunt`, and `config`, plus `mcp` with the `mcp` feature and `taxii` with the `taxii-sync` feature).
 
+## Shell completions
+
+{{ added "unreleased" }}
+
+`rsigma completions` prints a tab-completion script for your shell, detected from the `SHELL` environment variable, or for the shell you name (`bash`, `zsh`, `fish`, `powershell`, `elvish`). For example, with Fish:
+
+```bash
+rsigma completions fish > ~/.config/fish/completions/rsigma.fish
+```
+
+See [`rsigma completions`](../cli/completions.md) for where each shell loads the script from.
+
 ## Agent skill
 
 {{ added "0.23.0" }}

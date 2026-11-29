@@ -80,7 +80,7 @@ These flags work with every subcommand, mirroring how `--log-format` does, and t
 
 ## Subcommands
 
-Commands are grouped into noun-led groups: `engine` (eval/explain/classify/discover-schemas/status/incidents/tap/tail/daemon), `rule` (parse/validate/lint/fmt/fields/draft/tune/reverse/doc/test/backtest/coverage/scorecard/visibility/hygiene/condition/stdin/migrate-sources), `backend` (convert/targets/formats), `pipeline` (diff/resolve), `ruleset` (list/show/build/diff), `hunt` (run), `mcp` (serve, `mcp` feature), `config` (init/validate/show/schema/path/reload), and `taxii` (sync/store, `taxii-sync` feature).
+Commands are grouped into noun-led groups: `engine` (eval/explain/classify/discover-schemas/status/incidents/tap/tail/daemon), `rule` (parse/validate/lint/fmt/fields/draft/tune/reverse/doc/test/backtest/coverage/scorecard/visibility/hygiene/condition/stdin/migrate-sources), `backend` (convert/targets/formats), `pipeline` (diff/resolve), `ruleset` (list/show/build/diff), `hunt` (run), `mcp` (serve, `mcp` feature), `config` (init/validate/show/schema/path/reload), and `taxii` (sync/store, `taxii-sync` feature). The standalone `completions` command prints a shell completion script.
 
 ### `hunt run`: Execute converted rules against a PostgreSQL archive
 
@@ -152,6 +152,20 @@ rsigma config reload
 `engine daemon`, `engine eval`, `rule backtest`, `rule coverage`, `rule scorecard`, `rule visibility`, `rule doc`, and `rule hygiene` also support `--config <PATH>` (load only that file) and `--dry-run` (print the effective section and exit `0`).
 
 Discovery walks: `/etc/rsigma/config.yaml` (`%ProgramData%\rsigma\config.yaml` on Windows) → `~/.config/rsigma/config.yaml` → nearest `.rsigmarc` (walked up from CWD, no further than the repository root, `$HOME`, or the current filesystem) → `./rsigma.yaml`. A discovered file is read only when it and its directory belong to you or an administrator and other accounts cannot write it; otherwise it is skipped with a warning. Override with `--config`, which is read as given. `rsigma config path` lists every location searched. The project files (`.rsigmarc` and `./rsigma.yaml`) cannot set security-sensitive keys such as `daemon.enrichers`, `daemon.output.sinks`, `daemon.api.auth`, `daemon.state.db`, or `mcp.daemon_url`; rsigma ignores them with a warning, and they resolve from `--config`, the user or system file, environment variables, or flags. Outputs a project file names stay inside the project and out of `.git`, replace only files that already hold rsigma output, and cannot make `backend build` run sigma-cli with values the project chose unless the operator allows it. The full schema, environment-variable scheme (`RSIGMA_<SECTION>__<KEY>`), and secrets policy live in the [Configuration Reference](https://rsigma.io/reference/configuration/).
+
+### `completions`: Shell completion scripts
+
+Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish. Without an argument the shell comes from the `SHELL` environment variable.
+
+```bash
+# Load completions in every new bash shell (add to ~/.bashrc).
+source <(rsigma completions bash)
+
+# Install for fish.
+rsigma completions fish > ~/.config/fish/completions/rsigma.fish
+```
+
+See [`rsigma completions`](https://rsigma.io/cli/completions/) for where each shell loads the script from.
 
 ### `rule parse`: Parse a single rule
 
