@@ -38,7 +38,8 @@ use super::{
     render_enricher_template_url, sanitize_header_value,
 };
 use crate::egress::{
-    EgressDenial, EgressPolicy, default_egress_policy, egress_client_builder, error_chain,
+    EgressPolicy, ProxyRoutes, default_egress_policy, egress_client_builder, error_chain,
+    send_checked,
 };
 use crate::metrics::{MetricsHook, NoopMetrics};
 use crate::sources::MAX_SOURCE_RESPONSE_BYTES;
@@ -92,9 +93,9 @@ pub struct HttpEnricher {
 #[derive(Clone)]
 pub struct HttpEnricherClient {
     client: Arc<reqwest::Client>,
-    /// Policy the client was built with, re-applied to each request URL so an
-    /// IP-literal host (which bypasses the resolver) is filtered too.
-    egress: Option<EgressPolicy>,
+    /// Policy and proxies the client was built with, applied to each request's
+    /// destination and redirect hop before it is sent.
+    egress: Option<(EgressPolicy, ProxyRoutes)>,
 }
 
 impl HttpEnricherClient {
@@ -110,12 +111,17 @@ impl HttpEnricherClient {
             egress: None,
         }
     }
-    /// Wrap a client built by [`egress_client_builder`] for `policy`, so each
-    /// request URL is also checked against `policy` before it is sent.
-    pub(crate) fn with_egress_policy(client: reqwest::Client, policy: EgressPolicy) -> Self {
+    /// Wrap a client built by [`egress_client_builder`] for `policy` and
+    /// `routes`, so each request's destination and redirect hop is checked
+    /// against `policy` before it is sent.
+    pub(crate) fn with_egress_policy(
+        client: reqwest::Client,
+        policy: EgressPolicy,
+        routes: ProxyRoutes,
+    ) -> Self {
         Self {
             client: Arc::new(client),
-            egress: Some(policy),
+            egress: Some((policy, routes)),
         }
     }
     /// Access the inner client. Crate-private so external code goes
@@ -123,11 +129,18 @@ impl HttpEnricherClient {
     pub(crate) fn inner(&self) -> &reqwest::Client {
         &self.client
     }
-    /// Check `url` against the client's egress policy, if it has one.
-    pub(crate) fn check_url(&self, url: &str) -> Result<(), EgressDenial> {
+    /// Send `request`, under the client's egress policy when it has one.
+    pub(crate) async fn send(
+        &self,
+        request: reqwest::Request,
+    ) -> Result<reqwest::Response, crate::egress::SendError> {
         match &self.egress {
-            Some(policy) => policy.check_url(url),
-            None => Ok(()),
+            Some((policy, routes)) => send_checked(&self.client, request, *policy, routes).await,
+            None => self
+                .client
+                .execute(request)
+                .await
+                .map_err(crate::egress::SendError::Request),
         }
     }
 }
@@ -138,13 +151,16 @@ impl HttpEnricherClient {
 ///
 /// The client enforces the [`default_egress_policy`] on every address it would
 /// connect to: a hostname that resolves to a denied address (cloud metadata,
-/// link-local) fails at connect time, an IP-literal URL is refused before the
-/// request is sent, and a redirect to a denied IP literal is not followed.
+/// link-local) fails at connect time, an IP-literal URL or metadata host name
+/// is refused before the request is sent, a request through a proxy is
+/// refused when its host resolves here to a denied address, and each redirect
+/// hop is checked the same way before it is followed.
 pub fn build_default_http_client() -> Result<HttpEnricherClient, String> {
     let policy = default_egress_policy();
-    egress_client_builder(policy)
+    let routes = ProxyRoutes::from_env();
+    egress_client_builder(policy, &routes)
         .build()
-        .map(|c| HttpEnricherClient::with_egress_policy(c, policy))
+        .map(|c| HttpEnricherClient::with_egress_policy(c, policy, routes))
         .map_err(|e| format!("reqwest client build failed: {e}"))
 }
 
@@ -388,10 +404,6 @@ impl Enricher for HttpEnricher {
                 kind: EnrichErrorKind::Fetch(format!("invalid method '{}': {e}", self.method)),
             })?;
 
-        self.client.check_url(&url).map_err(|denial| EnrichError {
-            enricher_id: self.id.clone(),
-            kind: EnrichErrorKind::Fetch(denial.to_string()),
-        })?;
         let mut req = self
             .client
             .inner()
@@ -400,12 +412,16 @@ impl Enricher for HttpEnricher {
         if let Some(b) = &body {
             req = req.body(b.clone());
         }
-        let resp = req.send().await.map_err(|e| EnrichError {
+        let req = req.build().map_err(|e| EnrichError {
+            enricher_id: self.id.clone(),
+            kind: EnrichErrorKind::Fetch(error_chain(&e)),
+        })?;
+        let resp = self.client.send(req).await.map_err(|e| EnrichError {
             enricher_id: self.id.clone(),
             kind: if e.is_timeout() {
                 EnrichErrorKind::Timeout
             } else {
-                EnrichErrorKind::Fetch(error_chain(&e))
+                EnrichErrorKind::Fetch(e.to_string())
             },
         })?;
 

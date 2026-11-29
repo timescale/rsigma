@@ -657,8 +657,9 @@ fn build_one(
 ///
 /// The CA bundle is trusted in addition to the system roots; a client cert and
 /// key together enable mutual TLS. Egress filtering (SSRF defense) is preserved
-/// the same way as for the default client: the resolver and redirect policy
-/// from `egress_client_builder`, plus a per-request URL check.
+/// the same way as for the default client: the resolver and proxy routes
+/// from `egress_client_builder`, and a destination check before each request
+/// and redirect hop.
 fn build_tls_client(
     id: &str,
     tls: &WebhookTlsConfig,
@@ -679,7 +680,8 @@ fn build_tls_client(
 
     ensure_crypto_provider();
     let policy = crate::egress::default_egress_policy();
-    let mut builder = crate::egress::egress_client_builder(policy);
+    let routes = crate::egress::ProxyRoutes::from_env();
+    let mut builder = crate::egress::egress_client_builder(policy, &routes);
 
     if let Some(ca_path) = &tls.ca {
         let pem = std::fs::read(ca_path)
@@ -705,7 +707,7 @@ fn build_tls_client(
 
     builder
         .build()
-        .map(|c| HttpEnricherClient::with_egress_policy(c, policy))
+        .map(|c| HttpEnricherClient::with_egress_policy(c, policy, routes))
         .map_err(|e| err(format!("TLS client build failed: {e}")))
 }
 

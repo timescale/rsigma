@@ -97,7 +97,7 @@ pub use dispositions::{
     Verdict, parse_dispositions, triage_feed,
 };
 pub use egress::{
-    EgressDenial, EgressFilteredResolver, EgressPolicy, default_egress_policy,
+    EgressDenial, EgressFilteredResolver, EgressPolicy, ProxyRoutes, default_egress_policy,
     set_default_egress_policy,
 };
 pub use engine::{EngineStats, RoutingSpec, RuntimeEngine, RuntimePlaceholderPolicy, SourceFetch};
