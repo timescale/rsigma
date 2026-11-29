@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Event fields resolve the same way everywhere, header and record metadata cannot come from content, feed values match literally, and value_count and risk windows count exactly
+### Event fields resolve the same way everywhere, header and record metadata cannot come from content, feed values match literally, and value_count and risk windows count exactly (#828)
 
 Several surfaces read an event field differently from the rule that matched it. A repeated logfmt, CEF, or syslog key matched on its first value while the retained event kept the last, and a CEF extension named like a header field (`name`, `severity`) replaced the header in the retained event. `event.<path>` selectors and `${detection.event.<path>}` templates walked nested objects only, so an event with both a flat `"actor.id"` key and a nested `actor.id` resolved to a different value than the rule matched. A key-value event now keeps the first value of a repeated key in every view, an extension never replaces a CEF header field, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. Selectors and templates use the matcher's lookup (`rsigma_eval::json_field`): the literal dotted key first, then the nested path, following arrays and `name[N]` indices. Templates still read a numeric segment as an array index (`addresses.0`) when that finds nothing. A plain-text line is now the field `_raw` for rules too, as its retained event already showed. `engine tap --redact-fields` also redacts a top-level key equal to the whole path, which a rule reads first and which used to leak.
 
