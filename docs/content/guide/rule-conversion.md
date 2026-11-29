@@ -108,6 +108,7 @@ The PostgreSQL backend is the most fully featured. It uses native operators that
 | `re` | `~` (case-sensitive regex), `~*` with `i` |
 | `cidr` | `field::inet <<= 'value'::cidr` |
 | `exists` | `IS NOT NULL` / `IS NULL` |
+| `fieldref` | every value of one field against every value of the other, as text: `lower(a) = lower(b)` for two strings, an `EXISTS` over both fields' values otherwise {{ added "unreleased" }} |
 | keywords | `to_tsvector() @@ plainto_tsquery()` |
 
 ### Basic conversion
@@ -133,6 +134,7 @@ SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'
 | `database` | Connection-level metadata used by some output formats. |
 | `timestamp_field` | Column name for the timestamp (default `time`). |
 | `json_field` | Treat fields as paths inside a JSONB column with that name (see JSONB mode below). |
+| `array_fields` | Comma-separated columns that hold arrays or other JSON values (`jsonb`, `text[]`), matched the way the evaluator matches event values. See [Array columns](../reference/backends/postgres.md#array-columns). {{ added "unreleased" }} |
 
 Combine options for production schemas:
 
@@ -160,6 +162,8 @@ data->'actor'->'detail'->>'alternateId'
 
 Intermediate path segments use `->` (returns `jsonb`) and the last segment uses `->>` (returns `text`), which mirrors how `rsigma-eval` walks nested JSON during streaming evaluation.
 
+Every value matcher and `fieldref` matches the way the evaluator does: a field holding an array matches when any scalar in it matches, a dotted path that crosses arrays visits every element, and numbers and booleans match string values as the evaluator prints them. String values keep the plain `->>` predicate, so an expression index on it still applies. See [JSONB mode](../reference/backends/postgres.md#jsonb-mode) for the SQL and the recommended indexes. {{ added "unreleased" }}
+
 ### Output formats
 
 #### `default`
@@ -180,15 +184,18 @@ Adds `time_bucket()` clauses and other TimescaleDB-specific optimizations. Use t
 
 #### `continuous_aggregate`
 
-Wraps each base detection rule in `CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous) AS ... WITH NO DATA`. For a Sigma `EventID: 4625` rule, you get:
+Wraps each base detection rule in `CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous) AS ... WITH NO DATA`, an hourly count of the matching events grouped by the rule's `fields`. For a Sigma `EventID: 4625` rule, you get: {{ added "unreleased" }}
 
 ```sql
 CREATE MATERIALIZED VIEW sigma_9d2e7c48_4a3b_4f99_93c9_1c5f7c8b1a2b
     WITH (timescaledb.continuous) AS
-    SELECT time_bucket('1 hour', time) AS bucket, *
+    SELECT time_bucket('1 hour', time) AS bucket, count(*) AS event_count
     FROM security_events WHERE "EventID" = 4625
+    GROUP BY time_bucket('1 hour', time)
     WITH NO DATA
 ```
+
+TimescaleDB refuses subqueries in a continuous aggregate, so predicates that need one, such as array-aware JSONB matches and field references, move into `IMMUTABLE` helper functions emitted before the view. See [`continuous_aggregate`](../reference/backends/postgres.md#continuousaggregate). {{ added "unreleased" }}
 
 TimescaleDB then refreshes the aggregate in the background and your dashboards query the materialized result instead of the raw hypertable. Convert the base detection rules separately (or pass `--skip-unsupported`) and skip the `event_count`/`value_count` correlation rules; the materialized view above is the queryable surface you want.
 

@@ -84,6 +84,7 @@ for result in &output.queries {
 | `database` | Connection-level metadata for some output formats. |
 | `timestamp_field` | Column name for the timestamp (default `time`). |
 | `json_field` | Treat field references as JSONB extraction paths in this column. |
+| `array_fields` | Comma-separated columns that hold `jsonb` or array values, matched through `to_jsonb` the way the evaluator matches event values; kept in the public `array_fields` field and merged with the pipeline state key of the same name. {{ added "unreleased" }} |
 
 `timestamp_field` and `json_field` must be plain SQL identifiers; conversion fails with `InvalidIdentifier` otherwise. `PostgresBackend::timestamp_column` returns the timestamp column as the backend renders it in SQL, quoted when it is mixed-case or a reserved word. {{ added "unreleased" }}
 

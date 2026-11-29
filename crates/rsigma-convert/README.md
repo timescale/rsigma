@@ -173,7 +173,7 @@ Every string literal the PostgreSQL backend generates reads the same whatever `s
 
 ### CLI backend options
 
-Backend configuration can be set via `-O key=value` flags on the CLI, which are wired through to `PostgresBackend::from_options`. Recognized keys: `table`, `schema`, `database`, `timestamp_field`, `json_field`, `correlation_method`, `gap`.
+Backend configuration can be set via `-O key=value` flags on the CLI, which are wired through to `PostgresBackend::from_options`. Recognized keys: `table`, `schema`, `database`, `timestamp_field`, `json_field`, `array_fields`, `correlation_method`, `gap`.
 
 ```bash
 rsigma backend convert -r rules/ -t postgres -O table=security_logs -O schema=public -O timestamp_field=created_at
@@ -360,6 +360,7 @@ Following pySigma's model, the windowing strategy can also be chosen at conversi
 | `timescaledb` | `bool` | `false` | Enable TimescaleDB-specific features |
 | `correlation_method` | `Option<String>` | `None` | Windowing strategy override for correlations (`sliding`/`tumbling`/`session`); `None` uses each rule's own `window` |
 | `session_gap_secs` | `Option<u64>` | `None` | Default session gap in seconds (from `-O gap=5m`), used when a session window is requested and the rule declares no `gap` |
+| `array_fields` | `Vec<String>` | empty | Columns holding JSON values such as arrays (from `-O array_fields=a,b` and the pipeline state key `array_fields`), matched in column mode through `to_jsonb` the way the evaluator matches event values |
 
 ### JSONB field access
 
@@ -383,6 +384,8 @@ data->'actor'->'detail'->>'alternateId'
 ```
 
 This matches the nested traversal behavior of the evaluation engine (`rsigma-eval`), which splits dotted field names on `.` and walks into nested JSON objects.
+
+Value matchers and `fieldref` match the way the evaluator does: a field holding an array matches when any scalar in it matches, a dotted path that crosses arrays visits every element, a key equal to the whole dotted path wins, and numbers and booleans match string values as the evaluator prints them. String values keep the `->>` predicate shown above, and other values are tested through an `EXISTS` over the field's values. In `continuous_aggregate` output, predicates that need a subquery move into `IMMUTABLE` helper functions emitted before the view, since TimescaleDB refuses subqueries in a continuous aggregate.
 
 ```bash
 # Convert rules with JSONB field access against a "data" column

@@ -282,13 +282,13 @@ RSigma's evaluator (`rsigma engine eval`/`engine daemon`) implements all three c
 
 | Construct | Evaluator | PostgreSQL / TimescaleDB (JSONB) | Other backends |
 |-----------|-----------|----------------------------------|----------------|
-| Implicit any-member | Yes | Yes (`->>` path access) | Backend-dependent (native on Splunk/KQL multivalue fields) |
+| Implicit any-member | Yes | Yes (an `EXISTS` over every scalar of the arrays a path reaches, JSONB mode or `array_fields` columns) {{ added "unreleased" }} | Backend-dependent (native on Splunk/KQL multivalue fields) |
 | `[any]`/`[all]` block | Yes | Yes (`jsonb_array_elements` + `EXISTS`/`NOT EXISTS`, JSONB mode) | Unsupported (`UnsupportedArrayMatching`) |
-| `[all_or_empty]`/`[none]` block | Yes | Yes (`CASE`-guarded `NOT EXISTS` so empty/missing matches, JSONB mode) | Unsupported (`UnsupportedArrayMatching`) |
+| `[all_or_empty]`/`[none]` block | Yes | Yes (`NOT EXISTS`, with a missing or null value as no members, JSONB mode) {{ added "unreleased" }} | Unsupported (`UnsupportedArrayMatching`) |
 | Extended block body (`condition:` + named sub-selections) | Yes | Yes (same primitive as the basic block, with a boolean inner predicate `OR`/`NOT`) | Unsupported (`UnsupportedArrayMatching`) |
-| Positional `[N]`, including `[-N]` | Yes | Yes (`->n`/`->>n`, negative subscripts on PG 11+, JSONB mode) | Unsupported (loud error) until backend-specific lowering lands |
+| Positional `[N]`, including `[-N]` | Yes | Yes (`->n`/`->>n` guarded to arrays, negative subscripts on PG 11+, JSONB mode) {{ added "unreleased" }} | Unsupported (loud error) until backend-specific lowering lands |
 
-PostgreSQL array matching requires JSONB-backed events (set `json_field`); in flat-column mode there is no array to unnest. The object-scope block and positional indexing both report `UnsupportedArrayMatching` on backends that cannot express them (LynxDB and other text backends today, and PostgreSQL flat-column mode), rather than emitting a query that diverges from the evaluator. A backend advertises positional-index support through `Backend::supports_field_index`. Elasticsearch-style backends cannot express positional indexing at all because Lucene arrays are unordered sets, which is why RSigma evaluates the index directly instead of relying on `any`.
+PostgreSQL array matching requires JSONB-backed events (set `json_field`), or in flat-column mode columns declared in `array_fields`; any other column has no array to unnest. {{ added "unreleased" }} The object-scope block and positional indexing both report `UnsupportedArrayMatching` on backends that cannot express them (LynxDB and other text backends today, and PostgreSQL flat-column mode), rather than emitting a query that diverges from the evaluator. A backend advertises positional-index support through `Backend::supports_field_index`. Elasticsearch-style backends cannot express positional indexing at all because Lucene arrays are unordered sets, which is why RSigma evaluates the index directly instead of relying on `any`.
 
 ## See also
 
