@@ -166,6 +166,9 @@ pub struct Metrics {
     pub risk_incident_results_total: IntCounter,
     pub audit_records_total: IntCounter,
     pub audit_write_errors_total: IntCounter,
+    pub audit_evicted_total: IntCounterVec,
+    pub audit_rate_limited_total: IntCounter,
+    pub audit_sink_dropped_total: IntCounter,
     pub tenant_rejected_total: IntCounterVec,
     pub tenant_quota_evictions_total: IntCounterVec,
     pub detection_matches_by_tenant_total: IntCounterVec,
@@ -1745,6 +1748,27 @@ impl Metrics {
             "Audit trail SQLite or sink write failures",
         ))
         .unwrap();
+        let audit_evicted_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_audit_evicted_total",
+                "Audit trail rows removed by retention, by reason (max_age, max_entries)",
+            ),
+            &["reason"],
+        )
+        .unwrap();
+        for reason in ["max_age", "max_entries"] {
+            audit_evicted_total.with_label_values(&[reason]);
+        }
+        let audit_rate_limited_total = IntCounter::with_opts(Opts::new(
+            "rsigma_audit_rate_limited_total",
+            "Audited API writes refused with 429 by the per-token audit rate limit",
+        ))
+        .unwrap();
+        let audit_sink_dropped_total = IntCounter::with_opts(Opts::new(
+            "rsigma_audit_sink_dropped_total",
+            "Audit lines dropped because the audit sink queue was full",
+        ))
+        .unwrap();
         let tenant_rejected_total = IntCounterVec::new(
             Opts::new(
                 "rsigma_tenant_rejected_total",
@@ -1847,6 +1871,15 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(audit_write_errors_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(audit_evicted_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(audit_rate_limited_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(audit_sink_dropped_total.clone()))
             .unwrap();
 
         Metrics {
@@ -2007,6 +2040,9 @@ impl Metrics {
             risk_incident_results_total,
             audit_records_total,
             audit_write_errors_total,
+            audit_evicted_total,
+            audit_rate_limited_total,
+            audit_sink_dropped_total,
             tenant_rejected_total,
             tenant_quota_evictions_total,
             detection_matches_by_tenant_total,

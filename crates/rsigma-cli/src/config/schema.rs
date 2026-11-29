@@ -480,6 +480,25 @@ pub(crate) struct AuditPartial {
     /// absent). The SQLite table is always written when audit is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<String>,
+    /// Rows each principal (one token within one tenant) keeps when
+    /// `max_entries` is shared among principals. Default: 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_entries_per_principal: Option<u64>,
+    /// Per-token limit on audited writes. Default: 600 per `1m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<AuditRateLimitPartial>,
+}
+
+/// Per-token limit on audited API writes (`daemon.api.audit.rate_limit`).
+#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
+pub(crate) struct AuditRateLimitPartial {
+    /// Writes each token may make per `per`, also the burst. `0` disables the
+    /// limit. Default: 600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u32>,
+    /// Window length (e.g. `1m`, `30s`). Default: `1m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per: Option<String>,
 }
 
 /// Bearer-token authentication for the daemon API. Token secrets never live

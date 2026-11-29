@@ -1587,7 +1587,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let sink = if let Some(ref spec) = config.audit.sink {
             let spec = super::audit::audit_sink_spec(spec);
             let (sink, _on_full) = build_sink(&spec, config.pretty, SinkRole::Audit, &config).await;
-            Some(Arc::new(tokio::sync::Mutex::new(sink)))
+            Some(sink)
         } else {
             None
         };
@@ -1597,6 +1597,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 max_entries: config.audit.max_entries,
                 max_age: config.audit.max_age,
                 max_body_bytes: config.audit.max_body_bytes,
+                min_entries_per_principal: config.audit.min_entries_per_principal,
+                rate_limit: config.audit.rate_limit,
             },
             metrics.clone(),
             sink,
@@ -3526,6 +3528,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         tracing::debug!("DLQ task finished");
         task_failed |= batch::task_failed("ack", ack_handle.await);
         tracing::debug!("Ack task finished");
+    }
+
+    if let Some(audit) = audit_for_save.as_ref() {
+        audit.finish().await;
     }
 
     // Save state on shutdown. After a drain timeout the ack task may still be
