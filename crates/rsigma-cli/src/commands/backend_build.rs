@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use crate::config::{ConvertGroupPartial, manifest_path};
 use crate::exit_code::{CONFIG_ERROR, FINDINGS, RULE_ERROR};
-use crate::fsutil::{atomic_write, path_within, write_confined};
+use crate::fsutil::project_files::manifest_names;
+use crate::fsutil::{ProjectTarget, atomic_write};
 use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{ManifestDocument, manifest_documents};
 
@@ -42,6 +43,11 @@ pub(crate) struct BackendBuildArgs {
     /// differs from what a build would write.
     #[arg(long)]
     pub check: bool,
+}
+
+/// What the operator allowed, from flags and operator config layers.
+struct BuildPolicy {
+    allow_overwrite: bool,
 }
 
 /// Manifest written next to each group's query output.
@@ -161,6 +167,13 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
         process::exit(CONFIG_ERROR);
     }
     let specs = config.rulesets.clone().unwrap_or_default();
+    let policy = BuildPolicy {
+        allow_overwrite: config
+            .global
+            .as_ref()
+            .and_then(|g| g.allow_project_overwrite)
+            .unwrap_or(false),
+    };
 
     let selected: BTreeSet<String> = if args.groups.is_empty() {
         groups.keys().cloned().collect()
@@ -203,7 +216,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
                         "drifted".to_string()
                     }
                 } else {
-                    match write_group(&output) {
+                    match write_group(&output, &policy) {
                         Ok(written) => {
                             if written {
                                 "written".to_string()
@@ -238,7 +251,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
                             path,
                         });
                     }
-                } else if let Err(error) = write_group(&output) {
+                } else if let Err(error) = write_group(&output, &policy) {
                     eprintln!("error: group '{name}': {error}");
                     config_failed = true;
                 }
@@ -610,26 +623,49 @@ fn check_group(output: &GroupOutput) -> Vec<String> {
 }
 
 /// Write the query output and manifest. Returns whether anything changed.
-fn write_group(output: &GroupOutput) -> Result<bool, String> {
+fn write_group(output: &GroupOutput, policy: &BuildPolicy) -> Result<bool, String> {
     let manifest = manifest_path(&output.output);
     let contents = manifest_contents(&output.manifest);
+    let owner = ArtifactOwner {
+        group: &output.manifest.group,
+        output: &output.manifest.output,
+        allow_overwrite: policy.allow_overwrite,
+    };
     let mut changed = false;
     for (path, text) in [
         (&output.output, output.query_text.as_str()),
         (&manifest, contents.as_str()),
     ] {
-        if write_if_changed(path, text, output.output_root.as_deref())? {
+        if write_if_changed(path, text, output.output_root.as_deref(), &owner)? {
             changed = true;
         }
     }
     Ok(changed)
 }
 
+/// The group a project output belongs to, for recognizing what an earlier
+/// build wrote.
+struct ArtifactOwner<'a> {
+    group: &'a str,
+    output: &'a str,
+    allow_overwrite: bool,
+}
+
+/// Largest manifest read back to recognize an earlier build's files.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Write `text` to `path` unless it already holds it. A path from a project
-/// file goes through [`write_confined`], so it cannot leave `root` through
-/// `..`, an absolute path, or a symlinked directory, and a symlink at the
-/// path itself is replaced rather than followed.
-fn write_if_changed(path: &Path, text: &str, root: Option<&Path>) -> Result<bool, String> {
+/// file goes through a [`ProjectTarget`]: it cannot leave `root` or reach
+/// version-control metadata, a symlink at the path itself is replaced rather
+/// than followed, and an existing file is replaced only when it belongs to
+/// this group's earlier output (its manifest, or the manifest next to it,
+/// names this group and output) or the operator allowed overwrites.
+fn write_if_changed(
+    path: &Path,
+    text: &str,
+    root: Option<&Path>,
+    owner: &ArtifactOwner<'_>,
+) -> Result<bool, String> {
     let Some(root) = root else {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -644,12 +680,29 @@ fn write_if_changed(path: &Path, text: &str, root: Option<&Path>) -> Result<bool
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         return Ok(true);
     };
-    let unchanged = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && fs::read(path).is_ok_and(|existing| existing == text.as_bytes());
-    if unchanged && path_within(path, root) {
+    let target = ProjectTarget::open(path, root)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    if target
+        .read_sibling(target.name(), text.len() as u64)
+        .is_some_and(|existing| existing == text.as_bytes())
+    {
         return Ok(false);
     }
-    write_confined(path, text, root)
+    target.check_replace(owner.allow_overwrite, |target| {
+        let name = target.name().to_string_lossy();
+        let manifest = if name.ends_with(crate::config::MANIFEST_SUFFIX) {
+            target.name().to_os_string()
+        } else {
+            let mut manifest = target.name().to_os_string();
+            manifest.push(crate::config::MANIFEST_SUFFIX);
+            manifest
+        };
+        target
+            .read_sibling(&manifest, MAX_MANIFEST_BYTES)
+            .is_some_and(|contents| manifest_names(&contents, owner.group, owner.output))
+    })?;
+    target
+        .replace(text.as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(true)
 }
@@ -658,13 +711,26 @@ fn write_if_changed(path: &Path, text: &str, root: Option<&Path>) -> Result<bool
 mod tests {
     use super::*;
 
+    const OWNER: ArtifactOwner<'static> = ArtifactOwner {
+        group: "g",
+        output: "build/q.txt",
+        allow_overwrite: false,
+    };
+
     #[test]
     fn a_rooted_write_creates_missing_directories_and_skips_unchanged_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("build/deep/q.txt");
-        assert!(write_if_changed(&path, "q", Some(dir.path())).unwrap());
-        assert!(!write_if_changed(&path, "q", Some(dir.path())).unwrap());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "q");
+        fs::create_dir_all(dir.path().join("build/deep")).unwrap();
+        fs::write(
+            manifest_path(&path),
+            r#"{"manifest_version":1,"group":"g","output":"build/q.txt"}"#,
+        )
+        .unwrap();
+        assert!(write_if_changed(&path, "q", Some(dir.path()), &OWNER).unwrap());
+        assert!(!write_if_changed(&path, "q", Some(dir.path()), &OWNER).unwrap());
+        assert!(write_if_changed(&path, "q2", Some(dir.path()), &OWNER).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "q2");
     }
 
     #[test]
@@ -672,9 +738,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         fs::create_dir(&root).unwrap();
-        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root)).unwrap_err();
+        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root), &OWNER).unwrap_err();
         assert!(error.contains("resolves outside"), "{error}");
         assert!(!dir.path().join("q.txt").exists());
+    }
+
+    #[test]
+    fn a_rooted_write_refuses_to_replace_a_file_no_build_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "mine").unwrap();
+        let error = write_if_changed(&path, "q", Some(dir.path()), &OWNER).unwrap_err();
+        assert!(error.starts_with("refusing to replace"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+
+        fs::write(
+            manifest_path(&path),
+            r#"{"manifest_version":1,"group":"other","output":"build/q.txt"}"#,
+        )
+        .unwrap();
+        assert!(write_if_changed(&path, "q", Some(dir.path()), &OWNER).is_err());
+        let allowed = ArtifactOwner {
+            allow_overwrite: true,
+            ..OWNER
+        };
+        assert!(write_if_changed(&path, "q", Some(dir.path()), &allowed).unwrap());
+    }
+
+    #[test]
+    fn a_rooted_write_never_touches_version_control_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        for target in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/../.git/x",
+            ".GIT/x",
+        ] {
+            let path = dir.path().join(target);
+            let allowed = ArtifactOwner {
+                allow_overwrite: true,
+                ..OWNER
+            };
+            assert!(
+                write_if_changed(&path, "q", Some(dir.path()), &allowed).is_err(),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
     }
 
     #[cfg(unix)]
@@ -684,10 +800,10 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("build")).unwrap();
         let path = dir.path().join("build/q.txt");
-        assert!(write_if_changed(&path, "q", Some(dir.path())).is_err());
+        assert!(write_if_changed(&path, "q", Some(dir.path()), &OWNER).is_err());
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
 
-        assert!(write_if_changed(&path, "q", None).unwrap());
+        assert!(write_if_changed(&path, "q", None, &OWNER).unwrap());
         assert!(outside.path().join("q.txt").is_file());
     }
 }

@@ -17,6 +17,8 @@ use serde::Serialize;
 use super::fuse::ScorecardRecord;
 use super::verdict::{FailOn, Thresholds, Verdict};
 use crate::commands::reports::CoverageReport;
+use crate::fsutil::{ProjectTarget, artifacts};
+use crate::output::ProjectOutput;
 use crate::output::{
     DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, render_json, render_ndjson,
 };
@@ -137,7 +139,12 @@ impl Scorecard {
 
     /// Render to stdout in the selected format, then write the optional
     /// `--report` program artifact.
-    pub(crate) fn render(&self, ctx: &OutputCtx, report: Option<(&Path, ReportFormat)>) {
+    pub(crate) fn render(
+        &self,
+        ctx: &OutputCtx,
+        report: Option<(&Path, ReportFormat)>,
+        project: Option<&ProjectOutput>,
+    ) {
         let format = ctx.format;
         match format {
             OutputFormat::Json => render_json(self, ctx.pretty_json()),
@@ -156,7 +163,7 @@ impl Scorecard {
                 ReportFormat::Markdown => self.to_markdown(),
                 ReportFormat::Html => self.to_html(),
             };
-            if let Err(e) = write_string_file(path, &artifact) {
+            if let Err(e) = write_string_file(path, &artifact, project) {
                 eprintln!("Failed to write report to {}: {e}", path.display());
             } else if ctx.show_progress() {
                 eprintln!("Wrote scorecard report to {}", path.display());
@@ -477,13 +484,29 @@ fn html_cell(s: &str) -> String {
     out
 }
 
-fn write_string_file(path: &Path, contents: &str) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(contents.as_bytes())?;
+/// Write the report. A path from a project config file is written through a
+/// [`ProjectTarget`] and recorded as an rsigma artifact.
+fn write_string_file(
+    path: &Path,
+    contents: &str,
+    project: Option<&ProjectOutput>,
+) -> io::Result<()> {
+    let mut contents = contents.to_string();
     if !contents.ends_with('\n') {
-        file.write_all(b"\n")?;
+        contents.push('\n');
     }
-    file.flush()
+    let Some(project) = project else {
+        let mut file = File::create(path)?;
+        file.write_all(contents.as_bytes())?;
+        return file.flush();
+    };
+    let target = ProjectTarget::open(path, &project.root)?;
+    target
+        .check_replace(project.allow_overwrite, |_| false)
+        .map_err(io::Error::other)?;
+    target.replace(contents.as_bytes())?;
+    artifacts::record(&target.real_path(), &artifacts::digest(contents.as_bytes()));
+    Ok(())
 }
 
 #[cfg(test)]

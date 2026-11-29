@@ -7,15 +7,68 @@
 //! exist yet.
 
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
+
+use crate::fsutil::{ProjectTarget, artifacts};
+
+/// Where an output path came from, when a project config file named it.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectOutput {
+    /// The directory holding that project file.
+    pub root: PathBuf,
+    /// `global.allow_project_overwrite` from an operator layer.
+    pub allow_overwrite: bool,
+}
+
+impl ProjectOutput {
+    /// The project an output came from, given the root
+    /// [`crate::config::RsigmaConfigPartial::origin`] recorded for it.
+    pub(crate) fn from_origin(
+        root: Option<PathBuf>,
+        global: Option<&crate::config::GlobalPartial>,
+    ) -> Option<Self> {
+        root.map(|root| Self {
+            root,
+            allow_overwrite: global
+                .and_then(|g| g.allow_project_overwrite)
+                .unwrap_or(false),
+        })
+    }
+}
 
 /// Buffered destination. A write failure exits with
 /// [`crate::exit_code::CONFIG_ERROR`] so a truncated file never looks like a
 /// successful run.
 pub(crate) struct OutputFile {
     path: PathBuf,
-    pub(crate) writer: BufWriter<File>,
+    pub(crate) writer: BufWriter<OutputSink>,
+}
+
+/// The file behind an [`OutputFile`]. For a path a project config named, it
+/// hashes what is written and records the result in the artifact registry
+/// on every flush, so the next run may replace the file.
+pub(crate) struct OutputSink {
+    file: File,
+    record: Option<(PathBuf, artifacts::Hasher)>,
+}
+
+impl Write for OutputSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buf)?;
+        if let Some((_, hasher)) = &mut self.record {
+            hasher.update(&buf[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        if let Some((path, hasher)) = &self.record {
+            artifacts::record(path, &hasher.clone().finish());
+        }
+        Ok(())
+    }
 }
 
 impl OutputFile {
@@ -23,12 +76,51 @@ impl OutputFile {
         match File::create(&path) {
             Ok(file) => Self {
                 path,
-                writer: BufWriter::new(file),
+                writer: BufWriter::new(OutputSink { file, record: None }),
             },
             Err(e) => {
                 eprintln!("error: cannot create output file '{}': {e}", path.display());
                 std::process::exit(crate::exit_code::CONFIG_ERROR);
             }
+        }
+    }
+
+    /// Create `path`: through [`Self::create_in_project`] when a project
+    /// config file named it, as given otherwise.
+    pub(crate) fn open(path: PathBuf, project: Option<&ProjectOutput>) -> Self {
+        match project {
+            Some(project) => Self::create_in_project(path, &project.root, project.allow_overwrite),
+            None => Self::create(path),
+        }
+    }
+
+    /// Create `path`, which a project config file under `root` named. The
+    /// path must stay inside `root` and out of version-control metadata, a
+    /// link there is replaced instead of followed, and an existing file is
+    /// replaced only when rsigma wrote it or `allow_overwrite` is set.
+    pub(crate) fn create_in_project(path: PathBuf, root: &Path, allow_overwrite: bool) -> Self {
+        let fail = |message: String| -> ! {
+            eprintln!(
+                "error: cannot create output file '{}': {message}",
+                path.display()
+            );
+            std::process::exit(crate::exit_code::CONFIG_ERROR);
+        };
+        let target = ProjectTarget::open(&path, root).unwrap_or_else(|e| fail(e.to_string()));
+        if let Err(message) = target.check_replace(allow_overwrite, |_| false) {
+            fail(message);
+        }
+        let file = target.create().unwrap_or_else(|e| fail(e.to_string()));
+        let mut sink = OutputSink {
+            file,
+            record: Some((target.real_path(), artifacts::Hasher::default())),
+        };
+        if let Err(e) = sink.flush() {
+            fail(e.to_string());
+        }
+        Self {
+            path,
+            writer: BufWriter::new(sink),
         }
     }
 

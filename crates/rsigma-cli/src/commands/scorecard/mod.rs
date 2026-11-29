@@ -72,6 +72,11 @@ pub(crate) struct ScorecardArgs {
     #[arg(long = "report", value_name = "PATH")]
     pub report: Option<PathBuf>,
 
+    /// The project `report` came from, when `scorecard.report` in a project
+    /// config file set it.
+    #[arg(skip)]
+    pub report_project: Option<crate::output::ProjectOutput>,
+
     /// Override the `--report` format (markdown or html) regardless of extension.
     #[arg(long = "report-format", value_parser = ["markdown", "html"])]
     pub report_format: Option<String>,
@@ -127,6 +132,8 @@ fn overlay_scorecard_config(
         )
     };
 
+    let origin = base.origin;
+    let global = base.global;
     if let Some(sc) = base.scorecard {
         // Inputs with no clap default: `is_none`/`is_empty` means the operator
         // left them off, so the config layer fills them.
@@ -159,6 +166,10 @@ fn overlay_scorecard_config(
             && let Some(v) = sc.report
         {
             args.report = Some(v);
+            args.report_project = crate::output::ProjectOutput::from_origin(
+                origin.scorecard_report.clone(),
+                global.as_ref(),
+            );
         }
         // Flags with clap defaults: fill only when the operator did not set them
         // explicitly on the command line or in the environment.
@@ -292,7 +303,7 @@ pub(crate) fn cmd_scorecard(args: ScorecardArgs, ctx: OutputCtx) -> i32 {
     let report_ref = report_target
         .as_ref()
         .map(|(path, format)| (path.as_path(), *format));
-    scorecard.render(&ctx, report_ref);
+    scorecard.render(&ctx, report_ref, args.report_project.as_ref());
 
     if scorecard.fails(fail_on) {
         if ctx.show_stats() {

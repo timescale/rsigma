@@ -16,7 +16,7 @@ use similar::TextDiff;
 use rsigma_parser::{FormatError, format_yaml};
 
 use crate::exit_code::{CONFIG_ERROR, FINDINGS, RULE_ERROR, SUCCESS};
-use crate::fsutil::atomic_write;
+use crate::fsutil::{atomic_write, write_beneath};
 use crate::output::{OutputCtx, Painter};
 
 /// Arguments for `rsigma rule fmt`.
@@ -54,7 +54,9 @@ enum Mode {
 
 /// Files found for formatting plus collector errors.
 struct Collected {
-    files: Vec<PathBuf>,
+    /// Each file with the directory walk that found it, or `None` for a
+    /// file named on the command line.
+    files: Vec<(PathBuf, Option<PathBuf>)>,
     errors: usize,
 }
 
@@ -93,7 +95,7 @@ pub(crate) fn cmd_fmt(args: FmtArgs, ctx: OutputCtx) -> i32 {
     let mut skipped = 0usize;
     let painter = Painter::new(ctx.color);
 
-    for path in &collected.files {
+    for (path, walked_root) in &collected.files {
         let display = display_path(path, implicit_root);
         let source = match fs::read_to_string(path) {
             Ok(source) => source,
@@ -133,24 +135,38 @@ pub(crate) fn cmd_fmt(args: FmtArgs, ctx: OutputCtx) -> i32 {
                 print_diff(&display, &source, &outcome.formatted, &painter);
                 changed += 1;
             }
-            Mode::Write => match atomic_write(path, &outcome.formatted) {
-                Ok(()) => {
-                    if ctx.show_progress() {
-                        eprintln!("Reformatted: {display}");
+            Mode::Write => {
+                match write_formatted(path, walked_root.as_deref(), &outcome.formatted) {
+                    Ok(()) => {
+                        if ctx.show_progress() {
+                            eprintln!("Reformatted: {display}");
+                        }
+                        changed += 1;
                     }
-                    changed += 1;
+                    Err(error) => {
+                        eprintln!("error: {display}: {error}");
+                        failed += 1;
+                    }
                 }
-                Err(error) => {
-                    eprintln!("error: {display}: {error}");
-                    failed += 1;
-                }
-            },
+            }
             Mode::Stdout => unreachable!("stdout mode returns early"),
         }
     }
 
     report_summary(&ctx, mode, changed, already, skipped, failed, true);
     exit_code(mode, changed, failed)
+}
+
+/// Write a reformatted file. A file a directory walk found is written
+/// through directories held open below that directory's real path, so one
+/// swapped for a symlink during the run cannot redirect the write.
+fn write_formatted(path: &Path, walked_root: Option<&Path>, formatted: &str) -> io::Result<()> {
+    let Some(root) = walked_root else {
+        return atomic_write(path, formatted);
+    };
+    let root = fs::canonicalize(root)?;
+    let real = fs::canonicalize(path)?;
+    write_beneath(&real, formatted, &root)
 }
 
 /// Validate the flag combination and pick the mode. The conflict pairs are
@@ -354,10 +370,10 @@ fn collect(roots: &[PathBuf], implicit_root: bool) -> Collected {
     for root in roots {
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_file() => {
-                add_file(root.clone(), implicit_root, &mut seen, &mut collected);
+                add_file(root.clone(), None, implicit_root, &mut seen, &mut collected);
             }
             Ok(metadata) if metadata.is_dir() => {
-                walk_dir(root, implicit_root, &mut seen, &mut collected);
+                walk_dir(root, root, implicit_root, &mut seen, &mut collected);
             }
             Ok(_) => {
                 // Neither a regular file nor a directory (for example a
@@ -376,6 +392,7 @@ fn collect(roots: &[PathBuf], implicit_root: bool) -> Collected {
 
 fn add_file(
     path: PathBuf,
+    walked_root: Option<&Path>,
     implicit_root: bool,
     seen: &mut HashSet<PathBuf>,
     collected: &mut Collected,
@@ -389,12 +406,15 @@ fn add_file(
         }
     };
     if seen.insert(key) {
-        collected.files.push(path);
+        collected
+            .files
+            .push((path, walked_root.map(Path::to_path_buf)));
     }
 }
 
 fn walk_dir(
     dir: &Path,
+    root: &Path,
     implicit_root: bool,
     seen: &mut HashSet<PathBuf>,
     collected: &mut Collected,
@@ -434,11 +454,11 @@ fn walk_dir(
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            walk_dir(&path, implicit_root, seen, collected);
+            walk_dir(&path, root, implicit_root, seen, collected);
         } else if file_type.is_file() {
             let extension = path.extension().and_then(|value| value.to_str());
             if matches!(extension, Some("yml") | Some("yaml")) {
-                add_file(path, implicit_root, seen, collected);
+                add_file(path, Some(root), implicit_root, seen, collected);
             }
         }
     }

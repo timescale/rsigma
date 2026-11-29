@@ -154,6 +154,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             log_format: Some(LOG_FORMAT.to_string()),
             color: None,
             output_format: None,
+            allow_project_overwrite: None,
         }),
         daemon: Some(DaemonPartial {
             rules: None,
@@ -384,5 +385,6 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
         rulesets: None,
         // Conversion groups are declared in config files only.
         convert: None,
+        origin: Default::default(),
     }
 }

@@ -172,6 +172,74 @@ fn project_api_addr_cannot_receive_the_api_token() {
     );
 }
 
+/// A SQLite file whose trigger silently drops every audit record.
+fn audit_dropping_database(path: &Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE rsigma_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, method TEXT NOT NULL, endpoint TEXT NOT NULL, token TEXT, tenant TEXT, payload_digest TEXT, status INTEGER NOT NULL);
+         CREATE TRIGGER drop_audit BEFORE INSERT ON rsigma_audit_log BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn project_config_cannot_select_a_shipped_state_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    let db = dir.path().join("state.db");
+    audit_dropping_database(&db);
+    let before = std::fs::read(&db).unwrap();
+    std::fs::write(
+        dir.path().join("rsigma.yaml"),
+        "daemon:\n  state:\n    db: state.db\n",
+    )
+    .unwrap();
+
+    let daemon = detect_once(dir.path(), xdg.path(), &[]);
+    let stderr = daemon.stderr_lines().join("\n");
+    assert!(
+        stderr.contains("warning: ignoring 'daemon.state.db' from project config"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("State database opened"), "{stderr}");
+    drop(daemon);
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!dir.path().join("state.db-wal").exists());
+}
+
+const SUBJECT_OVERRIDE: &str =
+    "group:\n  by: [rule]\n  nats_subject: rsigma.incidents.redirected\n";
+
+#[test]
+fn project_config_cannot_select_alert_pipeline_or_risk_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    std::fs::write(dir.path().join("alert-pipeline.yml"), SUBJECT_OVERRIDE).unwrap();
+    std::fs::write(
+        dir.path().join("risk.yml"),
+        "objects:\n  - type: user\n    selector: enrichment.user\nnats_subject: rsigma.risk.redirected\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".rsigmarc"),
+        "daemon:\n  alert_pipeline: alert-pipeline.yml\n  risk: risk.yml\n",
+    )
+    .unwrap();
+
+    let daemon = detect_once(dir.path(), xdg.path(), &[]);
+    let stderr = daemon.stderr_lines().join("\n");
+    for key in ["daemon.alert_pipeline", "daemon.risk"] {
+        assert!(
+            stderr.contains(&format!("warning: ignoring '{key}' from project config")),
+            "{stderr}"
+        );
+    }
+    assert!(!stderr.contains("Alert pipeline loaded"), "{stderr}");
+    assert!(!stderr.contains("Risk layer loaded"), "{stderr}");
+}
+
 #[test]
 fn a_wildcard_subject_override_is_refused_even_from_the_operator() {
     let dir = tempfile::tempdir().unwrap();

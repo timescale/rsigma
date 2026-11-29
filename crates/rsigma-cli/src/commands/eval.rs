@@ -77,6 +77,11 @@ pub(crate) struct EvalArgs {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
+    /// The project `output` came from, when `eval.output` in a project config
+    /// file set it.
+    #[arg(skip)]
+    pub output_project: Option<crate::output::ProjectOutput>,
+
     /// Finding wire shape for each fire: `native` (default) or `ocsf`.
     /// OCSF composes with `--output-format json` or `ndjson`. `table`, `csv`,
     /// and `tsv` are rejected.
@@ -391,6 +396,8 @@ fn overlay_eval_config(
         )
     };
 
+    let origin = base.origin;
+    let global = base.global;
     if let Some(eval) = base.eval {
         let cli_rules = explicit("rules");
         let cli_rulesets = explicit("rulesets");
@@ -452,6 +459,10 @@ fn overlay_eval_config(
             && let Some(v) = eval.output
         {
             args.output = Some(v);
+            args.output_project = crate::output::ProjectOutput::from_origin(
+                origin.eval_output.clone(),
+                global.as_ref(),
+            );
         }
         if !explicit("finding_format")
             && let Some(v) = eval.finding_format
@@ -561,6 +572,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         event: event_json,
         pretty,
         output,
+        output_project,
         finding_format,
         ocsf_version,
         pipelines: pipeline_paths,
@@ -734,7 +746,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
     }
     let output = output.map(|path| {
         ensure_output_is_not_input(&path, &event_source);
-        OutputFile::create(path)
+        OutputFile::open(path, output_project.as_ref())
     });
     let mut renderer = MatchRenderer::new(
         ctx,
@@ -844,6 +856,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         event: event_json,
         pretty,
         output,
+        output_project,
         finding_format,
         ocsf_version,
         pipelines: pipeline_paths,
@@ -1006,7 +1019,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
     }
     let output = output.map(|path| {
         ensure_output_is_not_input(&path, &event_source);
-        OutputFile::create(path)
+        OutputFile::open(path, output_project.as_ref())
     });
     let mut renderer = MatchRenderer::new(
         ctx,

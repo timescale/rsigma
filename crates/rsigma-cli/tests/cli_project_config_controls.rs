@@ -1,0 +1,334 @@
+//! What a project config file (`./rsigma.yaml`, `.rsigmarc`) may make rsigma
+//! overwrite: no write into version-control metadata, no replacement of
+//! files rsigma did not write, and no write through a dangling symlink.
+//!
+//! Each test lays out `<root>/project`, `<root>/outside`, and a private user
+//! config directory, and runs with the project as the current directory.
+
+use crate::common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Output;
+
+use common::rsigma_isolated as rsigma;
+use serde_json::Value;
+
+const RULE: &str = r#"title: Whoami
+id: aaaaaaaa-0000-4000-8000-000000000001
+status: test
+description: Detects whoami.
+author: Test Author
+date: 2025-01-01
+level: low
+logsource:
+    product: windows
+    category: process_creation
+detection:
+    selection:
+        Image|endswith: '\whoami.exe'
+    condition: selection
+"#;
+
+const USER_DATA: &str = "notes the user keeps here\n";
+
+struct Layout {
+    _root: tempfile::TempDir,
+    project: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    outside: PathBuf,
+    xdg: PathBuf,
+}
+
+fn layout() -> Layout {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let outside = root.path().join("outside");
+    let xdg = root.path().join("xdg");
+    for dir in [&project, &outside, &xdg.join("rsigma")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(project.join("rules")).unwrap();
+    fs::write(project.join("rules/whoami.yml"), RULE).unwrap();
+    Layout {
+        _root: root,
+        project,
+        outside,
+        xdg,
+    }
+}
+
+impl Layout {
+    fn command(&self) -> assert_cmd::Command {
+        let mut command = rsigma();
+        command
+            .current_dir(&self.project)
+            .env("XDG_CONFIG_HOME", &self.xdg);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().expect("run rsigma")
+    }
+
+    fn user_config(&self, body: &str) {
+        fs::write(self.xdg.join("rsigma/config.yaml"), body).unwrap();
+    }
+
+    fn project_config(&self, body: &str) {
+        fs::write(self.project.join("rsigma.yaml"), body).unwrap();
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn json_stdout(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout is not JSON ({error}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn ignored_keys(envelope: &Value) -> Vec<String> {
+    envelope["ignored_keys"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ignored_keys in {envelope}"))
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[cfg(unix)]
+fn is_empty(dir: &std::path::Path) -> bool {
+    fs::read_dir(dir).unwrap().next().is_none()
+}
+
+fn convert_group(output: &str) -> String {
+    format!(
+        "rulesets:\n  local:\n    sources: [rules]\nconvert:\n  groups:\n    g:\n      ruleset: local\n      target: test\n      output: '{output}'\n"
+    )
+}
+
+#[test]
+fn project_outputs_never_reach_version_control_metadata() {
+    let layout = layout();
+    fs::create_dir_all(layout.project.join(".git/hooks")).unwrap();
+    fs::create_dir_all(layout.project.join("sub")).unwrap();
+    fs::write(layout.project.join(".git/config"), "[core]\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        layout.project.join(".git/hooks"),
+        layout.project.join("hooks"),
+    )
+    .unwrap();
+    let targets = [
+        ".git/config",
+        ".git/hooks/pre-commit",
+        "sub/../.git/x",
+        ".GIT/x",
+    ]
+    .into_iter()
+    .chain(cfg!(unix).then_some("hooks/pre-commit"));
+    for target in targets {
+        layout.project_config(&convert_group(target));
+        let output = layout.run(&["backend", "build"]);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{target}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("ignoring 'convert.groups.g.output' from project config"),
+            "{target}: {}",
+            stderr(&output)
+        );
+        let validate = layout.run(&["config", "validate", "--format", "json"]);
+        assert_eq!(
+            ignored_keys(&json_stdout(&validate)),
+            ["convert.groups.g.output"]
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(layout.project.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+    assert!(!layout.project.join(".git/hooks/pre-commit").exists());
+    assert!(!layout.project.join(".git/x").exists());
+}
+
+#[test]
+fn a_project_output_does_not_replace_a_file_rsigma_did_not_write() {
+    let layout = layout();
+    fs::create_dir_all(layout.project.join("build")).unwrap();
+    let notes = layout.project.join("build/notes.txt");
+    fs::write(&notes, USER_DATA).unwrap();
+    layout.project_config(&convert_group("build/notes.txt"));
+
+    let output = layout.run(&["backend", "build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("refusing to replace"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&notes).unwrap(), USER_DATA);
+    assert!(
+        !layout
+            .project
+            .join("build/notes.txt.manifest.json")
+            .exists()
+    );
+
+    layout.user_config("global:\n  allow_project_overwrite: true\n");
+    let output = layout.run(&["backend", "build"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_ne!(fs::read_to_string(&notes).unwrap(), USER_DATA);
+}
+
+#[test]
+fn a_project_output_replaces_what_an_earlier_build_wrote() {
+    let layout = layout();
+    layout.project_config(&convert_group("build/q.txt"));
+    let first = layout.run(&["backend", "build"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    fs::write(
+        layout.project.join("rules/second.yml"),
+        RULE.replace(
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "aaaaaaaa-0000-4000-8000-000000000002",
+        )
+        .replace("whoami", "hostname"),
+    )
+    .unwrap();
+    let second = layout.run(&["backend", "build"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(layout.project.join("build/q.txt.manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["rules"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_project_eval_output_is_replaced_only_when_rsigma_wrote_it() {
+    let layout = layout();
+    let event = r#"{"Image":"C:\\Windows\\System32\\whoami.exe"}"#;
+    layout.project_config("eval:\n  output: findings.ndjson\n");
+
+    let first = layout.run(&["engine", "eval", "-r", "rules", "-e", event]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let written = fs::read_to_string(layout.project.join("findings.ndjson")).unwrap();
+    assert!(written.contains("Whoami"), "{written}");
+    let again = layout.run(&["engine", "eval", "-r", "rules", "-e", event]);
+    assert!(again.status.success(), "{}", stderr(&again));
+
+    fs::write(layout.project.join("findings.ndjson"), USER_DATA).unwrap();
+    let refused = layout.run(&["engine", "eval", "-r", "rules", "-e", event]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("refusing to replace"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        fs::read_to_string(layout.project.join("findings.ndjson")).unwrap(),
+        USER_DATA
+    );
+
+    let explicit = layout.run(&[
+        "engine",
+        "eval",
+        "-r",
+        "rules",
+        "-e",
+        event,
+        "-o",
+        "findings.ndjson",
+    ]);
+    assert!(explicit.status.success(), "{}", stderr(&explicit));
+}
+
+#[cfg(unix)]
+#[test]
+fn project_outputs_through_a_dangling_link_are_ignored() {
+    let layout = layout();
+    let mut body = String::new();
+    for (section, key, name) in [
+        ("eval", "output", "out.ndjson"),
+        ("backtest", "findings", "findings.ndjson"),
+        ("scorecard", "report", "report.md"),
+    ] {
+        std::os::unix::fs::symlink(layout.outside.join(name), layout.project.join(name)).unwrap();
+        body.push_str(&format!("{section}:\n  {key}: {name}\n"));
+    }
+    std::os::unix::fs::symlink(
+        layout.outside.join("state.db"),
+        layout.project.join("state.db"),
+    )
+    .unwrap();
+    for sidecar in ["-wal", "-shm"] {
+        std::os::unix::fs::symlink(
+            layout.outside.join(format!("state.db{sidecar}")),
+            layout.project.join(format!("inside.db{sidecar}")),
+        )
+        .unwrap();
+    }
+    body.push_str("daemon:\n  state:\n    db: state.db\n");
+    layout.project_config(&body);
+    let validate = layout.run(&["config", "validate", "--format", "json"]);
+    assert_eq!(
+        ignored_keys(&json_stdout(&validate)),
+        [
+            "daemon.state.db",
+            "eval.output",
+            "backtest.findings",
+            "scorecard.report"
+        ]
+    );
+    layout.project_config("daemon:\n  state:\n    db: inside.db\n");
+    let validate = layout.run(&["config", "validate", "--format", "json"]);
+    assert_eq!(ignored_keys(&json_stdout(&validate)), ["daemon.state.db"]);
+
+    let event = r#"{"Image":"C:\\Windows\\System32\\whoami.exe"}"#;
+    layout.project_config("eval:\n  output: out.ndjson\n");
+    let output = layout.run(&["engine", "eval", "-r", "rules", "-e", event]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(is_empty(&layout.outside));
+}
+
+#[test]
+fn a_project_ruleset_output_needs_its_own_lockfile_to_be_rebuilt() {
+    let layout = layout();
+    layout.project_config("rulesets:\n  local:\n    sources: [rules]\n    output: build\n");
+    let first = layout.run(&["ruleset", "build", "local"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let again = layout.run(&["ruleset", "build", "local"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+
+    fs::write(
+        layout.project.join("build/ruleset.lock.json"),
+        r#"{"lock_version":1,"ruleset":"vendor"}"#,
+    )
+    .unwrap();
+    let refused = layout.run(&["ruleset", "build", "local"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("holds a ruleset.lock.json for another ruleset"),
+        "{}",
+        stderr(&refused)
+    );
+    let forced = layout.run(&["ruleset", "build", "local", "--force"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+
+    layout.project_config("rulesets:\n  local:\n    sources: [rules]\n    output: .git/build\n");
+    let validate = layout.run(&["config", "validate", "--format", "json"]);
+    assert_eq!(
+        ignored_keys(&json_stdout(&validate)),
+        ["rulesets.local.output"]
+    );
+}
