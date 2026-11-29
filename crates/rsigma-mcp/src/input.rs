@@ -50,6 +50,14 @@ fn resolve_path(path: &str, root: Option<&Path>) -> PathBuf {
 ///
 /// Both the root and candidate are canonicalized before containment is checked,
 /// so absolute paths and symlink escapes fail closed.
+///
+/// A path that does not exist is judged by its deepest existing ancestor,
+/// with every symlink in that ancestor resolved: when the ancestor, or the
+/// missing remainder after it, lies outside the root, the path fails with the
+/// same `escapes` error an existing file there would get, so a caller cannot
+/// tell which files exist outside the root. Only a missing path that would lie
+/// inside the root reports `cannot read`, without the operating system's
+/// error.
 pub(crate) fn resolve_confined_path(path: &str, root: Option<&Path>) -> Result<PathBuf, McpError> {
     let resolved = resolve_path(path, root);
     let Some(root) = root else {
@@ -67,25 +75,35 @@ pub(crate) fn resolve_confined_path(path: &str, root: Option<&Path>) -> Result<P
             None,
         )
     };
-    // A missing file outside the root must fail the same way as an existing
-    // one, so callers cannot probe for files outside the root.
-    let lexically_inside = lexically_normalize(&resolved)
-        .zip(lexically_normalize(root))
-        .is_some_and(|(candidate, root)| candidate.starts_with(root));
-    let canonical = match resolved.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(_) if !lexically_inside => return Err(escapes()),
-        Err(error) => {
-            return Err(McpError::invalid_params(
-                format!("cannot read '{}': {error}", resolved.display()),
+    match resolved.canonicalize() {
+        Ok(canonical) if canonical.starts_with(&canonical_root) => Ok(canonical),
+        Ok(_) => Err(escapes()),
+        Err(_) => match missing_path_target(&resolved) {
+            Some(target) if target.starts_with(&canonical_root) => Err(McpError::invalid_params(
+                format!("cannot read '{path}': no such file or directory"),
                 None,
-            ));
-        }
-    };
-    if !canonical.starts_with(&canonical_root) {
-        return Err(escapes());
+            )),
+            _ => Err(escapes()),
+        },
     }
-    Ok(canonical)
+}
+
+/// Where a path that does not exist would be: its deepest existing ancestor,
+/// canonicalized (so every symlink in it is resolved), joined with the missing
+/// components and normalized. The missing components hold no symlinks, so
+/// collapsing their `.` and `..` without the filesystem is exact.
+fn missing_path_target(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let components: Vec<Component<'_>> = absolute.components().collect();
+    for split in (1..components.len()).rev() {
+        let ancestor: PathBuf = components[..split].iter().collect();
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let mut target = canonical;
+            target.extend(&components[split..]);
+            return lexically_normalize(&target);
+        }
+    }
+    None
 }
 
 /// Make `path` absolute and collapse `.` and `..` without touching the
@@ -137,4 +155,71 @@ pub(crate) fn ensure_no_symlinks(dir: &Path, root: Option<&Path>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(result: Result<PathBuf, McpError>) -> String {
+        result.unwrap_err().message.to_string()
+    }
+
+    #[test]
+    fn a_missing_path_inside_the_root_cannot_be_read_without_os_detail() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        for path in [
+            "missing.yml",
+            "sub/missing.yml",
+            "sub/../missing/deeper.yml",
+        ] {
+            assert_eq!(
+                message(resolve_confined_path(path, Some(root.path()))),
+                format!("cannot read '{path}': no such file or directory")
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_path_leaving_the_root_escapes_like_an_existing_one() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(parent.path().join("exists.yml"), "x").unwrap();
+        for name in ["exists.yml", "missing.yml"] {
+            for path in [
+                format!("../{name}"),
+                format!("missing/../../{name}"),
+                parent.path().join(name).display().to_string(),
+            ] {
+                assert_eq!(
+                    message(resolve_confined_path(&path, Some(&root))),
+                    format!("path '{path}' escapes the configured --rules-dir"),
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_root_hides_whether_the_target_exists() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("exists.yml"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        std::os::unix::fs::symlink(parent.path(), root.join("sub/up")).unwrap();
+        for prefix in ["out", "sub/up/outside"] {
+            let error = |name: &str| {
+                let path = format!("{prefix}/{name}");
+                message(resolve_confined_path(&path, Some(&root))).replace(&path, "PATH")
+            };
+            assert_eq!(error("exists.yml"), error("missing.yml"), "{prefix}");
+            assert_eq!(error("exists.yml"), error("missing/deeper.yml"), "{prefix}");
+            assert!(error("missing.yml").contains("escapes"), "{prefix}");
+        }
+    }
 }
