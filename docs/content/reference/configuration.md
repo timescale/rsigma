@@ -181,7 +181,7 @@ daemon:
     addr: "0.0.0.0:9090"   # TCP host:port, or unix:///run/rsigma/api.sock (Unix; no TLS)
                            # non-loopback TCP needs TLS (or tls.allow_plaintext) and auth, tls.client_ca, or allow_unauthenticated
     # allow_unauthenticated: false
-    # allowed_hosts: [rsigma.internal]   # extra Host values; "*" accepts any host and needs auth
+    # allowed_hosts: [rsigma.internal]   # extra Host values; "*" accepts any host and needs auth without anonymous_permissions
     max_connections: 1024  # open API connections; more clients wait in the backlog
     read_timeout: 30s      # first bytes, each request head, and each request body chunk
     # tls:

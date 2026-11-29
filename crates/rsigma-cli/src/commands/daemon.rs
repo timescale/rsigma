@@ -87,10 +87,12 @@ pub(crate) struct DaemonArgs {
 
     /// Accept this `Host` header value (a host name or `host:port`) on a TCP
     /// API listener, in addition to `localhost`, `127.0.0.1`, `::1`, and a
-    /// specific bind IP. Repeatable. `*` accepts every host and needs
-    /// authentication. Without it, an authenticated non-loopback listener
-    /// accepts every host. Requests whose `Origin` names another site are
-    /// refused either way. Config key: `daemon.api.allowed_hosts`.
+    /// specific bind IP. Repeatable. `*` accepts every host and needs every
+    /// route except `/healthz` and `/readyz` to require a token or client
+    /// certificate. Without it, such a non-loopback listener accepts every
+    /// host; one with `anonymous_permissions` accepts only the hosts above.
+    /// Requests whose `Origin` names another site are refused either way.
+    /// Config key: `daemon.api.allowed_hosts`.
     #[arg(long = "api-allowed-host", value_name = "HOST")]
     pub api_allowed_hosts: Vec<String>,
 
