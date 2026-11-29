@@ -17,7 +17,7 @@
 | Rule | Level | Precision | Volume | FP | ATT&CK | Reason |
 |---|---|---|---|---|---|---|
 | Live Noisy | medium | 1.00 | 60 | 0 | T1110 | live false-positive ratio 0.80 exceeds the 0.50 ceiling |
-| Sole Cover | high | 0.00 | 4 | 4 | T1003 | precision proxy 0.00 below the 0.10 retire floor; retained as the sole ATT&CK coverage (T1003), tune rather than retire |
+| Sole Cover | high | 0.00 | 4 | 4 | T1003 | precision proxy 0.00 below the 0.10 retire floor; retained as the sole ATT&amp;CK coverage (T1003), tune rather than retire |
 
 ## Keep (3)
 

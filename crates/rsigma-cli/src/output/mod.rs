@@ -21,6 +21,7 @@ use std::io::{self, IsTerminal, Write};
 use serde::Serialize;
 
 mod file;
+pub(crate) mod markdown;
 pub(crate) use file::{OutputFile, ProjectOutput, output_path_is_inside, same_output_path};
 
 /// Selector for the wire format of structured CLI output.

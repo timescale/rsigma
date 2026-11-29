@@ -104,7 +104,12 @@ fn daemon_with(alert_pipeline: &str) -> Fixture {
 
 /// Drive one detection and wait for its incident to open.
 fn open_incident(daemon: &DaemonProcess) -> String {
-    let body = serde_json::to_string(&serde_json::json!({"CommandLine": "malware x"})).unwrap();
+    open_incident_for(daemon, "malware x")
+}
+
+/// Drive one detection with `command_line` and wait for its incident to open.
+fn open_incident_for(daemon: &DaemonProcess, command_line: &str) -> String {
+    let body = serde_json::to_string(&serde_json::json!({"CommandLine": command_line})).unwrap();
     let (status, _) = http_post(&daemon.url("/api/v1/events"), &body);
     assert_eq!(status, 200);
 
@@ -239,6 +244,68 @@ fn the_markdown_bundle_is_served_as_markdown() {
     assert!(body.starts_with(&format!("# Incident {id}\n")));
     assert!(body.contains("## Contributing rules"));
     assert!(body.contains("Isolate the host."));
+}
+
+#[test]
+fn a_hostile_grouping_value_renders_as_literal_text_in_one_list_item() {
+    use comrak::nodes::NodeValue;
+
+    let value = "malware\n# Owned\r\n- [x](https://evil.example) ![i](https://evil.example/i.png) <b>bold</b> `tick` ``two`` *em* www.evil.example";
+    let fixture = daemon_with(GROUPING);
+    let id = open_incident_for(&fixture.daemon, value);
+    let (status, body) = http_get(
+        &fixture
+            .daemon
+            .url(&format!("/api/v1/incidents/{id}/bundle?format=markdown")),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let mut options = comrak::Options::default();
+    options.extension.autolink = true;
+    options.extension.strikethrough = true;
+    options.extension.table = true;
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, &body, &options);
+    let blocks: Vec<_> = root.children().collect();
+    let grouping = blocks
+        .iter()
+        .position(|node| {
+            matches!(node.data.borrow().value, NodeValue::Heading(_))
+                && node.first_child().is_some_and(|text| {
+                    matches!(&text.data.borrow().value, NodeValue::Text(t) if t.as_ref() == "Grouping")
+                })
+        })
+        .expect("a Grouping heading");
+    let list = blocks[grouping + 1];
+    assert!(
+        matches!(list.data.borrow().value, NodeValue::List(_)),
+        "{body}"
+    );
+    assert_eq!(list.children().count(), 1, "{body}");
+    let item = list.first_child().unwrap();
+    assert_eq!(item.children().count(), 1, "{body}");
+    let paragraph = item.first_child().unwrap();
+    let mut inlines = paragraph.children();
+    let selector = inlines.next().unwrap();
+    assert!(
+        matches!(&selector.data.borrow().value, NodeValue::Code(code) if code.literal == "match.CommandLine"),
+        "{body}"
+    );
+    let mut text = String::new();
+    for node in inlines {
+        match &node.data.borrow().value {
+            NodeValue::Text(t) => text.push_str(t),
+            other => panic!("unexpected {other:?} in {body}"),
+        }
+    }
+    assert_eq!(
+        text,
+        format!(": {}", value.replace("\r\n", "  ").replace('\n', " "))
+    );
+    assert!(
+        matches!(&blocks[grouping + 2].data.borrow().value, NodeValue::Heading(h) if h.level == 2),
+        "{body}"
+    );
 }
 
 #[test]

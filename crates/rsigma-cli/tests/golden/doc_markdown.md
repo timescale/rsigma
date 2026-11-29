@@ -18,7 +18,7 @@ Watch process creation for the whoami binary.
 
 ## Technical Context
 
-Requires process_creation telemetry with CommandLine.
+Requires process\_creation telemetry with CommandLine.
 
 ## Blind Spots and Assumptions
 

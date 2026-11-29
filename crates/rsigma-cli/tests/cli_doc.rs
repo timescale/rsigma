@@ -312,3 +312,74 @@ custom_attributes:
     assert!(attrs.contains_key("rsigma.ads.validation"), "{merged}");
     assert!(merged.contains("\n    rsigma.ads.validation: "), "{merged}");
 }
+
+#[test]
+fn doc_markdown_writes_rule_text_as_literal_text() {
+    use comrak::nodes::NodeValue;
+
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: "Owned\n# Injected [x](https://evil.example) <b>bold</b>"
+status: stable
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+falsepositives:
+    - "two\nlines ![i](https://evil.example/i.png)"
+custom_attributes:
+    rsigma.ads.goal: "First line\n## Not a heading\n- not a list\n\n<script>x</script>"
+"#,
+    );
+    let out = rsigma()
+        .args([
+            "rule",
+            "doc",
+            rule.path().to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let markdown = String::from_utf8(out).unwrap();
+
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, &markdown, &comrak::Options::default());
+    fn text_of<'a>(node: &'a comrak::nodes::AstNode<'a>) -> String {
+        node.children()
+            .map(|child| match &child.data.borrow().value {
+                NodeValue::Text(t) => t.to_string(),
+                NodeValue::SoftBreak => "\n".to_string(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+    let title = root.first_child().unwrap();
+    assert!(matches!(title.data.borrow().value, NodeValue::Heading(_)));
+    assert_eq!(
+        text_of(title),
+        "Owned # Injected [x](https://evil.example) <b>bold</b>"
+    );
+    let headings = root
+        .children()
+        .filter(|n| matches!(n.data.borrow().value, NodeValue::Heading(_)))
+        .count();
+    assert_eq!(headings, 10, "{markdown}");
+    assert!(!markdown.contains("<script>"), "{markdown}");
+    assert!(
+        root.descendants().all(|n| !matches!(
+            n.data.borrow().value,
+            NodeValue::Link(_)
+                | NodeValue::Image(_)
+                | NodeValue::HtmlInline(_)
+                | NodeValue::HtmlBlock(_)
+        )),
+        "{markdown}"
+    );
+}
