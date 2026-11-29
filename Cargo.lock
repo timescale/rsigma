@@ -4795,6 +4795,7 @@ dependencies = [
  "chrono",
  "humantime",
  "insta",
+ "percent-encoding",
  "reqwest 0.12.28",
  "rmcp",
  "rsigma-convert",

@@ -17,7 +17,7 @@ impl RsigmaMcp {
     }
 
     pub(crate) async fn run_list_risk_entities(&self) -> Value {
-        let mut value = self.daemon_get("/api/v1/risk").await;
+        let mut value = self.daemon_get(&["api", "v1", "risk"], &[]).await;
         if value.get("ok") == Some(&json!(true))
             && value
                 .get("entities")

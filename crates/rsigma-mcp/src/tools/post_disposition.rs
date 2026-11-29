@@ -94,7 +94,9 @@ impl RsigmaMcp {
         if let Some(tenant) = input.tenant.filter(|t| !t.is_empty()) {
             body["tenant"] = json!(tenant);
         }
-        Ok(self.daemon_post("/api/v1/dispositions", &body).await)
+        Ok(self
+            .daemon_post(&["api", "v1", "dispositions"], &body)
+            .await)
     }
 }
 
