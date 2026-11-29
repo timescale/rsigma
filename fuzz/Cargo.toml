@@ -24,6 +24,10 @@ regex = "1"
 arbitrary = { version = "1", features = ["derive"] }
 rstix = { path = "../crates/rstix", features = ["serde", "pattern", "validate", "taxii", "store"] }
 tokio = { version = "1", features = ["rt"] }
+comrak = { version = "1.2", default-features = false, features = ["attributes"] }
+percent-encoding = "2"
+tempfile = "3"
+url = "2"
 
 [[bin]]
 name = "fuzz_stix_pattern"
@@ -323,4 +327,29 @@ doc = false
 [[bin]]
 name = "fuzz_draft_emit"
 path = "fuzz_targets/fuzz_draft_emit.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_terminal_escape"
+path = "fuzz_targets/fuzz_terminal_escape.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_markdown_escape"
+path = "fuzz_targets/fuzz_markdown_escape.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mcp_confine"
+path = "fuzz_targets/fuzz_mcp_confine.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_incident_route"
+path = "fuzz_targets/fuzz_incident_route.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_fix_key_rename"
+path = "fuzz_targets/fuzz_fix_key_rename.rs"
 doc = false
