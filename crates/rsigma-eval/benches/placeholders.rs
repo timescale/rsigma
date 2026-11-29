@@ -4,12 +4,17 @@
 //! fields: the common case where every side is a scalar string, and array
 //! values on one or both sides at growing sizes (the candidate product for
 //! `expand`, and the pairwise, hash-set, and Aho-Corasick paths of
-//! `fieldref`). `parse_json` compares event parsing with serde_json's.
+//! `fieldref`). `matcher` runs the matchers alone, with throughput in array
+//! elements, and `matcher_compile` measures building them from a rule.
+//! `parse_json` compares event parsing with serde_json's.
 
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use rsigma_eval::{Engine, JsonEvent};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use rsigma_eval::event::EventValue;
+use rsigma_eval::matcher::{CompiledMatcher, parse_expand_template};
+use rsigma_eval::{Engine, JsonEvent, compile_rule};
+use rsigma_ir::IrStrOp;
 use rsigma_parser::parse_sigma_yaml;
 use serde_json::{Value, json};
 
@@ -134,5 +139,104 @@ fn bench_parse_json(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_expand, bench_fieldref, bench_parse_json);
+/// The matchers on their own, built once and run against one event, with
+/// throughput in array elements so the per-element cost stays visible. Every
+/// case misses, so every element is compared. Length 1 is a scalar field.
+fn bench_matcher(c: &mut Criterion) {
+    let contains = CompiledMatcher::Expand {
+        template: parse_expand_template("cdc:%known%"),
+        op: IrStrOp::Contains,
+        case_insensitive: true,
+    };
+    let pair = CompiledMatcher::Expand {
+        template: parse_expand_template("%user%@%domain%"),
+        op: IrStrOp::Exact,
+        case_insensitive: true,
+    };
+    let fieldref = |field: &str, op| CompiledMatcher::FieldRef {
+        field: field.to_string(),
+        op,
+        case_insensitive: true,
+    };
+    let fieldref_exact = fieldref("TargetUser", IrStrOp::Exact);
+    let fieldref_contains = fieldref("User", IrStrOp::Contains);
+    let values = |prefix: &str, len: usize| -> Value {
+        if len == 1 {
+            json!(format!("{prefix}0"))
+        } else {
+            json!(list(prefix, len))
+        }
+    };
+    let mut g = c.benchmark_group("matcher");
+    for len in [1, 8, 64, 512, 4096] {
+        g.throughput(Throughput::Elements(len as u64));
+        let mut cases: Vec<(&str, &CompiledMatcher, Value, Value)> = vec![
+            (
+                "expand_contains",
+                &contains,
+                json!("rmd:dc0.lab\ncdc:dc7.lab\nccm:dc0.lab"),
+                json!({"known": values("host", len)}),
+            ),
+            (
+                "expand_exact_two_placeholders",
+                &pair,
+                json!("nobody@nowhere"),
+                json!({"user": values("u", len), "domain": values("d", len)}),
+            ),
+            (
+                "fieldref_exact",
+                &fieldref_exact,
+                values("user", len),
+                json!({"TargetUser": values("target", len)}),
+            ),
+        ];
+        if len <= 512 {
+            cases.push((
+                "fieldref_contains",
+                &fieldref_contains,
+                values("command line number ", len),
+                json!({"User": values("account", len)}),
+            ));
+        }
+        for (name, matcher, value, event) in &cases {
+            let value = EventValue::from(value);
+            let event = JsonEvent::borrow(event);
+            g.bench_function(BenchmarkId::new(*name, len), |b| {
+                b.iter(|| black_box(matcher.matches(&value, &event)))
+            });
+        }
+    }
+    g.finish();
+}
+
+/// Building the matchers, which happens once per rule.
+fn bench_matcher_compile(c: &mut Criterion) {
+    let mut g = c.benchmark_group("matcher_compile");
+    for (name, detection) in [
+        (
+            "expand",
+            "  selection:\n    Account|expand: '%user%@%domain%'\n  condition: selection",
+        ),
+        (
+            "fieldref",
+            "  selection:\n    CommandLine|fieldref|contains: User\n  condition: selection",
+        ),
+    ] {
+        let collection = parse_sigma_yaml(&rule(detection)).unwrap();
+        let parsed = &collection.rules[0];
+        g.bench_function(name, |b| {
+            b.iter(|| black_box(compile_rule(parsed).unwrap()))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_expand,
+    bench_fieldref,
+    bench_parse_json,
+    bench_matcher,
+    bench_matcher_compile
+);
 criterion_main!(benches);

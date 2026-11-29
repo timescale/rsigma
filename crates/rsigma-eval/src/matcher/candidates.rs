@@ -6,18 +6,25 @@
 //! array holding none) cannot be compared, so the item does not match.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, Anchored, Input, MatchKind, StartKind};
+use ahash::AHashSet;
+use aho_corasick::{
+    AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, Anchored, Input, MatchKind, StartKind,
+};
 use rsigma_ir::IrStrOp;
 
 use super::ExpandPart;
 use crate::event::{Event, EventValue};
 
-/// Above this many candidate pairs (or start offsets times candidates in a
-/// template), matching goes through an Aho-Corasick automaton instead of
-/// comparing every pair.
+/// Above this many start offsets times candidates in a template, matching
+/// goes through an Aho-Corasick automaton instead of testing every
+/// candidate at every offset.
 const PAIRWISE_LIMIT: usize = 4096;
+
+/// Above this many `fieldref` substring pairs, the needles go into an
+/// Aho-Corasick automaton. Building one costs about as much per needle as a
+/// dozen substring searches.
+const SUBSTRING_PAIRWISE_LIMIT: usize = 256;
 
 /// The text of a scalar value; `None` for null, arrays, and objects.
 pub(super) fn scalar_text<'a>(value: &'a EventValue<'_>) -> Option<Cow<'a, str>> {
@@ -98,10 +105,10 @@ pub(super) fn any_pair(op: IrStrOp, haystacks: &[Cow<'_, str>], needles: &[Cow<'
         } else {
             (needles, haystacks)
         };
-        let set: HashSet<&str> = small.iter().map(AsRef::as_ref).collect();
+        let set: AHashSet<&str> = small.iter().map(AsRef::as_ref).collect();
         return large.iter().any(|t| set.contains(t.as_ref()));
     }
-    match (pairs > PAIRWISE_LIMIT)
+    match (pairs > SUBSTRING_PAIRWISE_LIMIT)
         .then(|| SubstringSet::new(op, needles))
         .flatten()
     {
@@ -122,7 +129,9 @@ struct SubstringSet {
 impl SubstringSet {
     fn new(op: IrStrOp, needles: &[Cow<'_, str>]) -> Option<Self> {
         let mut builder = AhoCorasickBuilder::new();
-        builder.match_kind(MatchKind::Standard);
+        builder
+            .match_kind(MatchKind::Standard)
+            .kind(Some(AhoCorasickKind::ContiguousNFA));
         let automaton = match op {
             IrStrOp::Contains => builder.build(needles.iter().map(|n| n.as_bytes())),
             IrStrOp::StartsWith => builder
@@ -301,7 +310,12 @@ fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bo
             }
             Segment::Candidates(texts) => {
                 let automaton = (reached.saturating_mul(texts.len()) > PAIRWISE_LIMIT)
-                    .then(|| AhoCorasick::new(texts.iter().map(|t| t.as_bytes())).ok())
+                    .then(|| {
+                        AhoCorasickBuilder::new()
+                            .kind(Some(AhoCorasickKind::ContiguousNFA))
+                            .build(texts.iter().map(|t| t.as_bytes()))
+                            .ok()
+                    })
                     .flatten();
                 let Some(automaton) = automaton else {
                     for start in reach_positions(&reach) {
