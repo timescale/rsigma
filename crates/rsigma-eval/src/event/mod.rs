@@ -16,7 +16,7 @@ mod plain;
 
 pub(crate) use json::resolve_array_index;
 pub use json::{JsonEvent, json_field};
-pub use kv::KvEvent;
+pub use kv::{KvAliases, KvEvent};
 pub use map::MapEvent;
 pub use mapped::MappedEvent;
 pub use number::parse_json;

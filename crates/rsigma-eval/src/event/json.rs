@@ -149,12 +149,12 @@ impl<'a> Event for JsonEvent<'a> {
 /// selectors, enrichment templates) uses this function, so it resolves the
 /// same value a rule matched on.
 pub fn json_field<'a>(value: &'a Value, path: &str) -> Option<EventValue<'a>> {
-    let nested = path.contains('.') || path.contains('[') || path.contains('\\');
+    let nested = |path: &str| path.contains('.') || path.contains('[') || path.contains('\\');
     if let Some(obj) = value.as_object() {
         if let Some(v) = obj.get(path) {
             return Some(EventValue::from(v));
         }
-        if !nested {
+        if !nested(path) {
             return None;
         }
         // Most candidate-index probes miss. If the first path segment is
@@ -164,7 +164,7 @@ pub fn json_field<'a>(value: &'a Value, path: &str) -> Option<EventValue<'a>> {
         {
             return None;
         }
-    } else if !nested {
+    } else if !nested(path) {
         return None;
     }
     let ops = parse_path_ops(path);

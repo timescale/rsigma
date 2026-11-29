@@ -186,6 +186,7 @@ struct Slice {
 /// contributed and the order it first appeared in.
 #[derive(Debug)]
 struct Source {
+    name: Arc<str>,
     last: i64,
     seen: u64,
 }
@@ -356,23 +357,21 @@ impl Entity {
 
     /// Note that `rule` contributed at `ts`.
     fn touch_source(&mut self, rule: &str, ts: i64, seq: u64) {
-        if let Some((name, source)) = self.sources.get_key_value(rule) {
-            let prev = source.last;
-            if ts > prev {
-                let name = name.clone();
-                self.source_expiry.remove(&(prev, name.clone()));
-                self.source_expiry.insert((ts, name.clone()));
-                if let Some(source) = self.sources.get_mut(&name) {
-                    source.last = ts;
-                }
+        if let Some(source) = self.sources.get_mut(rule) {
+            if ts > source.last {
+                let name = source.name.clone();
+                self.source_expiry.remove(&(source.last, name.clone()));
+                self.source_expiry.insert((ts, name));
+                source.last = ts;
             }
             return;
         }
         let name: Arc<str> = Arc::from(rule);
         self.source_expiry.insert((ts, name.clone()));
         self.sources.insert(
-            name,
+            name.clone(),
             Source {
+                name,
                 last: ts,
                 seen: seq,
             },

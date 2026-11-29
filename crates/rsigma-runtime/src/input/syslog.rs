@@ -26,7 +26,9 @@
 //!   current year with December→January rollover logic.
 //! - **Timezone**: RFC 3164 may lack timezone info; configurable default (UTC).
 
-use rsigma_eval::{JsonEvent, KvEvent};
+use std::borrow::Cow;
+
+use rsigma_eval::{JsonEvent, KvAliases, KvEvent};
 use syslog_loose::Message;
 
 use super::EventInputDecoded;
@@ -87,10 +89,10 @@ fn build_event_from_message(parsed: &Message<&str>, strip_bom: bool) -> EventInp
         parsed.msg
     };
     let msg_str = msg.trim();
-    let header = header_fields(parsed);
 
     // Try to parse the message body as JSON.
     if let Ok(serde_json::Value::Object(body)) = rsigma_eval::event::parse_json(msg_str) {
+        let header: Vec<HeaderField<'_>> = header_fields(parsed).collect();
         return EventInputDecoded::Json(JsonEvent::owned(serde_json::Value::Object(
             merge_json_body(body, &header),
         )));
@@ -98,19 +100,28 @@ fn build_event_from_message(parsed: &Message<&str>, strip_bom: bool) -> EventInp
 
     // Not JSON: the header fields, their plain-shape aliases, and the body
     // as `_raw`.
-    let mut fields: Vec<(String, String)> = header
+    let sd_params: usize = parsed
+        .structured_data
         .iter()
-        .map(|field| (field.canonical(), field.value.clone()))
-        .collect();
-    fields.extend(header.iter().filter_map(|field| {
-        let alias = field.plain_alias();
-        (!in_header_namespace(&alias)).then(|| (alias, field.value.clone()))
-    }));
+        .map(|elem| elem.params.len())
+        .sum();
+    let mut fields: Vec<(String, String)> = Vec::with_capacity(FIXED_FIELDS + sd_params + 1);
+    let mut sd_aliases = Vec::new();
+    for field in header_fields(parsed) {
+        if let HeaderKind::StructuredData { .. } = field.kind {
+            let alias = field.plain_alias();
+            if !in_header_namespace(&alias) {
+                sd_aliases.push((alias.into_owned(), field.value.clone()));
+            }
+        }
+        fields.push((field.canonical().into_owned(), field.value));
+    }
+    fields.extend(sd_aliases);
     if !msg_str.is_empty() {
         fields.push(("_raw".to_string(), msg_str.to_string()));
     }
 
-    EventInputDecoded::Kv(KvEvent::new(fields))
+    EventInputDecoded::Kv(KvEvent::new(fields).with_aliases(&PLAIN_ALIASES))
 }
 
 /// Prefix of every header field name.
@@ -131,78 +142,108 @@ const JSON_ALIASES: [&str; 7] = [
 const BODY_PREFIX: &str = "body.";
 
 /// One header-derived field.
-struct HeaderField {
-    kind: HeaderKind,
+struct HeaderField<'a> {
+    kind: HeaderKind<'a>,
     value: String,
 }
 
-enum HeaderKind {
-    /// A fixed header field, by its bare name (`hostname`).
-    Field(&'static str),
+enum HeaderKind<'a> {
+    /// A fixed header field.
+    Field(&'static FixedField),
     /// An RFC 5424 structured-data parameter.
-    StructuredData { id: String, param: String },
+    StructuredData { id: &'a str, param: &'a str },
 }
 
-impl HeaderField {
+/// Number of fixed header fields.
+const FIXED_FIELDS: usize = 7;
+
+/// The names of one fixed header field.
+struct FixedField {
+    canonical: &'static str,
+    plain: &'static str,
+    json: &'static str,
+}
+
+const fn fixed(canonical: &'static str, plain: &'static str, json: &'static str) -> FixedField {
+    FixedField {
+        canonical,
+        plain,
+        json,
+    }
+}
+
+const TIMESTAMP: FixedField = fixed("syslog.timestamp", "timestamp", "syslog_timestamp");
+const HOSTNAME: FixedField = fixed("syslog.hostname", "hostname", "syslog_hostname");
+const APPNAME: FixedField = fixed("syslog.appname", "appname", "syslog_appname");
+const PROCID: FixedField = fixed("syslog.procid", "procid", "syslog_procid");
+const MSGID: FixedField = fixed("syslog.msgid", "msgid", "syslog_msgid");
+const FACILITY: FixedField = fixed("syslog.facility", "facility", "syslog_facility");
+const SEVERITY: FixedField = fixed("syslog.severity", "severity", "syslog_severity");
+
+/// The plain-shape names of the fixed header fields, read from the
+/// `syslog.*` fields without storing the values twice.
+static PLAIN_ALIASES: KvAliases = KvAliases::new(&[
+    (TIMESTAMP.plain, TIMESTAMP.canonical),
+    (HOSTNAME.plain, HOSTNAME.canonical),
+    (APPNAME.plain, APPNAME.canonical),
+    (PROCID.plain, PROCID.canonical),
+    (MSGID.plain, MSGID.canonical),
+    (FACILITY.plain, FACILITY.canonical),
+    (SEVERITY.plain, SEVERITY.canonical),
+]);
+
+impl HeaderField<'_> {
     /// The name in the header namespace, the same for every body shape.
-    fn canonical(&self) -> String {
+    fn canonical(&self) -> Cow<'static, str> {
         match &self.kind {
-            HeaderKind::Field(name) => format!("{HEADER_NAMESPACE}.{name}"),
+            HeaderKind::Field(field) => Cow::Borrowed(field.canonical),
             HeaderKind::StructuredData { id, param } => {
-                format!("{HEADER_NAMESPACE}.sd.{id}.{param}")
+                Cow::Owned(format!("{HEADER_NAMESPACE}.sd.{id}.{param}"))
             }
         }
     }
 
     /// The older name a plain-body event used.
-    fn plain_alias(&self) -> String {
+    fn plain_alias(&self) -> Cow<'static, str> {
         match &self.kind {
-            HeaderKind::Field(name) => (*name).to_string(),
-            HeaderKind::StructuredData { id, param } => format!("{id}.{param}"),
+            HeaderKind::Field(field) => Cow::Borrowed(field.plain),
+            HeaderKind::StructuredData { id, param } => Cow::Owned(format!("{id}.{param}")),
         }
     }
 
     /// The older name a JSON-body event used.
-    fn json_alias(&self) -> String {
+    fn json_alias(&self) -> Cow<'static, str> {
         match &self.kind {
-            HeaderKind::Field(name) => format!("{HEADER_NAMESPACE}_{name}"),
-            HeaderKind::StructuredData { id, param } => format!("sd.{id}.{param}"),
+            HeaderKind::Field(field) => Cow::Borrowed(field.json),
+            HeaderKind::StructuredData { id, param } => Cow::Owned(format!("sd.{id}.{param}")),
         }
     }
 }
 
 /// The header fields of a parsed message, in a fixed order.
-fn header_fields(parsed: &Message<&str>) -> Vec<HeaderField> {
-    let field = |name, value: Option<String>| {
+fn header_fields<'a>(parsed: &'a Message<&'a str>) -> impl Iterator<Item = HeaderField<'a>> {
+    let field = |names: &'static FixedField, value: Option<String>| {
         value.map(|value| HeaderField {
-            kind: HeaderKind::Field(name),
+            kind: HeaderKind::Field(names),
             value,
         })
     };
-    let mut fields: Vec<HeaderField> = [
-        field("timestamp", parsed.timestamp.map(|ts| ts.to_rfc3339())),
-        field("hostname", parsed.hostname.map(str::to_string)),
-        field("appname", parsed.appname.map(str::to_string)),
-        field("procid", parsed.procid.as_ref().map(ToString::to_string)),
-        field("msgid", parsed.msgid.map(str::to_string)),
-        field("facility", parsed.facility.map(|f| format!("{f:?}"))),
-        field("severity", parsed.severity.map(|s| format!("{s:?}"))),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for elem in &parsed.structured_data {
-        for (param, value) in elem.params() {
-            fields.push(HeaderField {
-                kind: HeaderKind::StructuredData {
-                    id: elem.id.to_string(),
-                    param: param.to_string(),
-                },
-                value,
-            });
-        }
-    }
-    fields
+    let fixed: [Option<HeaderField<'a>>; FIXED_FIELDS] = [
+        field(&TIMESTAMP, parsed.timestamp.map(|ts| ts.to_rfc3339())),
+        field(&HOSTNAME, parsed.hostname.map(str::to_string)),
+        field(&APPNAME, parsed.appname.map(str::to_string)),
+        field(&PROCID, parsed.procid.as_ref().map(ToString::to_string)),
+        field(&MSGID, parsed.msgid.map(str::to_string)),
+        field(&FACILITY, parsed.facility.map(|f| format!("{f:?}"))),
+        field(&SEVERITY, parsed.severity.map(|s| format!("{s:?}"))),
+    ];
+    let structured = parsed.structured_data.iter().flat_map(|elem| {
+        elem.params().map(move |(param, value)| HeaderField {
+            kind: HeaderKind::StructuredData { id: elem.id, param },
+            value,
+        })
+    });
+    fixed.into_iter().flatten().chain(structured)
 }
 
 /// Whether `key` is `syslog` or starts with `syslog.`.
@@ -227,7 +268,7 @@ fn reserved_body_key(key: &str) -> bool {
 /// JSON-shape aliases are written, so header values always win.
 fn merge_json_body(
     body: serde_json::Map<String, serde_json::Value>,
-    header: &[HeaderField],
+    header: &[HeaderField<'_>],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut obj = serde_json::Map::with_capacity(body.len() + header.len() * 2);
     let mut moved = Vec::new();
@@ -246,9 +287,9 @@ fn merge_json_body(
     // plain shape.
     for field in header {
         let value = serde_json::Value::String(field.value.clone());
-        obj.entry(field.canonical())
+        obj.entry(field.canonical().into_owned())
             .or_insert_with(|| value.clone());
-        obj.entry(field.json_alias()).or_insert(value);
+        obj.entry(field.json_alias().into_owned()).or_insert(value);
     }
     obj
 }

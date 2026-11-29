@@ -65,6 +65,11 @@ impl Event for PlainEvent {
     fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
         Some(vec![Cow::Borrowed(RAW_FIELD)])
     }
+
+    fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
+        visit(RAW_FIELD);
+        true
+    }
 }
 
 #[cfg(test)]

@@ -185,6 +185,13 @@ impl CandidateSet {
     }
 }
 
+/// The filter bit of an event key: a hash of its length and first byte.
+fn key_class(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let first = usize::from(bytes.first().copied().unwrap_or(0));
+    1 << (bytes.len().wrapping_mul(31).wrapping_add(first) % 64)
+}
+
 /// Witness-based inverted index over compiled rules.
 pub(crate) struct CandidateIndex {
     fields: HashMap<String, FieldEntry>,
@@ -194,6 +201,9 @@ pub(crate) struct CandidateIndex {
     /// values keep the witness spelling (`args\[0\]`, `actor.id`, …). Sparse
     /// events iterate their own keys and only touch these buckets.
     fields_for_event_key: HashMap<String, Vec<String>>,
+    /// One bit per [`key_class`] of the keys in `fields_for_event_key`, so
+    /// an event key in a class no indexed field uses skips the map lookup.
+    event_key_filter: u64,
     keyword: Option<NeedleSet>,
     /// Rules with no sound witness, always evaluated.
     always: Vec<usize>,
@@ -214,6 +224,7 @@ impl CandidateIndex {
         CandidateIndex {
             fields: HashMap::new(),
             fields_for_event_key: HashMap::new(),
+            event_key_filter: 0,
             keyword: None,
             always: Vec::new(),
             always_by_product: HashMap::new(),
@@ -360,11 +371,14 @@ impl CandidateIndex {
         // and under the first path segment so nested objects (`process: {…}`)
         // do too. `get_field` itself tries flat then nested.
         let flat = unescape_brackets(&field).into_owned();
+        self.event_key_filter |= key_class(&flat);
         push_probe_field(&mut self.fields_for_event_key, flat, &field);
         if let Some(root) = nested_root_key(&field) {
+            self.event_key_filter |= key_class(&root);
             push_probe_field(&mut self.fields_for_event_key, root.into_owned(), &field);
         } else if let Some(root) = positional_root_key(&field) {
             // `args[0]` / `args[-1]` need the `args` array present on the event.
+            self.event_key_filter |= key_class(&root);
             push_probe_field(&mut self.fields_for_event_key, root.into_owned(), &field);
         }
         self.fields.entry(field).or_default()
@@ -457,7 +471,9 @@ impl CandidateIndex {
         // those roots. On sparse payloads (e.g. raw Windows `message`+`product`)
         // this turns an O(indexed fields) miss storm into O(event keys).
         if event.visit_top_level_keys(&mut |key| {
-            if let Some(fields) = self.fields_for_event_key.get(key) {
+            if self.event_key_filter & key_class(key) != 0
+                && let Some(fields) = self.fields_for_event_key.get(key)
+            {
                 for field in fields {
                     if let Some(entry) = self.fields.get(field) {
                         Self::apply_field_hit(event, field, entry, set);

@@ -673,9 +673,16 @@ fn insert_ordered<T>(deque: &mut VecDeque<T>, entry: T, ts: impl Fn(&T) -> i64) 
 /// there. Temporal conditions only ask whether and when a rule fired, so a
 /// second hit in the same second adds nothing.
 fn insert_distinct_second(deque: &mut VecDeque<i64>, ts: i64) {
-    let pos = deque.partition_point(|&t| t < ts);
-    if deque.get(pos) != Some(&ts) {
-        deque.insert(pos, ts);
+    match deque.back() {
+        Some(&last) if last == ts => {}
+        None => deque.push_back(ts),
+        Some(&last) if last < ts => deque.push_back(ts),
+        Some(_) => {
+            let pos = deque.partition_point(|&t| t < ts);
+            if deque.get(pos) != Some(&ts) {
+                deque.insert(pos, ts);
+            }
+        }
     }
 }
 

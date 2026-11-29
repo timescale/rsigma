@@ -34,11 +34,9 @@ fn lookups_agree(decoded: &EventInputDecoded) {
     let json = decoded.to_json();
     let Some(map) = json.as_object() else { return };
     if let EventInputDecoded::Kv(kv) = decoded {
-        assert_eq!(
-            map.len(),
-            kv.fields().len(),
-            "a key-value event holds each key once"
-        );
+        for (key, value) in kv.fields() {
+            assert_eq!(map[key], *value, "{key} keeps its one value");
+        }
     }
     for key in map.keys() {
         assert_eq!(
