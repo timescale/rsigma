@@ -26,11 +26,11 @@ use std::process;
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use commands::{
-    BackendBuildArgs, BacktestArgs, ClassifyArgs, ConditionArgs, ConvertArgs, CoverageArgs,
-    DiscoverArgs, DocArgs, DraftArgs, EvalArgs, ExplainArgs, FieldsArgs, FmtArgs, HuntCommands,
-    HygieneArgs, LintArgs, LintCounts, ListFormatsArgs, MigrateSourcesArgs, ParseArgs,
-    PipelineDiffArgs, ReverseArgs, RulesetCommands, ScorecardArgs, StatusArgs, StdinArgs, TailArgs,
-    TapArgs, TestArgs, TuneArgs, ValidateArgs, VisibilityArgs, dispatch_hunt,
+    BackendBuildArgs, BacktestArgs, ClassifyArgs, CompletionsArgs, ConditionArgs, ConvertArgs,
+    CoverageArgs, DiscoverArgs, DocArgs, DraftArgs, EvalArgs, ExplainArgs, FieldsArgs, FmtArgs,
+    HuntCommands, HygieneArgs, LintArgs, LintCounts, ListFormatsArgs, MigrateSourcesArgs,
+    ParseArgs, PipelineDiffArgs, ReverseArgs, RulesetCommands, ScorecardArgs, StatusArgs,
+    StdinArgs, TailArgs, TapArgs, TestArgs, TuneArgs, ValidateArgs, VisibilityArgs, dispatch_hunt,
 };
 // `pipeline resolve` resolves dynamic sources, which needs the async runtime
 // (tokio) and the source resolver from rsigma-runtime. Both ship with the
@@ -185,6 +185,9 @@ enum Commands {
         #[command(subcommand)]
         cmd: config::commands::ConfigCommands,
     },
+
+    /// Print a shell completion script (bash, elvish, fish, powershell, zsh)
+    Completions(CompletionsArgs),
 
     /// TAXII sync and local STIX bundle import (`taxii-sync` feature)
     #[cfg(feature = "taxii-sync")]
@@ -432,6 +435,7 @@ fn dispatch(command: Commands, matches: &ArgMatches, ctx: output::OutputCtx) {
         #[cfg(feature = "mcp")]
         Commands::Mcp { cmd } => dispatch_mcp(cmd, ctx),
         Commands::Config { cmd } => config::commands::dispatch(cmd, ctx),
+        Commands::Completions(args) => commands::cmd_completions(args, Cli::command()),
         #[cfg(feature = "taxii-sync")]
         Commands::Taxii { cmd } => dispatch_taxii(cmd, ctx),
     }
