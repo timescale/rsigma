@@ -33,7 +33,9 @@ pub use config::{
 pub use incident::{IncludeMode, RiskEntityView, RiskIncidentResult, RiskRef};
 pub use object::RiskObject;
 pub use score::DEFAULT_SCORE_ATTRIBUTE;
-pub use snapshot::{BucketSnapshot, EntitySnapshot, RiskStateSnapshot, SNAPSHOT_VERSION};
+pub use snapshot::{
+    BucketSnapshot, EntitySnapshot, RiskStateSnapshot, SNAPSHOT_VERSION, SliceSnapshot,
+};
 
 use rsigma_eval::{EvaluationResult, ProcessResult};
 use serde::{Deserialize, Serialize};

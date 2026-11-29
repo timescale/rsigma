@@ -1,8 +1,8 @@
 //! Per-entity sliding-window risk accumulator (stage two).
 //!
 //! Keyed by `(tenant, entity_type, entity_value)`, each entity keeps exact
-//! window aggregates (the risk sum, the contribution count, and per-tactic and
-//! per-source counts) in time buckets, plus a bounded list of sample
+//! window aggregates (the risk sum and contribution count per second, and the
+//! newest contribution time of each tactic and source), plus a bounded list of sample
 //! contributions used only to embed refs or results in an incident. Dropping a
 //! sample never changes the aggregates. A [`RiskIncidentResult`] fires when an
 //! entity crosses the score or tactic-count threshold, subject to a per-entity
@@ -11,8 +11,8 @@
 //! At `max_open_entities` a new entity reclaims the tracked entity with the
 //! lowest window score (then fewest tactics, then least recently seen). An
 //! entity at or above a threshold is reclaimed only when every tracked entity
-//! is. Expired buckets leave the aggregates before a victim is chosen, so the
-//! choice is made on current window scores.
+//! is. Expired contributions leave the aggregates before a victim is chosen,
+//! so the choice is made on current window scores.
 //!
 //! State ownership is single-threaded (the sink task), mirroring the alert
 //! pipeline; the only shared access is the read-only `GET /api/v1/risk` view
@@ -29,7 +29,9 @@ use uuid::Uuid;
 use rsigma_eval::TenantId;
 
 use super::incident::{IncludeMode, RiskEntityView, RiskIncidentResult, RiskRef};
-use super::snapshot::{BucketSnapshot, EntitySnapshot, RiskStateSnapshot, SNAPSHOT_VERSION};
+use super::snapshot::{
+    BucketSnapshot, EntitySnapshot, RiskStateSnapshot, SNAPSHOT_VERSION, SliceSnapshot,
+};
 use super::tactics;
 use crate::log_throttle::WarnThrottle;
 
@@ -42,11 +44,6 @@ pub const DEFAULT_MAX_SOURCES_PER_ENTITY: usize = 1_000;
 /// refs/results bound). Past it the lowest-score sample is dropped; the window
 /// aggregates still count it.
 pub const DEFAULT_MAX_RESULTS_PER_INCIDENT: usize = 1_000;
-/// Most time buckets one entity's window is split into. A window of up to this
-/// many seconds gets one-second buckets, so its edge is exact; a longer window
-/// gets `window / MAX_WINDOW_BUCKETS` second buckets, and a bucket leaves the
-/// window when its newest contribution does.
-const MAX_WINDOW_BUCKETS: i64 = 1_440;
 
 /// Bounds on accumulator growth, with an eviction metric when exceeded.
 #[derive(Debug, Clone, Copy)]
@@ -106,11 +103,6 @@ impl IncidentConfig {
     /// at `now`.
     fn cutoff(&self, now: i64) -> i64 {
         now.saturating_sub(self.window_secs())
-    }
-
-    fn bucket_secs(&self) -> i64 {
-        let window = self.window_secs();
-        (window / MAX_WINDOW_BUCKETS + i64::from(window % MAX_WINDOW_BUCKETS != 0)).max(1)
     }
 
     fn cooldown_secs(&self) -> i64 {
@@ -182,38 +174,19 @@ struct Rank {
     id: EntityId,
 }
 
-/// Aggregates of the contributions that fell in one time bucket. Buckets of an
-/// entity are ordered and never overlap: each bucket's `first` is after the
-/// previous bucket's `last`.
-#[derive(Debug, Clone)]
-struct Bucket {
-    start: i64,
-    first: i64,
-    last: i64,
+/// The risk sum and contribution count of one second of an entity's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slice {
+    ts: i64,
     score: i64,
     count: u64,
-    tactics: TacticCounts<u32>,
-    sources: Vec<(Arc<str>, u32)>,
 }
 
-impl Bucket {
-    fn new(start: i64, ts: i64) -> Self {
-        Bucket {
-            start,
-            first: ts,
-            last: ts,
-            score: 0,
-            count: 0,
-            tactics: [0; tactics::COUNT],
-            sources: Vec::new(),
-        }
-    }
-}
-
-/// Per-rule window count and the order the rule first appeared in.
+/// A source (rule identity) in an entity's window: the newest time it
+/// contributed and the order it first appeared in.
 #[derive(Debug)]
 struct Source {
-    count: u64,
+    last: i64,
     seen: u64,
 }
 
@@ -282,15 +255,25 @@ struct LiveStats {
 }
 
 /// Per-entity window state.
+///
+/// The risk sum and contribution count are kept per second, so a
+/// contribution leaves them exactly when it passes the window edge, whatever
+/// the window length. A tactic or source is in the window while its newest
+/// contribution is, so each keeps only that time.
 #[derive(Debug)]
 struct Entity {
     id: EntityId,
-    buckets: VecDeque<Bucket>,
+    /// One entry per second with contributions, oldest first.
+    slices: VecDeque<Slice>,
     score: i64,
     count: u64,
-    tactics: TacticCounts<u64>,
+    /// Newest contribution time per tactic, `None` when the tactic is not in
+    /// the window.
+    tactic_last: TacticCounts<Option<i64>>,
     tactic_seen: TacticCounts<u64>,
     sources: HashMap<Arc<str>, Source>,
+    /// `sources` ordered by their newest contribution time.
+    source_expiry: BTreeSet<(i64, Arc<str>)>,
     samples: Samples,
     seq: u64,
     last_fired: Option<i64>,
@@ -302,12 +285,13 @@ impl Entity {
     fn new(id: EntityId, last_seen: i64) -> Self {
         Entity {
             id,
-            buckets: VecDeque::new(),
+            slices: VecDeque::new(),
             score: 0,
             count: 0,
-            tactics: [0; tactics::COUNT],
+            tactic_last: [None; tactics::COUNT],
             tactic_seen: [0; tactics::COUNT],
             sources: HashMap::new(),
+            source_expiry: BTreeSet::new(),
             samples: Samples::default(),
             seq: 0,
             last_fired: None,
@@ -327,226 +311,145 @@ impl Entity {
         self.seq
     }
 
-    /// The newest contribution time of the oldest bucket: the entity next
-    /// changes when the cutoff reaches it.
+    /// The oldest contribution time any aggregate still holds: the entity
+    /// next changes when the cutoff reaches it.
     fn expiry(&self) -> Option<i64> {
-        self.buckets.front().map(|b| b.last)
+        let slice = self.slices.front().map(|s| s.ts);
+        let tactic = self.tactic_last.iter().flatten().min().copied();
+        let source = self.source_expiry.first().map(|(ts, _)| *ts);
+        [slice, tactic, source].into_iter().flatten().min()
     }
 
     fn tactic_count(&self) -> u64 {
-        self.tactics.iter().filter(|&&n| n > 0).count() as u64
+        self.tactic_last.iter().filter(|t| t.is_some()).count() as u64
     }
 
-    /// Index of the bucket `ts` belongs to, creating it when needed.
-    fn bucket_index(&mut self, ts: i64, width: i64) -> usize {
-        let start = ts - ts.rem_euclid(width);
-        if let Some(back) = self.buckets.back_mut() {
-            if ts <= back.last {
-                // Out of order: join the latest bucket that starts at or
-                // before `ts` (the first one when none does), which keeps
-                // the buckets ordered and disjoint.
-                let i = self
-                    .buckets
-                    .partition_point(|b| b.first <= ts)
-                    .saturating_sub(1);
-                let bucket = &mut self.buckets[i];
-                bucket.first = bucket.first.min(ts);
-                bucket.last = bucket.last.max(ts);
-                return i;
+    /// Add `score` and `count` to the slice of second `ts`.
+    fn add_slice(&mut self, ts: i64, score: i64, count: u64) {
+        self.score = self.score.wrapping_add(score);
+        self.count += count;
+        if self.slices.back().is_none_or(|back| back.ts < ts) {
+            self.slices.push_back(Slice { ts, score, count });
+            return;
+        }
+        let i = self.slices.partition_point(|s| s.ts < ts);
+        match self.slices.get_mut(i) {
+            Some(slice) if slice.ts == ts => {
+                slice.score = slice.score.wrapping_add(score);
+                slice.count += count;
             }
-            if start <= back.start {
-                back.last = ts;
-                return self.buckets.len() - 1;
+            _ => self.slices.insert(i, Slice { ts, score, count }),
+        }
+    }
+
+    /// Note that `tactic` contributed at `ts`.
+    fn touch_tactic(&mut self, tactic: usize, ts: i64, seq: u64) {
+        let last = &mut self.tactic_last[tactic];
+        match last {
+            Some(prev) => *prev = (*prev).max(ts),
+            None => {
+                *last = Some(ts);
+                self.tactic_seen[tactic] = seq;
             }
         }
-        self.buckets.push_back(Bucket::new(start, ts));
-        self.buckets.len() - 1
     }
 
-    /// Count `n` contributions of `rule`, returning its shared name.
-    fn count_source(&mut self, rule: &str, n: u64, seq: u64) -> Arc<str> {
-        if let Some((name, _)) = self.sources.get_key_value(rule) {
-            let name = name.clone();
-            if let Some(source) = self.sources.get_mut(rule) {
-                source.count += n;
+    /// Note that `rule` contributed at `ts`.
+    fn touch_source(&mut self, rule: &str, ts: i64, seq: u64) {
+        if let Some((name, source)) = self.sources.get_key_value(rule) {
+            let prev = source.last;
+            if ts > prev {
+                let name = name.clone();
+                self.source_expiry.remove(&(prev, name.clone()));
+                self.source_expiry.insert((ts, name.clone()));
+                if let Some(source) = self.sources.get_mut(&name) {
+                    source.last = ts;
+                }
             }
-            return name;
+            return;
         }
         let name: Arc<str> = Arc::from(rule);
+        self.source_expiry.insert((ts, name.clone()));
         self.sources.insert(
-            name.clone(),
+            name,
             Source {
-                count: n,
+                last: ts,
                 seen: seq,
             },
         );
-        name
-    }
-
-    fn count_tactic(&mut self, tactic: usize, n: u64, seq: u64) {
-        if self.tactics[tactic] == 0 {
-            self.tactic_seen[tactic] = seq;
-        }
-        self.tactics[tactic] += n;
     }
 
     /// Add one contribution to the window aggregates.
-    fn add(&mut self, c: &Contribution, width: i64) {
+    fn add(&mut self, c: &Contribution) {
         let seq = self.next_seq();
-        let rule = self.count_source(&c.rule, 1, seq);
+        self.touch_source(&c.rule, c.ts, seq);
         let mut touched = [false; tactics::COUNT];
         for slug in &c.tactics {
             if let Some(t) = tactics::index(slug)
                 && !touched[t]
             {
                 touched[t] = true;
-                self.count_tactic(t, 1, seq);
+                self.touch_tactic(t, c.ts, seq);
             }
         }
-        self.score = self.score.wrapping_add(c.score);
-        self.count += 1;
-
-        let i = self.bucket_index(c.ts, width);
-        let bucket = &mut self.buckets[i];
-        bucket.score = bucket.score.wrapping_add(c.score);
-        bucket.count += 1;
-        for (t, hit) in touched.into_iter().enumerate() {
-            bucket.tactics[t] += u32::from(hit);
-        }
-        match bucket
-            .sources
-            .iter_mut()
-            .find(|(name, _)| Arc::ptr_eq(name, &rule))
-        {
-            Some((_, n)) => *n += 1,
-            None => bucket.sources.push((rule, 1)),
-        }
+        self.add_slice(c.ts, c.score, 1);
     }
 
-    /// Add a persisted bucket to the window aggregates. Buckets must arrive
-    /// ordered by `first`; one that overlaps the previous bucket is merged
-    /// into it.
-    fn add_bucket(&mut self, snap: BucketSnapshot) {
-        let seq = self.next_seq();
-        let mut bucket = Bucket::new(snap.start, snap.first);
-        bucket.last = snap.last;
-        bucket.score = snap.score;
-        bucket.count = snap.count;
-        for (slug, n) in &snap.tactics {
-            if let Some(t) = tactics::index(slug) {
-                bucket.tactics[t] = bucket.tactics[t].saturating_add(*n);
-            }
-        }
-        for (rule, n) in &snap.sources {
-            let name = self.count_source(rule, u64::from(*n), seq);
-            match bucket
-                .sources
-                .iter_mut()
-                .find(|(existing, _)| Arc::ptr_eq(existing, &name))
-            {
-                Some((_, count)) => *count = count.saturating_add(*n),
-                None => bucket.sources.push((name, *n)),
-            }
-        }
-        for t in 0..tactics::COUNT {
-            if bucket.tactics[t] > 0 {
-                self.count_tactic(t, u64::from(bucket.tactics[t]), seq);
-            }
-        }
-        self.score = self.score.wrapping_add(bucket.score);
-        self.count += bucket.count;
-
-        match self.buckets.back_mut() {
-            Some(back) if bucket.first <= back.last => {
-                back.last = back.last.max(bucket.last);
-                back.score = back.score.wrapping_add(bucket.score);
-                back.count += bucket.count;
-                for t in 0..tactics::COUNT {
-                    back.tactics[t] = back.tactics[t].saturating_add(bucket.tactics[t]);
-                }
-                for (name, n) in bucket.sources {
-                    match back
-                        .sources
-                        .iter_mut()
-                        .find(|(existing, _)| Arc::ptr_eq(existing, &name))
-                    {
-                        Some((_, count)) => *count = count.saturating_add(n),
-                        None => back.sources.push((name, n)),
-                    }
-                }
-            }
-            _ => self.buckets.push_back(bucket),
-        }
-    }
-
-    /// Drop buckets whose newest contribution is at or before `cutoff`, and
+    /// Drop every contribution at or before `cutoff` from the aggregates, and
     /// the samples older than the window.
     fn expire(&mut self, cutoff: i64) {
-        while let Some(bucket) = self.buckets.pop_front() {
-            if bucket.last > cutoff {
-                self.buckets.push_front(bucket);
-                break;
+        while let Some(slice) = self.slices.front()
+            && slice.ts <= cutoff
+        {
+            self.score = self.score.wrapping_sub(slice.score);
+            self.count = self.count.saturating_sub(slice.count);
+            self.slices.pop_front();
+        }
+        for last in &mut self.tactic_last {
+            if last.is_some_and(|ts| ts <= cutoff) {
+                *last = None;
             }
-            self.score = self.score.wrapping_sub(bucket.score);
-            self.count = self.count.saturating_sub(bucket.count);
-            for t in 0..tactics::COUNT {
-                self.tactics[t] = self.tactics[t].saturating_sub(u64::from(bucket.tactics[t]));
-            }
-            for (name, n) in bucket.sources {
-                if let Some(source) = self.sources.get_mut(&*name) {
-                    source.count = source.count.saturating_sub(u64::from(n));
-                    if source.count == 0 {
-                        self.sources.remove(&*name);
-                    }
-                }
+        }
+        while let Some((ts, _)) = self.source_expiry.first()
+            && *ts <= cutoff
+        {
+            if let Some((_, name)) = self.source_expiry.pop_first() {
+                self.sources.remove(&name);
             }
         }
         self.samples.prune(cutoff);
     }
 
-    /// The window statistics at `cutoff`, leaving out buckets that have
-    /// expired but not been dropped yet. `None` when nothing is left.
+    /// The window statistics at `cutoff`, leaving out contributions that
+    /// have expired but not been dropped yet. `None` when nothing is left.
     fn live(&self, cutoff: i64) -> Option<LiveStats> {
-        let expired = self.buckets.iter().take_while(|b| b.last <= cutoff);
         let mut score = self.score;
         let mut count = self.count;
-        let mut tactics = self.tactics;
-        let mut gone: HashMap<&str, u64> = HashMap::new();
         let mut dropped = 0;
-        for bucket in expired {
+        for slice in self.slices.iter().take_while(|s| s.ts <= cutoff) {
             dropped += 1;
-            score = score.wrapping_sub(bucket.score);
-            count = count.saturating_sub(bucket.count);
-            for t in 0..tactics::COUNT {
-                tactics[t] = tactics[t].saturating_sub(u64::from(bucket.tactics[t]));
-            }
-            for (name, n) in &bucket.sources {
-                *gone.entry(&**name).or_default() += u64::from(*n);
-            }
+            score = score.wrapping_sub(slice.score);
+            count = count.saturating_sub(slice.count);
         }
-        let first = self.buckets.get(dropped)?;
-        let source_count = if gone.is_empty() {
-            self.sources.len() as u64
-        } else {
-            self.sources
-                .iter()
-                .filter(|(name, s)| s.count > gone.get(&***name).copied().unwrap_or(0))
-                .count() as u64
-        };
+        let first = self.slices.get(dropped)?;
         Some(LiveStats {
             score,
             count,
-            tactic_count: tactics.iter().filter(|&&n| n > 0).count() as u64,
-            source_count,
-            window_start: first.first,
-            window_end: self.buckets.back().map_or(first.last, |b| b.last),
+            tactic_count: self
+                .tactic_last
+                .iter()
+                .filter(|t| t.is_some_and(|ts| ts > cutoff))
+                .count() as u64,
+            source_count: self.sources.values().filter(|s| s.last > cutoff).count() as u64,
+            window_start: first.ts,
+            window_end: self.slices.back().map_or(first.ts, |s| s.ts),
         })
     }
 
     /// The window's distinct tactics, in the order they first appeared.
     fn tactic_list(&self) -> Vec<String> {
         let mut live: Vec<usize> = (0..tactics::COUNT)
-            .filter(|&t| self.tactics[t] > 0)
+            .filter(|&t| self.tactic_last[t].is_some())
             .collect();
         live.sort_by_key(|&t| (self.tactic_seen[t], t));
         live.into_iter()
@@ -554,14 +457,16 @@ impl Entity {
             .collect()
     }
 
+    /// The window's sources in first-seen order, with their newest times.
+    fn sources_in_order(&self) -> Vec<(&Arc<str>, &Source)> {
+        let mut names: Vec<(&Arc<str>, &Source)> = self.sources.iter().collect();
+        names.sort_by(|a, b| a.1.seen.cmp(&b.1.seen).then_with(|| a.0.cmp(b.0)));
+        names
+    }
+
     /// Up to `max` distinct sources in first-seen order, and the true total.
     fn source_list(&self, max: usize) -> (Vec<String>, u64) {
-        let mut names: Vec<(&Arc<str>, u64)> = self
-            .sources
-            .iter()
-            .map(|(name, s)| (name, s.seen))
-            .collect();
-        names.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        let names = self.sources_in_order();
         let total = names.len() as u64;
         let listed = names
             .into_iter()
@@ -569,6 +474,56 @@ impl Entity {
             .map(|(name, _)| name.to_string())
             .collect();
         (listed, total)
+    }
+
+    /// Rebuild the aggregates from a version 4 snapshot, keeping what is
+    /// newer than `cutoff`.
+    fn restore_window(&mut self, saved: &EntitySnapshot, cutoff: i64) {
+        for slice in &saved.slices {
+            if slice.ts > cutoff && slice.count > 0 {
+                self.add_slice(slice.ts, slice.score, slice.count);
+            }
+        }
+        for (slug, last) in &saved.tactics {
+            if let Some(t) = tactics::index(slug)
+                && *last > cutoff
+            {
+                let seq = self.next_seq();
+                self.touch_tactic(t, *last, seq);
+            }
+        }
+        for (rule, last) in &saved.sources {
+            if *last > cutoff {
+                let seq = self.next_seq();
+                self.touch_source(rule, *last, seq);
+            }
+        }
+    }
+
+    /// Rebuild the aggregates from a version 3 snapshot's buckets. A bucket
+    /// held only its newest contribution time, so its aggregates count until
+    /// that time passes the edge, as they did when it was written.
+    fn restore_buckets(&mut self, mut buckets: Vec<BucketSnapshot>, cutoff: i64) {
+        buckets.sort_by_key(|b| (b.first, b.last));
+        for bucket in buckets {
+            if bucket.last <= cutoff || bucket.count == 0 || bucket.first > bucket.last {
+                continue;
+            }
+            let seq = self.next_seq();
+            self.add_slice(bucket.last, bucket.score, bucket.count);
+            for (slug, n) in &bucket.tactics {
+                if let Some(t) = tactics::index(slug)
+                    && *n > 0
+                {
+                    self.touch_tactic(t, bucket.last, seq);
+                }
+            }
+            for (rule, n) in &bucket.sources {
+                if *n > 0 {
+                    self.touch_source(rule, bucket.last, seq);
+                }
+            }
+        }
     }
 }
 
@@ -752,7 +707,7 @@ impl RiskState {
         self.next_id
     }
 
-    /// Drop expired buckets from every entity they belong to and remove the
+    /// Drop expired contributions from every entity they belong to and remove the
     /// entities left empty, returning how many were removed.
     fn advance(&mut self, cutoff: i64) -> usize {
         let mut aged = 0;
@@ -933,7 +888,7 @@ impl RiskState {
         };
         let expiry_before = entity.expiry();
         let samples_before = entity.samples.len();
-        entity.add(&contribution, cfg.bucket_secs());
+        entity.add(&contribution);
         entity.last_seen = entity.last_seen.max(now);
         let seq = entity.seq;
         entity
@@ -979,7 +934,7 @@ impl RiskState {
         }
     }
 
-    /// Drop expired buckets and remove entities whose windows have fully aged
+    /// Drop expired contributions and remove entities whose windows have fully aged
     /// out at `now`, returning the number removed (for eviction accounting).
     pub fn tick(&mut self, cfg: &IncidentConfig, now: i64) -> usize {
         self.sync(cfg);
@@ -999,25 +954,28 @@ impl RiskState {
                     last_fired: entity.last_fired,
                     last_seen: entity.last_seen,
                     contributions: entity.samples.iter().cloned().collect(),
-                    buckets: entity
-                        .buckets
+                    buckets: Vec::new(),
+                    slices: entity
+                        .slices
                         .iter()
-                        .map(|b| BucketSnapshot {
-                            start: b.start,
-                            first: b.first,
-                            last: b.last,
-                            score: b.score,
-                            count: b.count,
-                            tactics: (0..tactics::COUNT)
-                                .filter(|&t| b.tactics[t] > 0)
-                                .map(|t| (tactics::slug(t).to_string(), b.tactics[t]))
-                                .collect(),
-                            sources: b
-                                .sources
-                                .iter()
-                                .map(|(name, n)| (name.to_string(), *n))
-                                .collect(),
+                        .map(|s| SliceSnapshot {
+                            ts: s.ts,
+                            score: s.score,
+                            count: s.count,
                         })
+                        .collect(),
+                    tactics: entity
+                        .tactic_list()
+                        .into_iter()
+                        .filter_map(|slug| {
+                            let last = entity.tactic_last[tactics::index(&slug)?]?;
+                            Some((slug, last))
+                        })
+                        .collect(),
+                    sources: entity
+                        .sources_in_order()
+                        .into_iter()
+                        .map(|(name, source)| (name.to_string(), source.last))
                         .collect(),
                 },
             )
@@ -1043,10 +1001,12 @@ impl RiskState {
     }
 
     /// Like [`restore`](Self::restore), returning the restored and discarded
-    /// counts. Accepts versions 1 to 3 and applies the tenant attribution
+    /// counts. Accepts versions 1 to 4 and applies the tenant attribution
     /// rule: with `tenancy`, untenanted entities are discarded; without it,
     /// tenanted ones are. Version 1 and 2 snapshots hold no window
-    /// aggregates, so they are rebuilt from the saved contributions.
+    /// aggregates, so they are rebuilt from the saved contributions. A
+    /// version 3 bucket counts until its newest contribution leaves the
+    /// window, as it did when it was saved.
     pub fn restore_detailed(
         &mut self,
         cfg: &IncidentConfig,
@@ -1060,9 +1020,8 @@ impl RiskState {
         self.sync(cfg);
         let mut stats = rsigma_eval::ImportStats::default();
         let cutoff = cfg.cutoff(now);
-        let width = cfg.bucket_secs();
         let max_samples = cfg.caps.max_results_per_incident;
-        for saved in snap.entities {
+        for mut saved in snap.entities {
             let keep = if tenancy {
                 saved.tenant.is_some()
             } else {
@@ -1076,27 +1035,27 @@ impl RiskState {
                 }
                 continue;
             }
-            let key = (saved.tenant, saved.entity_type, saved.entity_value);
+            let key = (
+                saved.tenant.take(),
+                std::mem::take(&mut saved.entity_type),
+                std::mem::take(&mut saved.entity_value),
+            );
             if self.entities.contains_key(&key) {
                 continue;
             }
             let id = self.allocate_id();
             let mut entity = Entity::new(id, saved.last_seen);
             entity.last_fired = saved.last_fired;
-            if saved.buckets.is_empty() {
-                for c in saved.contributions.iter().filter(|c| c.ts > cutoff) {
-                    entity.add(c, width);
-                }
+            if snap.version >= 4 {
+                entity.restore_window(&saved, cutoff);
+            } else if !saved.buckets.is_empty() {
+                entity.restore_buckets(std::mem::take(&mut saved.buckets), cutoff);
             } else {
-                let mut buckets = saved.buckets;
-                buckets.sort_by_key(|b| (b.first, b.last));
-                for bucket in buckets {
-                    if bucket.last > cutoff && bucket.count > 0 && bucket.first <= bucket.last {
-                        entity.add_bucket(bucket);
-                    }
+                for c in saved.contributions.iter().filter(|c| c.ts > cutoff) {
+                    entity.add(c);
                 }
             }
-            if entity.buckets.is_empty() {
+            if entity.slices.is_empty() {
                 continue;
             }
             for c in saved.contributions.into_iter().filter(|c| c.ts > cutoff) {
@@ -1194,8 +1153,8 @@ fn build_incident(
 
     let tactics = entity.tactic_list();
     let (sources, source_count) = entity.source_list(cfg.caps.max_sources_per_entity);
-    let window_start = entity.buckets.front().map_or(0, |b| b.first);
-    let window_end = entity.buckets.back().map_or(0, |b| b.last);
+    let window_start = entity.slices.front().map_or(0, |s| s.ts);
+    let window_end = entity.slices.back().map_or(0, |s| s.ts);
     (
         RiskIncidentResult {
             risk_incident_id: Uuid::new_v4().to_string(),
@@ -1273,7 +1232,7 @@ mod tests {
     }
 
     /// Every index agrees with the entities, and every entity's aggregates
-    /// equal the sum of its buckets.
+    /// equal the sum of its slices.
     fn assert_consistent(st: &RiskState) {
         assert_eq!(st.keys.len(), st.entities.len());
         let ranked: usize = st.ranks.values().map(BTreeSet::len).sum();
@@ -1285,16 +1244,26 @@ mod tests {
             assert!(st.ranks[&key.0].contains(&entity.rank));
             assert_eq!(entity.rank, rank_of(st.thresholds, entity));
             assert!(st.expiry.contains(&(entity.expiry().unwrap(), entity.id)));
-            let score: i64 = entity.buckets.iter().map(|b| b.score).sum();
-            let count: u64 = entity.buckets.iter().map(|b| b.count).sum();
+            let score: i64 = entity.slices.iter().map(|s| s.score).sum();
+            let count: u64 = entity.slices.iter().map(|s| s.count).sum();
             assert_eq!(entity.score, score);
             assert_eq!(entity.count, count);
-            for t in 0..tactics::COUNT {
-                let n: u64 = entity.buckets.iter().map(|b| u64::from(b.tactics[t])).sum();
-                assert_eq!(entity.tactics[t], n);
+            assert!(
+                entity
+                    .slices
+                    .iter()
+                    .map(|s| s.ts)
+                    .is_sorted_by(|a, b| a < b),
+                "one slice per second, in order"
+            );
+            let has_slice = |ts: i64| entity.slices.iter().any(|s| s.ts == ts);
+            for last in entity.tactic_last.iter().flatten() {
+                assert!(has_slice(*last), "a tactic's newest time has a slice");
             }
-            for window in entity.buckets.iter().collect::<Vec<_>>().windows(2) {
-                assert!(window[0].last < window[1].first, "buckets overlap");
+            assert_eq!(entity.source_expiry.len(), entity.sources.len());
+            for (name, source) in &entity.sources {
+                assert!(entity.source_expiry.contains(&(source.last, name.clone())));
+                assert!(has_slice(source.last), "a source's newest time has a slice");
             }
             samples += entity.samples.len();
             assert_eq!(entity.samples.len(), entity.samples.by_score.len());
@@ -1400,18 +1369,56 @@ mod tests {
     }
 
     #[test]
-    fn a_long_window_bucket_leaves_with_its_newest_contribution() {
+    fn a_long_window_edge_is_exact() {
         let mut st = RiskState::default();
-        let mut c = cfg(Some(1_000_000), None);
+        let mut c = cfg(Some(1_000_000), Some(3));
         c.window = Duration::from_secs(24 * 3600);
-        assert_eq!(c.bucket_secs(), 60);
-        record(&mut st, &c, "edge", 0, 10, &[]);
-        record(&mut st, &c, "edge", 59, 20, &[]);
-        record(&mut st, &c, "edge", 60, 40, &[]);
         let window = 24 * 3600;
-        assert_eq!(view(&st, &c, "edge", window).unwrap().score, 70);
-        assert_eq!(view(&st, &c, "edge", window + 59).unwrap().score, 40);
-        assert!(view(&st, &c, "edge", window + 60).is_none());
+        record(&mut st, &c, "edge", 0, 10, &["execution"]);
+        record(&mut st, &c, "edge", 1, 20, &["persistence"]);
+        record(&mut st, &c, "edge", 59, 40, &["execution"]);
+        let at = |st: &RiskState, now: i64| {
+            view(st, &c, "edge", now).map(|v| (v.score, v.tactic_count, v.result_count))
+        };
+        assert_eq!(at(&st, window - 1), Some((70, 2, 3)));
+        assert_eq!(
+            at(&st, window),
+            Some((60, 2, 2)),
+            "the first contribution left"
+        );
+        assert_eq!(
+            at(&st, window + 1),
+            Some((40, 1, 1)),
+            "and so did the second"
+        );
+        assert_eq!(at(&st, window + 58), Some((40, 1, 1)));
+        assert_eq!(at(&st, window + 59), None);
+
+        // The accumulator itself, not only the read-only view, drops each
+        // contribution on the second it leaves.
+        assert_eq!(st.tick(&c, window), 0);
+        assert_consistent(&st);
+        let out = st.record(
+            &c,
+            None,
+            "user",
+            "edge",
+            contrib(window + 1, 1, &["impact"], "r1"),
+            window + 1,
+        );
+        assert!(
+            out.incident.is_none(),
+            "execution and impact are two tactics, not three"
+        );
+        assert_eq!(at(&st, window + 1), Some((41, 2, 2)));
+        assert_consistent(&st);
+    }
+
+    #[test]
+    fn aggregates_on_a_long_window_match_a_model_that_keeps_every_contribution() {
+        let mut c = cfg(Some(i64::MAX), None);
+        c.window = Duration::from_secs(24 * 3600);
+        model_check(c, 241, 4_000);
     }
 
     #[test]
@@ -1706,7 +1713,7 @@ mod tests {
         }
         let json = serde_json::to_string(&st.snapshot()).unwrap();
         let snap: RiskStateSnapshot = serde_json::from_str(&json).unwrap();
-        assert_eq!(snap.version, 3);
+        assert_eq!(snap.version, 4);
         let mut restored = RiskState::default();
         restored.restore(&c, snap, 10, false);
         let before = view(&st, &c, "deep", 10).unwrap();
@@ -1744,6 +1751,51 @@ mod tests {
         let v = view(&st, &c, "legacy", 30).unwrap();
         assert_eq!((v.score, v.tactic_count, v.source_count), (70, 2, 2));
         assert_consistent(&st);
+    }
+
+    #[test]
+    fn a_version_three_snapshot_restores_its_buckets() {
+        let snap: RiskStateSnapshot = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "entities": [{
+                "entity_type": "user",
+                "entity_value": "bucketed",
+                "last_seen": 130,
+                "contributions": [],
+                "buckets": [
+                    {"start": 60, "first": 60, "last": 119, "score": 30, "count": 3,
+                     "tactics": [["execution", 3]], "sources": [["r1", 2], ["r2", 1]]},
+                    {"start": 120, "first": 125, "last": 130, "score": 5, "count": 1,
+                     "tactics": [["impact", 1]], "sources": [["r3", 1]]}
+                ]
+            }]
+        }))
+        .unwrap();
+        let c = cfg(Some(1_000), None);
+        let mut st = RiskState::default();
+        assert_eq!(
+            st.restore_detailed(&c, snap, 130, false).unwrap().restored,
+            1
+        );
+        let v = view(&st, &c, "bucketed", 130).unwrap();
+        assert_eq!(
+            (v.score, v.result_count, v.tactic_count, v.source_count),
+            (35, 4, 2, 3)
+        );
+        let v = view(&st, &c, "bucketed", 119 + 3600).unwrap();
+        assert_eq!((v.score, v.tactic_count, v.source_count), (5, 1, 1));
+        assert_consistent(&st);
+
+        let round_trip: RiskStateSnapshot =
+            serde_json::from_str(&serde_json::to_string(&st.snapshot()).unwrap()).unwrap();
+        let mut again = RiskState::default();
+        again.restore(&c, round_trip, 130, false);
+        let v = view(&again, &c, "bucketed", 130).unwrap();
+        assert_eq!(
+            (v.score, v.result_count, v.tactic_count, v.source_count),
+            (35, 4, 2, 3)
+        );
+        assert_consistent(&again);
     }
 
     #[test]
@@ -1942,9 +1994,18 @@ mod tests {
     }
 
     /// Against a model that keeps every contribution, the window aggregates
-    /// match after every step (one-second buckets make the edge exact).
+    /// match after every step.
     #[test]
     fn aggregates_match_a_model_that_keeps_every_contribution() {
+        let mut c = cfg(Some(i64::MAX), None);
+        c.window = Duration::from_secs(300);
+        model_check(c, 7, 3_000);
+    }
+
+    /// Record `steps` random contributions, `0..max_step` seconds apart,
+    /// across six entities, and compare every entity's view with the
+    /// contributions inside the window after each one.
+    fn model_check(mut c: IncidentConfig, max_step: u64, steps: usize) {
         const TACTIC_POOL: [&str; 5] = [
             "execution",
             "persistence",
@@ -1952,9 +2013,8 @@ mod tests {
             "discovery",
             "collection",
         ];
-        let mut c = cfg(Some(i64::MAX), None);
-        c.window = Duration::from_secs(300);
         c.caps.max_results_per_incident = 3;
+        let window = c.window_secs();
         let mut st = RiskState::default();
         let mut model: HashMap<String, Vec<Contribution>> = HashMap::new();
         let mut seed: u64 = 0x5eed;
@@ -1965,8 +2025,8 @@ mod tests {
             seed >> 33
         };
         let mut now = 0i64;
-        for _ in 0..3_000 {
-            now += (next() % 7) as i64;
+        for _ in 0..steps {
+            now += (next() % max_step) as i64;
             let entity = format!("e{}", next() % 6);
             let tactic = TACTIC_POOL[(next() % 5) as usize];
             let rule = format!("r{}", next() % 4);
@@ -1976,7 +2036,7 @@ mod tests {
             if next() % 10 == 0 {
                 st.tick(&c, now);
             }
-            let cutoff = now - 300;
+            let cutoff = now - window;
             for (name, all) in &model {
                 let live: Vec<&Contribution> = all.iter().filter(|c| c.ts > cutoff).collect();
                 let got = view(&st, &c, name, now);

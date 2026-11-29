@@ -13,8 +13,8 @@ use super::accumulator::Contribution;
 /// Snapshot format version. Bump on any breaking change to the layout below; a
 /// loaded snapshot whose version is newer is discarded and the accumulator
 /// starts empty. Versions 1 and 2 hold no window aggregates and are rebuilt
-/// from their contributions.
-pub const SNAPSHOT_VERSION: u32 = 3;
+/// from their contributions; version 3 holds them in time buckets.
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// A point-in-time capture of the whole accumulator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,14 +42,36 @@ pub struct EntitySnapshot {
     pub last_seen: i64,
     /// The sample contributions kept for embedding in incidents.
     pub contributions: Vec<Contribution>,
-    /// The window aggregates, oldest bucket first. Empty in version 1 and 2
-    /// snapshots.
+    /// The window aggregates of a version 3 snapshot, oldest bucket first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buckets: Vec<BucketSnapshot>,
+    /// The risk sum and contribution count of each second with
+    /// contributions in the window, oldest first. Version 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<SliceSnapshot>,
+    /// Each tactic in the window, as a canonical ATT&CK slug, with its newest
+    /// contribution time, in the order the tactics first appeared. Version 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tactics: Vec<(String, i64)>,
+    /// Each source (rule identity) in the window with its newest contribution
+    /// time, in the order the sources first appeared. Version 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<(String, i64)>,
+}
+
+/// The risk sum and contribution count of one second of an entity's window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliceSnapshot {
+    /// The second (unix seconds).
+    pub ts: i64,
+    /// Risk sum of the contributions in that second.
+    pub score: i64,
+    /// Number of contributions in that second.
+    pub count: u64,
 }
 
 /// The aggregates of the contributions in one time bucket of an entity's
-/// window.
+/// window, as version 3 snapshots stored them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BucketSnapshot {
     /// Bucket start (unix seconds).
