@@ -201,6 +201,11 @@ path = "fuzz_targets/fuzz_scorecard_promtext.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_project_files"
+path = "fuzz_targets/fuzz_project_files.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_disposition_record"
 path = "fuzz_targets/fuzz_disposition_record.rs"
 doc = false
