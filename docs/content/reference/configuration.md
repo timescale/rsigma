@@ -217,6 +217,7 @@ daemon:
   engine:
     strict_rules: false     # refuse a rule set in which any rule fails to parse (or --strict-rules)
     runtime_placeholders: warn  # allow | warn | reject rules that fill expand placeholders at match time (or --runtime-placeholders)
+    runtime_placeholder_budget: 1000000  # steps one runtime placeholder match may take (or --runtime-placeholder-budget)
     bloom_prefilter: false
     match_detail: off
     observe_fields: false
@@ -260,6 +261,7 @@ eval:
   input_format: auto
   fail_on_detection: false
   runtime_placeholders: warn  # allow | warn | reject rules that fill expand placeholders at match time (or --runtime-placeholders)
+  runtime_placeholder_budget: 1000000  # steps one runtime placeholder match may take (or --runtime-placeholder-budget)
   # finding_format: native   # native | ocsf. ocsf composes with json/ndjson output.
   # ocsf_version: "1.1.0"    # 1.1.0 | 1.3.0, only with finding_format: ocsf
   schema:
