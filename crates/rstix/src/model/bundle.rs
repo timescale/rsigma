@@ -400,7 +400,9 @@ impl Bundle {
         Ok(())
     }
 
-    fn object_wire_value(&self, object: &StixObject) -> Option<serde_json::Value> {
+    /// Wire JSON of `object` with the custom and extension properties captured
+    /// for its id, the view parse-time validation checks selectors against.
+    pub(crate) fn object_wire_value(&self, object: &StixObject) -> Option<serde_json::Value> {
         let mut wire = serde_json::to_value(object).ok()?;
         if let Some(extra) = self.extra_properties(object.id())
             && let Some(obj) = wire.as_object_mut()
