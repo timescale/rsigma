@@ -45,11 +45,33 @@ For full event extraction details and array-unwrap semantics, see [Evaluating Ru
 
 ## Syslog
 
-Both RFC 3164 (BSD) and RFC 5424 are supported. The parser produces a flat key/value map with fields like `facility`, `severity`, `hostname`, `appname`, `procid`, `msgid`, `message`. Custom structured-data elements from RFC 5424 become keys with their identifier as prefix.
+Both RFC 3164 (BSD) and RFC 5424 are supported.
 
 ```bash
 tail -f /var/log/syslog | rsigma engine eval -r rules/ --input-format syslog
 ```
+
+### Header fields
+
+The header fields are written under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "unreleased" }}
+
+| Field | From |
+|-------|------|
+| `syslog.timestamp` | The header timestamp, RFC 3339 |
+| `syslog.hostname` | HOSTNAME |
+| `syslog.appname` | APP-NAME (RFC 5424) or the tag (RFC 3164) |
+| `syslog.procid` | PROCID or the PID in the tag |
+| `syslog.msgid` | MSGID |
+| `syslog.facility`, `syslog.severity` | The priority value |
+| `syslog.sd.<id>.<param>` | Each RFC 5424 structured-data parameter |
+
+The message body can neither replace these fields nor supply one the header lacks, so a rule on `syslog.hostname` or `syslog.appname`, and a correlation grouped on them, behaves the same for every body shape. A repeated structured-data parameter keeps its first value.
+
+A plain body becomes the field `_raw`. A body that parses as a JSON object is merged in as its own fields. A top-level body key that could stand for a header field (`syslog`, `syslog.<name>`, one of the older JSON-body names below, `sd`, or `sd.<name>`) moves to `body.<key>`, so `{"syslog_hostname": "x"}` in the body becomes `body.syslog_hostname`. {{ added "unreleased" }}
+
+The older names are kept for existing rules, written only from the header: `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, and `<id>.<param>` on events with a plain body, and `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` on events with a JSON body. On a JSON body the older names now always hold the header value; before, a body field with the same name won. New rules should use the `syslog.*` names, which work for both body shapes. {{ added "unreleased" }}
+
+`syslog.timestamp` leads the default timestamp fields (see [Timestamp extraction](#timestamp-extraction)), so correlation windows use the relay's header time for plain and JSON bodies alike, even when a JSON body carries its own `@timestamp`. {{ added "unreleased" }}
 
 ### Timezone handling
 
@@ -91,6 +113,8 @@ Build with the `logfmt` feature:
 cargo install --locked rsigma --features logfmt
 ```
 
+A key that appears more than once keeps its first value, for rules, for the retained event, and for selectors and templates alike. The daemon counts the dropped repeats in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
+
 Auto-detect does not consider logfmt because the format is ambiguous against plain text. Pass `--input-format logfmt` explicitly.
 
 ## CEF/ArcSight (feature-gated)
@@ -105,6 +129,8 @@ The parser produces:
 
 - `cef_version`, `deviceVendor`, `deviceProduct`, `deviceVersion`, `signatureId`, `name`, and `severity` (the seven header fields).
 - Every extension key/value pair as a top-level field.
+
+An extension never replaces a header field: an extension named `name`, `severity`, or another header field name is dropped, and a repeated extension key keeps its first value. Rules, the retained event, selectors, and templates all see the same value, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
 
 In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "unreleased" }}
 
@@ -206,6 +232,8 @@ LogRecord fields are flattened into a JSON event:
 
 Key-value map bodies are flattened to top-level fields so a Sigma rule against `EventID` works against an OTLP log whose `body` is `{"EventID": 4625, ...}`.
 
+A body map key or attribute named after a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`), or naming the `resource` or `scope` namespace (`resource`, `resource.<name>`, `scope`, `scope.<name>`), is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a resource or scope value the record does not carry. {{ added "unreleased" }}
+
 Build with `daemon-otlp`:
 
 ```bash
@@ -216,13 +244,13 @@ For agent configurations (Alloy, Vector, Fluent Bit, OpenTelemetry Collector), s
 
 ## Plain text
 
-The fallback. Each line wraps as a `PlainEvent` that supports keyword-only matching. Use this when your inputs are unstructured log lines and rules use field-less `keywords:` blocks.
+The fallback. Each line wraps as a `PlainEvent`, for keyword matching. Use this when your inputs are unstructured log lines and rules use field-less `keywords:` blocks.
 
 ```bash
 rsigma engine eval -r rules/ --input-format plain < unstructured.log
 ```
 
-Plain text is the fastest format because there is no structured parsing. Lines are evaluated against rules that use keyword detection only; rules with field-based selections never match plain text events because there are no fields to match against.
+Plain text is the fastest format because there is no structured parsing. Keywords match anywhere in the line. The line is also the field `_raw`, as on a syslog event with a plain body, so a selection on `_raw` matches it, and the retained event, selectors, and templates read the same value. Every other field is absent. {{ added "unreleased" }}
 
 ## Auto-detect
 
@@ -241,11 +269,12 @@ logfmt and CEF are not part of the auto-detect chain because they overlap too mu
 
 Correlation windows need a timestamp. RSigma tries a configurable list of fields in order, taking the first non-empty value that parses. The default list:
 
-1. `@timestamp` (ECS, Elastic-style)
-2. `timestamp`
-3. `EventTime` (Sysmon)
-4. `TimeCreated` (Windows Event Log)
-5. `eventTime` (Okta, AWS CloudTrail)
+1. `syslog.timestamp` (the syslog header) {{ added "unreleased" }}
+2. `@timestamp` (ECS, Elastic-style)
+3. `timestamp`
+4. `EventTime` (Sysmon)
+5. `TimeCreated` (Windows Event Log)
+6. `eventTime` (Okta, AWS CloudTrail)
 
 Prepend your own with `--timestamp-field` (repeatable):
 

@@ -93,6 +93,12 @@ OTLP `LogRecord` carries data across several fields: timestamp, severity, body, 
 
 Because of the map-body flattening, a rule that selects `EventID: 4625` against your Sysmon events works whether the agent ships them via OTLP, NATS, or stdin. You do not need an OTLP-specific pipeline.
 
+### Record metadata comes only from the record
+
+The keys in the table that come from the record, its resource, or its scope cannot be written by the body or the attributes, which the sender fills with arbitrary content. A body map key or attribute named after a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`), or naming the resource or scope namespace (`resource`, `resource.<name>`, `scope`, or `scope.<name>`), is kept under `attr.<key>` instead. {{ added "unreleased" }}
+
+So an attribute `severity_text: "INFO"` on an `ERROR` record lands at `attr.severity_text` and `severity_text` stays `ERROR`, and a body key `resource.service.name` lands at `attr.resource.service.name` instead of posing as a resource attribute the record does not carry. `@timestamp` is renamed too, because the correlation engine reads it before `timestamp`, so a body could otherwise move the record in time. Rules that read such a key from content should use its `attr.` name.
+
 ## Tenancy
 
 With tenancy enabled, the OTLP HTTP and gRPC ingest routes take the tenant from the bearer token, never from a resource or log attribute. Every exported result carries `tenant_id` as a log-record attribute. See [Multi-tenancy](multi-tenancy.md). {{ added "0.28.0" }}

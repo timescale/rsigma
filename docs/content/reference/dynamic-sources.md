@@ -79,6 +79,7 @@ sources:
     poll_timeout: <duration>  # taxii type only; default 5m
     on_error: <use_cached|fail|use_default>
     default: <value>          # required if on_error=use_default
+    wildcards: <true|false>   # default false
     max_body_size: <bytes>    # http type only; default 10485760 (10 MiB)
     max_stdout: <bytes>       # command type only
 ```
@@ -86,6 +87,8 @@ sources:
 The full Rust type lives at [`rsigma_eval::pipeline::sources::DynamicSource`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/src/pipeline/sources.rs). The parser is at [`rsigma_eval::pipeline::parsing`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/src/pipeline/parsing.rs).
 
 A declaration fails to load, with an error naming the source and the key, when it sets a key that is unknown or that does not apply to its `type:` (for example `path` on an `http` source, or `refresh` on a `watchlist`), when a `stix:`, `auth:`, or `extract:` mapping has an unknown key, or when `format`, `on_error`, `refresh`, `timeout`, or `required` has a value outside its supported set. A sources file whose top level has any key other than `sources` fails the same way. {{ added "0.28.0" }}
+
+`wildcards` applies to every source type. With the default `false`, each value a pipeline splices in from the source has `\`, `*`, and `?` escaped, so it matches only identical text. With `true` the values are spliced in unchanged, so `*` and `?` act as Sigma wildcards; set it only for a source you trust to supply patterns. A value other than `true` or `false` fails to load. See [Dynamic Pipelines](dynamic-pipelines.md#source-values-match-literally). {{ added "unreleased" }}
 
 A source ID is one or more ASCII letters, digits, `_`, or `-` (for example `ip_blocklist`, `threat-intel`, or `1st_feed`). Pipelines reference it as `${source.<id>}` and `lookup` enrichers use it in their `source:` field. A declaration with any other character, such as a dot or a space, fails to load with an error naming the ID. {{ added "0.25.0" }}
 
@@ -240,7 +243,7 @@ Indicators pushed over the HTTP API. The source has nothing to fetch. Resolution
 
 Push, replace, delete, and list go through `/api/v1/sources/{source_id}/indicators`. See [HTTP API](http-api.md#watchlist-indicators) and [Threat intel watchlists](../guide/threat-intel-watchlists.md).
 
-A pipeline that expands `%c2_ips%` rebuilds when the set changes. An empty watchlist expands to a condition that matches nothing. A watchlist that a pipeline references is capped at 4096 indicators, and a push past that cap returns 422 and changes nothing. A watchlist that no pipeline references keeps `max_indicators`, which is how a lookup enricher holds a larger set. A successful reload computes the cap again: a pipeline edit that starts referencing the watchlist lowers it, and one that stops referencing it restores `max_indicators`.
+A pipeline that expands `%c2_ips%` rebuilds when the set changes. Each indicator matches only its own text: `*`, `?`, and `\` in a pushed value are literal characters unless the source sets `wildcards: true`. {{ added "unreleased" }} An empty watchlist expands to a condition that matches nothing. A watchlist that a pipeline references is capped at 4096 indicators, and a push past that cap returns 422 and changes nothing. A watchlist that no pipeline references keeps `max_indicators`, which is how a lookup enricher holds a larger set. A successful reload computes the cap again: a pipeline edit that starts referencing the watchlist lowers it, and one that stops referencing it restores `max_indicators`.
 
 ### `taxii`
 
@@ -321,7 +324,7 @@ Every format is parsed on the blocking thread pool, so a large payload or STIX b
 
 An indicator is kept when all of these hold: `pattern_type` is `stix`, `revoked` is not true, `valid_from` is at or before the resolve time, `valid_until` is unset or after that time, confidence is unset or at least `min_confidence`, the pattern is a simple comparison, and at least one comparison is a configured kind. A simple pattern is one observation, or several joined only by `OR`, with no qualifier (`WITHIN`, `REPEATS`, `START`, `STOP`), no `AND`, no `FOLLOWEDBY`, and no negated comparison. Each comparison is `=` or `IN` against a string or integer. Anything else is `unsupported_pattern` and the indicator is dropped. A comparison whose path is not one of the kinds below increments `unmapped_observable` and is left out of the arrays. When every comparison is unmapped, the indicator is left out and does not count as active.
 
-Each array value escapes `\`, `*`, and `?`. A Sigma `|expand` comparison then stays exact: a URL query string does not become a single-character wildcard, and a value of `*` does not match every event. The `indicators` object uses the raw value as its key, so a lookup still compares the event text.
+Array values and the `indicators` keys hold the raw observable text. A pipeline escapes `\`, `*`, and `?` when it splices an array value in, as for every source, so a Sigma `|expand` comparison stays exact: a URL query string does not become a single-character wildcard, and a value of `*` does not match every event. Before, the arrays held the escaped text, and a `lookup` enricher reading them saw the escapes. {{ added "unreleased" }}
 
 Objects that are not indicators are ignored. Two versions of the same id keep the one with the greater `modified`. A newer version with `revoked: true` removes it. Expiry is applied at resolve time, so an indicator stays in the value until the next refresh after `valid_until`.
 
