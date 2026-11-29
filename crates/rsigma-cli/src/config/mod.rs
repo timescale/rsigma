@@ -3,7 +3,7 @@
 //! Configuration is resolved with the precedence (low to high):
 //! compiled defaults < `/etc/rsigma` (`%ProgramData%\rsigma` on Windows) <
 //! `~/.config/rsigma` < nearest `.rsigmarc` (walked up from CWD, no further
-//! than `$HOME` or the filesystem the walk started on)
+//! than the repository root, `$HOME`, or the filesystem the walk started on)
 //! < `./rsigma.yaml` < environment variables < CLI flags. A discovered file
 //! is read only when it and its directory belong to the invoking user or an
 //! administrator (see [`trust`]). An explicit `--config <path>` replaces the
@@ -240,22 +240,110 @@ fn first_existing(dir: &Path, stem: &str) -> Option<PathBuf> {
 }
 
 /// Walk up from `start` looking for a project `.rsigmarc`. The walk ends
-/// after `home`, and before it would leave the filesystem `start` is on.
+/// after a repository root (see [`is_repository_root`]) or `home`, and
+/// before it would leave the filesystem `start` is on.
 fn find_rsigmarc(start: &Path, home: Option<&Path>, probe: &dyn trust::Probe) -> Option<PathBuf> {
+    walk_up(start, home, probe, |dir| {
+        let candidate = dir.join(".rsigmarc");
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+/// Visit `start` and its ancestors until `found` returns a file. The walk
+/// ends after a repository root or `home`, and before it would leave the
+/// filesystem `start` is on.
+fn walk_up(
+    start: &Path,
+    home: Option<&Path>,
+    probe: &dyn trust::Probe,
+    mut found: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let home = home.and_then(|home| std::fs::canonicalize(home).ok());
     let device = probe.device(start);
     let mut current = start.to_path_buf();
     loop {
-        let candidate = current.join(".rsigmarc");
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(file) = found(&current) {
+            return Some(file);
         }
-        if home.is_some() && std::fs::canonicalize(&current).ok() == home {
+        if is_repository_root(&current)
+            || (home.is_some() && std::fs::canonicalize(&current).ok() == home)
+        {
             return None;
         }
         if !current.pop() || probe.device(&current) != device {
             return None;
         }
+    }
+}
+
+/// Whether `dir` is the root of a checkout: it holds `.git` (a directory, or
+/// the file a worktree or submodule has), `.hg`, or `.svn`. Configuration
+/// above it belongs to whatever contains the checkout, not to the project.
+pub(crate) fn is_repository_root(dir: &Path) -> bool {
+    [".git", ".hg", ".svn"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+/// Find the `.rsigma-lint.yml` (or `.rsigma-lint.yaml`) that applies to
+/// `start`, a linted file or directory: the nearest one in `start` or an
+/// ancestor, with the walk bounded the way the `.rsigmarc` walk is. A file
+/// another account could have written is not used: it is returned as
+/// skipped with the reason.
+pub(crate) fn find_lint_config(start: &Path) -> LintConfigSearch {
+    find_lint_config_in(start, dirs::home_dir().as_deref(), &trust::SystemProbe)
+}
+
+/// The lint config [`find_lint_config`] found for `start`, printing the
+/// skipped-file warning when the nearest one was not read.
+pub(crate) fn discovered_lint_config(start: &Path) -> Option<PathBuf> {
+    match find_lint_config(start) {
+        LintConfigSearch::Found(path) => Some(path),
+        LintConfigSearch::Skipped(path, reason) => {
+            warn_once(format!(
+                "warning: skipping lint config {}: {reason}; pass it with --lint-config to read it anyway",
+                path.display()
+            ));
+            None
+        }
+        LintConfigSearch::Missing => None,
+    }
+}
+
+/// The outcome of [`find_lint_config`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LintConfigSearch {
+    Found(PathBuf),
+    Skipped(PathBuf, String),
+    Missing,
+}
+
+fn find_lint_config_in(
+    start: &Path,
+    home: Option<&Path>,
+    probe: &dyn trust::Probe,
+) -> LintConfigSearch {
+    let dir = if start.is_file() {
+        match start.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    } else {
+        start.to_path_buf()
+    };
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let found = walk_up(&dir, home, probe, |dir| {
+        [".rsigma-lint.yml", ".rsigma-lint.yaml"]
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    match found {
+        None => LintConfigSearch::Missing,
+        Some(path) => match trust::untrusted_reason(&path, false, probe) {
+            Some(reason) => LintConfigSearch::Skipped(path, reason),
+            None => LintConfigSearch::Found(path),
+        },
     }
 }
 
@@ -2082,6 +2170,64 @@ daemon:
         );
         let in_home = write_config(&home, ".rsigmarc", "version: 1\n");
         assert_eq!(find_rsigmarc(&cwd, Some(&home), &probe), Some(in_home));
+    }
+
+    #[test]
+    fn the_rsigmarc_walk_stops_at_a_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let cwd = checkout.join("rules/windows");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_config(dir.path(), ".rsigmarc", "version: 1\n");
+        let probe = trust::FakeProbe::default();
+        assert_eq!(
+            find_rsigmarc(&cwd, None, &probe),
+            Some(dir.path().join(".rsigmarc"))
+        );
+        for marker in [".git", ".hg", ".svn"] {
+            std::fs::create_dir(checkout.join(marker)).unwrap();
+            assert_eq!(find_rsigmarc(&cwd, None, &probe), None, "{marker}");
+            std::fs::remove_dir(checkout.join(marker)).unwrap();
+        }
+        std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(find_rsigmarc(&cwd, None, &probe), None);
+        let in_root = write_config(&checkout, ".rsigmarc", "version: 1\n");
+        assert_eq!(find_rsigmarc(&cwd, None, &probe), Some(in_root));
+    }
+
+    #[test]
+    fn lint_config_discovery_is_bounded_and_skips_untrusted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let rules = checkout.join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("r.yml"), "title: t\n").unwrap();
+        let above = write_config(dir.path(), ".rsigma-lint.yml", "disabled_rules: [x]\n");
+        let probe = trust::FakeProbe::default();
+        assert_eq!(
+            find_lint_config_in(&rules.join("r.yml"), None, &probe),
+            LintConfigSearch::Found(above.clone())
+        );
+        assert_eq!(
+            find_lint_config_in(&rules, Some(&checkout), &probe),
+            LintConfigSearch::Missing
+        );
+        std::fs::create_dir(checkout.join(".git")).unwrap();
+        assert_eq!(
+            find_lint_config_in(&rules, None, &probe),
+            LintConfigSearch::Missing
+        );
+        let own = write_config(&checkout, ".rsigma-lint.yaml", "disabled_rules: [x]\n");
+        let mut probe = trust::FakeProbe::default();
+        probe
+            .facts
+            .insert(std::fs::canonicalize(&own).unwrap(), other_owner());
+        let LintConfigSearch::Skipped(path, reason) = find_lint_config_in(&rules, None, &probe)
+        else {
+            panic!("an untrusted lint config was used");
+        };
+        assert_eq!(path, own);
+        assert!(reason.contains("owned by uid 1001"), "{reason}");
     }
 
     #[test]

@@ -229,7 +229,7 @@ fn load_ads_bar(args: &DocArgs) -> AdsBar {
     } else if let Some(first) = args.rules.as_ref().and_then(|paths| paths.first()) {
         // Auto-discovery stays best-effort: a malformed discovered file falls
         // back to defaults rather than failing an unrelated invocation.
-        LintConfig::find_in_ancestors(first).and_then(|p| LintConfig::load(&p).ok())
+        crate::config::discovered_lint_config(first).and_then(|p| LintConfig::load(&p).ok())
     } else {
         None
     };

@@ -1,6 +1,7 @@
 //! LSP server implementation for Sigma detection rules.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,9 @@ pub struct SigmaLanguageServer {
     documents: Arc<RwLock<HashMap<Uri, DocumentState>>>,
     /// Abort handles for pending debounced diagnostic tasks.
     pending_diagnostics: Arc<Mutex<HashMap<Uri, tokio::task::AbortHandle>>>,
+    /// Canonical paths of the workspace folders the client opened. A lint
+    /// config is read only from inside one of them.
+    workspace_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
 }
 
 impl SigmaLanguageServer {
@@ -41,13 +45,21 @@ impl SigmaLanguageServer {
             client,
             documents: Arc::new(RwLock::new(HashMap::new())),
             pending_diagnostics: Arc::new(Mutex::new(HashMap::new())),
+            workspace_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
         }
     }
 
     /// Load lint config for a document by walking ancestors from the file URI.
-    fn load_lint_config(uri: &Uri) -> LintConfig {
+    /// Only a config inside an open workspace folder is used.
+    fn load_lint_config(&self, uri: &Uri) -> LintConfig {
+        let roots = self
+            .workspace_roots
+            .read()
+            .map(|roots| roots.clone())
+            .unwrap_or_default();
         if let Some(path) = uri.to_file_path()
             && let Some(config_path) = LintConfig::find_in_ancestors(&path)
+            && inside_any(&config_path, &roots)
             && let Ok(config) = LintConfig::load(&config_path)
         {
             return config;
@@ -58,7 +70,7 @@ impl SigmaLanguageServer {
     /// Run diagnostics immediately on a blocking thread and publish results.
     async fn publish_diagnostics_now(&self, uri: &Uri, text: &str, version: i32) {
         let text = text.to_string();
-        let config = Self::load_lint_config(uri);
+        let config = self.load_lint_config(uri);
         let diags = match tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 diagnostics::diagnose_with_config(&text, &config)
@@ -86,7 +98,7 @@ impl SigmaLanguageServer {
         let client = self.client.clone();
         let pending = self.pending_diagnostics.clone();
         let uri_for_task = uri.clone();
-        let config = Self::load_lint_config(&uri);
+        let config = self.load_lint_config(&uri);
 
         // Abort any existing pending task, then spawn the new one while holding
         // the lock so no concurrent call can slip in between.
@@ -130,8 +142,27 @@ impl SigmaLanguageServer {
     }
 }
 
+/// Whether `path` resolves inside one of `roots` (canonical paths).
+fn inside_any(path: &std::path::Path, roots: &[PathBuf]) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|real| roots.iter().any(|root| real.starts_with(root)))
+}
+
 impl LanguageServer for SigmaLanguageServer {
-    async fn initialize(&self, _params: InitializeParams) -> Result<InitializeResult> {
+    async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        #[allow(deprecated)]
+        let folders: Vec<Uri> = match (params.workspace_folders, params.root_uri) {
+            (Some(folders), _) => folders.into_iter().map(|folder| folder.uri).collect(),
+            (None, Some(root)) => vec![root],
+            (None, None) => Vec::new(),
+        };
+        let roots: Vec<PathBuf> = folders
+            .iter()
+            .filter_map(|uri| uri.to_file_path())
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        if let Ok(mut current) = self.workspace_roots.write() {
+            *current = roots;
+        }
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 // Full text sync — we get the entire document on every change.
@@ -247,7 +278,7 @@ impl LanguageServer for SigmaLanguageServer {
         };
 
         let text = doc.text.clone();
-        let config = Self::load_lint_config(uri);
+        let config = self.load_lint_config(uri);
         let range = params.range;
         let uri_owned = uri.clone();
 
@@ -790,4 +821,25 @@ fn symbol_section_range(start_line: usize, end_line: usize, lines: &[&str]) -> R
     let start = Position::new(start_line as u32, 0);
     let end_col = lines[end_line].len().min(u32::MAX as usize) as u32;
     Range::new(start, Position::new(end_line as u32, end_col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lint_config_is_used_only_inside_a_workspace_folder() {
+        let dir = std::env::temp_dir().join(format!("rsigma-lsp-roots-{}", std::process::id()));
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let inside = workspace.join(".rsigma-lint.yml");
+        let outside = dir.join(".rsigma-lint.yml");
+        std::fs::write(&inside, "").unwrap();
+        std::fs::write(&outside, "").unwrap();
+        let roots = vec![std::fs::canonicalize(&workspace).unwrap()];
+        assert!(inside_any(&inside, &roots));
+        assert!(!inside_any(&outside, &roots));
+        assert!(!inside_any(&inside, &[]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -464,3 +464,79 @@ fn a_project_ruleset_output_needs_its_own_lockfile_to_be_rebuilt() {
         ["rulesets.local.output"]
     );
 }
+
+#[test]
+fn config_discovery_stops_at_the_repository_root() {
+    let layout = layout();
+    fs::create_dir_all(layout.project.join(".git")).unwrap();
+    fs::write(
+        layout.project.parent().unwrap().join(".rsigmarc"),
+        "eval:\n  rules: ./planted\n",
+    )
+    .unwrap();
+    let output = layout.run(&["config", "path", "--output-format", "json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let envelope = json_stdout(&output);
+    let rc = envelope["searched"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|location| location["layer"] == "project_rc")
+        .unwrap();
+    assert_eq!(rc["status"], "missing", "{envelope}");
+
+    fs::write(layout.project.join(".rsigmarc"), "version: 1\n").unwrap();
+    let envelope = json_stdout(&layout.run(&["config", "path", "--output-format", "json"]));
+    assert!(
+        envelope["paths"].to_string().contains(".rsigmarc"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn lint_config_discovery_stops_at_the_repository_root() {
+    let layout = layout();
+    fs::create_dir_all(layout.project.join(".git")).unwrap();
+    fs::write(
+        layout.project.parent().unwrap().join(".rsigma-lint.yml"),
+        "disabled_rules: [missing_description]\n",
+    )
+    .unwrap();
+    let rules = layout.project.join("rules");
+    let rules = rules.to_str().unwrap();
+    let output = layout.run(&["rule", "lint", rules]);
+    assert!(
+        !stderr(&output).contains("Loaded lint config"),
+        "{}",
+        stderr(&output)
+    );
+
+    fs::write(
+        layout.project.join(".rsigma-lint.yml"),
+        "disabled_rules: []\n",
+    )
+    .unwrap();
+    let output = layout.run(&["rule", "lint", rules]);
+    assert!(
+        stderr(&output).contains("Loaded lint config"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lint_config_other_users_may_write_is_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let layout = layout();
+    let config = layout.project.join(".rsigma-lint.yml");
+    fs::write(&config, "disabled_rules: [missing_description]\n").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o666)).unwrap();
+    let output = layout.run(&["rule", "lint", "rules"]);
+    assert!(
+        stderr(&output).contains("warning: skipping lint config")
+            && stderr(&output).contains("the file is writable by all users"),
+        "{}",
+        stderr(&output)
+    );
+}
