@@ -21,6 +21,8 @@ use serde::Serialize;
 
 mod escape;
 mod file;
+// Code spans are written only by the daemon's incident bundle.
+#[cfg_attr(not(feature = "daemon"), allow(dead_code))]
 pub(crate) mod markdown;
 pub(crate) use escape::{escape_controls, escape_json_for_terminal};
 pub(crate) use file::{OutputFile, ProjectOutput, output_path_is_inside, same_output_path};
