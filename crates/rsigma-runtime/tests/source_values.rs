@@ -196,3 +196,21 @@ fn wildcards_must_be_a_boolean() {
     let err = parse_sources_file(&path).unwrap_err().to_string();
     assert!(err.contains("wildcards must be true or false"), "{err}");
 }
+
+#[test]
+fn stix_and_taxii_sources_reject_wildcards() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sources.yml");
+    for source in [
+        "type: file\n    path: feed.json\n    format: stix",
+        "type: taxii\n    url: https://taxii.example/api/\n    collection: 91a7b528-80eb-42ed-a74d-c6fbd5a26116",
+    ] {
+        std::fs::write(
+            &path,
+            format!("sources:\n  - id: ti\n    {source}\n    wildcards: true\n"),
+        )
+        .unwrap();
+        let err = parse_sources_file(&path).unwrap_err().to_string();
+        assert!(err.contains("escape their own values"), "{err}");
+    }
+}
