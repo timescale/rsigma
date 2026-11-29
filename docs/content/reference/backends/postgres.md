@@ -203,13 +203,35 @@ data->'actor'->'detail'->>'alternateId'
 
 Field values are matched the way the evaluator matches event values: a field holding an array matches when any scalar in it matches, at any depth, and nulls and objects never match. A string matches as itself, and a number or boolean matches string values as the evaluator prints it. {{ added "unreleased" }}
 
-A top-level field keeps the text predicate for string values, matches a JSON integer in the `i64` range through its digits, and tests any other value through its candidates, which an `EXISTS` collects by walking into arrays:
+A top-level field keeps the text predicate for string values and tests any other value with an SQL/JSON path predicate, which follows arrays the way the evaluator does. JSONB mode therefore needs PostgreSQL 12 or later. {{ added "unreleased" }}
 
 ```sql
 -- Sigma: CommandLine|contains: whoami
-(((jsonb_typeof(data->'CommandLine') = 'string' AND data->>'CommandLine' ILIKE '%whoami%')
+((jsonb_typeof(data->'CommandLine') = 'string' AND data->>'CommandLine' ILIKE '%whoami%')
+  OR (jsonb_typeof(data->'CommandLine') IN ('boolean','array') AND (CASE
+    WHEN jsonb_path_exists(data->'CommandLine', 'strict $.** ? (@.type() == "object")')
+    THEN jsonb_path_exists(data->'CommandLine', 'lax $[*][*]...[*] ? (<filter>)')
+    ELSE jsonb_path_exists(data->'CommandLine', 'strict $.** ? (<filter>)') END)))
+-- <filter>: (@.type() == "string" && @ like_regex "(?:[Ww][Hh][Oo][Aa][Mm][Iiİ])" flag "s")
+```
+
+Strict `.**` reaches every array level of a value that holds no object. Lax mode never enters an object, and its path repeats `[*]` 126 times, which with the two levels its filter unwraps reaches 128 levels, as deep as rsigma reads JSON. A pattern becomes a `like_regex` anchored as its modifier requires, with the `s` flag so that `*` and `?` match a newline as `%` and `_` do. A case-insensitive pattern writes each letter as the class of the characters that lowercase to the same character, which is how `ILIKE` compares under a libc collation. A boolean matches when its text, `true` or `false`, matches the pattern. A boolean matcher such as `Elevated: true` reads booleans, the words `true`, `1`, and `yes` in any case, and the numbers that round to 1 as an `f64` (0 for `false`), through exact decimal bounds. An IPv4 `cidr` becomes a regex over the addresses of the network. {{ added "unreleased" }}
+
+These matchers keep the subquery, an `EXISTS` that walks the value's arrays and tests the text of each scalar, because no path predicate matches exactly what the evaluator matches: {{ added "unreleased" }}
+
+- A string pattern that can match a number's text, such as `5` or `1.5`, and `re`: a path cannot print a number as the evaluator does. `.string()`, from PostgreSQL 17, prints `1.0` as `1.0` where the evaluator prints `1`.
+- Numeric comparisons: a path cannot read a numeric string as the evaluator does. `.double()` fails on `"1e400"`, which the evaluator reads as an infinity, and on PostgreSQL 12 to 15 it rounds `"4688.000000000001"` to 4688 and accepts `" 4688"`; `.number()` arrives only in PostgreSQL 17.
+- An IPv6 `cidr`: a path has no address type.
+- [Dotted paths](#dotted-paths): lax mode unwraps only one array level at a key step, and strict `.**` enters objects.
+- [Field references](#field-references): a path compares typed values, so `5` does not equal `"5"`, and takes a regex only as a literal.
+
+The subquery form for such a matcher keeps the text predicate for string values and matches a JSON integer in the `i64` range through its digits:
+
+```sql
+-- Sigma: CommandLine|contains: '1'
+(((jsonb_typeof(data->'CommandLine') = 'string' AND data->>'CommandLine' ILIKE '%1%')
   OR (jsonb_typeof(data->'CommandLine') = 'number' AND (CASE WHEN jsonb_typeof(data->'CommandLine') = 'number'
-    THEN <the value is an i64 integer> AND (data->'CommandLine')::numeric::text ILIKE '%whoami%' END)))
+    THEN <the value is an i64 integer> AND (data->'CommandLine')::numeric::text ILIKE '%1%' END)))
   OR ((jsonb_typeof(data->'CommandLine') IN ('number','boolean','array') AND <the value is not an i64 integer>) AND EXISTS (
     WITH RECURSIVE __sigma_c(v) AS (
       SELECT data->'CommandLine'
@@ -217,10 +239,10 @@ A top-level field keeps the text predicate for string values, matches a JSON int
         CROSS JOIN LATERAL unnest(ARRAY(SELECT jsonb_array_elements(__sigma_d.v))) AS __sigma_x(v)
         WHERE jsonb_typeof(__sigma_d.v) = 'array')
     SELECT 1 FROM __sigma_c AS __sigma_r CROSS JOIN LATERAL (SELECT <text of __sigma_r.v> AS t) AS __sigma_s
-    WHERE COALESCE(jsonb_typeof(__sigma_r.v) IN ('string','number','boolean') AND (__sigma_s.t ILIKE '%whoami%'), false))))
+    WHERE COALESCE(jsonb_typeof(__sigma_r.v) IN ('string','number','boolean') AND (__sigma_s.t ILIKE '%1%'), false))))
 ```
 
-The values of a value list on one field are joined with `OR` inside each arm, so the list is tested in one pass. {{ added "unreleased" }}
+The values of a value list on one field are joined with `OR` inside each arm, and into one `like_regex` alternation in a path predicate, so the list is tested in one pass. {{ added "unreleased" }}
 
 Two expression indexes keep this form fast. An index on `(data->>'CommandLine')` serves the string arm, and an index on `(jsonb_typeof(data->'CommandLine'))` finds the rows that take the second arm, so the planner can combine both in a bitmap scan: {{ added "unreleased" }}
 
@@ -229,7 +251,7 @@ CREATE INDEX ON security_events ((data->>'CommandLine'));
 CREATE INDEX ON security_events ((jsonb_typeof(data->'CommandLine')));
 ```
 
-PostgreSQL does not run a query in parallel workers while its filter holds a correlated subquery, so a JSONB detection query scans in one process and also evaluates the type tests on every row; most of its extra cost over plain `->>` extraction is the lost parallelism. The planner also adds the subqueries' cost to every row, so on a large table the estimate passes `jit_above_cost` and its inlining and optimization thresholds, and compiling a long rule can take seconds. Turn JIT off for the role that runs detection queries (`ALTER ROLE detections SET jit = off`) or raise `jit_above_cost` when queries spend their time in JIT, as `EXPLAIN (ANALYZE)` reports. {{ added "unreleased" }}
+PostgreSQL does not run a query in parallel workers while its filter holds a correlated subquery, so a rule whose matchers all take the path predicate scans in parallel, and a rule with one subquery scans in one process. The planner also adds a subquery's cost to every row, so on a large table the estimate of such a rule passes `jit_above_cost` and its inlining and optimization thresholds, and compiling a long rule can take seconds. Turn JIT off for the role that runs detection queries (`ALTER ROLE detections SET jit = off`) or raise `jit_above_cost` when queries spend their time in JIT, as `EXPLAIN (ANALYZE)` reports. The path predicates cost little to plan and do not reach the JIT thresholds. {{ added "unreleased" }}
 
 `exists` tests the `->` (jsonb) form, which is SQL NULL only when the key is absent. A key whose value is JSON `null` exists, as Sigma requires. Flat columns cannot make this distinction, because a typed column stores an absent field and a null value as the same SQL NULL.
 
