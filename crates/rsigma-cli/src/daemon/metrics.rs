@@ -41,6 +41,7 @@ pub struct Metrics {
     pub input_dropped_total: IntCounterVec,
     pub input_invalid_utf8_total: IntCounterVec,
     pub input_source_failed_total: IntCounterVec,
+    pub input_duplicate_fields_total: IntCounterVec,
     pub pipeline_latency: Histogram,
     pub batch_size_histogram: Histogram,
     pub dlq_events: IntCounter,
@@ -408,6 +409,18 @@ impl Metrics {
             input_invalid_utf8_total.with_label_values(&[source]);
         }
         input_source_failed_total.with_label_values(&["stdin"]);
+        let input_duplicate_fields_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_input_duplicate_fields_total",
+                "Repeated keys dropped from decoded key-value events (the first value \
+                 is kept), by input format",
+            ),
+            &["format"],
+        )
+        .unwrap();
+        for format in ["logfmt", "cef", "syslog"] {
+            input_duplicate_fields_total.with_label_values(&[format]);
+        }
         let pipeline_latency = Histogram::with_opts(
             HistogramOpts::new(
                 "rsigma_pipeline_latency_seconds",
@@ -594,6 +607,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(input_source_failed_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(input_duplicate_fields_total.clone()))
             .unwrap();
         registry
             .register(Box::new(pipeline_latency.clone()))
@@ -1856,6 +1872,7 @@ impl Metrics {
             input_dropped_total,
             input_invalid_utf8_total,
             input_source_failed_total,
+            input_duplicate_fields_total,
             pipeline_latency,
             batch_size_histogram,
             dlq_events,
@@ -2148,6 +2165,12 @@ impl MetricsHook for Metrics {
         self.input_source_failed_total
             .with_label_values(&[source])
             .inc();
+    }
+
+    fn on_input_duplicate_fields(&self, format: &'static str, count: u64) {
+        self.input_duplicate_fields_total
+            .with_label_values(&[format])
+            .inc_by(count);
     }
 
     fn on_tenant_rejected(&self, channel: &'static str, reason: &'static str) {

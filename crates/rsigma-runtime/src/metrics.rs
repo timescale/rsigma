@@ -29,6 +29,10 @@ pub trait MetricsHook: Send + Sync {
     /// on with each invalid sequence replaced by U+FFFD. `source` is `stdin`,
     /// `unix`, `nats`, or `http` (`POST /api/v1/events`).
     fn on_input_invalid_utf8(&self, _source: &'static str) {}
+    /// A decoded event repeated a key `count` times past its first
+    /// occurrence, and the repeats were dropped. `format` is `logfmt`, `cef`,
+    /// or `syslog`.
+    fn on_input_duplicate_fields(&self, _format: &'static str, _count: u64) {}
     /// A source stopped on an error instead of at the end of its input.
     fn on_input_source_failed(&self, _source: &'static str) {}
     /// Observe the batch size used for a single engine lock acquisition.

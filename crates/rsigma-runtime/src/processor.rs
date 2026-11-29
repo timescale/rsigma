@@ -720,6 +720,14 @@ impl LogProcessor {
                 }
                 continue;
             };
+            if let EventInputDecoded::Kv(kv) = &decoded
+                && kv.duplicates() > 0
+            {
+                self.metrics.on_input_duplicate_fields(
+                    kv_format_label(format_at(line_idx)),
+                    kv.duplicates() as u64,
+                );
+            }
 
             // For JSON events with an event filter, apply the filter which
             // may produce multiple payloads (e.g. `.records[]`).
@@ -1229,6 +1237,18 @@ impl LogProcessor {
 /// Produce a vec of empty `ProcessResult`, one per input line.
 fn empty_results(count: usize) -> Vec<ProcessResult> {
     (0..count).map(|_| ProcessResult::new()).collect()
+}
+
+/// The `format` label of a key-value event decoded with `format`. Auto-detect
+/// yields a key-value event only on its syslog path.
+fn kv_format_label(format: &InputFormat) -> &'static str {
+    match format {
+        #[cfg(feature = "logfmt")]
+        InputFormat::Logfmt => "logfmt",
+        #[cfg(feature = "cef")]
+        InputFormat::Cef => "cef",
+        _ => "syslog",
+    }
 }
 
 /// Whether a line decoded as `actual` decodes the same way under the

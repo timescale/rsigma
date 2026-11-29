@@ -23,7 +23,8 @@
 //! - `fields.<name>` (the matched value of `<name>` from `matched_fields`;
 //!   the enrichment renderers fall back to the retained event when the rule
 //!   did not match on `<name>`)
-//! - `event.<dotted.path>` (navigate `DetectionBody::event` by JSON segment)
+//! - `event.<path>` (a field of `DetectionBody::event`, looked up the way the
+//!   matcher looks it up: a literal dotted key first, then the nested path)
 //!
 //! Correlation paths:
 //! - `rule.title` / `rule.id` / `rule.level`
@@ -742,20 +743,13 @@ fn render_detection_path(path: &str, result: &EvaluationResult, fallback: bool) 
             }
         }
         if fallback && let Some(event) = &body.event {
-            if let Some(value) = event.as_object().and_then(|map| map.get(name)) {
-                return json_to_string(value);
-            }
-            return navigate_json(event, name)
-                .map(json_to_string)
-                .unwrap_or_default();
+            return event_field_string(event, name);
         }
         return String::new();
     }
     if let Some(rest) = path.strip_prefix("event.") {
         if let Some(event) = &body.event {
-            return navigate_json(event, rest)
-                .map(json_to_string)
-                .unwrap_or_default();
+            return event_field_string(event, rest);
         }
         return String::new();
     }
@@ -825,21 +819,38 @@ fn render_rule_field(rest: &str, result: &EvaluationResult) -> String {
     }
 }
 
-/// Navigate a JSON value by dotted path (`"a.b.c"`).
+/// The text of an event field, looked up the way the matcher looks it up
+/// ([`rsigma_eval::json_field`]); empty when the field is missing.
 ///
-/// Numeric segments index into arrays; everything else looks up object
-/// keys. Returns `None` on any miss. Mirrors the behaviour of
-/// [`crate::sources::TemplateExpander`]'s navigator so the two surfaces
-/// behave identically for operators.
-fn navigate_json<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+/// When the matcher's lookup finds nothing, a numeric segment indexes an
+/// array (`addresses.0` for `addresses[0]`), a form templates accepted before
+/// they shared the matcher's lookup.
+fn event_field_string(event: &serde_json::Value, path: &str) -> String {
+    if let Some(value) = rsigma_eval::json_field(event, path) {
+        return json_to_string(&value.to_json());
+    }
+    positional_index_path(event, path)
+        .map(json_to_string)
+        .unwrap_or_default()
+}
+
+/// Walk `path` by dot-separated segments, reading a numeric segment as an
+/// array index. Only a path with such a segment is walked.
+fn positional_index_path<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    if !path
+        .split('.')
+        .any(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
     let mut current = value;
     for segment in path.split('.') {
         match current {
             serde_json::Value::Object(map) => current = map.get(segment)?,
-            serde_json::Value::Array(arr) => {
-                let idx: usize = segment.parse().ok()?;
-                current = arr.get(idx)?;
-            }
+            serde_json::Value::Array(arr) => current = arr.get(segment.parse::<usize>().ok()?)?,
             _ => return None,
         }
     }

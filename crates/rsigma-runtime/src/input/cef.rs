@@ -61,6 +61,34 @@ mod tests {
     }
 
     #[test]
+    fn extensions_never_replace_header_fields() {
+        let line = "CEF:0|Vendor|Product|1.0|100|Real|5|deviceVendor=Forged name=Forged severity=1 \
+                    cef_version=9 src=10.0.0.1 src=10.0.0.2";
+        let EventInputDecoded::Kv(event) = parse_cef(line).unwrap() else {
+            panic!("CEF decodes to a key-value event");
+        };
+        assert_eq!(event.duplicates(), 5);
+        let json = event.to_json();
+        for (field, value) in [
+            ("deviceVendor", "Vendor"),
+            ("name", "Real"),
+            ("severity", "5"),
+            ("cef_version", "0"),
+            ("src", "10.0.0.1"),
+        ] {
+            assert_eq!(
+                event
+                    .get_field(field)
+                    .and_then(|v| v.as_str().map(|s| s.into_owned())),
+                Some(value.to_string()),
+                "{field}"
+            );
+            assert_eq!(json[field], value, "{field}");
+        }
+        assert!(!event.any_string_value(&|s| s == "Forged"));
+    }
+
+    #[test]
     fn not_cef_returns_none() {
         assert!(parse_cef("just a regular log line").is_none());
     }

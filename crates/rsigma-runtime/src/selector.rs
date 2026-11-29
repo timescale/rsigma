@@ -7,9 +7,10 @@
 //!
 //! - `rule` — the rule id, falling back to the rule title.
 //! - `level` — the severity, lowercased (`high`, `critical`, ...).
-//! - `event.<path>` — a dotted path into the retained event JSON. Resolves to
-//!   nothing unless the event was retained (`--include-event` or per-rule
-//!   `rsigma.include_event`).
+//! - `event.<path>`: a field of the retained event JSON, looked up the way
+//!   the matcher looks it up ([`rsigma_eval::json_field`]): a literal dotted
+//!   key first, then the nested path. Resolves to nothing unless the event
+//!   was retained (`--include-event` or per-rule `rsigma.include_event`).
 //! - `match.<field>` — the value of a matched field (detection results only).
 //! - `enrichment.<path>` — a dotted path into `header.enrichments`.
 //! - `correlation.group_key.<field>` — a group-by value (correlation results
@@ -29,8 +30,9 @@ pub enum Selector {
     Rule,
     /// `level`: the severity, lowercased.
     Level,
-    /// `event.<path>`: a dotted path into the retained event JSON.
-    Event(Vec<String>),
+    /// `event.<path>`: a field of the retained event JSON, by the matcher's
+    /// field path.
+    Event(String),
     /// `match.<field>`: a matched field value (detection only).
     Match(String),
     /// `enrichment.<path>`: a dotted path into `header.enrichments`.
@@ -80,11 +82,10 @@ impl Selector {
             return Ok(Selector::CorrelationGroupKey(rest.to_string()));
         }
         if let Some(rest) = s.strip_prefix("event.") {
-            let path = split_path(rest);
-            if path.is_empty() {
+            if rest.is_empty() {
                 return Err(err("empty event path"));
             }
-            return Ok(Selector::Event(path));
+            return Ok(Selector::Event(rest.to_string()));
         }
         if let Some(rest) = s.strip_prefix("match.") {
             if rest.is_empty() {
@@ -111,7 +112,7 @@ impl Selector {
         match self {
             Selector::Rule => "rule".to_string(),
             Selector::Level => "level".to_string(),
-            Selector::Event(path) => format!("event.{}", path.join(".")),
+            Selector::Event(path) => format!("event.{path}"),
             Selector::Match(field) => format!("match.{field}"),
             Selector::Enrichment(path) => format!("enrichment.{}", path.join(".")),
             Selector::CorrelationGroupKey(field) => format!("correlation.group_key.{field}"),
@@ -139,7 +140,7 @@ impl Selector {
                     ResultBody::Detection(d) => d.event.as_ref()?,
                     ResultBody::Correlation(_) => return None,
                 };
-                dig(event, path).cloned()
+                rsigma_eval::json_field(event, path).map(|v| v.to_json())
             }
             Selector::Match(field) => match &result.body {
                 ResultBody::Detection(d) => d
@@ -176,15 +177,6 @@ fn split_path(s: &str) -> Vec<String> {
         .filter(|seg| !seg.is_empty())
         .map(|seg| seg.to_string())
         .collect()
-}
-
-/// Walk a dotted path into a JSON value.
-fn dig<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
-    let mut cur = value;
-    for seg in path {
-        cur = cur.get(seg)?;
-    }
-    Some(cur)
 }
 
 #[cfg(test)]

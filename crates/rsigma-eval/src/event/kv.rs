@@ -8,18 +8,53 @@ use super::{Event, EventValue, FieldKeyBudget, FieldKeyOverflow};
 ///
 /// No nested access (no dot-notation traversal), no arrays.
 /// All values are strings.
+///
+/// A key that appears more than once keeps its first value. The later
+/// occurrences are dropped when the event is built, so field lookups, keyword
+/// matching, and [`Event::to_json`] all see the same single value, and
+/// [`KvEvent::duplicates`] reports how many were dropped.
 #[derive(Debug, Clone)]
 pub struct KvEvent {
     fields: Vec<(String, String)>,
+    duplicates: usize,
 }
 
+/// Key count above which duplicate detection switches from a pairwise scan to
+/// a hash set.
+const DEDUP_LINEAR_MAX: usize = 16;
+
 impl KvEvent {
-    pub fn new(fields: Vec<(String, String)>) -> Self {
-        Self { fields }
+    /// Build an event from key-value pairs in input order. A repeated key
+    /// keeps its first value.
+    pub fn new(mut fields: Vec<(String, String)>) -> Self {
+        let before = fields.len();
+        if before <= DEDUP_LINEAR_MAX {
+            let mut kept = 0;
+            for i in 0..before {
+                if fields[..kept].iter().all(|(k, _)| *k != fields[i].0) {
+                    fields.swap(kept, i);
+                    kept += 1;
+                }
+            }
+            fields.truncate(kept);
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(before);
+            fields.retain(|(k, _)| seen.insert(k.clone()));
+        }
+        Self {
+            duplicates: before - fields.len(),
+            fields,
+        }
     }
 
+    /// The fields in input order, each key once.
     pub fn fields(&self) -> &[(String, String)] {
         &self.fields
+    }
+
+    /// How many later occurrences of a repeated key were dropped.
+    pub fn duplicates(&self) -> usize {
+        self.duplicates
     }
 }
 
@@ -117,6 +152,35 @@ mod tests {
         let event = KvEvent::new(vec![("key".into(), "val".into())]);
         let j = event.to_json();
         assert_eq!(j, json!({"key": "val"}));
+    }
+
+    fn repeated(n: usize) -> Vec<(String, String)> {
+        let mut fields: Vec<(String, String)> =
+            (0..n).map(|i| (format!("k{i}"), format!("v{i}"))).collect();
+        fields.insert(1, ("user".into(), "alice".into()));
+        fields.push(("user".into(), "mallory".into()));
+        fields.push(("k0".into(), "late".into()));
+        fields
+    }
+
+    #[test]
+    fn a_repeated_key_keeps_its_first_value_in_every_view() {
+        for n in [2, 40] {
+            let event = KvEvent::new(repeated(n));
+            assert_eq!(event.duplicates(), 2);
+            assert_eq!(
+                event.get_field("user"),
+                Some(EventValue::Str(Cow::Borrowed("alice")))
+            );
+            assert_eq!(event.to_json()["user"], json!("alice"));
+            assert_eq!(event.to_json()["k0"], json!("v0"));
+            assert!(!event.any_string_value(&|s| s == "mallory" || s == "late"));
+            assert!(!event.all_string_values().iter().any(|s| s == "mallory"));
+            let keys: Vec<String> = event.field_keys().iter().map(|k| k.to_string()).collect();
+            assert_eq!(keys.iter().filter(|k| *k == "user").count(), 1);
+            assert_eq!(keys[0], "k0");
+            assert_eq!(keys[1], "user");
+        }
     }
 
     #[test]

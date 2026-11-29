@@ -14,8 +14,8 @@ mod mapped;
 mod number;
 mod plain;
 
-pub use json::JsonEvent;
 pub(crate) use json::resolve_array_index;
+pub use json::{JsonEvent, json_field};
 pub use kv::KvEvent;
 pub use map::MapEvent;
 pub use mapped::MappedEvent;
