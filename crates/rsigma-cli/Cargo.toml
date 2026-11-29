@@ -187,6 +187,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+csv = "1"
 rstix = { path = "../rstix", features = ["taxii-store", "store-fs", "validate"] }
 rmcp = { version = "3.9", features = ["client"] }
 assert_cmd = "2.2.2"
