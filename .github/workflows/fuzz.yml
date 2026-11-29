@@ -139,6 +139,10 @@ jobs:
             max_len: 65536
           - target: fuzz_rstix_store_query
             max_len: 1024
+          - target: fuzz_rstix_store_load
+            max_len: 16384
+          - target: fuzz_rstix_marking
+            max_len: 16384
           - target: fuzz_stix_pattern
             max_len: 4096
           - target: fuzz_taxii_envelope
