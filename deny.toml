@@ -3,16 +3,19 @@
 # in the audit run without breaking CI; we cannot drop transitive
 # unmaintained deps unilaterally but we want to see them.
 unmaintained = "workspace"
-# chrono was marked unmaintained on 2026-11-17 and has no replacement.
-# humantime is listed only because it wraps chrono.
-# https://github.com/chronotope/chrono/issues/1768
-# curve25519-dalek 4.x (through nkeys, the latest of which needs it) has a bug
-# in its AVX-512 backend, which it compiles only on a nightly compiler; the
-# pinned stable toolchain never builds it. Fixed only in 5.x.
+# Every ignored advisory is listed with its reason and removal condition in
+# docs/content/reference/security.md, which the docs catalogue check enforces.
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained replacement" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained because it wraps chrono" },
-    { id = "RUSTSEC-2026-0620", reason = "the affected AVX-512 backend is compiled only on nightly; nkeys has no release on curve25519-dalek 5" },
+    # chrono was marked unmaintained on 2026-11-17 and has no replacement.
+    # https://github.com/chronotope/chrono/issues/1768
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained replacement; remove when one exists or chrono is maintained again" },
+    # humantime is listed only because it wraps chrono.
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained because it wraps chrono; remove with RUSTSEC-2026-0543" },
+    # curve25519-dalek 4.1.3, through async-nats and nkeys 0.4.5 (the newest
+    # release). It compiles the affected AVX-512 backend only on nightly, and
+    # nkeys only signs with the fixed base point. Keep in step with
+    # .cargo/audit.toml.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is built only on nightly and nkeys never multiplies an attacker-chosen point; remove when nkeys releases on curve25519-dalek 5.1 or later (wasmCloud/nkeys#59)" },
 ]
 
 [licenses]

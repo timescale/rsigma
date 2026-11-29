@@ -211,6 +211,20 @@ def check_native_backends() -> list[str]:
     return errors
 
 
+def check_ignored_advisories() -> list[str]:
+    ignored = set(re.findall(r'id\s*=\s*"(RUSTSEC-\d{4}-\d{4})"', read(ROOT / "deny.toml")))
+    ignored |= set(re.findall(r'"(RUSTSEC-\d{4}-\d{4})"', read(ROOT / ".cargo" / "audit.toml")))
+    page = read(CONTENT / "reference" / "security.md")
+    heading = "\n### Ignored advisories\n"
+    if heading not in page:
+        return ["reference/security.md has no '### Ignored advisories' section"]
+    section = page.split(heading, 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
+    listed = set(re.findall(r"^\| `(RUSTSEC-\d{4}-\d{4})`", section, re.M))
+    errors = [f"{advisory} is ignored in deny.toml or .cargo/audit.toml but not listed in reference/security.md" for advisory in sorted(ignored - listed)]
+    errors += [f"reference/security.md lists {advisory}, which is no longer ignored" for advisory in sorted(listed - ignored)]
+    return errors
+
+
 CHECKS = [
     check_navigation,
     check_fuzz,
@@ -222,6 +236,7 @@ CHECKS = [
     check_features,
     check_protected_config_keys,
     check_native_backends,
+    check_ignored_advisories,
 ]
 
 

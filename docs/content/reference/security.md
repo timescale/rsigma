@@ -484,7 +484,7 @@ Commands that rewrite a tree only touch entries physically inside it. `ruleset b
 
 ## Dependency policy
 
-The repo uses `cargo audit` in CI on every `Cargo.toml` or `Cargo.lock` change. The audit workflow is in [`.github/workflows/audit.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/audit.yml). Dependabot keeps direct dependencies current; transitive fixes are applied via targeted `cargo update -p <crate>` when needed.
+The repo runs `cargo audit` and `cargo deny` in CI on every `Cargo.toml`, `Cargo.lock`, or `deny.toml` change, and daily on `main` so an advisory published against an unchanged lockfile still fails a run. The audit workflow is in [`.github/workflows/audit.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/audit.yml). Dependabot keeps direct dependencies current; transitive fixes are applied via targeted `cargo update -p <crate>` when needed.
 
 Supply-chain signal:
 
@@ -495,6 +495,18 @@ Supply-chain signal:
 - Grype scans block the Docker push on any critical CVE.
 
 See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/docker.yml) and [`.github/workflows/release-binaries.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/release-binaries.yml) for the full pipelines.
+
+### Ignored advisories
+
+{{ added "unreleased" }}
+
+`cargo audit` fails CI on any vulnerability advisory, and `cargo deny` also on an unmaintained notice for a crate the workspace depends on directly. These advisories are ignored, each with its reason in `deny.toml` and, where `cargo audit` would fail on it, `.cargo/audit.toml`. Each is removed as soon as its condition clears.
+
+| Advisory | Crate | Why it is ignored | Removed when |
+|----------|-------|-------------------|--------------|
+| `RUSTSEC-2026-0620` | `curve25519-dalek` 4.1.3, reached through `async-nats` and `nkeys` (the `daemon-nats` feature) | The flaw is in the AVX-512 backend, which version 4.1.3 compiles only on a nightly compiler, and it affects scalar multiplication of an attacker-chosen point. Release binaries and the Docker image build with the pinned stable toolchain, so they do not contain that backend. `async-nats` uses `nkeys` only to load the client's seed and sign the server's nonce, which multiplies the fixed base point, so no build reaches the affected operation. `nkeys` 0.4.5, the newest release, requires `curve25519-dalek` 4, and a `[patch]` would not reach users who install from crates.io. | `nkeys` releases on `curve25519-dalek` 5.1 or later and `async-nats` accepts it |
+| `RUSTSEC-2026-0543` | `chrono` | Unmaintained notice only, with no vulnerability; no maintained replacement exists. | A maintained replacement is available or `chrono` is maintained again |
+| `RUSTSEC-2026-0542` | `humantime` | Unmaintained notice only, because it wraps `chrono`. | Same as `chrono` |
 
 ## Threat model summary
 
