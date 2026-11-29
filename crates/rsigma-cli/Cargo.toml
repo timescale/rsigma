@@ -74,6 +74,7 @@ hunt-postgres = [
 # `rsigma taxii sync` / `rsigma taxii store` → local FsStore (`taxii-sync` feature).
 taxii-sync = [
     "tokio",
+    "dep:rsigma-runtime",
     "dep:rstix",
     "rstix/taxii-store",
     "rstix/store-fs",

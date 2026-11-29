@@ -433,13 +433,8 @@ fn resolve_default_schema() -> String {
 
     // Download
     eprintln!("Downloading schema from {SCHEMA_URL}...");
-    match ureq::get(SCHEMA_URL).call() {
-        Ok(response) => {
-            let body = response.into_body().read_to_string().unwrap_or_else(|e| {
-                eprintln!("Error reading schema response: {e}");
-                process::exit(crate::exit_code::CONFIG_ERROR);
-            });
-
+    match download_schema() {
+        Ok(body) => {
             // Cache it
             if let Err(e) = std::fs::create_dir_all(&cache_dir) {
                 eprintln!("Warning: could not create cache dir: {e}");
@@ -461,6 +456,29 @@ fn resolve_default_schema() -> String {
                 process::exit(crate::exit_code::CONFIG_ERROR);
             }
         }
+    }
+}
+
+/// Download the official schema under the egress policy, or, in a build
+/// without one, directly from the fixed URL without following redirects.
+fn download_schema() -> Result<String, String> {
+    #[cfg(feature = "ocsf")]
+    {
+        crate::fetch::get_text(SCHEMA_URL)
+    }
+    #[cfg(not(feature = "ocsf"))]
+    {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .build()
+            .into();
+        agent
+            .get(SCHEMA_URL)
+            .call()
+            .map_err(|e| e.to_string())?
+            .into_body()
+            .read_to_string()
+            .map_err(|e| e.to_string())
     }
 }
 

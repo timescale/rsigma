@@ -2340,8 +2340,8 @@ fn run_daemon(
         .with_writer(std::io::stderr)
         .init();
 
-    // reqwest honors these, and a proxy resolves hostnames itself, so only
-    // IP-literal URLs and redirect targets stay under the policy.
+    // Outbound clients route through these, and the proxy resolves each
+    // destination again after the local check.
     if egress_policy != "permissive" {
         let proxies: Vec<&str> = [
             "HTTPS_PROXY",
@@ -2358,7 +2358,7 @@ fn run_daemon(
             tracing::warn!(
                 proxies = %proxies.join(","),
                 egress_policy = %egress_policy,
-                "An HTTP proxy is configured: hostnames are resolved by the proxy, so the egress policy checks only IP-literal URLs and redirect targets; enforce the deny list on the proxy too"
+                "An HTTP proxy is configured: each proxied destination is checked against the egress policy as it resolves here before it is sent, but the proxy resolves it again; enforce the deny list on the proxy too"
             );
         }
     }
