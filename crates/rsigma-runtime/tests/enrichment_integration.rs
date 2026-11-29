@@ -1299,6 +1299,42 @@ async fn command_values_cannot_pose_as_options() {
     assert!(enricher.enrich(&mut result).await.is_ok());
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrappers_double_dash_does_not_end_the_wrapped_programs_options() {
+    let enricher = command_enricher(&[
+        "/usr/bin/env",
+        "--",
+        "/bin/echo",
+        "${detection.fields.CommandLine}",
+    ]);
+    let mut result = detection("rule-x", "-n");
+    let err = enricher.enrich(&mut result).await.unwrap_err();
+    assert!(err.to_string().contains("starts with '-'"), "{err}");
+
+    let enricher = command_enricher(&[
+        "/usr/bin/env",
+        "--",
+        "/bin/echo",
+        "--",
+        "${detection.fields.CommandLine}",
+    ]);
+    let mut result = detection("rule-x", "-n");
+    assert!(enricher.enrich(&mut result).await.is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_writing_past_the_stdout_cap_is_stopped() {
+    let enricher = command_enricher(&["/usr/bin/yes"]);
+    let mut result = detection("rule-x", "x");
+    let err = tokio::time::timeout(Duration::from_secs(60), enricher.enrich(&mut result))
+        .await
+        .expect("the command is stopped at the cap")
+        .unwrap_err();
+    assert!(err.to_string().contains("stdout exceeded"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // drop policy + concurrency
 // ---------------------------------------------------------------------------

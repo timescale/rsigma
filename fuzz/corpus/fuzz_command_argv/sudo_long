@@ -1,0 +1,6 @@
+sudo
+--user
+svc
+sh
+-c
+${detection.fields.Host}

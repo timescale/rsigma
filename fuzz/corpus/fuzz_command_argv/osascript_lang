@@ -1,0 +1,5 @@
+osascript
+-l
+JavaScript
+-e
+${detection.fields.Host}

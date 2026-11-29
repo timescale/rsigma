@@ -1,0 +1,5 @@
+lua
+-l
+socket
+-e
+${detection.fields.Host}

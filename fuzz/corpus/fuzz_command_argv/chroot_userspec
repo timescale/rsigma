@@ -1,0 +1,7 @@
+chroot
+--userspec
+svc
+/
+sh
+-c
+${detection.fields.Host}

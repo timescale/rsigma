@@ -1,0 +1,2 @@
+env
+-Ssh -c ${detection.fields.Host}

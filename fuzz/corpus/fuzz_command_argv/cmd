@@ -1,0 +1,4 @@
+cmd.exe
+/V:ON
+/C
+echo !HOST!

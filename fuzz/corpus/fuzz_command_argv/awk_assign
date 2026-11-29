@@ -1,0 +1,5 @@
+awk
+-v
+h=${detection.fields.Host}
+$1 == h
+/var/db

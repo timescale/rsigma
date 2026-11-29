@@ -1,0 +1,2 @@
+env
+--split-string=sh -c ${detection.fields.Host}
