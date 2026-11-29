@@ -4780,6 +4780,7 @@ dependencies = [
  "futures",
  "futures-util",
  "globset",
+ "hashbrown 0.17.1",
  "hex",
  "hickory-resolver",
  "hmac",

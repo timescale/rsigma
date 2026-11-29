@@ -3010,6 +3010,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "globset",
+ "hashbrown",
  "hex",
  "hickory-resolver",
  "hmac",
