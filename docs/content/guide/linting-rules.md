@@ -135,6 +135,8 @@ tag_namespaces:
   - internal
 ```
 
+The walk stops after the root of the repository (a directory holding `.git`, `.hg`, or `.svn`), after your home directory, and before it would cross into another filesystem, so a file above the checkout is never read. A discovered file must also pass the same [ownership check](../reference/configuration.md#file-ownership) as a project `rsigma.yaml`; one that another account could have written is skipped with a warning. Pass `--config` to read a file as given. {{ added "unreleased" }}
+
 `severity_overrides` lets you keep a rule active but change how loud it is. Setting `title_too_long: info` keeps the check but stops it from failing `--fail-level warning` builds.
 
 The same `.rsigma-lint.yml` carries the opt-in `ads:` block that turns on the [detection-strategy checks](detection-strategy.md) (`enforce_status`, `required`, `severity`); without it, the `ads_missing_*` rules never fire. See [Lint Rules: ADS detection-strategy metadata](../reference/lint-rules.md#ads-detection-strategy-metadata-11).
