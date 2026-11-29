@@ -248,3 +248,77 @@ fn store_text_match_modes() {
     assert_eq!(count("indic", TextMatch::Token), 0);
     assert_eq!(count("indic", TextMatch::Exact), 0);
 }
+
+fn indicator_version(modified: &str, extra: &str) -> rstix::model::StixObject {
+    rstix::parse_object(&format!(
+        r#"{{"type":"indicator","spec_version":"2.1","id":"indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f","created":"2016-05-12T08:17:27.000Z","modified":"{modified}","pattern":"[ipv4-addr:value = '198.51.100.7']","pattern_type":"stix","valid_from":"2016-05-12T08:17:27.000Z"{extra}}}"#
+    ))
+    .expect("indicator")
+}
+
+#[test]
+fn an_older_version_stored_again_does_not_become_the_latest() {
+    let older = indicator_version("2016-05-12T08:17:27.000Z", "");
+    let revoked = indicator_version("2017-05-12T08:17:27.000Z", r#","revoked":true"#);
+    let store = MemoryStore::new();
+    store.upsert(&older).expect("older");
+    store.upsert(&revoked).expect("revoked");
+
+    let again = store
+        .import_objects(&[older.clone(), revoked.clone()])
+        .expect("import the history again");
+    assert_eq!(again.objects_deduplicated, 2);
+    assert_eq!(store.get(older.id()).unwrap(), Some(revoked.clone()));
+    assert_eq!(
+        store.get_all_versions(older.id()).unwrap(),
+        vec![older.clone(), revoked.clone()]
+    );
+
+    let out_of_order = MemoryStore::new();
+    out_of_order.upsert(&revoked).expect("revoked first");
+    let report = out_of_order
+        .import_objects(std::slice::from_ref(&older))
+        .expect("older second");
+    assert_eq!(report.objects_updated, 1);
+    assert_eq!(out_of_order.get(older.id()).unwrap(), Some(revoked.clone()));
+    assert_eq!(
+        out_of_order.get_all_versions(older.id()).unwrap(),
+        vec![older.clone(), revoked.clone()]
+    );
+
+    let corrected = indicator_version(
+        "2017-05-12T08:17:27.000Z",
+        r#","revoked":true,"name":"corrected""#,
+    );
+    out_of_order.upsert(&corrected).expect("same modified");
+    assert_eq!(
+        out_of_order.get_all_versions(older.id()).unwrap(),
+        vec![older, corrected]
+    );
+}
+
+#[test]
+fn custom_object_versions_are_ordered_by_their_modified_time() {
+    let options = rstix::model::ParseOptions::default().allow_custom(true);
+    let version = |modified: &str, name: &str| {
+        rstix::parse_object_with_extras_and_options(
+            &format!(
+                r#"{{"type":"x-mitre-tactic","spec_version":"2.1","id":"x-mitre-tactic--4ca45d45-df4d-4613-8980-bac22d278fa5","created":"2018-10-17T00:14:20.652Z","modified":"{modified}","name":"{name}"}}"#
+            ),
+            &options,
+        )
+        .expect("custom object")
+        .0
+    };
+    let older = version("2019-01-01T00:00:00.000Z", "Execution");
+    let newer = version("2024-01-01T00:00:00.000Z", "Execution (renamed)");
+    let store = MemoryStore::new();
+    store.upsert(&newer).expect("newer");
+    store.upsert(&older).expect("older");
+    store.upsert(&older).expect("older again");
+    assert_eq!(store.get(newer.id()).unwrap(), Some(newer.clone()));
+    assert_eq!(
+        store.get_all_versions(newer.id()).unwrap(),
+        vec![older, newer]
+    );
+}
