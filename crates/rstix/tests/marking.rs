@@ -558,3 +558,48 @@ fn repeated_refs_are_listed_once() {
     assert_eq!(effective.tlp_level, Some(TlpV2Level::Red));
     assert!(!resolver.permits_disclosure(object, &identity_id(CREATOR)));
 }
+
+/// STIX forbids a marking definition from marking itself, so that ref is
+/// skipped: it neither restricts the definition nor counts as unresolved,
+/// while the definition's other markings and the objects it marks keep
+/// their levels.
+#[test]
+fn a_marking_definitions_ref_to_itself_restricts_nothing() {
+    let custom = "marking-definition--dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let mut red = tlp2_definition(TLP2_RED_ID, "TLP:RED", "red");
+    red["object_marking_refs"] = json!([TLP2_RED_ID]);
+    let mut self_and_red = statement_definition(custom, &[custom, TLP2_RED_ID]);
+    self_and_red["created_by_ref"] = json!(CREATOR);
+    let bundle = bundle_from_objects(vec![
+        creator_identity(),
+        red,
+        self_and_red,
+        indicator(json!({ "object_marking_refs": [TLP2_RED_ID] })),
+    ]);
+    let resolver = MarkingResolver::new(&bundle);
+    let get = |id: &str| {
+        bundle
+            .objects()
+            .iter()
+            .find(|object| object.id().as_str() == id)
+            .expect("object")
+    };
+
+    let definition = resolver.effective_for_object(get(TLP2_RED_ID));
+    assert_eq!(definition.tlp_level, None);
+    assert!(definition.is_resolved(), "{definition:?}");
+    assert!(definition.all_marking_ids.is_empty());
+    assert!(resolver.permits_disclosure(get(TLP2_RED_ID), &identity_id(OUTSIDER)));
+
+    let marked = resolver.effective_for_object(get(custom));
+    assert_eq!(marked.tlp_level, Some(TlpV2Level::Red));
+    assert!(!resolver.permits_disclosure(get(custom), &identity_id(CREATOR)));
+
+    assert_eq!(
+        resolver
+            .effective_for_object(indicator_in(&bundle))
+            .tlp_level,
+        Some(TlpV2Level::Red)
+    );
+    assert!(!resolver.permits_disclosure(indicator_in(&bundle), &identity_id(CREATOR)));
+}

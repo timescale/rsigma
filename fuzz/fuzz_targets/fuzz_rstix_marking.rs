@@ -58,12 +58,15 @@ fn check(bundle: &Bundle) {
             refs.extend(entry.get("marking_ref").and_then(|r| r.as_str()).map(str::to_owned));
             selectors.extend(strings(entry.get("selectors")));
         }
+        // STIX forbids a marking definition from marking itself, and the
+        // resolver skips such a ref, so it restricts nothing here either.
         let own_id = object.id().as_str();
+        let is_red = |id: &String| id != own_id && (id == TLP2_RED_ID || id == TLP1_RED_ID);
         let unresolved = refs.iter().any(|id| {
             id != own_id && !defined.contains(id.as_str()) && !is_predefined_tlp_marking_id(id)
         });
-        let red = refs.iter().any(|id| id == TLP2_RED_ID || id == TLP1_RED_ID);
-        let strict = refs.iter().any(|id| id == TLP2_AMBER_STRICT_ID);
+        let red = refs.iter().any(is_red);
+        let strict = refs.iter().any(|id| id != own_id && id == TLP2_AMBER_STRICT_ID);
 
         let mut audiences = vec![outsider.clone()];
         if let Some(creator) = wire
@@ -87,7 +90,7 @@ fn check(bundle: &Bundle) {
                     let effective = resolver.effective_for_selector(object, selector);
                     assert!(effective.is_resolved(), "{own_id} {selector}");
                     assert!(
-                        !object_refs.iter().any(|id| id == TLP2_RED_ID || id == TLP1_RED_ID),
+                        !object_refs.iter().any(is_red),
                         "{own_id} {selector} disclosed under an object-level TLP:RED"
                     );
                 }
