@@ -1,0 +1,1 @@
+user=alice action=login user=mallory action=logout
