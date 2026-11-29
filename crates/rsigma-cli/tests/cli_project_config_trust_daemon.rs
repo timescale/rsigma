@@ -171,3 +171,35 @@ fn project_api_addr_cannot_receive_the_api_token() {
         "the project address must not receive a connection"
     );
 }
+
+#[test]
+fn a_wildcard_subject_override_is_refused_even_from_the_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    for subject in [
+        "rsigma.incidents.>",
+        "rsigma.*.incidents",
+        "rsigma..incidents",
+    ] {
+        std::fs::write(
+            dir.path().join("alert-pipeline.yml"),
+            format!("group:\n  by: [rule]\n  nats_subject: '{subject}'\n"),
+        )
+        .unwrap();
+        rsigma()
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .args(["engine", "daemon", "-r", "rule.yml", "--input", "http"])
+            .args([
+                "--api-addr",
+                "127.0.0.1:0",
+                "--alert-pipeline",
+                "alert-pipeline.yml",
+            ])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("group.nats_subject"));
+    }
+}

@@ -533,6 +533,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subject_overrides_must_be_literal() {
+        for subject in [
+            "incidents.*",
+            "incidents.>",
+            ">",
+            "incidents..x",
+            ".incidents",
+            "in cidents",
+            "",
+        ] {
+            let yaml = format!("group:\n  by: [rule]\n  nats_subject: '{subject}'\n");
+            let error = parse_alert_pipeline_config(&yaml).err();
+            assert!(
+                matches!(error, Some(AlertPipelineConfigError::NatsSubject(_))),
+                "{subject}: {error:?}"
+            );
+        }
+        parse_alert_pipeline_config("group:\n  by: [rule]\n  nats_subject: incidents.{tenant}\n")
+            .unwrap();
+    }
+
+    #[test]
     fn empty_file_builds() {
         let file: AlertPipelineFile = yaml_serde::from_str("{}").unwrap();
         build_alert_pipeline(file).unwrap();

@@ -51,10 +51,25 @@ use crate::error::RuntimeError;
 use crate::log_throttle::WarnThrottle;
 use crate::metrics::MetricsHook;
 
-/// Check that a NATS subject uses `{tenant}` at most once, as a whole
-/// dot-separated token, so a rendered subject never splices a tenant into a
+/// Check a NATS subject rsigma publishes to: every dot-separated token is
+/// non-empty and free of whitespace, no token is the `*` or `>` wildcard
+/// (publishing needs a literal subject, and a stream created over a wildcard
+/// would capture other subjects), and `{tenant}` appears at most once, as a
+/// whole token, so a rendered subject never splices a tenant into a
 /// neighbouring token.
 pub fn validate_nats_subject_template(subject: &str) -> Result<(), String> {
+    for token in subject.split('.') {
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "NATS subject '{subject}' has an empty token or whitespace"
+            ));
+        }
+        if token == "*" || token == ">" {
+            return Err(format!(
+                "NATS subject '{subject}' uses the wildcard '{token}'; publish subjects must be literal"
+            ));
+        }
+    }
     let whole = subject
         .split('.')
         .filter(|token| *token == "{tenant}")

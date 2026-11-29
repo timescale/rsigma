@@ -368,6 +368,96 @@ pub(crate) fn subjects_overlap(a: &str, b: &str) -> bool {
     }
 }
 
+/// The subjects the daemon consumes from a NATS server it also publishes
+/// incidents to. An alert-pipeline or risk subject override that overlaps one
+/// would feed incidents back in as events, and the stream created for it
+/// would capture the input.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InputSubjects {
+    subjects: Vec<String>,
+}
+
+impl InputSubjects {
+    /// The input subjects of `input_source` (the subject in its URL, each
+    /// `nats_tenants` subject, or `>` for a subject-less URL), when one of
+    /// `sink_specs` publishes to the same NATS server.
+    pub(crate) fn new(
+        input_source: &str,
+        nats_tenants: &[NatsTenantBinding],
+        sink_specs: &[String],
+    ) -> Self {
+        let Some(server) = nats_server(input_source) else {
+            return Self::default();
+        };
+        if !sink_specs
+            .iter()
+            .filter_map(|spec| nats_server(spec))
+            .any(|sink| sink == server)
+        {
+            return Self::default();
+        }
+        let mut subjects: Vec<String> = nats_tenants.iter().map(|b| b.subject.clone()).collect();
+        if subjects.is_empty() {
+            subjects.push(nats_url_subject(input_source).unwrap_or(">").to_string());
+        }
+        Self { subjects }
+    }
+
+    /// Refuse `subject`, the override at `key`, when it overlaps an input
+    /// subject. `{tenant}` stands for any one token.
+    pub(crate) fn check(&self, key: &str, subject: &str) -> Result<(), String> {
+        let pattern = subject
+            .split('.')
+            .map(|token| if token == "{tenant}" { "*" } else { token })
+            .collect::<Vec<_>>()
+            .join(".");
+        match self
+            .subjects
+            .iter()
+            .find(|input| subjects_overlap(&pattern, input))
+        {
+            Some(input) => Err(format!(
+                "{key} '{subject}' overlaps the input subject '{input}' on the same NATS server; incidents published there would be read back as events"
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The `host:port` a `nats://` spec connects to, lowercased, with the default
+/// port filled in and credentials dropped.
+fn nats_server(spec: &str) -> Option<String> {
+    let rest = spec.strip_prefix("nats://")?;
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host_port.is_empty() {
+        return None;
+    }
+    let has_port = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            !host.ends_with('[') && !port.contains(']') && port.parse::<u16>().is_ok()
+        }
+        None => false,
+    };
+    Some(if has_port {
+        host_port
+    } else {
+        format!("{host_port}:4222")
+    })
+}
+
+/// The subject a `nats://host:port/subject` URL names, without its query.
+fn nats_url_subject(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("nats://")?;
+    let (_, subject) = rest.split_once('/')?;
+    let subject = subject.split('?').next().unwrap_or_default();
+    (!subject.is_empty()).then_some(subject)
+}
+
 /// Whether a `nats://` URL names a subject after its authority.
 pub(crate) fn nats_url_has_subject(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("nats://") else {
@@ -496,6 +586,55 @@ mod tests {
         assert!(subjects_overlap("a.b", "a.b"));
         assert!(!subjects_overlap("a.b", "a.c"));
         assert!(!subjects_overlap("a", "a.b"));
+    }
+
+    #[test]
+    fn incident_subjects_may_not_overlap_the_input_on_its_server() {
+        let sinks = vec!["nats://NATS:4222/rsigma.detections".to_string()];
+        let input = InputSubjects::new("nats://nats/events.windows", &[], &sinks);
+        assert!(input.check("group.nats_subject", "events.windows").is_err());
+        assert!(
+            input
+                .check("group.nats_subject", "events.{tenant}")
+                .is_err()
+        );
+        assert!(
+            input
+                .check("group.nats_subject", "rsigma.incidents")
+                .is_ok()
+        );
+
+        let wide = InputSubjects::new("nats://nats:4222", &[], &sinks);
+        assert!(wide.check("nats_subject", "rsigma.incidents").is_err());
+
+        let elsewhere = InputSubjects::new(
+            "nats://nats:4222/events.windows",
+            &[],
+            &["nats://other:4222/out".to_string()],
+        );
+        assert!(elsewhere.check("nats_subject", "events.windows").is_ok());
+
+        let tenants = vec![NatsTenantBinding {
+            subject: "tenants.a.>".to_string(),
+            tenant: tenant("a"),
+            credentials_file: None,
+        }];
+        let bound = InputSubjects::new("nats://user:pw@nats:4222", &tenants, &sinks);
+        assert!(
+            bound
+                .check("incident.nats_subject", "tenants.a.incidents")
+                .is_err()
+        );
+        assert!(
+            bound
+                .check("incident.nats_subject", "tenants.b.incidents")
+                .is_ok()
+        );
+        assert!(
+            InputSubjects::new("stdin", &[], &sinks)
+                .check("x", "events")
+                .is_ok()
+        );
     }
 
     #[test]
