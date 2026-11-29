@@ -1,11 +1,26 @@
 use rsigma_eval::pipeline::state::PipelineState;
 use rsigma_parser::parse_sigma_yaml;
 
-use super::super::tests::{convert, convert_with, ipv4_in, is_i64, jsonb_key, jsonb_key_match};
+use super::super::tests::{
+    any_path, ci, convert, convert_with, ipv4_in, is_i64, jsonb_key_path, jsonb_key_re, like_regex,
+};
 use super::*;
 use crate::backend::Backend;
 
 // --- JSONB field access ---
+
+/// An IPv4 octet in a path predicate's regex.
+const OCTET: &str = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+
+/// The element filter of a `true` boolean matcher.
+fn true_filter() -> String {
+    format!(
+        "{} || @ == true || (@.type() == \"number\" && \
+         @ >= 0.999999999999999944488848768742172978818416595458984375 && \
+         @ <= 1.00000000000000011102230246251565404236316680908203125)",
+        like_regex(&["^(?:[Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss])$"])
+    )
+}
 
 /// The members of an array block over the top-level key `key`.
 fn members(key: &str) -> String {
@@ -44,7 +59,12 @@ detection:
         queries,
         vec![format!(
             "SELECT * FROM security_events WHERE {}",
-            jsonb_key("metadata", "CommandLine", "ILIKE 'whoami'")
+            jsonb_key_re(
+                "metadata",
+                "CommandLine",
+                "ILIKE 'whoami'",
+                &format!("^{}$", ci("whoami"))
+            )
         )]
     );
 }
@@ -69,15 +89,11 @@ detection:
         queries,
         vec![format!(
             "SELECT * FROM security_events WHERE {}",
-            jsonb_key_match(
+            jsonb_key_path(
                 "metadata",
                 "SourceIP",
                 &ipv4_in("metadata->>'SourceIP'", "10.0.0.0/8", false),
-                &ipv4_in("(metadata->'SourceIP')::numeric::text", "10.0.0.0/8", false),
-                &format!(
-                    "(jsonb_typeof(__sigma_r.v) = 'string' AND {})",
-                    ipv4_in("__sigma_s.t", "10.0.0.0/8", false)
-                )
+                &like_regex(&[&format!("^10\\.{OCTET}\\.{OCTET}\\.{OCTET}$")])
             )
         )]
     );
@@ -281,15 +297,11 @@ detection:
     );
     assert!(q.contains("THEN __sigma_s.i = 4444 ELSE"), "{q}");
     assert!(
-        q.contains(&format!(
-            "AND EXISTS (SELECT 1 FROM jsonb_array_elements({}) AS __sigma_e1 \
-             WHERE EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT __sigma_e1 UNION ALL",
-            members("flags")
+        q.ends_with(&format!(
+            "AND EXISTS (SELECT 1 FROM jsonb_array_elements({}) AS __sigma_e1 WHERE {})",
+            members("flags"),
+            any_path("__sigma_e1", &true_filter())
         )),
-        "{q}"
-    );
-    assert!(
-        q.contains("WHEN 'boolean' THEN __sigma_s.t = 'true' WHEN 'string' THEN lower(__sigma_s.t) IN ('true','1','yes')"),
         "{q}"
     );
 }
@@ -330,20 +342,12 @@ detection:
     condition: selection
 "#,
     );
-    let q = &queries[0];
-    assert!(
-        q.starts_with(
-            "SELECT * FROM security_events WHERE EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT data->'Elevated'"
-        ),
-        "{q}"
-    );
-    assert!(
-        q.ends_with(
-            "(CASE jsonb_typeof(__sigma_r.v) WHEN 'boolean' THEN __sigma_s.t = 'true' \
-             WHEN 'string' THEN lower(__sigma_s.t) IN ('true','1','yes') \
-             WHEN 'number' THEN (__sigma_s.i = 1 OR __sigma_s.f = 1) END)), false))"
-        ),
-        "{q}"
+    assert_eq!(
+        queries,
+        vec![format!(
+            "SELECT * FROM security_events WHERE {}",
+            any_path("data->'Elevated'", &true_filter())
+        )]
     );
 }
 
@@ -442,12 +446,14 @@ detection:
         queries,
         vec![format!(
             "SELECT * FROM security_events WHERE {}",
-            jsonb_key_match(
+            jsonb_key_path(
                 "data",
                 "eventType",
                 "(data->>'eventType' ILIKE 'user.session.start' OR data->>'eventType' ILIKE 'user.session.end')",
-                "((data->'eventType')::numeric::text ILIKE 'user.session.start' OR (data->'eventType')::numeric::text ILIKE 'user.session.end')",
-                "__sigma_s.t ILIKE 'user.session.start' OR __sigma_s.t ILIKE 'user.session.end'"
+                &like_regex(&[
+                    &format!("^{}$", ci("user.session.start")),
+                    &format!("^{}$", ci("user.session.end"))
+                ])
             )
         )]
     );
@@ -472,12 +478,11 @@ detection:
         queries,
         vec![format!(
             "SELECT * FROM security_events WHERE ({}) IS NOT TRUE",
-            jsonb_key_match(
+            jsonb_key_path(
                 "data",
                 "User",
                 "(data->>'User' ILIKE 'root' OR data->>'User' ILIKE 'admin')",
-                "((data->'User')::numeric::text ILIKE 'root' OR (data->'User')::numeric::text ILIKE 'admin')",
-                "__sigma_s.t ILIKE 'root' OR __sigma_s.t ILIKE 'admin'"
+                &like_regex(&[&format!("^{}$", ci("root")), &format!("^{}$", ci("admin"))])
             )
         )]
     );
@@ -729,7 +734,12 @@ detection:
     assert!(
         q.starts_with(&format!(
             "SELECT * FROM security_events WHERE {} AND EXISTS (SELECT 1 FROM jsonb_array_elements({})",
-            jsonb_key("data", "eventName", "ILIKE 'AuthorizeSecurityGroupIngress'"),
+            jsonb_key_re(
+                "data",
+                "eventName",
+                "ILIKE 'AuthorizeSecurityGroupIngress'",
+                &format!("^{}$", ci("AuthorizeSecurityGroupIngress"))
+            ),
             members("ipPermissions")
         )),
         "{q}"
@@ -876,7 +886,10 @@ detection:
         "{q}"
     );
     assert!(
-        q.contains("(CASE WHEN jsonb_typeof(__sigma_e0) = 'string' THEN (__sigma_e0) #>> '{}' ILIKE '%y%' WHEN (CASE WHEN jsonb_typeof("),
+        q.contains(&format!(
+            "(CASE WHEN jsonb_typeof(__sigma_e0) = 'string' THEN (__sigma_e0) #>> '{{}}' ILIKE '%y%' ELSE {} END)",
+            any_path("__sigma_e0", &like_regex(&["[Yy]"]))
+        )),
         "{q}"
     );
 }
@@ -902,7 +915,10 @@ detection:
     assert!(!q.contains("to_tsvector"), "{q}");
     assert!(
         q.contains(
-            "THEN ((__sigma_e0) #>> '{}' ILIKE '%alpha%' OR (__sigma_e0) #>> '{}' ILIKE '%beta%') WHEN (CASE WHEN jsonb_typeof("
+            &format!(
+                "THEN ((__sigma_e0) #>> '{{}}' ILIKE '%alpha%' OR (__sigma_e0) #>> '{{}}' ILIKE '%beta%') ELSE {} END)",
+                any_path("__sigma_e0", &like_regex(&[&ci("alpha"), &ci("beta")]))
+            )
         ),
         "{q}"
     );
