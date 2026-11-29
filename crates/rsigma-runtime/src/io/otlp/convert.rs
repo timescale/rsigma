@@ -672,8 +672,8 @@ fn log_record_to_json(
         );
     }
 
-    // Log attributes (unprefixed)
-    flatten_attributes(&mut map, &record.attributes, "");
+    // Log attributes, unprefixed unless they collide with a record key.
+    flatten_attributes(&mut map, &record.attributes);
 
     // Resource attributes (prefixed with "resource.")
     for (key, value) in resource_attrs {
@@ -696,12 +696,47 @@ fn log_record_to_json(
     Value::Object(map)
 }
 
+/// Event keys only the record itself writes: its own fields, and
+/// `@timestamp`, which the correlation engine reads before `timestamp`.
+const RECORD_KEYS: [&str; 8] = [
+    "timestamp",
+    "observed_timestamp",
+    "severity_number",
+    "severity_text",
+    "trace_id",
+    "span_id",
+    "body",
+    "@timestamp",
+];
+
+/// Prefix for a body or attribute key that would otherwise collide with a
+/// key the record, its resource, or its scope writes.
+const CONTENT_PREFIX: &str = "attr.";
+
+/// The event key for a body map or attribute key. A key named after a record
+/// field, or naming the `resource` or `scope` namespace (`resource`,
+/// `resource.<x>`, `scope`, `scope.<x>`), is kept under `attr.<key>`, so
+/// content can neither replace record metadata nor supply a resource or scope
+/// value the record does not carry.
+fn content_key(key: &str) -> String {
+    let reserved = RECORD_KEYS.contains(&key)
+        || ["resource", "scope"].iter().any(|ns| {
+            key.strip_prefix(ns)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        });
+    if reserved {
+        format!("{CONTENT_PREFIX}{key}")
+    } else {
+        key.to_string()
+    }
+}
+
 fn insert_body(map: &mut Map<String, Value>, body: &AnyValue) {
     match &body.value {
         Some(any_value::Value::KvlistValue(kvlist)) => {
             for kv in &kvlist.values {
                 if let Some(v) = &kv.value {
-                    map.insert(kv.key.clone(), any_value_to_json(v));
+                    map.insert(content_key(&kv.key), any_value_to_json(v));
                 }
             }
         }
@@ -712,11 +747,10 @@ fn insert_body(map: &mut Map<String, Value>, body: &AnyValue) {
     }
 }
 
-fn flatten_attributes(map: &mut Map<String, Value>, attrs: &[KeyValue], prefix: &str) {
+fn flatten_attributes(map: &mut Map<String, Value>, attrs: &[KeyValue]) {
     for kv in attrs {
         if let Some(v) = &kv.value {
-            let key = format!("{prefix}{}", kv.key);
-            map.insert(key, any_value_to_json(v));
+            map.insert(content_key(&kv.key), any_value_to_json(v));
         }
     }
 }
@@ -1063,6 +1097,129 @@ mod tests {
         assert_eq!(json["EventID"], 4625);
         assert_eq!(json["TargetUserName"], "admin");
         assert!(json.get("body").is_none());
+    }
+
+    /// Keys a sender might use to overwrite record metadata or invent
+    /// resource and scope values.
+    const RESERVED_CONTENT_KEYS: [&str; 13] = [
+        "timestamp",
+        "observed_timestamp",
+        "severity_number",
+        "severity_text",
+        "trace_id",
+        "span_id",
+        "body",
+        "@timestamp",
+        "resource",
+        "resource.service.name",
+        "resource.host.name",
+        "scope.name",
+        "scope.version",
+    ];
+
+    fn forged(prefix: &str) -> Vec<KeyValue> {
+        RESERVED_CONTENT_KEYS
+            .iter()
+            .map(|key| kv(key, string_val(&format!("{prefix}:{key}"))))
+            .collect()
+    }
+
+    #[test]
+    fn body_and_attributes_cannot_overwrite_record_metadata() {
+        let request = make_request(
+            vec![kv("service.name", string_val("real-service"))],
+            Some(InstrumentationScope {
+                name: "real-scope".to_string(),
+                version: "1.2.3".to_string(),
+                ..Default::default()
+            }),
+            vec![LogRecord {
+                time_unix_nano: 1_700_000_000_000_000_000,
+                observed_time_unix_nano: 1_700_000_001_000_000_000,
+                severity_number: 17,
+                severity_text: "ERROR".to_string(),
+                trace_id: vec![0xab; 16],
+                span_id: vec![0xcd; 8],
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::KvlistValue(KeyValueList {
+                        values: forged("body"),
+                    })),
+                }),
+                attributes: forged("attr"),
+                ..Default::default()
+            }],
+        );
+        let events = logs_request_to_raw_events(&request);
+        let json: Value = serde_json::from_str(&events[0].payload).unwrap();
+        assert_eq!(json["timestamp"], "2023-11-14T22:13:20.000000000Z");
+        assert_eq!(json["observed_timestamp"], "2023-11-14T22:13:21.000000000Z");
+        assert_eq!(json["severity_number"], 17);
+        assert_eq!(json["severity_text"], "ERROR");
+        assert_eq!(json["trace_id"], "ab".repeat(16));
+        assert_eq!(json["span_id"], "cd".repeat(8));
+        assert_eq!(json["resource.service.name"], "real-service");
+        assert_eq!(json["scope.name"], "real-scope");
+        assert_eq!(json["scope.version"], "1.2.3");
+        for key in ["body", "@timestamp", "resource", "resource.host.name"] {
+            assert!(
+                json.get(key).is_none(),
+                "{key} must come only from the record"
+            );
+        }
+        for key in RESERVED_CONTENT_KEYS {
+            assert_eq!(json[format!("attr.{key}")], format!("attr:{key}"), "{key}");
+        }
+
+        let event = rsigma_eval::JsonEvent::borrow(&json);
+        use rsigma_eval::Event;
+        assert_eq!(
+            event.get_field("resource.host.name"),
+            None,
+            "content must not supply a resource attribute"
+        );
+    }
+
+    #[test]
+    fn content_cannot_supply_a_resource_or_scope_the_record_lacks() {
+        let nested = AnyValue {
+            value: Some(any_value::Value::KvlistValue(KeyValueList {
+                values: vec![kv(
+                    "service",
+                    AnyValue {
+                        value: Some(any_value::Value::KvlistValue(KeyValueList {
+                            values: vec![kv("name", string_val("forged"))],
+                        })),
+                    },
+                )],
+            })),
+        };
+        let request = make_request(
+            vec![],
+            None,
+            vec![LogRecord {
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::KvlistValue(KeyValueList {
+                        values: vec![
+                            kv("resource.service.name", string_val("forged")),
+                            kv("scope.name", string_val("forged")),
+                            kv("message", string_val("kept")),
+                        ],
+                    })),
+                }),
+                attributes: vec![kv("resource", nested), kv("scope", string_val("forged"))],
+                ..Default::default()
+            }],
+        );
+        let events = logs_request_to_raw_events(&request);
+        let json: Value = serde_json::from_str(&events[0].payload).unwrap();
+        use rsigma_eval::Event;
+        let event = rsigma_eval::JsonEvent::borrow(&json);
+        for field in ["resource.service.name", "scope.name", "scope"] {
+            assert_eq!(event.get_field(field), None, "{field}");
+        }
+        assert_eq!(json["message"], "kept");
+        assert_eq!(json["attr.resource.service.name"], "forged");
+        assert_eq!(json["attr.resource"]["service"]["name"], "forged");
     }
 
     #[test]
