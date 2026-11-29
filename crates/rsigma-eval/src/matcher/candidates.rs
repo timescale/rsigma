@@ -14,13 +14,10 @@ use rsigma_ir::IrStrOp;
 use super::ExpandPart;
 use crate::event::{Event, EventValue};
 
-/// Above this many candidate pairs, substring tests go through an
-/// Aho-Corasick automaton instead of comparing every pair.
+/// Above this many candidate pairs (or start offsets times candidates in a
+/// template), matching goes through an Aho-Corasick automaton instead of
+/// comparing every pair.
 const PAIRWISE_LIMIT: usize = 4096;
-
-/// Above this many candidates in one placeholder, template matching finds
-/// their occurrences with an Aho-Corasick automaton.
-const DIRECT_CANDIDATES_LIMIT: usize = 8;
 
 /// The text of a scalar value; `None` for null, arrays, and objects.
 pub(super) fn scalar_text<'a>(value: &'a EventValue<'_>) -> Option<Cow<'a, str>> {
@@ -37,6 +34,7 @@ pub(super) fn scalar_text<'a>(value: &'a EventValue<'_>) -> Option<Cow<'a, str>>
 pub(super) fn push_candidates<'a>(value: &'a EventValue<'_>, out: &mut Vec<Cow<'a, str>>) {
     match value {
         EventValue::Array(items) => {
+            out.reserve(items.len());
             for item in items {
                 push_candidates(item, out);
             }
@@ -45,14 +43,32 @@ pub(super) fn push_candidates<'a>(value: &'a EventValue<'_>, out: &mut Vec<Cow<'
     }
 }
 
+/// `text` lowercased, borrowed when lowercasing leaves it unchanged.
+fn fold_case(text: Cow<'_, str>) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return text;
+    }
+    let lower = text.to_lowercase();
+    if lower == text {
+        text
+    } else {
+        Cow::Owned(lower)
+    }
+}
+
+fn fold_if(text: Cow<'_, str>, case_insensitive: bool) -> Cow<'_, str> {
+    if case_insensitive {
+        fold_case(text)
+    } else {
+        text
+    }
+}
+
 fn lowered(texts: Vec<Cow<'_, str>>, case_insensitive: bool) -> Vec<Cow<'_, str>> {
     if !case_insensitive {
         return texts;
     }
-    texts
-        .into_iter()
-        .map(|t| Cow::Owned(t.to_lowercase()))
-        .collect()
+    texts.into_iter().map(fold_case).collect()
 }
 
 fn str_cmp(op: IrStrOp, haystack: &str, needle: &str) -> bool {
@@ -85,12 +101,15 @@ pub(super) fn any_pair(op: IrStrOp, haystacks: &[Cow<'_, str>], needles: &[Cow<'
         let set: HashSet<&str> = small.iter().map(AsRef::as_ref).collect();
         return large.iter().any(|t| set.contains(t.as_ref()));
     }
-    if pairs <= PAIRWISE_LIMIT {
-        return haystacks
+    match (pairs > PAIRWISE_LIMIT)
+        .then(|| SubstringSet::new(op, needles))
+        .flatten()
+    {
+        Some(set) => haystacks.iter().any(|h| set.matches(h)),
+        None => haystacks
             .iter()
-            .any(|h| needles.iter().any(|n| str_cmp(op, h, n)));
+            .any(|h| needles.iter().any(|n| str_cmp(op, h, n))),
     }
-    SubstringSet::new(op, needles).is_some_and(|set| haystacks.iter().any(|h| set.matches(h)))
 }
 
 /// One Aho-Corasick automaton answering a substring operator for many
@@ -146,11 +165,11 @@ pub(super) fn field_ref_matches(
     case_insensitive: bool,
 ) -> bool {
     if let (Some(a), Some(b)) = (scalar_text(value), scalar_text(referenced)) {
-        return if case_insensitive {
-            str_cmp(op, &a.to_lowercase(), &b.to_lowercase())
-        } else {
-            str_cmp(op, &a, &b)
-        };
+        return str_cmp(
+            op,
+            &fold_if(a, case_insensitive),
+            &fold_if(b, case_insensitive),
+        );
     }
     let mut haystacks = Vec::new();
     push_candidates(value, &mut haystacks);
@@ -166,42 +185,49 @@ pub(super) fn field_ref_matches(
 /// A template part with its placeholder resolved to candidates.
 pub(super) enum Segment<'t> {
     Literal(Cow<'t, str>),
-    Candidates(Vec<Cow<'static, str>>),
+    Candidates(Vec<Cow<'t, str>>),
 }
 
-/// An `expand` template resolved against one event.
+/// An `expand` template resolved against one event, with every text
+/// lowercased when the comparison is case-insensitive.
 pub(super) enum ResolvedTemplate<'t> {
-    /// Every placeholder had one candidate: the expanded text, not lowercased.
+    /// Every placeholder had one candidate: the expanded text.
     Single(String),
-    /// Some placeholder had several candidates: the parts, lowercased when
-    /// the comparison is case-insensitive. Matches when any combination of
-    /// candidates, in template order, satisfies the operator.
+    /// Some placeholder had several candidates. Matches when any combination
+    /// of candidates, in template order, satisfies the operator.
     Product(Vec<Segment<'t>>),
 }
 
-impl<'t> ResolvedTemplate<'t> {
-    /// Resolve `template` from `event`; `None` when a placeholder field is
-    /// missing or has no candidates.
-    pub(super) fn resolve(
-        template: &'t [ExpandPart],
-        event: &impl Event,
-        case_insensitive: bool,
-    ) -> Option<Self> {
-        let mut values = Vec::new();
-        let mut single = true;
-        for part in template {
-            if let ExpandPart::Placeholder(name) = part {
-                let value = event.get_field(name)?;
-                match value {
-                    EventValue::Null | EventValue::Map(_) => return None,
-                    EventValue::Array(_) => single = false,
-                    _ => {}
-                }
-                values.push(value);
+/// Whether `template`, resolved from `event`, satisfies `test`; `false` when
+/// a placeholder field is missing or has no candidates.
+pub(super) fn with_resolved_template(
+    template: &[ExpandPart],
+    event: &impl Event,
+    case_insensitive: bool,
+    test: impl FnOnce(&ResolvedTemplate<'_>) -> bool,
+) -> bool {
+    let mut values = Vec::new();
+    for part in template {
+        if let ExpandPart::Placeholder(name) = part {
+            match event.get_field(name) {
+                None | Some(EventValue::Null | EventValue::Map(_)) => return false,
+                Some(value) => values.push(value),
             }
         }
+    }
+    ResolvedTemplate::resolve(template, &values, case_insensitive).is_some_and(|r| test(&r))
+}
+
+impl<'t> ResolvedTemplate<'t> {
+    /// Resolve `template` with `values`, the placeholder field values in
+    /// template order; `None` when one has no candidates.
+    fn resolve(
+        template: &'t [ExpandPart],
+        values: &'t [EventValue<'_>],
+        case_insensitive: bool,
+    ) -> Option<Self> {
         let mut values = values.iter();
-        if single {
+        if !values.clone().any(|v| matches!(v, EventValue::Array(_))) {
             let mut text = String::new();
             for part in template {
                 match part {
@@ -209,29 +235,23 @@ impl<'t> ResolvedTemplate<'t> {
                     ExpandPart::Placeholder(_) => text.push_str(&scalar_text(values.next()?)?),
                 }
             }
-            return Some(Self::Single(text));
+            return Some(Self::Single(
+                fold_if(Cow::Owned(text), case_insensitive).into_owned(),
+            ));
         }
-        let fold = |t: &str| -> Cow<'static, str> {
-            Cow::Owned(if case_insensitive {
-                t.to_lowercase()
-            } else {
-                t.to_owned()
-            })
-        };
         let mut segments = Vec::with_capacity(template.len());
         for part in template {
             segments.push(match part {
-                ExpandPart::Literal(s) if case_insensitive => {
-                    Segment::Literal(Cow::Owned(s.to_lowercase()))
+                ExpandPart::Literal(s) => {
+                    Segment::Literal(fold_if(Cow::Borrowed(s.as_str()), case_insensitive))
                 }
-                ExpandPart::Literal(s) => Segment::Literal(Cow::Borrowed(s.as_str())),
                 ExpandPart::Placeholder(_) => {
                     let mut texts = Vec::new();
                     push_candidates(values.next()?, &mut texts);
                     if texts.is_empty() {
                         return None;
                     }
-                    Segment::Candidates(texts.iter().map(|t| fold(t)).collect())
+                    Segment::Candidates(lowered(texts, case_insensitive))
                 }
             });
         }
@@ -240,20 +260,10 @@ impl<'t> ResolvedTemplate<'t> {
 
     /// Whether `haystack` satisfies `op` against the resolved template.
     pub(super) fn matches(&self, op: IrStrOp, haystack: &str, case_insensitive: bool) -> bool {
+        let haystack = fold_if(Cow::Borrowed(haystack), case_insensitive);
         match self {
-            Self::Single(text) => {
-                if case_insensitive {
-                    str_cmp(op, &haystack.to_lowercase(), &text.to_lowercase())
-                } else {
-                    str_cmp(op, haystack, text)
-                }
-            }
+            Self::Single(text) => str_cmp(op, &haystack, text),
             Self::Product(segments) => {
-                let haystack = if case_insensitive {
-                    Cow::Owned(haystack.to_lowercase())
-                } else {
-                    Cow::Borrowed(haystack)
-                };
                 if let [Segment::Candidates(needles)] = segments.as_slice() {
                     return any_pair(op, &[haystack], needles);
                 }
@@ -278,6 +288,7 @@ fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bo
     for segment in segments {
         next.fill(false);
         let mut any = false;
+        let reached = reach.iter().filter(|&&r| r).count();
         match segment {
             Segment::Literal(text) => {
                 let text = text.as_bytes();
@@ -288,19 +299,24 @@ fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bo
                     }
                 }
             }
-            Segment::Candidates(texts) if texts.len() <= DIRECT_CANDIDATES_LIMIT => {
-                for start in reach_positions(&reach) {
-                    for text in texts {
-                        if haystack[start..].starts_with(text.as_bytes()) {
-                            next[start + text.len()] = true;
-                            any = true;
+            Segment::Candidates(texts) => {
+                let automaton = (reached.saturating_mul(texts.len()) > PAIRWISE_LIMIT)
+                    .then(|| AhoCorasick::new(texts.iter().map(|t| t.as_bytes())).ok())
+                    .flatten();
+                let Some(automaton) = automaton else {
+                    for start in reach_positions(&reach) {
+                        for text in texts {
+                            if haystack[start..].starts_with(text.as_bytes()) {
+                                next[start + text.len()] = true;
+                                any = true;
+                            }
                         }
                     }
-                }
-            }
-            Segment::Candidates(texts) => {
-                let Ok(automaton) = AhoCorasick::new(texts.iter().map(|t| t.as_bytes())) else {
-                    return false;
+                    if !any {
+                        return false;
+                    }
+                    std::mem::swap(&mut reach, &mut next);
+                    continue;
                 };
                 for found in automaton.find_overlapping_iter(haystack) {
                     if reach[found.start()] {
@@ -343,8 +359,9 @@ mod tests {
     }
 
     fn many_with(extra: &[&str]) -> Vec<Cow<'static, str>> {
+        // Enough candidates that every operator takes the automaton path.
         let mut out: Vec<Cow<'static, str>> =
-            (0..20).map(|i| Cow::Owned(format!("n{i}"))).collect();
+            (0..5000).map(|i| Cow::Owned(format!("n{i}"))).collect();
         out.extend(texts(extra));
         out
     }

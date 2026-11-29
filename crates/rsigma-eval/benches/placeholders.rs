@@ -4,7 +4,7 @@
 //! fields: the common case where every side is a scalar string, and array
 //! values on one or both sides at growing sizes (the candidate product for
 //! `expand`, and the pairwise, hash-set, and Aho-Corasick paths of
-//! `fieldref`).
+//! `fieldref`). `parse_json` compares event parsing with serde_json's.
 
 use std::hint::black_box;
 
@@ -119,5 +119,20 @@ fn bench_fieldref(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, bench_expand, bench_fieldref);
+fn bench_parse_json(c: &mut Criterion) {
+    let typical = r#"{"EventID": 4688, "Computer": "WS01.corp.local", "CommandLine": "C:\\Windows\\System32\\cmd.exe /c whoami", "ProcessId": 4242, "ts": 1.7e9, "tags": ["a", "b"], "nested": {"user": {"name": "alice", "id": 1001}}}"#;
+    let large_integer = r#"{"EventID": 4688, "Size": 9.007199254740993e15, "Ratio": 0.25}"#;
+    let mut g = c.benchmark_group("parse_json");
+    for (label, text) in [("typical", typical), ("exponent_integer", large_integer)] {
+        g.bench_with_input(BenchmarkId::new("serde_json", label), text, |b, text| {
+            b.iter(|| black_box(serde_json::from_str::<Value>(text).unwrap()))
+        });
+        g.bench_with_input(BenchmarkId::new("parse_json", label), text, |b, text| {
+            b.iter(|| black_box(rsigma_eval::event::parse_json(text).unwrap()))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench_expand, bench_fieldref, bench_parse_json);
 criterion_main!(benches);

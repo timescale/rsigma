@@ -1,6 +1,6 @@
 use regex::RegexSet;
 
-use super::candidates::{ResolvedTemplate, field_ref_matches};
+use super::candidates::{field_ref_matches, with_resolved_template};
 use super::helpers::{
     NumericOp, ascii_lowercase_cow, extract_timestamp_part, match_cidr, match_numeric_value,
     match_str_value,
@@ -153,13 +153,9 @@ impl CompiledMatcher {
                 template,
                 op,
                 case_insensitive,
-            } => {
-                let Some(resolved) = ResolvedTemplate::resolve(template, event, *case_insensitive)
-                else {
-                    return false;
-                };
+            } => with_resolved_template(template, event, *case_insensitive, |resolved| {
                 match_str_value(value, |s| resolved.matches(*op, s, *case_insensitive))
-            }
+            }),
 
             // -- Timestamp --
             CompiledMatcher::TimestampPart { part, inner } => {
@@ -869,8 +865,18 @@ mod tests {
         let e = json!({"u": u, "d": d});
         let event = JsonEvent::borrow(&e);
         let combos = brute_force(&[u.clone(), vec!["@".into()], d.clone()]);
+        // The long haystack gives the contains and endswith forms enough start
+        // offsets to take the automaton path.
+        let long = format!("{}u7@d13{}", "x".repeat(120), "y".repeat(120));
         for haystack in [
-            "u64@d64", "u7@d13", "xu7@d13y", "u65@d1", "u1@", "@d1", "u1d1",
+            "u64@d64",
+            "u7@d13",
+            "xu7@d13y",
+            "u65@d1",
+            "u1@",
+            "@d1",
+            "u1d1",
+            long.as_str(),
         ] {
             for op in [
                 IrStrOp::Exact,

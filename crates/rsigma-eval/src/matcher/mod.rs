@@ -310,10 +310,11 @@ impl CompiledMatcher {
                 template,
                 op,
                 case_insensitive,
-            } => candidates::ResolvedTemplate::resolve(template, event, *case_insensitive)
-                .is_some_and(|resolved| {
+            } => {
+                candidates::with_resolved_template(template, event, *case_insensitive, |resolved| {
                     event.any_string_value(&|s| resolved.matches(*op, s, *case_insensitive))
-                }),
+                })
+            }
             _ => event.any_string_value(&|s| self.matches_str(s)),
         }
     }
