@@ -208,6 +208,24 @@ fn project_config_cannot_select_a_shipped_state_database() {
     assert!(!dir.path().join("state.db-wal").exists());
 }
 
+#[test]
+fn a_state_database_with_a_trigger_is_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
+    audit_dropping_database(&dir.path().join("state.db"));
+    rsigma()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .args(["engine", "daemon", "-r", "rule.yml", "--input", "http"])
+        .args(["--api-addr", "127.0.0.1:0", "--state-db", "state.db"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("refusing state database"))
+        .stderr(predicate::str::contains("trigger named 'drop_audit'"));
+}
+
 const SUBJECT_OVERRIDE: &str =
     "group:\n  by: [rule]\n  nats_subject: rsigma.incidents.redirected\n";
 

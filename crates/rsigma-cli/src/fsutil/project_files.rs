@@ -57,6 +57,28 @@ pub(crate) fn lockfile_names(contents: &[u8], ruleset: &str) -> bool {
         && value.get("ruleset").and_then(serde_json::Value::as_str) == Some(ruleset)
 }
 
+/// `sql` in a form two statements can be compared in: ASCII lowercase, runs
+/// of whitespace collapsed to one space, and no space next to `(`, `)` or
+/// `,`. SQLite stores a table's statement as written, and `ALTER TABLE ADD
+/// COLUMN` splices `, <column>` in before the closing parenthesis.
+pub(crate) fn normalize_sql(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut pending_space = false;
+    for ch in sql.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        let punctuation = matches!(ch, '(' | ')' | ',');
+        if pending_space && !punctuation && !out.is_empty() && !out.ends_with(['(', ',']) {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +133,24 @@ mod tests {
         assert!(lockfile_names(lock, "local"));
         assert!(!lockfile_names(lock, "vendor"));
         assert!(!lockfile_names(b"{}", "local"));
+    }
+
+    #[test]
+    fn sql_normalizes_layout_and_case() {
+        let created = "CREATE TABLE t (\n    id INTEGER PRIMARY KEY,\n    v TEXT NOT NULL\n)";
+        let altered =
+            "CREATE TABLE t (\n    id INTEGER PRIMARY KEY,\n    v TEXT NOT NULL\n, w TEXT)";
+        assert_eq!(
+            normalize_sql(created),
+            "create table t(id integer primary key,v text not null)"
+        );
+        assert_eq!(
+            normalize_sql(altered),
+            "create table t(id integer primary key,v text not null,w text)"
+        );
+        assert_eq!(
+            normalize_sql(&normalize_sql(altered)),
+            normalize_sql(altered)
+        );
     }
 }

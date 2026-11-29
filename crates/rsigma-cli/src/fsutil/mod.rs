@@ -1,6 +1,8 @@
 //! Filesystem helpers shared by commands that rewrite files in place.
 
 mod confined;
+// The state database check is the only user of the SQL helper.
+#[cfg_attr(not(feature = "daemon"), allow(dead_code))]
 pub(crate) mod project_files;
 
 use std::ffi::{OsStr, OsString};
