@@ -1,0 +1,7 @@
+# curve25519-dalek 4.1.3, through async-nats and nkeys 0.4.5 (the newest
+# release). It compiles the affected AVX-512 backend only on nightly, and nkeys
+# only signs with the fixed base point. Remove when nkeys releases on
+# curve25519-dalek 5.1 or later (wasmCloud/nkeys#59). Keep in step with the
+# ignore list in deny.toml and the table in docs/content/reference/security.md.
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]
