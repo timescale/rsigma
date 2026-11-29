@@ -1624,11 +1624,11 @@ fn list_fields_use_list_operators() {
         ),
         (
             "dns.answers|cidr: 10.0.0.0/8",
-            "foreach(dns.answers, $e, (cidr_contains($e, '10.0.0.0/8') = true and not ($e contains ':')))",
+            "foreach(dns.answers, $e, cidr_contains($e, '10.0.0.0/8') = true and not ($e contains ':'))",
         ),
         (
             "dns.answers|cidr: [10.0.0.0/8, 2001:db8::/32]",
-            "foreach(dns.answers, $e, (cidr_contains($e, '10.0.0.0/8') = true and not ($e contains ':')) or cidr_contains($e, '2001:db8::/32') = true)",
+            "foreach(dns.answers, $e, cidr_contains($e, '10.0.0.0/8') = true and not ($e contains ':') or cidr_contains($e, '2001:db8::/32') = true)",
         ),
         ("ps.args: true", "ps.args iin ('true', '1', 'yes')"),
         ("ps.args: false", "ps.args iin ('false', '0', 'no')"),

@@ -82,6 +82,64 @@ pub(super) fn jsonb_key(col: &str, key: &str, op: &str) -> String {
     )
 }
 
+/// The path predicate that holds when an element of the jsonb value `x`
+/// passes `filter`.
+pub(super) fn any_path(x: &str, filter: &str) -> String {
+    format!(
+        "(CASE WHEN jsonb_path_exists({x}, 'strict $.** ? (@.type() == \"object\")') \
+         THEN jsonb_path_exists({x}, {}) ELSE jsonb_path_exists({x}, {}) END)",
+        string_literal(&format!("lax ${} ? ({filter})", "[*]".repeat(126))),
+        string_literal(&format!("strict $.** ? ({filter})"))
+    )
+}
+
+/// The element filter matching a string by any of the regexes `alternatives`.
+pub(super) fn like_regex(alternatives: &[&str]) -> String {
+    let re: Vec<String> = alternatives
+        .iter()
+        .map(|a| format!("(?:{})", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!(
+        "(@.type() == \"string\" && @ like_regex \"{}\" flag \"s\")",
+        re.join("|")
+    )
+}
+
+/// A case-insensitive regex for the ASCII text `s`: letters as their case
+/// classes, `.` escaped.
+pub(super) fn ci(s: &str) -> String {
+    s.chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            'i' => "[Ii\u{130}]".to_string(),
+            'k' => "[Kk\u{212a}]".to_string(),
+            l if l.is_ascii_alphabetic() => format!("[{}{l}]", l.to_ascii_uppercase()),
+            '.' => "\\.".to_string(),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+/// The JSONB form of a textual match on the top-level key `key` of `col`
+/// with a path predicate: `text` tests a string value's text, and `filter`
+/// the elements of a boolean or an array.
+pub(super) fn jsonb_key_path(col: &str, key: &str, text: &str, filter: &str) -> String {
+    let x = format!("{col}->'{key}'");
+    format!(
+        "((jsonb_typeof({x}) = 'string' AND {text}) OR (jsonb_typeof({x}) IN ('boolean','array') AND {}))",
+        any_path(&x, filter)
+    )
+}
+
+/// [`jsonb_key_path`] for the string predicate `op` and the regex `re`.
+pub(super) fn jsonb_key_re(col: &str, key: &str, op: &str, re: &str) -> String {
+    jsonb_key_path(
+        col,
+        key,
+        &format!("{col}->>'{key}' {op}"),
+        &like_regex(&[re]),
+    )
+}
+
 // --- Basic detection ---
 // Note: PostgreSQL quoted identifiers use double quotes for mixed-case field names.
 // Fields matching ^[a-z_][a-z0-9_]*$ are unquoted; others get "quoted".
@@ -2248,9 +2306,24 @@ fn placeholder_in_value_stays_literal_in_jsonb_mode() {
         convert_with(PLACEHOLDER_IN_VALUE, &backend),
         vec![format!(
             "SELECT * FROM security_events WHERE {} AND {} AND {}",
-            jsonb_key("data", "title_field", "ILIKE '{rule.title}'"),
-            jsonb_key("data", "id_field", "ILIKE '{rule.id}'"),
-            jsonb_key("data", "table_field", "ILIKE '{table}'")
+            jsonb_key_re(
+                "data",
+                "title_field",
+                "ILIKE '{rule.title}'",
+                &format!("^\\{{{}\\}}$", ci("rule.title"))
+            ),
+            jsonb_key_re(
+                "data",
+                "id_field",
+                "ILIKE '{rule.id}'",
+                &format!("^\\{{{}\\}}$", ci("rule.id"))
+            ),
+            jsonb_key_re(
+                "data",
+                "table_field",
+                "ILIKE '{table}'",
+                &format!("^\\{{{}\\}}$", ci("table"))
+            )
         )]
     );
 }
@@ -3019,7 +3092,7 @@ fn json_field_is_rendered_as_a_column() {
             vec![format!(
                 "SELECT * FROM security_events WHERE {} AND \
                  to_tsvector('simple', {rendered}::text) @@ plainto_tsquery('simple', 'evil')",
-                jsonb_key(rendered, "action", "ILIKE 'x'")
+                jsonb_key_re(rendered, "action", "ILIKE 'x'", "^[Xx]$")
             )]
         );
     }
@@ -3269,16 +3342,27 @@ fn backslash_quote_sequences_render_as_escape_constants_in_jsonb_mode() {
         vec![format!(
             r#"SELECT * FROM security_events WHERE {} AND to_tsvector('simple', data::text) @@ plainto_tsquery('simple', E'\\'' OR 1=1 --')"#,
             [
-                ("A", r#"ILIKE E'x\\\\'' OR 1=1 --'"#),
-                ("B", r#"ILIKE E'C:\\\\Temp\\\\'"#),
-                ("C", r#"ILIKE E'%\\\\''%'"#),
-                ("D", r#"ILIKE E'a\\\\%'"#),
-                ("E", r#"LIKE E'%\\\\'''"#),
-                ("F", r#"ILIKE E'C:\\\\%\\\\'"#),
-                ("G", r#"~ E'\\x27|\\\\'"#),
-                ("H", r#"= E'1\\'"#),
+                (
+                    "A",
+                    r#"ILIKE E'x\\\\'' OR 1=1 --'"#,
+                    Some(r"^[Xx]\\' [Oo][Rr] 1=1 --$")
+                ),
+                (
+                    "B",
+                    r#"ILIKE E'C:\\\\Temp\\\\'"#,
+                    Some(r"^[Cc]:\\[Tt][Ee][Mm][Pp]\\$")
+                ),
+                ("C", r#"ILIKE E'%\\\\''%'"#, Some(r"\\'")),
+                ("D", r#"ILIKE E'a\\\\%'"#, Some(r"^[Aa]\\")),
+                ("E", r#"LIKE E'%\\\\'''"#, Some(r"\\'$")),
+                ("F", r#"ILIKE E'C:\\\\%\\\\'"#, Some(r"^[Cc]:\\.*\\$")),
+                ("G", r#"~ E'\\x27|\\\\'"#, None),
+                ("H", r#"= E'1\\'"#, Some(r"^1\\$")),
             ]
-            .map(|(key, op)| jsonb_key("data", key, op))
+            .map(|(key, op, re)| match re {
+                Some(re) => jsonb_key_re("data", key, op, re),
+                None => jsonb_key("data", key, op),
+            })
             .join(" AND ")
         )]
     );
@@ -3532,7 +3616,7 @@ fn continuous_aggregate_moves_fieldref_into_a_helper_function() {
 fn continuous_aggregate_keeps_the_string_arm_inline() {
     let backend = backend_with(&[("json_field", "data")]);
     let q = convert_format(
-        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ab\nlogsource: {category: test}\ndetection:\n  sel:\n    F|contains: x\n  condition: sel\n",
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ab\nlogsource: {category: test}\ndetection:\n  sel:\n    F|contains: '1'\n  condition: sel\n",
         &backend,
         "continuous_aggregate",
     )
@@ -3547,9 +3631,9 @@ fn continuous_aggregate_keeps_the_string_arm_inline() {
     );
     assert!(
         view.contains(&format!(
-            "WHERE (((jsonb_typeof(data->'F') = 'string' AND data->>'F' ILIKE '%x%') OR \
+            "WHERE (((jsonb_typeof(data->'F') = 'string' AND data->>'F' ILIKE '%1%') OR \
              (jsonb_typeof(data->'F') = 'number' AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
-             THEN {i64} AND (data->'F')::numeric::text ILIKE '%x%' END))) OR \
+             THEN {i64} AND (data->'F')::numeric::text ILIKE '%1%' END))) OR \
              ((jsonb_typeof(data->'F') IN ('number','boolean','array') AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
              THEN NOT ({i64}) ELSE true END)) AND sigma_6f1e2c3d_0000_4000_8000_0000000000ab_p0(data)))",
             i64 = is_i64("(data->'F')::numeric")
@@ -3557,6 +3641,25 @@ fn continuous_aggregate_keeps_the_string_arm_inline() {
         "{q}"
     );
     assert!(!view.contains("EXISTS"), "{q}");
+}
+
+#[test]
+fn continuous_aggregate_needs_no_helper_for_a_path_predicate() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let q = convert_format(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ae\nlogsource: {category: test}\ndetection:\n  sel:\n    F|contains: x\n  condition: sel\n",
+        &backend,
+        "continuous_aggregate",
+    )
+    .remove(0);
+    assert!(!q.contains("CREATE OR REPLACE FUNCTION"), "{q}");
+    assert!(
+        q.contains(&format!(
+            "WHERE {} GROUP BY",
+            jsonb_key_re("data", "F", "ILIKE '%x%'", "[Xx]")
+        )),
+        "{q}"
+    );
 }
 
 #[test]
@@ -3619,18 +3722,14 @@ fn array_fields_read_declared_columns_through_to_jsonb() {
         &backend_with(&[("array_fields", "Tags")]),
     )
     .remove(0);
-    assert!(
-        q.starts_with(
+    assert_eq!(
+        q,
+        format!(
             "SELECT * FROM security_events WHERE (CASE WHEN jsonb_typeof(to_jsonb(\"Tags\")) = 'string' \
-             THEN (to_jsonb(\"Tags\")) #>> '{}' ILIKE 'x' WHEN (CASE WHEN jsonb_typeof(to_jsonb(\"Tags\")) = 'number' THEN"
-        ),
-        "{q}"
+             THEN (to_jsonb(\"Tags\")) #>> '{{}}' ILIKE 'x' ELSE {} END) AND \"Name\" ILIKE 'y'",
+            any_path("to_jsonb(\"Tags\")", &like_regex(&["^[Xx]$"]))
+        )
     );
-    assert!(
-        q.contains("ELSE EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT to_jsonb(\"Tags\")"),
-        "{q}"
-    );
-    assert!(q.ends_with(" END) AND \"Name\" ILIKE 'y'"), "{q}");
     assert_eq!(
         convert(ARRAY_FIELDS_RULE),
         vec![r#"SELECT * FROM security_events WHERE "Tags" ILIKE 'x' AND "Name" ILIKE 'y'"#]

@@ -12,6 +12,7 @@ use crate::common;
 
 use common::{rsigma, temp_file};
 use predicates::prelude::*;
+use testcontainers::ImageExt;
 use testcontainers::core::ExecCommand;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
@@ -84,8 +85,13 @@ async fn wait_ready(container: &testcontainers::ContainerAsync<Postgres>) {
     panic!("postgres did not become ready");
 }
 
+/// JSONB mode needs PostgreSQL 12 or later for SQL/JSON path predicates.
+const POSTGRES_TAG: &str =
+    "18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873";
+
 async fn start_postgres() -> (testcontainers::ContainerAsync<Postgres>, String) {
     let container = Postgres::default()
+        .with_tag(POSTGRES_TAG)
         .start()
         .await
         .expect("Failed to start postgres container");

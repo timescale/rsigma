@@ -263,7 +263,7 @@ fn list_cidr_predicate(field: &str, networks: &[&str]) -> Result<String> {
     if !v4.is_empty() {
         let masks: Vec<String> = v4.iter().map(|n| shared::quote_plain_str(n)).collect();
         arms.push(format!(
-            "(cidr_contains($e, {}) = true and not ($e contains ':'))",
+            "cidr_contains($e, {}) = true and not ($e contains ':')",
             masks.join(", ")
         ));
     }

@@ -230,7 +230,12 @@ fn allowed_entries_jsonb() {
             select(&backend, &[entry]),
             format!(
                 "SELECT {expected} FROM security_events WHERE {}",
-                super::super::tests::jsonb_key("data", "action", "ILIKE 'login'")
+                super::super::tests::jsonb_key_re(
+                    "data",
+                    "action",
+                    "ILIKE 'login'",
+                    &format!("^{}$", super::super::tests::ci("login"))
+                )
             ),
             "{entry:?}"
         );
