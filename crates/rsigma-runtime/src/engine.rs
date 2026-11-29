@@ -55,6 +55,7 @@ pub struct RuntimeEngine {
     strict_rules: bool,
     /// What a load does with rules that have runtime placeholders.
     runtime_placeholders: RuntimePlaceholderPolicy,
+    runtime_placeholder_budget: u64,
     /// Rules with runtime placeholders in the last successful load.
     runtime_placeholder_rules: usize,
     /// Follow links in rule directories that resolve outside the directory.
@@ -192,6 +193,7 @@ impl RuntimeEngine {
             allow_remote_include: false,
             strict_rules: false,
             runtime_placeholders: RuntimePlaceholderPolicy::default(),
+            runtime_placeholder_budget: rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
             runtime_placeholder_rules: 0,
             follow_external_links: false,
             parse_errors: 0,
@@ -646,6 +648,34 @@ impl RuntimeEngine {
         self.runtime_placeholders
     }
 
+    /// Set the steps one runtime placeholder match may take (see
+    /// `rsigma_eval::Engine::set_runtime_placeholder_budget`). Applies to the
+    /// loaded engine at once and to every later load.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.runtime_placeholder_budget = steps;
+        set_variant_runtime_placeholder_budget(&mut self.engine, steps);
+    }
+
+    /// The steps one runtime placeholder match may take.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.runtime_placeholder_budget
+    }
+
+    /// Runtime placeholder matches that ran out of budget on the loaded
+    /// engine. A reload starts a new engine, and with it a new count.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        match &self.engine {
+            EngineVariant::DetectionOnly(engine) => {
+                engine.runtime_placeholder_budget_exceeded_total()
+            }
+            EngineVariant::WithCorrelations(engine) => {
+                engine.runtime_placeholder_budget_exceeded_total()
+            }
+            EngineVariant::Routed(router) => router.runtime_placeholder_budget_exceeded_total(),
+            EngineVariant::Rulesets(engines) => engines.runtime_placeholder_budget_exceeded_total(),
+        }
+    }
+
     /// The loaded rules that fill `expand` placeholders from event fields at
     /// match time.
     pub fn rules_with_runtime_placeholders(&self) -> Vec<rsigma_eval::RuntimePlaceholderRule> {
@@ -762,6 +792,8 @@ impl RuntimeEngine {
         let placeholder_rules = self.check_runtime_placeholders(&variant, None)?;
         let mut stats = variant_stats(&variant, parse_errors);
         stats.runtime_placeholder_rules = placeholder_rules;
+        let mut variant = variant;
+        set_variant_runtime_placeholder_budget(&mut variant, self.runtime_placeholder_budget);
         self.engine = variant;
         self.parse_errors = parse_errors;
         self.runtime_placeholder_rules = placeholder_rules;
@@ -822,7 +854,7 @@ impl RuntimeEngine {
             });
         }
 
-        let engines = RulesetEngines::new(units, self.ruleset_classifier.clone())
+        let mut engines = RulesetEngines::new(units, self.ruleset_classifier.clone())
             .map_err(|error| error.to_string())?;
         let field_set = engines.rule_field_set();
         let stats = EngineStats {
@@ -834,6 +866,7 @@ impl RuntimeEngine {
         };
         self.rule_field_set.store(Arc::new(field_set));
         self.rule_identities = Arc::new(identities);
+        engines.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         self.engine = EngineVariant::Rulesets(Box::new(engines));
         self.parse_errors = parse_errors;
         self.runtime_placeholder_rules = placeholder_rules;
@@ -1272,6 +1305,15 @@ fn into_unit(variant: EngineVariant) -> UnitEngine {
         EngineVariant::WithCorrelations(engine) => UnitEngine::Correlation(engine),
         EngineVariant::Routed(router) => UnitEngine::Routed(router),
         EngineVariant::Rulesets(_) => unreachable!("rulesets do not nest"),
+    }
+}
+
+fn set_variant_runtime_placeholder_budget(variant: &mut EngineVariant, steps: u64) {
+    match variant {
+        EngineVariant::DetectionOnly(engine) => engine.set_runtime_placeholder_budget(steps),
+        EngineVariant::WithCorrelations(engine) => engine.set_runtime_placeholder_budget(steps),
+        EngineVariant::Routed(router) => router.set_runtime_placeholder_budget(steps),
+        EngineVariant::Rulesets(engines) => engines.set_runtime_placeholder_budget(steps),
     }
 }
 

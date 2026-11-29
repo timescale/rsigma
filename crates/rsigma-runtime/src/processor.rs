@@ -104,6 +104,9 @@ pub struct LogProcessor {
     /// Identities of the loaded rules, kept beside the engine so a lookup
     /// never waits on a batch holding the engine lock.
     rule_identities: ArcSwap<std::collections::HashSet<String>>,
+    /// Runtime placeholder budget run-outs of the engines this processor
+    /// swapped out, so the total keeps counting across reloads.
+    retired_budget_exceeded: std::sync::atomic::AtomicU64,
 }
 
 impl LogProcessor {
@@ -128,6 +131,7 @@ impl LogProcessor {
             event_tap: ArcSwap::new(Arc::new(None)),
             tenant_allowlist: ArcSwap::new(Arc::new(Vec::new())),
             idle: Mutex::new(HashMap::new()),
+            retired_budget_exceeded: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -196,6 +200,13 @@ impl LogProcessor {
         self.metrics
             .set_correlation_absence_pending(new_engine.absence_pending() as u64);
         self.rule_identities.store(new_engine.rule_identities());
+        let retired = self
+            .engine
+            .load()
+            .read()
+            .runtime_placeholder_budget_exceeded_total();
+        self.retired_budget_exceeded
+            .fetch_add(retired, std::sync::atomic::Ordering::Relaxed);
         self.engine.store(Arc::new(RwLock::new(new_engine)));
     }
 
@@ -981,6 +992,7 @@ impl LogProcessor {
         let allow_remote_include = old.allow_remote_include();
         let strict_rules = old.strict_rules();
         let runtime_placeholders = old.runtime_placeholder_policy();
+        let runtime_placeholder_budget = old.runtime_placeholder_budget();
         let follow_external_links = old.follow_external_links();
         let bloom_prefilter = old.bloom_prefilter();
         let bloom_max_bytes = old.bloom_max_bytes();
@@ -1007,6 +1019,7 @@ impl LogProcessor {
         new_engine.set_allow_remote_include(allow_remote_include);
         new_engine.set_strict_rules(strict_rules);
         new_engine.set_runtime_placeholder_policy(runtime_placeholders);
+        new_engine.set_runtime_placeholder_budget(runtime_placeholder_budget);
         new_engine.set_follow_external_links(follow_external_links);
         new_engine.set_match_detail(match_detail);
         new_engine.set_bloom_prefilter(bloom_prefilter);
@@ -1155,6 +1168,16 @@ impl LogProcessor {
             .collect()
     }
 
+    /// Runtime placeholder matches that ran out of budget since the
+    /// processor was created, across reloads.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        let snapshot = self.engine.load();
+        let engine = snapshot.read();
+        self.retired_budget_exceeded
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + engine.runtime_placeholder_budget_exceeded_total()
+    }
+
     /// Total rule candidates pruned by logsource on the current engine.
     pub fn logsource_pruned_total(&self) -> u64 {
         let snapshot = self.engine.load();
@@ -1235,6 +1258,42 @@ mod tests {
         // Leak the tempdir so the path stays valid
         std::mem::forget(dir);
         LogProcessor::new(engine, Arc::new(NoopMetrics))
+    }
+
+    #[test]
+    fn budget_run_outs_count_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rule.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Pair
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: selection
+"#,
+        )
+        .unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.set_runtime_placeholder_policy(crate::RuntimePlaceholderPolicy::Allow);
+        engine.load_rules().unwrap();
+        engine.set_runtime_placeholder_budget(10);
+        let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+        let line = serde_json::json!({
+            "CommandLine": "u1@h2",
+            "users": (0..32).map(|i| format!("u{i}")).collect::<Vec<_>>(),
+            "hosts": (0..32).map(|i| format!("h{i}")).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let results = proc.process_batch_lines(std::slice::from_ref(&line), &identity_filter);
+        assert_eq!(results[0].detection_count(), 0);
+        assert_eq!(proc.runtime_placeholder_budget_exceeded_total(), 1);
+        proc.reload_rules().unwrap();
+        proc.process_batch_lines(&[line], &identity_filter);
+        assert_eq!(proc.runtime_placeholder_budget_exceeded_total(), 2);
     }
 
     #[test]
@@ -1641,6 +1700,7 @@ detection:
         engine.set_bloom_prefilter(true);
         engine.set_bloom_max_bytes(2 * 1024 * 1024);
         engine.set_runtime_placeholder_policy(crate::RuntimePlaceholderPolicy::Reject);
+        engine.set_runtime_placeholder_budget(1234);
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(true);
         engine.load_rules().unwrap();
@@ -1663,6 +1723,11 @@ detection:
             reloaded.runtime_placeholder_policy(),
             crate::RuntimePlaceholderPolicy::Reject,
             "the runtime placeholder policy must survive reload_rules"
+        );
+        assert_eq!(
+            reloaded.runtime_placeholder_budget(),
+            1234,
+            "the runtime placeholder budget must survive reload_rules"
         );
         #[cfg(feature = "daachorse-index")]
         assert!(
