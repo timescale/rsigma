@@ -39,7 +39,7 @@ rsigma-mcp = "{{ rsigma.version }}"
 | `RsigmaMcp::new(root, lint_config, allow_sigma_cli)` | Build the handler with an optional default root for relative path-based tool calls, a lint configuration, and the sigma-cli delegation switch for `convert_rules` (pass `false` to keep conversion native-only). |
 | `RsigmaMcp::with_daemon(..., connect, allow_operate_writes)` | Same as `new`, plus a [`DaemonConnect`](https://docs.rs/rsigma-mcp) so Operate-cycle tools register against a running daemon. Write tools register only when `allow_operate_writes` is true. |
 | `RsigmaMcp::with_follow_external_links(bool)` | Follow links out of directory inputs when no root is set. With a root, links never leave it. {{ added "unreleased" }} |
-| `DaemonClient` / `DaemonConnect` / `DaemonError` | HTTP client pointed at the daemon control-plane API. |
+| `DaemonClient` / `DaemonConnect` / `DaemonError` | HTTP client pointed at the daemon control-plane API. `get(segments, query)` and `post(segments, body)` take a route as path segments, each sent as one percent-encoded segment, and `route_url` returns the checked URL; a URL that does not parse back to the route is refused. `connect` refuses a base URL with a query or fragment, and `base_url` leaves out its credentials. {{ added "unreleased" }} |
 | `RsigmaMcp::default()` | A handler with no root, default lint configuration, and delegation disabled. |
 | `serve_stdio(handler)` | Serve the handler over stdio, blocking until the client disconnects. The caller owns the tokio runtime. |
 | `serve_http` / `http_router` (`http` feature) | Serve over Streamable HTTP (`/mcp`), or obtain the axum router for embedding. The optional bearer token is the only setting, and only loopback `Host` headers are accepted. |
