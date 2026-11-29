@@ -295,6 +295,25 @@ mod tests {
     }
 
     #[test]
+    fn syntax_error_at_the_end_of_a_long_line_is_located_promptly() {
+        let json = format!("[{}x", "1,".repeat(4 * 1_048_576));
+        let (done, finished) = std::sync::mpsc::channel();
+        let input = json.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(Validator::consumer_strict().validate_json_str(&input));
+        });
+        let report = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("an 8 MiB line is validated well within 10 seconds");
+        let span = report
+            .with_code(DiagnosticCode::E0001)
+            .next()
+            .and_then(|diag| diag.span.clone())
+            .expect("E0001 span");
+        assert_eq!(span.byte_offset, Some(json.len() - 1));
+    }
+
+    #[test]
     fn validate_json_str_emits_e0002_on_non_bundle_root() {
         let report = Validator::consumer_strict().validate_json_str("{}");
         assert!(!report.is_valid());

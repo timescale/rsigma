@@ -207,35 +207,24 @@ pub(crate) fn byte_offset_from_line_column(
     }
 
     let mut current_line = 1usize;
-    let mut line_start = 0usize;
+    let mut current_column = 1usize;
 
     for (byte_idx, ch) in input.char_indices() {
-        if current_line == line {
-            let column_in_line = input[line_start..byte_idx].chars().count() + 1;
-            if column_in_line == column {
-                return Some(byte_idx);
-            }
+        if current_line == line && current_column == column {
+            return Some(byte_idx);
         }
         if ch == '\n' {
             if current_line == line {
-                let column_in_line = input[line_start..byte_idx].chars().count() + 1;
-                if column_in_line == column {
-                    return Some(byte_idx);
-                }
+                return None;
             }
             current_line += 1;
-            line_start = byte_idx + ch.len_utf8();
+            current_column = 1;
+        } else {
+            current_column += 1;
         }
     }
 
-    if current_line == line {
-        let column_in_line = input[line_start..].chars().count() + 1;
-        if column_in_line == column {
-            return Some(input.len());
-        }
-    }
-
-    None
+    (current_line == line && current_column == column).then_some(input.len())
 }
 
 /// A single validation finding.
@@ -307,6 +296,32 @@ mod tests {
         assert_eq!(DiagnosticCode::I0001.default_severity(), Severity::Info);
         assert_eq!(DiagnosticCode::I0002.default_severity(), Severity::Warning);
         assert_eq!(DiagnosticCode::H0001.default_severity(), Severity::Hint);
+    }
+
+    #[test]
+    fn byte_offset_from_line_column_counts_characters_per_line() {
+        let input = "ab\né\n\nxyz";
+        let expected = [
+            ((1, 1), Some(0)),
+            ((1, 3), Some(2)),
+            ((1, 4), None),
+            ((2, 1), Some(3)),
+            ((2, 2), Some(5)),
+            ((3, 1), Some(6)),
+            ((4, 3), Some(9)),
+            ((4, 4), Some(10)),
+            ((4, 5), None),
+            ((5, 1), None),
+            ((0, 1), None),
+            ((1, 0), None),
+        ];
+        for ((line, column), offset) in expected {
+            assert_eq!(
+                byte_offset_from_line_column(input, line, column),
+                offset,
+                "line {line} column {column}"
+            );
+        }
     }
 
     #[test]
