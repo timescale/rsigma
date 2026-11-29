@@ -99,14 +99,19 @@ pub(crate) fn inline(value: &str) -> String {
     out
 }
 
+/// The longest code-span fence written. CommonMark readers cap the backtick
+/// runs they match (cmark at 80), so a longer fence would not open a span.
+const MAX_FENCE: usize = 32;
+
 /// Render `value` as an inline code span.
 ///
 /// The fence is one backtick longer than the longest run of backticks in the
 /// value, and the value is padded with a space on each side when a reader
 /// would otherwise merge it with the fence or trim its own spaces. Line breaks
-/// become spaces, as a reader shows them in a code span. A value that is empty
-/// or carries other control characters cannot be shown literally in a code
-/// span, so it is written as [`inline`] text instead.
+/// become spaces, as a reader shows them in a code span. A value that is empty,
+/// carries other control characters, or would need a fence longer than
+/// [`MAX_FENCE`] (readers stop matching long fences) cannot be shown literally
+/// in a code span, so it is written as [`inline`] text instead.
 pub(crate) fn code(value: &str) -> String {
     let value: String = value
         .chars()
@@ -124,6 +129,9 @@ pub(crate) fn code(value: &str) -> String {
         } else {
             run = 0;
         }
+    }
+    if longest >= MAX_FENCE {
+        return inline(&value);
     }
     let fence = "`".repeat(longest + 1);
     let all_spaces = value.chars().all(|c| c == ' ');
@@ -414,6 +422,8 @@ mod tests {
             "Detects whoami execution, a common discovery step. See /tmp/x?y=z;w",
             "(paren) [a](b) ](c) \\(x\\) \\[y\\] 1)",
             "12)",
+            "`".repeat(88).as_str(),
+            format!("x{}y", "`".repeat(31)).as_str(),
         ] {
             check(value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
         }

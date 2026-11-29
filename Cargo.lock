@@ -4809,6 +4809,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "yaml_serde",
 ]
 

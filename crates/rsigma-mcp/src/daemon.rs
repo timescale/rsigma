@@ -177,40 +177,8 @@ impl DaemonClient {
     /// unless it names exactly that route, so no segment can reach another
     /// route.
     pub fn route_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url, String> {
-        let refused = || "refusing to call a daemon route the request does not name".to_string();
-        if segments
-            .iter()
-            .any(|s| s.is_empty() || *s == "." || *s == "..")
-        {
-            return Err(refused());
-        }
-        let mut url = self.base.clone();
-        let mut expected: Vec<String> = decoded_segments(&url);
-        {
-            let mut path = url.path_segments_mut().map_err(|_| refused())?;
-            path.pop_if_empty();
-            for segment in segments {
-                path.push(segment);
-                expected.push((*segment).to_string());
-            }
-        }
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
-        let reparsed = Url::parse(url.as_str()).map_err(|_| refused())?;
-        let pairs: Vec<(String, String)> = reparsed.query_pairs().into_owned().collect();
-        let wanted: Vec<(String, String)> = query
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect();
-        if decoded_segments(&reparsed) != expected
-            || pairs != wanted
-            || reparsed.fragment().is_some()
-            || reparsed.origin() != self.base.origin()
-        {
-            return Err(refused());
-        }
-        Ok(reparsed)
+        crate::route::route_url(&self.base, segments, query)
+            .ok_or_else(|| "refusing to call a daemon route the request does not name".to_string())
     }
 
     async fn request(
@@ -243,24 +211,6 @@ impl DaemonClient {
             Err(e) => transport_error(&self.shown, e),
         }
     }
-}
-
-/// The percent-decoded path segments of `url`, without a trailing empty one.
-fn decoded_segments(url: &Url) -> Vec<String> {
-    let mut segments: Vec<String> = url
-        .path_segments()
-        .into_iter()
-        .flatten()
-        .map(|segment| {
-            percent_encoding::percent_decode_str(segment)
-                .decode_utf8_lossy()
-                .into_owned()
-        })
-        .collect();
-    if segments.last().is_some_and(String::is_empty) {
-        segments.pop();
-    }
-    segments
 }
 
 /// Shape a successful or failed HTTP response as a tool content value.
@@ -552,7 +502,9 @@ mod tests {
     fn route_segments_never_reach_another_route() {
         for base in ["http://127.0.0.1:9090", "http://127.0.0.1:9090/prefix/"] {
             let client = connect_for_test(base);
-            let prefix: Vec<String> = decoded_segments(&client.base);
+            let mut trimmed = client.base.clone();
+            trimmed.set_path(client.base.path().trim_end_matches('/'));
+            let prefix: Vec<String> = crate::route::decoded_segments(&trimmed);
             for id in [
                 "a/b", "a\\b", "a?x=1", "a#f", "%2e%2e", "%2F", "a b", ".a", "ü",
             ] {
@@ -564,7 +516,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{id:?}: {e}"));
                 let mut want = prefix.clone();
                 want.extend(["api", "v1", "incidents", id, "bundle"].map(str::to_string));
-                assert_eq!(decoded_segments(&url), want, "{id:?}: {url}");
+                assert_eq!(crate::route::decoded_segments(&url), want, "{id:?}: {url}");
                 assert_eq!(url.query(), Some("format=markdown"), "{id:?}: {url}");
                 assert!(url.fragment().is_none(), "{id:?}: {url}");
             }

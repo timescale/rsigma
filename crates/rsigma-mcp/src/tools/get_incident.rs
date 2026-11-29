@@ -38,21 +38,15 @@ impl RsigmaMcp {
     }
 }
 
-/// Longest incident id accepted.
-const MAX_INCIDENT_ID_LEN: usize = 128;
-
-/// Accept only the characters a daemon incident id is made of (ASCII letters,
-/// digits, `_`, and `-`, at most 128 of them), so an id can only ever name
-/// an incident.
+/// Accept only the characters a daemon incident id is made of (see
+/// [`is_incident_id`](crate::route::is_incident_id)), so an id can only ever
+/// name an incident.
 pub(crate) fn validate_incident_id(id: &str) -> Result<&str, McpError> {
+    use crate::route::{MAX_INCIDENT_ID_LEN, is_incident_id};
     if id.is_empty() {
         return Err(invalid("`id` must not be empty"));
     }
-    if id.len() > MAX_INCIDENT_ID_LEN
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !is_incident_id(id) {
         return Err(invalid(format!(
             "`id` must be 1 to {MAX_INCIDENT_ID_LEN} ASCII letters, digits, '_', or '-', as the daemon reports it"
         )));
