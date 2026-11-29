@@ -8,7 +8,8 @@ on:
       duration:
         description: "Seconds per fuzz target"
         required: false
-        default: "180"
+        type: number
+        default: 180
 
 permissions: {}
 
@@ -210,28 +211,22 @@ jobs:
           path: ${{ runner.temp }}
 
       # The corpus lives in an artifact rather than the cache, which evicts a
-      # weekly entry before the next run. Only runs on main feed it forward.
-      - name: Restore the corpus from the last run on main
+      # weekly entry before the next run. Any workflow run in the repository,
+      # including a pull request's, can upload an artifact under this name, so
+      # the script takes it only from a scheduled or dispatched run of this
+      # workflow on the default branch and extracts plain files under caps.
+      - name: Restore the corpus from the last trusted run
         env:
           GH_TOKEN: ${{ github.token }}
           FUZZ_TARGET: ${{ matrix.target }}
-        run: |
-          mkdir -p "fuzz/corpus/${FUZZ_TARGET}"
-          id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=fuzz-corpus-${FUZZ_TARGET}&per_page=100" \
-            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main")][0].id // empty')
-          if [ -z "${id}" ]; then
-            echo "No corpus from an earlier run on main; starting from the committed inputs."
-            exit 0
-          fi
-          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}/zip" > "${RUNNER_TEMP}/corpus.zip"
-          unzip -q -o "${RUNNER_TEMP}/corpus.zip" -d "fuzz/corpus/${FUZZ_TARGET}"
+        run: python3 scripts/fuzz_corpus_restore.py --target "${FUZZ_TARGET}" --dest "fuzz/corpus/${FUZZ_TARGET}"
 
       - name: Run fuzzer
         working-directory: fuzz
         env:
           FUZZ_TARGET: ${{ matrix.target }}
           FUZZ_MAX_LEN: ${{ matrix.max_len }}
-          FUZZ_DURATION: ${{ github.event.inputs.duration || '180' }}
+          FUZZ_DURATION: ${{ inputs.duration || '180' }}
           # `cargo fuzz run` sets this for ASan builds; the binary runs directly here.
           ASAN_OPTIONS: detect_odr_violation=0
         run: |

@@ -60,6 +60,9 @@ jobs:
           persist-credentials: false
       - name: Check Rust toolchain version consistency
         run: scripts/check-toolchain-version.sh
+      # The fuzz workflow only runs weekly, so test its corpus restore here.
+      - name: Test the fuzz corpus restore
+        run: python3 scripts/fuzz_corpus_restore_test.py
       - uses: $/.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
