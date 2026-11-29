@@ -1,0 +1,27 @@
+description: Fibratus list fields such as dns.answers take `re`, `cidr`, boolean values, and `fieldref` against another field through foreach, which tests every element, as an array field does in rsigma.
+rule:
+  title: array list fields foreach
+  logsource: {category: dns_query, product: windows}
+  detection:
+    re:
+      QueryResults|re: '^evil[0-9]+\.example$'
+    net:
+      QueryResults|cidr: '10.0.0.0/8'
+    flag:
+      QueryResults: true
+    same:
+      QueryResults|fieldref: QueryName
+    starts:
+      QueryResults|fieldref|startswith: QueryName
+    condition: re or net or flag or same or starts
+unrepresentable:
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryName: 'a.example', QueryResults: ['good.example', 'evil42.example']}
+  - {QueryName: 'a.example', QueryResults: ['192.168.1.1', '10.1.2.3']}
+  - {QueryName: 'a.example', QueryResults: ['no', 'YES']}
+  - {QueryName: 'host.example', QueryResults: ['x.example', 'HOST.example']}
+  - {QueryName: 'host', QueryResults: ['other', 'host.example.net']}
+  - {QueryName: 'a.example', QueryResults: ['evil.example', '11.0.0.1', '::ffff:10.0.0.9', 'false', 'b.example']}
+  - {QueryName: 'a.example', QueryResults: []}
+matches: [0, 1, 2, 3, 4]

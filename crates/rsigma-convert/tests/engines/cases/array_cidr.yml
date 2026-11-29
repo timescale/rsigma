@@ -8,8 +8,9 @@ rule:
     v6:
       QueryName|cidr: '2001:db8::/32'
     condition: v4 or v6
-unsupported: [fibratus, fibratus-nomacros]
 unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
   lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
 events:
   - {QueryResults: ['192.168.0.1', '10.0.0.5']}

@@ -1,0 +1,25 @@
+title: List field elements through foreach
+logsource:
+  category: test
+detection:
+  pattern:
+    ps.args|re: '^-[Ee]nc'
+  patterns:
+    ps.args|re:
+      - 'Invoke-'
+      - 'IEX'
+  network:
+    dns.answers|cidr:
+      - 10.0.0.0/8
+      - 2001:db8::/32
+  flag:
+    ps.args: true
+  literal_star:
+    ps.args: 'a\*b*'
+  same:
+    dns.answers|fieldref: dns.rr.name
+  starts:
+    ps.args|fieldref|startswith: ps.exe
+  member:
+    ps.name|fieldref|cased: ps.args
+  condition: pattern or patterns or network or flag or literal_star or same or starts or member

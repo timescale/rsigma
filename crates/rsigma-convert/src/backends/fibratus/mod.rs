@@ -244,11 +244,64 @@ impl FieldKind {
     }
 }
 
-/// The `UnsupportedModifier` error for a matcher a list field cannot take.
-fn list_field_unsupported(field: &str, matcher: &str) -> ConvertError {
+/// The `UnsupportedModifier` error for a numeric matcher on a list field,
+/// whose elements are strings.
+fn list_field_numeric(field: &str, matcher: &str) -> ConvertError {
     ConvertError::UnsupportedModifier(format!(
-        "{matcher} on list field '{field}': Fibratus has no list form of it, and the field holds several values"
+        "{matcher} on list field '{field}': the field's elements are strings, and Fibratus compares strings only for equality, containment, prefixes, suffixes, and patterns, with no function that reads a string as a number"
     ))
+}
+
+/// The `foreach` predicate testing a list element `$e` against `networks`
+/// as rsigma does: Go's `cidr_contains` reads an IPv4-mapped IPv6 address
+/// such as `::ffff:10.0.0.1` as IPv4, where rsigma keeps it IPv6, so an
+/// IPv4 network skips elements with a `:`, and an IPv6 network that holds
+/// mapped addresses cannot be tested.
+fn list_cidr_predicate(field: &str, networks: &[&str]) -> Result<String> {
+    let (v6, v4): (Vec<&str>, Vec<&str>) = networks.iter().partition(|n| n.contains(':'));
+    let mut arms = Vec::new();
+    if !v4.is_empty() {
+        let masks: Vec<String> = v4.iter().map(|n| shared::quote_plain_str(n)).collect();
+        arms.push(format!(
+            "(cidr_contains($e, {}) = true and not ($e contains ':'))",
+            masks.join(", ")
+        ));
+    }
+    if !v6.is_empty() {
+        if let Some(net) = v6.iter().find(|n| holds_mapped_addresses(n)) {
+            return Err(ConvertError::UnsupportedModifier(format!(
+                "cidr '{net}' on list field '{field}': the network holds IPv4-mapped IPv6 addresses, which Fibratus's cidr_contains reads as IPv4 while rsigma keeps them IPv6"
+            )));
+        }
+        let masks: Vec<String> = v6.iter().map(|n| shared::quote_plain_str(n)).collect();
+        arms.push(format!("cidr_contains($e, {}) = true", masks.join(", ")));
+    }
+    Ok(arms.join(" or "))
+}
+
+/// Whether the IPv6 network `cidr` overlaps `::ffff:0:0/96`.
+fn holds_mapped_addresses(cidr: &str) -> bool {
+    let Some((addr, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(addr), Ok(prefix)) = (addr.parse::<std::net::Ipv6Addr>(), prefix.parse::<u32>()) else {
+        return false;
+    };
+    let common = prefix.min(96);
+    let mask = if common == 0 {
+        0
+    } else {
+        u128::MAX << (128 - common)
+    };
+    let mapped: u128 = 0xffff << 32;
+    (u128::from(addr) & mask) == (mapped & mask)
+}
+
+/// Whether any element of the list field `f` satisfies `predicate` on the
+/// element `$e`, with the outer fields in `captures` readable inside it.
+fn foreach(f: &str, predicate: &str, captures: &[&str]) -> String {
+    let captures: String = captures.iter().map(|c| format!(", {c}")).collect();
+    format!("foreach({f}, $e, {predicate}{captures})")
 }
 
 /// The Fibratus list operator for a string matcher, as used with a
@@ -519,9 +572,6 @@ impl Backend for FibratusBackend {
         {
             // Multi-value `|re` → one variadic `regex(field, 'a', 'b') = true`.
             if ms.iter().all(|m| matches!(m, IrMatcher::Regex { .. })) {
-                if FieldKind::of(field) == FieldKind::List {
-                    return Err(list_field_unsupported(field, "re"));
-                }
                 let mut quoted = Vec::with_capacity(ms.len());
                 for m in ms {
                     if let IrMatcher::Regex {
@@ -552,14 +602,18 @@ impl Backend for FibratusBackend {
                     }
                 }
                 let f = shared::field_ident(field)?;
+                if FieldKind::of(field) == FieldKind::List {
+                    return Ok(foreach(
+                        f,
+                        &format!("regex($e, {}) = true", quoted.join(", ")),
+                        &[],
+                    ));
+                }
                 return Ok(format!("regex({f}, {}) = true", quoted.join(", ")));
             }
 
             // Multi-value `|cidr` → one variadic `cidr_contains(field, ...)`.
             if ms.iter().all(|m| matches!(m, IrMatcher::Cidr { .. })) {
-                if FieldKind::of(field) == FieldKind::List {
-                    return Err(list_field_unsupported(field, "cidr"));
-                }
                 let masks: Vec<String> = ms
                     .iter()
                     .filter_map(|m| match m {
@@ -568,6 +622,16 @@ impl Backend for FibratusBackend {
                     })
                     .collect();
                 let f = shared::field_ident(field)?;
+                if FieldKind::of(field) == FieldKind::List {
+                    let networks: Vec<&str> = ms
+                        .iter()
+                        .filter_map(|m| match m {
+                            IrMatcher::Cidr { network } => Some(network.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    return Ok(foreach(f, &list_cidr_predicate(field, &networks)?, &[]));
+                }
                 return Ok(format!("cidr_contains({f}, {})", masks.join(", ")));
             }
 
@@ -604,10 +668,12 @@ impl Backend for FibratusBackend {
         // match when any element does.
         if FieldKind::of(field) == FieldKind::List {
             if pattern.has_wildcards() && has_literal_glob_char(pattern) {
-                return Err(list_field_unsupported(
-                    field,
-                    "a wildcard value with a literal '*' or '?'",
-                ));
+                let re = shared::quote_plain_str(&glob_regex(pattern, op, !is_cased));
+                return Ok(ConvertResult::Query(foreach(
+                    f,
+                    &format!("regex($e, {re}) = true"),
+                    &[],
+                )));
             }
             return Ok(ConvertResult::Query(
                 self.try_string_value_list_ir(
@@ -721,7 +787,7 @@ impl Backend for FibratusBackend {
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
         if FieldKind::of(field) == FieldKind::List {
-            return Err(list_field_unsupported(field, "a numeric value"));
+            return Err(list_field_numeric(field, "a numeric value"));
         }
         Ok(format!("{f} = {value}"))
     }
@@ -734,7 +800,14 @@ impl Backend for FibratusBackend {
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
         if FieldKind::of(field) == FieldKind::List {
-            return Err(list_field_unsupported(field, "a boolean value"));
+            // The elements are strings, which rsigma reads as a boolean when
+            // they are one of these words, in any case.
+            let words = if value {
+                "('true', '1', 'yes')"
+            } else {
+                "('false', '0', 'no')"
+            };
+            return Ok(format!("{f} iin {words}"));
         }
         let v = if value {
             self.config.bool_true
@@ -767,14 +840,18 @@ impl Backend for FibratusBackend {
         }
         reject_nul("Fibratus", pattern)?;
         let f = shared::field_ident(field)?;
-        if FieldKind::of(field) == FieldKind::List {
-            return Err(list_field_unsupported(field, "re"));
-        }
         let quoted = shared::quote_plain_str(&format!(
             "{}{}",
             flags.inline_prefix(),
             re2_pattern(pattern)
         ));
+        if FieldKind::of(field) == FieldKind::List {
+            return Ok(ConvertResult::Query(foreach(
+                f,
+                &format!("regex($e, {quoted}) = true"),
+                &[],
+            )));
+        }
         Ok(ConvertResult::Query(format!("regex({f}, {quoted}) = true")))
     }
 
@@ -785,10 +862,14 @@ impl Backend for FibratusBackend {
         _state: &mut ConversionState,
     ) -> Result<ConvertResult> {
         let f = shared::field_ident(field)?;
-        if FieldKind::of(field) == FieldKind::List {
-            return Err(list_field_unsupported(field, "cidr"));
-        }
         let quoted = shared::quote_plain_str(cidr);
+        if FieldKind::of(field) == FieldKind::List {
+            return Ok(ConvertResult::Query(foreach(
+                f,
+                &list_cidr_predicate(field, &[cidr])?,
+                &[],
+            )));
+        }
         Ok(ConvertResult::Query(format!(
             "cidr_contains({f}, {quoted})"
         )))
@@ -803,7 +884,7 @@ impl Backend for FibratusBackend {
     ) -> Result<String> {
         let f = shared::field_ident(field)?;
         if FieldKind::of(field) == FieldKind::List {
-            return Err(list_field_unsupported(field, "a numeric comparison"));
+            return Err(list_field_numeric(field, "a numeric comparison"));
         }
         let op_name = match op {
             CompareOp::Lt => "lt",
@@ -882,11 +963,25 @@ impl Backend for FibratusBackend {
             (IrStrOp::Exact, FieldKind::Numeric(a), FieldKind::Numeric(b)) if a == b => {
                 format!("({f2} != 0 and {f1} = {f2})")
             }
-            (IrStrOp::Exact, FieldKind::List, _) | (IrStrOp::Exact, _, FieldKind::List) => {
+            (IrStrOp::Exact, FieldKind::List, FieldKind::String) => format!(
+                "({f2} != '' and {})",
+                foreach(
+                    f1,
+                    &format!("$e {} {f2}", if cased { "=" } else { "~=" }),
+                    &[f2]
+                )
+            ),
+            (IrStrOp::Exact, FieldKind::String, FieldKind::List) => format!(
+                "({f1} != '' and {})",
+                foreach(
+                    f2,
+                    &format!("$e {} {f1}", if cased { "=" } else { "~=" }),
+                    &[f1]
+                )
+            ),
+            (IrStrOp::Exact, FieldKind::List, FieldKind::List) => {
                 return Err(ConvertError::UnsupportedModifier(format!(
-                    "fieldref between {} field '{field1}' and {} field '{field2}' needs an element-wise equality test, which Fibratus filters cannot express with a field operand",
-                    k1.describe(),
-                    k2.describe()
+                    "fieldref between list field '{field1}' and list field '{field2}' needs an equality test on every pair of elements: Fibratus's in and iin take only a literal list, and a foreach predicate cannot read the element of an enclosing foreach"
                 )));
             }
             (_, FieldKind::String, FieldKind::String) => {
@@ -899,12 +994,10 @@ impl Backend for FibratusBackend {
             (IrStrOp::Contains, FieldKind::List, FieldKind::String) if cased => {
                 format!("({f2} != '' and {f1} contains {f2})")
             }
-            (_, FieldKind::List, FieldKind::String) => {
-                return Err(ConvertError::UnsupportedModifier(format!(
-                    "fieldref|{} from list field '{field1}' to string field '{field2}': Fibratus compares a list with a string field only for case-sensitive contains",
-                    token.trim_start_matches('i')
-                )));
-            }
+            (_, FieldKind::List, FieldKind::String) => format!(
+                "({f2} != '' and {})",
+                foreach(f1, &format!("$e {token} {f2}"), &[f2])
+            ),
             _ => {
                 return Err(ConvertError::UnsupportedModifier(format!(
                     "fieldref between {} field '{field1}' and {} field '{field2}': Fibratus compares typed values and cannot compare their text as rsigma does",

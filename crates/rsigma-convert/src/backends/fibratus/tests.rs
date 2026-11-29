@@ -1532,6 +1532,26 @@ fn fieldref_kind_matrix() {
             "ps.args|fieldref|contains|neq: ps.parent.args",
             "not (ps.args icontains ps.parent.args)",
         ),
+        (
+            "dns.answers|fieldref: dns.rr.name",
+            "(dns.rr.name != '' and foreach(dns.answers, $e, $e ~= dns.rr.name, dns.rr.name))",
+        ),
+        (
+            "dns.answers|fieldref|cased: dns.rr.name",
+            "(dns.rr.name != '' and foreach(dns.answers, $e, $e = dns.rr.name, dns.rr.name))",
+        ),
+        (
+            "ps.name|fieldref: ps.args",
+            "(ps.name != '' and foreach(ps.args, $e, $e ~= ps.name, ps.name))",
+        ),
+        (
+            "ps.args|fieldref|contains: ps.exe",
+            "(ps.exe != '' and foreach(ps.args, $e, $e icontains ps.exe, ps.exe))",
+        ),
+        (
+            "ps.args|fieldref|startswith|cased: ps.exe",
+            "(ps.exe != '' and foreach(ps.args, $e, $e startswith ps.exe, ps.exe))",
+        ),
     ];
     for (item, expected) in cases {
         assert_eq!(convert(&one_item(item)), vec![*expected], "{item}");
@@ -1542,24 +1562,12 @@ fn fieldref_kind_matrix() {
 fn fieldref_rejects_pairings_fibratus_cannot_express() {
     let cases: &[(&str, &str)] = &[
         (
-            "dns.answers|fieldref: dns.rr.name",
-            "fieldref between list field 'dns.answers' and string field 'dns.rr.name' needs an element-wise equality test",
-        ),
-        (
-            "ps.name|fieldref: ps.args",
-            "between string field 'ps.name' and list field 'ps.args' needs an element-wise equality test",
+            "ps.args|fieldref: ps.pid",
+            "between list field 'ps.args' and uint32 field 'ps.pid'",
         ),
         (
             "ps.args|fieldref: ps.parent.args",
-            "between list field 'ps.args' and list field 'ps.parent.args'",
-        ),
-        (
-            "ps.args|fieldref|contains: ps.exe",
-            "Fibratus compares a list with a string field only for case-sensitive contains",
-        ),
-        (
-            "ps.args|fieldref|startswith|cased: ps.exe",
-            "only for case-sensitive contains",
+            "a foreach predicate cannot read the element of an enclosing foreach",
         ),
         (
             "ps.name|fieldref: ps.pid",
@@ -1606,6 +1614,32 @@ fn list_fields_use_list_operators() {
         ("ps.args|exists: false", "not (ps.args icontains (''))"),
         ("ps.args: null", "not (ps.args icontains (''))"),
         ("ps.args: [a, b]", "ps.args iin ('a', 'b')"),
+        (
+            "ps.args|re: 'a.*'",
+            "foreach(ps.args, $e, regex($e, 'a.*') = true)",
+        ),
+        (
+            "ps.args|re: ['a', 'b']",
+            "foreach(ps.args, $e, regex($e, 'a', 'b') = true)",
+        ),
+        (
+            "dns.answers|cidr: 10.0.0.0/8",
+            "foreach(dns.answers, $e, (cidr_contains($e, '10.0.0.0/8') = true and not ($e contains ':')))",
+        ),
+        (
+            "dns.answers|cidr: [10.0.0.0/8, 2001:db8::/32]",
+            "foreach(dns.answers, $e, (cidr_contains($e, '10.0.0.0/8') = true and not ($e contains ':')) or cidr_contains($e, '2001:db8::/32') = true)",
+        ),
+        ("ps.args: true", "ps.args iin ('true', '1', 'yes')"),
+        ("ps.args: false", "ps.args iin ('false', '0', 'no')"),
+        (
+            "ps.args: 'a\\*b*'",
+            "foreach(ps.args, $e, regex($e, '(?is)^a\\\\*b.*$') = true)",
+        ),
+        (
+            "ps.args|re|neq: 'a.*'",
+            "not (foreach(ps.args, $e, regex($e, 'a.*') = true))",
+        ),
     ];
     for (item, expected) in cases {
         assert_eq!(convert(&one_item(item)), vec![*expected], "{item}");
@@ -1615,25 +1649,18 @@ fn list_fields_use_list_operators() {
 #[test]
 fn list_fields_reject_matchers_without_a_list_form() {
     for (item, matcher) in [
-        ("ps.args|re: 'a.*'", "re on list field 'ps.args'"),
-        ("ps.args|re: ['a', 'b']", "re on list field 'ps.args'"),
-        (
-            "dns.answers|cidr: 10.0.0.0/8",
-            "cidr on list field 'dns.answers'",
-        ),
-        (
-            "dns.answers|cidr: [10.0.0.0/8, 192.168.0.0/16]",
-            "cidr on list field 'dns.answers'",
-        ),
         (
             "ps.args|gt: 5",
             "a numeric comparison on list field 'ps.args'",
         ),
         ("ps.args: 5", "a numeric value on list field 'ps.args'"),
-        ("ps.args: true", "a boolean value on list field 'ps.args'"),
         (
-            "ps.args: 'a\\*b*'",
-            "a wildcard value with a literal '*' or '?' on list field 'ps.args'",
+            "dns.answers|cidr: '::/0'",
+            "holds IPv4-mapped IPv6 addresses",
+        ),
+        (
+            "dns.answers|cidr: '::ffff:10.0.0.0/104'",
+            "holds IPv4-mapped IPv6 addresses",
         ),
     ] {
         let err = convert_err(&one_item(item));

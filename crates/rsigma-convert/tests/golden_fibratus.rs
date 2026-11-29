@@ -190,6 +190,11 @@ fn golden_list_fields() {
 }
 
 #[test]
+fn golden_list_fields_foreach() {
+    run_golden("list_fields_foreach", "expr");
+}
+
+#[test]
 fn golden_expand_resolved() {
     run_golden("expand_resolved", "expr");
 }
