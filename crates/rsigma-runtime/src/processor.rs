@@ -13,7 +13,7 @@ use rsigma_eval::{
 };
 
 use crate::engine::RuntimeEngine;
-use crate::input::{EventInputDecoded, InputFormat, parse_line};
+use crate::input::{EventInputDecoded, InputFormat, parse_line_counted};
 use crate::metrics::MetricsHook;
 use crate::ruleset::RuleSource;
 use crate::tap::{TapPayload, TapRegistry, TapStage};
@@ -691,18 +691,18 @@ impl LogProcessor {
         }
 
         let parse_start = Instant::now();
-        let parsed_lines: Vec<Option<EventInputDecoded>> =
+        let parsed_lines: Vec<Option<(EventInputDecoded, usize)>> =
             if batch.iter().map(String::len).sum::<usize>() < PARALLEL_PARSE_BYTES {
                 batch
                     .iter()
                     .enumerate()
-                    .map(|(index, line)| parse_line(line, format_at(index)))
+                    .map(|(index, line)| parse_line_counted(line, format_at(index)))
                     .collect()
             } else {
                 batch
                     .par_iter()
                     .enumerate()
-                    .map(|(index, line)| parse_line(line, format_at(index)))
+                    .map(|(index, line)| parse_line_counted(line, format_at(index)))
                     .collect()
             };
         self.metrics
@@ -716,7 +716,7 @@ impl LogProcessor {
         let mut parse_error_indices = Vec::new();
 
         for (line_idx, (line, decoded)) in batch.iter().zip(parsed_lines).enumerate() {
-            let Some(decoded) = decoded else {
+            let Some((decoded, dropped)) = decoded else {
                 if !line.trim().is_empty() {
                     self.metrics.on_parse_error();
                     parse_error_indices.push(line_idx);
@@ -724,12 +724,10 @@ impl LogProcessor {
                 }
                 continue;
             };
-            if let EventInputDecoded::Kv(kv) = &decoded
-                && kv.duplicates() > 0
-            {
+            if dropped > 0 {
                 self.metrics.on_input_duplicate_fields(
                     kv_format_label(format_at(line_idx)),
-                    kv.duplicates() as u64,
+                    dropped as u64,
                 );
             }
 

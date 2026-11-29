@@ -1,9 +1,9 @@
 {
   "domain": [
-    "*"
+    "\\*"
   ],
   "file_name": [
-    "C:\\Windows\\a*b"
+    "C:\\\\Windows\\\\a\\*b"
   ],
   "indicators": {
     "*": [
@@ -41,6 +41,6 @@
     ]
   },
   "url": [
-    "http://bad.example/a.php?id=1"
+    "http://bad.example/a.php\\?id=1"
   ]
 }

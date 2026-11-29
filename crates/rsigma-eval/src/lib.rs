@@ -138,8 +138,8 @@ pub use correlation_engine::{
 pub use engine::{Engine, apply_filters};
 pub use error::{EvalError, Result};
 pub use event::{
-    Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent, KvAliases, KvEvent, MapEvent,
-    MappedEvent, PlainEvent, json_field,
+    Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent, KvEvent, MapEvent, MappedEvent,
+    PlainEvent, json_field,
 };
 pub use exemplar::{
     ExemplarReport, ExemplarResult, ExemplarRunError, MissingExemplars, run_exemplars,

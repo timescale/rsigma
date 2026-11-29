@@ -183,7 +183,7 @@ pub(crate) struct EvalArgs {
 
     /// Event field name(s) to use for timestamp extraction in correlations.
     /// Can be specified multiple times; tried in order before built-in
-    /// defaults (syslog.timestamp, @timestamp, timestamp, EventTime, …).
+    /// defaults (@timestamp, timestamp, EventTime, …).
     /// Equivalent to the `rsigma.timestamp_field` custom attribute.
     #[arg(long = "timestamp-field")]
     pub timestamp_fields: Vec<String>,
