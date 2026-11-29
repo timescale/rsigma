@@ -287,9 +287,12 @@ pub(crate) fn is_repository_root(dir: &Path) -> bool {
 
 /// Find the `.rsigma-lint.yml` (or `.rsigma-lint.yaml`) that applies to
 /// `start`, a linted file or directory: the nearest one in `start` or an
-/// ancestor, with the walk bounded the way the `.rsigmarc` walk is. A file
-/// another account could have written is not used: it is returned as
-/// skipped with the reason.
+/// ancestor. A relative `start` is searched no higher than the working
+/// directory, and an absolute one no higher than `$HOME` or the filesystem it
+/// is on. A file inside the checkout being linted (up to its repository root,
+/// or the linted directory itself outside a repository) is as trusted as the
+/// rules it lints; one above it is used only when no other account could have
+/// written it, and is otherwise returned as skipped with the reason.
 pub(crate) fn find_lint_config(start: &Path) -> LintConfigSearch {
     find_lint_config_in(start, dirs::home_dir().as_deref(), &trust::SystemProbe)
 }
@@ -323,27 +326,48 @@ fn find_lint_config_in(
     home: Option<&Path>,
     probe: &dyn trust::Probe,
 ) -> LintConfigSearch {
-    let dir = if start.is_file() {
-        match start.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
+    let on_disk = |dir: &Path| -> PathBuf {
+        if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir.to_path_buf()
         }
+    };
+    let dir = if start.is_file() {
+        start.parent().unwrap_or(Path::new("")).to_path_buf()
     } else {
         start.to_path_buf()
     };
-    let dir = std::path::absolute(&dir).unwrap_or(dir);
-    let found = walk_up(&dir, home, probe, |dir| {
-        [".rsigma-lint.yml", ".rsigma-lint.yaml"]
+    let absolute = |dir: &Path| std::path::absolute(on_disk(dir)).unwrap_or_else(|_| on_disk(dir));
+    let start_dir = absolute(&dir);
+    let checkout = start_dir
+        .ancestors()
+        .find(|ancestor| is_repository_root(ancestor))
+        .unwrap_or(&start_dir)
+        .to_path_buf();
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    let device = probe.device(&on_disk(&dir));
+    let mut current = dir;
+    loop {
+        let found = [".rsigma-lint.yml", ".rsigma-lint.yaml"]
             .iter()
-            .map(|name| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    });
-    match found {
-        None => LintConfigSearch::Missing,
-        Some(path) => match trust::untrusted_reason(&path, false, probe) {
-            Some(reason) => LintConfigSearch::Skipped(path, reason),
-            None => LintConfigSearch::Found(path),
-        },
+            .map(|name| current.join(name))
+            .find(|candidate| candidate.is_file());
+        if let Some(path) = found {
+            if absolute(&current).starts_with(&checkout) {
+                return LintConfigSearch::Found(path);
+            }
+            return match trust::untrusted_reason(&path, false, probe) {
+                Some(reason) => LintConfigSearch::Skipped(path, reason),
+                None => LintConfigSearch::Found(path),
+            };
+        }
+        if home.is_some() && std::fs::canonicalize(on_disk(&current)).ok() == home {
+            return LintConfigSearch::Missing;
+        }
+        if !current.pop() || probe.device(&on_disk(&current)) != device {
+            return LintConfigSearch::Missing;
+        }
     }
 }
 
@@ -2196,38 +2220,55 @@ daemon:
     }
 
     #[test]
-    fn lint_config_discovery_is_bounded_and_skips_untrusted_files() {
+    fn lint_config_discovery_checks_ownership_only_above_the_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("checkout");
         let rules = checkout.join("rules");
         std::fs::create_dir_all(&rules).unwrap();
         std::fs::write(rules.join("r.yml"), "title: t\n").unwrap();
-        let above = write_config(dir.path(), ".rsigma-lint.yml", "disabled_rules: [x]\n");
+        let shared = write_config(dir.path(), ".rsigma-lint.yml", "disabled_rules: [x]\n");
+        let mut foreign = trust::FakeProbe::default();
+        foreign
+            .facts
+            .insert(std::fs::canonicalize(&shared).unwrap(), other_owner());
         let probe = trust::FakeProbe::default();
+
         assert_eq!(
             find_lint_config_in(&rules.join("r.yml"), None, &probe),
-            LintConfigSearch::Found(above.clone())
+            LintConfigSearch::Found(shared.clone())
         );
+        assert!(matches!(
+            find_lint_config_in(&rules, None, &foreign),
+            LintConfigSearch::Skipped(..)
+        ));
         assert_eq!(
             find_lint_config_in(&rules, Some(&checkout), &probe),
             LintConfigSearch::Missing
         );
+
         std::fs::create_dir(checkout.join(".git")).unwrap();
         assert_eq!(
             find_lint_config_in(&rules, None, &probe),
-            LintConfigSearch::Missing
+            LintConfigSearch::Found(shared.clone()),
+            "a config shared above several checkouts is still found"
         );
+        let LintConfigSearch::Skipped(path, reason) = find_lint_config_in(&rules, None, &foreign)
+        else {
+            panic!("a lint config another account owns above the checkout was used");
+        };
+        assert_eq!(path, shared);
+        assert!(reason.contains("owned by uid 1001"), "{reason}");
+
         let own = write_config(&checkout, ".rsigma-lint.yaml", "disabled_rules: [x]\n");
-        let mut probe = trust::FakeProbe::default();
-        probe
+        let mut checkout_owner = trust::FakeProbe::default();
+        checkout_owner
             .facts
             .insert(std::fs::canonicalize(&own).unwrap(), other_owner());
-        let LintConfigSearch::Skipped(path, reason) = find_lint_config_in(&rules, None, &probe)
-        else {
-            panic!("an untrusted lint config was used");
-        };
-        assert_eq!(path, own);
-        assert!(reason.contains("owned by uid 1001"), "{reason}");
+        assert_eq!(
+            find_lint_config_in(&rules, None, &checkout_owner),
+            LintConfigSearch::Found(own),
+            "a config inside the checkout is trusted like the rules it lints"
+        );
     }
 
     #[test]

@@ -494,7 +494,7 @@ fn config_discovery_stops_at_the_repository_root() {
 }
 
 #[test]
-fn lint_config_discovery_stops_at_the_repository_root() {
+fn lint_config_discovery_keeps_shared_configs_and_relative_starts() {
     let layout = layout();
     fs::create_dir_all(layout.project.join(".git")).unwrap();
     fs::write(
@@ -506,9 +506,15 @@ fn lint_config_discovery_stops_at_the_repository_root() {
     let rules = rules.to_str().unwrap();
     let output = layout.run(&["rule", "lint", rules]);
     assert!(
-        !stderr(&output).contains("Loaded lint config"),
-        "{}",
+        stderr(&output).contains("Loaded lint config"),
+        "a config shared above the checkout is used: {}",
         stderr(&output)
+    );
+    let relative = layout.run(&["rule", "lint", "rules"]);
+    assert!(
+        !stderr(&relative).contains("Loaded lint config"),
+        "a relative path is searched no higher than the working directory: {}",
+        stderr(&relative)
     );
 
     fs::write(
@@ -516,17 +522,17 @@ fn lint_config_discovery_stops_at_the_repository_root() {
         "disabled_rules: []\n",
     )
     .unwrap();
-    let output = layout.run(&["rule", "lint", rules]);
+    let relative = layout.run(&["rule", "lint", "rules"]);
     assert!(
-        stderr(&output).contains("Loaded lint config"),
+        stderr(&relative).contains("Loaded lint config: .rsigma-lint.yml"),
         "{}",
-        stderr(&output)
+        stderr(&relative)
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn a_lint_config_other_users_may_write_is_skipped() {
+fn a_lint_config_other_users_may_write_is_skipped_outside_the_checkout() {
     use std::os::unix::fs::PermissionsExt;
     let layout = layout();
     let config = layout.project.join(".rsigma-lint.yml");
@@ -536,6 +542,26 @@ fn a_lint_config_other_users_may_write_is_skipped() {
     assert!(
         stderr(&output).contains("warning: skipping lint config")
             && stderr(&output).contains("the file is writable by all users"),
+        "{}",
+        stderr(&output)
+    );
+
+    fs::create_dir_all(layout.project.join(".git")).unwrap();
+    let output = layout.run(&["rule", "lint", "rules"]);
+    assert!(
+        stderr(&output).contains("Loaded lint config"),
+        "a config inside the checkout is trusted like the rules: {}",
+        stderr(&output)
+    );
+
+    fs::remove_file(&config).unwrap();
+    let above = layout.project.parent().unwrap().join(".rsigma-lint.yml");
+    fs::write(&above, "disabled_rules: [missing_description]\n").unwrap();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o666)).unwrap();
+    let rules = layout.project.join("rules");
+    let output = layout.run(&["rule", "lint", rules.to_str().unwrap()]);
+    assert!(
+        stderr(&output).contains("warning: skipping lint config"),
         "{}",
         stderr(&output)
     );

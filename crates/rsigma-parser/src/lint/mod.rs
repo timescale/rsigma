@@ -1499,21 +1499,29 @@ impl LintConfig {
     /// Find the nearest `.rsigma-lint.yml` (or `.rsigma-lint.yaml`) in
     /// `start_path` (a file's directory, or a directory) or an ancestor.
     ///
-    /// The walk ends after a repository root (a directory holding `.git`,
-    /// `.hg`, or `.svn`) and after the user's home directory, and on Unix
-    /// before it would cross into another filesystem, so a file above the
-    /// checkout, which another account may have written, is not picked up.
+    /// A relative `start_path` is searched no higher than the working
+    /// directory. The walk also ends after the user's home directory, and on
+    /// Unix before it would cross into another filesystem, so a file in a
+    /// shared directory above the home directory or a mount is not picked
+    /// up. Callers that read files other accounts can write should check the
+    /// owner of what this returns.
     pub fn find_in_ancestors(start_path: &Path) -> Option<std::path::PathBuf> {
         let dir = if start_path.is_file() {
             start_path.parent()?
         } else {
             start_path
         };
-        let dir = std::path::absolute(dir).ok()?;
+        let on_disk = |dir: &Path| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".").to_path_buf()
+            } else {
+                dir.to_path_buf()
+            }
+        };
         let home = std::env::home_dir().and_then(|home| std::fs::canonicalize(home).ok());
-        let device = device_of(&dir);
+        let device = device_of(&on_disk(dir));
 
-        let mut current = dir.as_path();
+        let mut current = dir;
         loop {
             let candidate = current.join(".rsigma-lint.yml");
             if candidate.is_file() {
@@ -1523,14 +1531,11 @@ impl LintConfig {
             if candidate_yaml.is_file() {
                 return Some(candidate_yaml);
             }
-            let repository_root = [".git", ".hg", ".svn"]
-                .iter()
-                .any(|name| std::fs::symlink_metadata(current.join(name)).is_ok());
-            if repository_root || (home.is_some() && std::fs::canonicalize(current).ok() == home) {
+            if home.is_some() && std::fs::canonicalize(on_disk(current)).ok() == home {
                 return None;
             }
             current = current.parent()?;
-            if device_of(current) != device {
+            if device_of(&on_disk(current)) != device {
                 return None;
             }
         }
@@ -1758,21 +1763,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lint_config_discovery_stops_at_a_repository_root() {
+    fn lint_config_discovery_finds_a_config_shared_above_a_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("checkout");
         let rules = checkout.join("rules");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
         std::fs::create_dir_all(&rules).unwrap();
-        let above = dir.path().join(".rsigma-lint.yml");
-        std::fs::write(&above, "disabled_rules: []\n").unwrap();
-        assert_eq!(LintConfig::find_in_ancestors(&rules), Some(above.clone()));
-        for marker in [".git", ".hg", ".svn"] {
-            std::fs::create_dir(checkout.join(marker)).unwrap();
-            assert_eq!(LintConfig::find_in_ancestors(&rules), None, "{marker}");
-            std::fs::remove_dir(checkout.join(marker)).unwrap();
-        }
-        std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
-        assert_eq!(LintConfig::find_in_ancestors(&rules), None);
+        let shared = dir.path().join(".rsigma-lint.yml");
+        std::fs::write(&shared, "disabled_rules: []\n").unwrap();
+        assert_eq!(LintConfig::find_in_ancestors(&rules), Some(shared));
         let own = checkout.join(".rsigma-lint.yaml");
         std::fs::write(&own, "disabled_rules: []\n").unwrap();
         assert_eq!(LintConfig::find_in_ancestors(&rules), Some(own));
