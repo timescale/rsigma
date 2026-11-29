@@ -193,6 +193,7 @@ while let Some(obj) = stream.next().await {
 - `TaxiiTimestamp::adjust_seconds` and `adjust_micros` saturate at the RFC 3339 range; `checked_adjust_*` return `None` instead. Digits past the microsecond are dropped at parse.
 - Every paginated call, including the streams and `ingest_collection`, ends with `RepeatedPaginationCursor` when a page does not advance the filter.
 - Envelope pages are parsed on the Tokio blocking pool, and paging reads `X-TAXII-Date-Added-Last` without copying the page. {{ added "unreleased" }}
+- Each objects page must parse within the client's `timeout`, or within `ParseOptions::deadline` when that is earlier; a page past it fails with `TaxiiError::StixParseError(ParseError::DeadlineExceeded)`. Other JSON responses over 64 KiB (discovery, collections, manifests, versions, status) are parsed on the blocking pool too. {{ added "unreleased" }}
 
 ```bash
 cargo test -p rstix --features taxii --test taxii_client
@@ -239,8 +240,8 @@ Four optional feature flags (each implies `serde`; `store-fs` also implies `stor
 | Feature | Key API | Highlights |
 | ------- | ------- | ---------- |
 | `graph` | `StixGraph`, `RelationshipExpander` | `StixGraph::from_bundle`, sighting + relationship SRO edges, `in_refs`/incoming traversal, `EdgeTraversal` chain, `expand_from`, `unresolved_references` |
-| `marking` | `MarkingResolver`, `TlpV2Level` | Effective TLP (incl. AMBER+STRICT), granular selector resolution, `permits_disclosure`, `EffectiveMarking::language_tags` |
-| `store` | `StixStore`, `MemoryStore` | Type-indexed queries, full-text search, pagination, export/delete, SCO fingerprint conflicts in `ImportReport`. `StixQuery::text_match` compares `text_search` as a substring (the default), a token bounded by characters other than letters, digits, `_`, `-`, and non-ASCII, or an exact indexed value. A query filters borrowed objects and clones only the returned page. `StixStore::contains` checks for an id without cloning. `import_objects` and `import_bundle` report the fingerprint conflicts of the SCOs they import, so paginated ingest lists each conflict once. {{ added "unreleased" }} |
+| `marking` | `MarkingResolver`, `TlpV2Level` | Effective TLP (incl. AMBER+STRICT), granular selector resolution, `permits_disclosure`, `EffectiveMarking::language_tags`. Disclosure fails closed: see [Marking resolution](#marking-resolution). `permits_property_disclosure`, `EffectiveMarking::permits_disclosure`, `is_resolved`, `unrecognized_tlp_refs`, and `invalid_marking_refs`. {{ added "unreleased" }} |
+| `store` | `StixStore`, `MemoryStore` | Type-indexed queries, full-text search, pagination, export/delete, SCO fingerprint conflicts in `ImportReport`. `StixQuery::text_match` compares `text_search` as a substring (the default), a token bounded by characters other than letters, digits, `_`, `-`, and non-ASCII, or an exact indexed value. A query filters borrowed objects and clones only the returned page. `StixStore::contains` checks for an id without cloning. `import_objects` and `import_bundle` report the fingerprint conflicts of the SCOs they import, so paginated ingest lists each conflict once. {{ added "unreleased" }} Versions of an SDO, SRO, or custom object are kept in `modified` order: storing a version whose `modified` time is already stored deduplicates or replaces it, and an older version joins the history without becoming the latest, so importing a collection's history again cannot bring back a revoked object. {{ added "unreleased" }} |
 | `store-fs` | `FsStore` | Filesystem-backed durable store (implies `store`). Open and `reload_from_disk` skip a file they cannot read or parse and list it in `LoadReport` (`load_report()`); the other files still load. A write whose stored form would not parse back under the store's `ParseOptions` is refused with `StoreError::NotReloadable`. {{ added "unreleased" }} |
 
 ```rust
@@ -257,6 +258,20 @@ store.import_bundle(&bundle)?;
 ```
 
 Acceptance: `cargo test -p rstix --features graph --test graph`; `--features marking --test marking`; `--features store --test store`; `--features store-fs --test store_fs`.
+
+### Marking resolution
+
+{{ added "unreleased" }}
+
+`MarkingResolver` reads the TLP level of every marking an object carries and refuses disclosure whenever it cannot tell what a marking allows:
+
+- The nine predefined TLP 1.x and 2.0 marking-definition ids resolve to their levels from a built-in table, whether or not the bundle holds their definitions, so a bundle parsed with `ParseOptions::interop_bundle()` or built with `Bundle::from_objects` still gets TLP:RED and TLP:AMBER+STRICT right. A definition stored under one of those ids cannot change its level.
+- A custom marking definition claims a TLP level through the TLP 2.0 extension, a legacy `tlp` definition, or a name starting with `TLP:`. When the claimed level is not one of CLEAR (or WHITE), GREEN, AMBER, AMBER+STRICT, or RED, the ref is listed in `EffectiveMarking::unrecognized_tlp_refs`.
+- A ref that neither the bundle nor the predefined table resolves is listed in `EffectiveMarking::unresolved_marking_refs`. Markings on a marking definition apply to the objects that use it, transitively, and their refs must resolve too.
+- On a custom object, an `object_marking_refs` entry that is not a marking-definition id, or a `granular_markings` entry that does not parse, is listed as written in `EffectiveMarking::invalid_marking_refs`. Parsing rejects both on typed objects.
+- `EffectiveMarking::is_resolved` is false while any of those lists is non-empty, and `EffectiveMarking::permits_disclosure` then returns false whatever the level.
+- `MarkingResolver::permits_disclosure` counts the object-level markings and every granular marking, since disclosing an object discloses each marked property. `permits_property_disclosure` checks only the content a selector picks out.
+- `effective_for_selector` (and `effective_for_property`) combines the object-level markings with the granular markings whose selectors cover the selector; the most restrictive level wins, so a granular marking cannot lower an object-level one. Selectors resolve against the object together with the custom (`x_*`) and extension properties the bundle captured for it, the view parse-time validation checks them against.
 
 Full API and invariant tables: [crate README](https://github.com/timescale/rsigma/blob/main/crates/rstix/README.md).
 
@@ -350,7 +365,8 @@ See [Graph + Marking + Store](#rstix-graph-marking-store) and [TAXII Client](#rs
 | `max_bundle_bytes` | 256 MiB | Max bytes read from a stream or checked for a string parse. |
 | `max_object_count` | `usize::MAX` | Max objects in one bundle. |
 | `allow_custom` | `false` | Unknown `type` → error unless registered or allowed. |
-| `decode_email_encoded_words` | `true` | Decode RFC 2047 encoded-words in `email-message` headers while parsing. Turn off for STIX JSON whose values are already decoded. {{ added "unreleased" }} |
+| `decode_email_encoded_words` | `true` | Decode RFC 2047 encoded-words in `email-message` headers while parsing. Turn off for STIX JSON whose values are already decoded. Decoding takes time linear in the header's length. {{ added "unreleased" }} |
+| `deadline` | `None` | Stop the parse with `ParseError::DeadlineExceeded` once this `Instant` has passed. Checked before each object and before reference validation. `FsStore` drops it, since every later reload would pass it. Set it with `ParseOptions::deadline(instant)`. {{ added "unreleased" }} |
 
 ### Navigation
 

@@ -75,7 +75,7 @@ sources:
     extract: <expression>     # optional
     refresh: <once|<duration>|watch|push|on_demand>
     required: <true|false>    # default true
-    timeout: <duration>       # default 30s for http/command
+    timeout: <duration>       # default 30s; also bounds the parse
     poll_timeout: <duration>  # taxii type only; default 5m
     on_error: <use_cached|fail|use_default>
     default: <value>          # required if on_error=use_default
@@ -122,6 +122,7 @@ Reads a local file, parses it according to `format`, applies `extract` if set, a
 | `format` | enum | yes | `json`, `yaml`, `lines`, `csv`, or `stix`. |
 | `extract` | string or object | no | Filter applied after parsing. Rejected when `format` is `stix`. |
 | `stix` | object | no | Options for `format: stix`. See [format: stix](#format-stix). |
+| `timeout` | duration | no | How long parsing the file may take. Default `30s`. See [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
 
 `refresh: watch` is only valid for file sources (uses `notify`). For other refresh policies, file behaves like the others.
 
@@ -168,7 +169,7 @@ A POST query with a request body:
 | `format` | enum | yes | `json`, `yaml`, `lines`, `csv`, or `stix`. |
 | `extract` | string or object | no | Filter applied after parsing. Rejected when `format` is `stix`. |
 | `stix` | object | no | Options for `format: stix`. See [format: stix](#format-stix). |
-| `timeout` | duration | no | Request timeout. Default `30s`. |
+| `timeout` | duration | no | Request timeout. Default `30s`. The response's parse gets the same time again; see [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
 | `max_body_size` | bytes | no | Per-source override for the 10 MiB response body cap. A positive integer. {{ added "0.28.0" }} |
 
 ### `command`
@@ -189,7 +190,7 @@ Runs a local executable, captures stdout, parses it according to `format`. Usefu
 | `command` | array of strings | yes | argv array. First element is the executable. |
 | `format` | enum | yes | `json`, `yaml`, `lines`, or `csv`. |
 | `extract` | string or object | no | Filter applied after parsing. |
-| `timeout` | duration | no | Execution wall-clock cap. Default `30s`. |
+| `timeout` | duration | no | Execution wall-clock cap. Default `30s`. Parsing stdout gets the same time again; see [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
 | `max_stdout` | bytes | no | Per-source override for the 10 MiB stdout cap. A positive integer. {{ added "0.28.0" }} |
 
 The runtime additionally caps stderr at 64 KiB regardless of `max_stdout`. Stderr is logged on failure but not parsed.
@@ -276,7 +277,7 @@ Polls a TAXII 2.1 collection and turns its indicators into the value described u
 | `auth.api_key_env` | string | no | Variable holding an API key. |
 | `auth.api_key_header` | string | no | Header for `api_key_env`. Default `X-API-Key`. |
 | `stix` | object | no | Same block as [`format: stix`](#format-stix). Omitted means every observable kind, no confidence floor, and a cap of 100000 active indicators. |
-| `timeout` | duration | no | Per-request timeout. Default 30s. |
+| `timeout` | duration | no | Per-request timeout. Default 30s. Each objects page must also parse within it, and so must the value built after the poll; see [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
 | `poll_timeout` | duration | no | Wall-clock cap on one poll, across its pages, preflight requests, and retries. Default `5m`. Must be greater than zero. {{ added "unreleased" }} |
 
 The first resolve reads the collection. Later resolves send `added_after` set to the previous poll's last `X-TAXII-Date-Added-Last` and merge what comes back. One poll reads at most `max_indicators` plus one page of objects, and at most the page budget that comes from that. When the server still has more, the poll keeps the pages it applied, logs a warning, and sets the cursor one microsecond before the last page's `X-TAXII-Date-Added-Last`. `added_after` is exclusive and objects on the next page can share that date, so the next refresh reads them again instead of skipping them. A collection larger than one poll therefore loads across refreshes. A poll fails when a budget stop cannot move the cursor (the last page has no added-date, or one added-date covers more objects than the budget), when a page repeats the cursor, or when HTTP 416 recovery would send the same filter again. A failed poll returns the error, keeps the pages it applied, and leaves the cached value and the cursor unchanged, so `on_error: use_cached` keeps serving the last good value and the next poll reads those pages again. The cursor lives in the process. After a restart the next poll is a full read.
@@ -298,6 +299,12 @@ The client follows the daemon egress policy, including for absolute URLs the ser
 | `stix` | `rstix` | A STIX 2.1 bundle. File and HTTP only. Requires `stix-source`. `extract` is rejected. See [format: stix](#format-stix). {{ added "0.28.0" }} |
 
 Every format is parsed on the blocking thread pool, so a large payload or STIX bundle does not stall the daemon's other work; a TAXII poll builds its value there as well. {{ added "unreleased" }}
+
+### Parse timeout
+
+{{ added "unreleased" }}
+
+A source's `timeout` (default `30s`) also bounds parsing what it fetched, counted from when the parse starts: the file a `file` source read, the response an `http` source received, a `command` source's stdout, and, for a TAXII source, building the value after the poll. A `nats` source's messages parse under the 30-second default. A parse past it fails that source with a timeout, `on_error` applies, and the other sources are not held up. A STIX bundle and the value built from it stop working at that point rather than finishing in the background, and a TAXII poll whose value build runs out of time keeps the pages it applied and its cursor, as a failed poll does. Each TAXII objects page must also parse within `timeout`.
 
 ### `format: stix`
 
@@ -499,6 +506,7 @@ Every dynamic source path enforces hard limits to bound resource consumption. Pe
 | Command execution timeout | `DEFAULT_COMMAND_TIMEOUT` | 30 s | `timeout` |
 | HTTP request timeout | (hard-coded default) | 30 s | `timeout` |
 | TAXII poll duration | `DEFAULT_TAXII_POLL_TIMEOUT` | 5 min | `poll_timeout` {{ added "unreleased" }} |
+| Payload parse duration | (hard-coded default) | 30 s | `timeout` ([Parse timeout](#parse-timeout)) {{ added "unreleased" }} |
 | Concurrent source resolves | `MAX_CONCURRENT_RESOLVES` | 8 (watchlists take no slot) | not configurable {{ added "unreleased" }} |
 | Refresh interval minimum | `MIN_REFRESH_INTERVAL` | 1 s | not configurable (lower values clamp with a warning) |
 | NATS message size cap | `MAX_SOURCE_RESPONSE_BYTES` | 10 MiB | not configurable |

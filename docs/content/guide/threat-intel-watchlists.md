@@ -146,6 +146,8 @@ sources:
 
 The first poll reads the collection. Later polls ask only for objects added since the last page. One poll reads a bounded number of pages. When the collection is larger, the daemon logs a warning and the next refresh continues from the last page's added date, so give a large collection a `refresh` duration rather than `once`. A poll that repeats its cursor, or that answers 416 for the same filter, fails instead of running without a bound. A failed poll keeps the previous value. The cursor is not stored, so a restart reads the collection again. An indicator stays in the value until the refresh after its `valid_until`. Indicators cut by the cap stay in memory up to twice the cap, so a freed slot can be filled from them. Expired and revoked ids are remembered only so an older copy cannot return.
 
+A feed must also parse within the source's `timeout` (default `30s`): each TAXII page, a `format: stix` file or response, and the value built from it. A feed that takes longer fails that source with a timeout, `on_error` applies, and the other sources are not held up, so raise `timeout` for a very large bundle. See [Parse timeout](../reference/dynamic-sources.md#parse-timeout). {{ added "unreleased" }}
+
 Field-by-field rules, the observable keys, and the JSON shape are in [Dynamic Sources](../reference/dynamic-sources.md#format-stix).
 
 ## From a TI report to a rule
