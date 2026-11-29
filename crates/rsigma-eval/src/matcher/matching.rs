@@ -1,5 +1,6 @@
 use regex::RegexSet;
 
+use super::budget;
 use super::candidates::{field_ref_matches, with_resolved_template};
 use super::helpers::{
     NumericOp, ascii_lowercase_cow, extract_timestamp_part, match_cidr, match_numeric_value,
@@ -153,8 +154,10 @@ impl CompiledMatcher {
                 template,
                 op,
                 case_insensitive,
-            } => with_resolved_template(template, event, *case_insensitive, |resolved| {
-                match_str_value(value, |s| resolved.matches(*op, s, *case_insensitive))
+            } => with_resolved_template(template, event, *case_insensitive, |resolved, steps| {
+                match_str_value(value, |s| {
+                    resolved.matches(*op, s, *case_insensitive, steps)
+                })
             }),
 
             // -- Timestamp --
@@ -172,7 +175,11 @@ impl CompiledMatcher {
             }
 
             // -- Negation --
-            CompiledMatcher::Not(inner) => !inner.matches(value, event),
+            CompiledMatcher::Not(inner) => {
+                let exceeded = budget::exceeded_count();
+                let matched = inner.matches(value, event);
+                !matched && budget::exceeded_count() == exceeded
+            }
 
             // -- Composite --
             CompiledMatcher::AnyOf(matchers) => matchers.iter().any(|m| m.matches(value, event)),
@@ -338,6 +345,7 @@ impl CompiledMatcher {
 mod tests {
     use super::*;
     use crate::event::JsonEvent;
+    use crate::matcher::budget;
     use crate::matcher::helpers::parse_expand_template;
     use crate::matcher::{ExpandPart, TimePart};
     use ipnet::IpNet;
@@ -1113,5 +1121,170 @@ mod tests {
         let event = JsonEvent::borrow(&e);
         // 2024-07-10T12:30:00Z = 1720614600
         assert!(m.matches(&EventValue::Int(1720614600), &event));
+    }
+
+    // =========================================================================
+    // Runtime placeholder budget
+    // =========================================================================
+
+    /// An event whose placeholders `a`, `b`, ... each hold `len` values
+    /// `a0`, `a1`, ...
+    fn arrays(names: &[&str], len: usize) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for name in names {
+            let values: Vec<String> = (0..len).map(|i| format!("{name}{i}")).collect();
+            map.insert((*name).to_string(), json!(values));
+        }
+        serde_json::Value::Object(map)
+    }
+
+    #[test]
+    fn four_array_placeholders_of_128_values_take_bounded_steps() {
+        let e = arrays(&["a", "b", "c", "d"], 128);
+        let event = JsonEvent::borrow(&e);
+        let near = "a127-b127-c127-x";
+        let padding = "C:\\Windows\\System32\\cmd.exe /c ";
+        let hit = "a5-b127-c64-d127";
+        for (op, miss, matched) in [
+            (IrStrOp::Exact, near.to_string(), hit.to_string()),
+            (
+                IrStrOp::Contains,
+                format!("{padding}{near} {padding}"),
+                format!("{padding}{hit} {padding}"),
+            ),
+            (
+                IrStrOp::StartsWith,
+                format!("{near} {padding}"),
+                format!("{hit} {padding}"),
+            ),
+            (
+                IrStrOp::EndsWith,
+                format!("{padding}{near}"),
+                format!("{padding}{hit}"),
+            ),
+        ] {
+            for case_insensitive in [true, false] {
+                let m = expand("%a%-%b%-%c%-%d%", op, case_insensitive);
+                assert!(!m.matches(&s(&miss), &event), "{op:?}");
+                let steps = budget::last_used();
+                // 128^4 combinations would be 268 million; the walk stays in
+                // the thousands.
+                assert!(steps < 20_000, "{op:?} {case_insensitive}: {steps} steps");
+                assert!(m.matches(&s(&matched), &event), "{op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_that_runs_out_of_budget_does_not_match_in_either_polarity() {
+        let e = arrays(&["a", "b"], 64);
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Exact, true);
+        let value = s("a3-b4");
+        let (matched, exceeded) = budget::scoped(10, || m.matches(&value, &event));
+        assert!(!matched);
+        assert_eq!(exceeded, 1);
+        let neq = CompiledMatcher::Not(Box::new(expand("%a%-%b%", IrStrOp::Exact, true)));
+        let (matched, exceeded) = budget::scoped(10, || neq.matches(&s("zz"), &event));
+        assert!(!matched, "neq of a run-out must not match");
+        assert_eq!(exceeded, 1);
+        let (matched, exceeded) = budget::scoped(1_000_000, || m.matches(&value, &event));
+        assert!(matched);
+        assert_eq!(exceeded, 0);
+        let (matched, _) = budget::scoped(1_000_000, || neq.matches(&s("zz"), &event));
+        assert!(matched);
+    }
+
+    #[test]
+    fn field_less_expand_shares_one_budget_across_event_values() {
+        let mut e = arrays(&["a", "b"], 64);
+        for i in 0..50 {
+            e[format!("f{i}")] = json!(format!("value {i}"));
+        }
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Contains, true);
+        let (matched, exceeded) = budget::scoped(500, || m.matches_keyword(&event));
+        assert!(!matched);
+        assert_eq!(exceeded, 1);
+        let negated = CompiledMatcher::Not(Box::new(expand("%a%-%b%", IrStrOp::Contains, true)));
+        let (matched, _) = budget::scoped(500, || negated.matches_keyword(&event));
+        assert!(!matched);
+    }
+
+    mod brute_force {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn fold(t: &str, case_insensitive: bool) -> String {
+            if case_insensitive {
+                t.to_lowercase()
+            } else {
+                t.to_string()
+            }
+        }
+
+        /// Every combination of the candidates, in template order.
+        fn combinations(slots: &[Vec<String>]) -> Vec<String> {
+            let mut out = vec![String::new()];
+            for (i, slot) in slots.iter().enumerate() {
+                let mut next = Vec::new();
+                for prefix in &out {
+                    for value in slot {
+                        let sep = if i == 0 { "" } else { "-" };
+                        next.push(format!("{prefix}{sep}{value}"));
+                    }
+                }
+                out = next;
+            }
+            out
+        }
+
+        fn op_strategy() -> impl Strategy<Value = IrStrOp> {
+            prop_oneof![
+                Just(IrStrOp::Exact),
+                Just(IrStrOp::Contains),
+                Just(IrStrOp::StartsWith),
+                Just(IrStrOp::EndsWith),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+            #[test]
+            fn expand_matches_the_brute_force_product(
+                slots in prop::collection::vec(
+                    prop::collection::vec("[aAb-]{0,3}", 1..4),
+                    2..5,
+                ),
+                haystack in "[aAbx-]{0,14}",
+                op in op_strategy(),
+                case_insensitive in any::<bool>(),
+            ) {
+                let names = ["a", "b", "c", "d"];
+                let mut map = serde_json::Map::new();
+                for (name, slot) in names.iter().zip(&slots) {
+                    map.insert((*name).to_string(), json!(slot));
+                }
+                let e = serde_json::Value::Object(map);
+                let event = JsonEvent::borrow(&e);
+                let template = names[..slots.len()]
+                    .iter()
+                    .map(|n| format!("%{n}%"))
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let h = fold(&haystack, case_insensitive);
+                let expected = combinations(&slots).iter().any(|c| {
+                    let c = fold(c, case_insensitive);
+                    match op {
+                        IrStrOp::Exact => h == c,
+                        IrStrOp::Contains => h.contains(&c),
+                        IrStrOp::StartsWith => h.starts_with(&c),
+                        IrStrOp::EndsWith => h.ends_with(&c),
+                    }
+                });
+                let m = expand(&template, op, case_insensitive);
+                prop_assert_eq!(m.matches(&s(&haystack), &event), expected);
+            }
+        }
     }
 }

@@ -5,7 +5,8 @@
 //! values on one or both sides at growing sizes (the candidate product for
 //! `expand`, and the pairwise, hash-set, and Aho-Corasick paths of
 //! `fieldref`). `matcher` runs the matchers alone, with throughput in array
-//! elements, and `matcher_compile` measures building them from a rule.
+//! elements, `expand_many` puts three and four array placeholders in one
+//! value, and `matcher_compile` measures building the matchers from a rule.
 //! `parse_json` compares event parsing with serde_json's.
 
 use std::hint::black_box;
@@ -209,6 +210,70 @@ fn bench_matcher(c: &mut Criterion) {
     g.finish();
 }
 
+/// Three and four array placeholders in one value, each with `len` values,
+/// against a value that matches every placeholder but the last, so every
+/// combination prefix is live. Throughput is in values per placeholder: an
+/// exact algorithm stays near linear, a product of the candidates would
+/// grow as its third or fourth power.
+fn bench_expand_many(c: &mut Criterion) {
+    let mut g = c.benchmark_group("expand_many");
+    g.sample_size(20);
+    for placeholders in [3usize, 4] {
+        let names: Vec<char> = ('a'..='d').take(placeholders).collect();
+        let template = names
+            .iter()
+            .map(|n| format!("%{n}%"))
+            .collect::<Vec<_>>()
+            .join("-");
+        for len in [8usize, 32, 128] {
+            let mut event = serde_json::Map::new();
+            for n in &names {
+                event.insert(n.to_string(), json!(list(&n.to_string(), len)));
+            }
+            let event = Value::Object(event);
+            let last = len - 1;
+            let near: String = names
+                .iter()
+                .take(placeholders - 1)
+                .map(|n| format!("{n}{last}"))
+                .chain(std::iter::once("x".to_string()))
+                .collect::<Vec<_>>()
+                .join("-");
+            let padding = "C:\\Windows\\System32\\cmd.exe /c ";
+            g.throughput(Throughput::Elements(len as u64));
+            for (op_name, op, value) in [
+                ("exact", IrStrOp::Exact, near.clone()),
+                (
+                    "contains",
+                    IrStrOp::Contains,
+                    format!("{padding}{near} {padding}"),
+                ),
+                (
+                    "startswith",
+                    IrStrOp::StartsWith,
+                    format!("{near} {padding}"),
+                ),
+                ("endswith", IrStrOp::EndsWith, format!("{padding}{near}")),
+            ] {
+                for (case, case_insensitive) in [("ci", true), ("cased", false)] {
+                    let matcher = CompiledMatcher::Expand {
+                        template: parse_expand_template(&template),
+                        op,
+                        case_insensitive,
+                    };
+                    let value = EventValue::Str(value.clone().into());
+                    let event = JsonEvent::borrow(&event);
+                    g.bench_function(
+                        BenchmarkId::new(format!("{placeholders}x_{op_name}_{case}"), len),
+                        |b| b.iter(|| black_box(matcher.matches(&value, &event))),
+                    );
+                }
+            }
+        }
+    }
+    g.finish();
+}
+
 /// Building the matchers, which happens once per rule.
 fn bench_matcher_compile(c: &mut Criterion) {
     let mut g = c.benchmark_group("matcher_compile");
@@ -237,6 +302,7 @@ criterion_group!(
     bench_fieldref,
     bench_parse_json,
     bench_matcher,
+    bench_expand_many,
     bench_matcher_compile
 );
 criterion_main!(benches);

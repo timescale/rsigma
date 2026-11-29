@@ -244,6 +244,7 @@ struct EngineSettings {
     match_detail: MatchDetailLevel,
     bloom_prefilter: bool,
     bloom_max_bytes: Option<usize>,
+    runtime_placeholder_budget: u64,
     #[cfg(feature = "daachorse-index")]
     cross_rule_ac: bool,
 }
@@ -256,6 +257,7 @@ impl EngineSettings {
             engine.set_bloom_max_bytes(budget);
         }
         engine.set_bloom_prefilter(self.bloom_prefilter);
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(self.cross_rule_ac);
     }
@@ -543,6 +545,8 @@ impl<L> SchemaRouter<L> {
                                 match_detail,
                                 bloom_prefilter: false,
                                 bloom_max_bytes: None,
+                                runtime_placeholder_budget:
+                                    crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
                                 #[cfg(feature = "daachorse-index")]
                                 cross_rule_ac: false,
                             },
@@ -614,6 +618,15 @@ impl<L> SchemaRouter<L> {
             engine.set_bloom_prefilter(enabled);
         }
         self.update_fallbacks(|settings| settings.bloom_prefilter = enabled);
+    }
+
+    /// Set the runtime placeholder budget of every per-schema engine (see
+    /// [`Engine::set_runtime_placeholder_budget`]).
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        for engine in &mut self.engines {
+            engine.set_runtime_placeholder_budget(steps);
+        }
+        self.update_fallbacks(|settings| settings.runtime_placeholder_budget = steps);
     }
 
     /// Set the bloom memory budget of every per-schema engine (see
@@ -720,6 +733,37 @@ impl<L> SchemaRouter<L> {
             .chain(fallbacks)
             .map(Engine::logsource_pruned_total)
             .sum()
+    }
+
+    /// Runtime placeholder matches that ran out of budget across every
+    /// per-schema engine.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        self.engines
+            .iter()
+            .chain(fallbacks)
+            .map(Engine::runtime_placeholder_budget_exceeded_total)
+            .sum()
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget, across
+    /// every per-schema engine.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        crate::BudgetRunOut::merge(
+            self.engines
+                .iter()
+                .chain(fallbacks)
+                .map(Engine::runtime_placeholder_budget_exceeded_rules),
+        )
     }
 
     /// Total evaluate calls with no extractable event logsource (fail-open)

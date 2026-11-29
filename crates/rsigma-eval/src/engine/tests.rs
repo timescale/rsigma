@@ -3088,3 +3088,133 @@ detection:
     engine.add_collection(&collection).unwrap();
     assert_eq!(engine.ir_rules.len(), 1);
 }
+
+const BUDGET_RULES: &str = r#"
+title: Shell Without Known Pair
+id: 00000000-0000-0000-0000-0000000000b1
+logsource: {category: process_creation, product: windows}
+detection:
+    selection:
+        Image|endswith: '\cmd.exe'
+    filter:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: selection and not filter
+---
+title: Known Pair Used
+id: 00000000-0000-0000-0000-0000000000b2
+logsource: {category: process_creation, product: windows}
+detection:
+    selection:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: selection
+"#;
+
+fn budget_event() -> serde_json::Value {
+    let users: Vec<String> = (0..64).map(|i| format!("user{i}")).collect();
+    let hosts: Vec<String> = (0..64).map(|i| format!("host{i}")).collect();
+    json!({
+        "Image": "C:\\Windows\\System32\\cmd.exe",
+        "CommandLine": "net use \\\\server user7@host9",
+        "users": users,
+        "hosts": hosts,
+    })
+}
+
+fn fired(engine: &Engine, event: &serde_json::Value) -> Vec<String> {
+    engine
+        .evaluate(&JsonEvent::borrow(event))
+        .iter()
+        .map(|m| m.header.rule_title.clone())
+        .collect()
+}
+
+#[test]
+fn a_run_out_fails_a_filter_open_and_does_not_match_a_selection() {
+    let collection = parse_sigma_yaml(BUDGET_RULES).unwrap();
+    let event = budget_event();
+
+    let mut engine = Engine::new();
+    engine.add_collection(&collection).unwrap();
+    assert_eq!(
+        engine.runtime_placeholder_budget(),
+        crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
+    );
+    assert_eq!(fired(&engine, &event), ["Known Pair Used"]);
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 0);
+
+    engine.set_runtime_placeholder_budget(50);
+    assert_eq!(fired(&engine, &event), ["Shell Without Known Pair"]);
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 2);
+
+    let events = [event.clone(), event.clone()];
+    let borrowed: Vec<JsonEvent> = events.iter().map(JsonEvent::borrow).collect();
+    let refs: Vec<&JsonEvent> = borrowed.iter().collect();
+    let batch = engine.evaluate_batch(&refs);
+    assert!(
+        batch
+            .iter()
+            .all(|r| r.len() == 1 && r[0].header.rule_title == "Shell Without Known Pair")
+    );
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 6);
+}
+
+#[test]
+fn the_budget_covers_injected_filters_correlations_and_cached_rules() {
+    let detection = parse_sigma_yaml(
+        r#"
+title: Shell
+id: 00000000-0000-0000-0000-0000000000b3
+logsource: {category: process_creation, product: windows}
+detection:
+    selection:
+        Image|endswith: '\cmd.exe'
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let filter = parse_sigma_yaml(
+        r#"
+title: Known Pairs
+logsource: {category: process_creation, product: windows}
+filter:
+    rules: [00000000-0000-0000-0000-0000000000b3]
+    selection:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: not selection
+"#,
+    )
+    .unwrap();
+    let event = budget_event();
+
+    let mut engine = Engine::new();
+    engine.add_collection(&detection).unwrap();
+    engine.apply_filter(&filter.filters[0]).unwrap();
+    assert!(fired(&engine, &event).is_empty());
+    engine.set_runtime_placeholder_budget(50);
+    assert_eq!(fired(&engine, &event), ["Shell"]);
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 1);
+
+    let mut cached = Engine::new();
+    cached.set_retain_hir(true);
+    cached
+        .add_collection(&parse_sigma_yaml(BUDGET_RULES).unwrap())
+        .unwrap();
+    let mut warm = Engine::new();
+    warm.load_hir(&cached.save_hir().unwrap()).unwrap();
+    warm.set_runtime_placeholder_budget(50);
+    assert_eq!(fired(&warm, &event), ["Shell Without Known Pair"]);
+    assert_eq!(warm.runtime_placeholder_budget_exceeded_total(), 2);
+
+    let mut correlation = crate::CorrelationEngine::new(crate::CorrelationConfig::default());
+    correlation
+        .add_collection(&parse_sigma_yaml(BUDGET_RULES).unwrap())
+        .unwrap();
+    correlation.set_runtime_placeholder_budget(50);
+    assert_eq!(correlation.runtime_placeholder_budget(), 50);
+    let result = correlation.process_event(&JsonEvent::borrow(&event));
+    assert_eq!(
+        crate::ProcessResultExt::detection_count(result.as_slice()),
+        1
+    );
+    assert_eq!(correlation.runtime_placeholder_budget_exceeded_total(), 2);
+}

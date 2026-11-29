@@ -5,10 +5,12 @@
 //! [`EventValue`](crate::event::EventValue) from the event with no
 //! dynamic dispatch or allocation.
 
+pub(crate) mod budget;
 mod candidates;
 mod helpers;
 mod matching;
 
+pub use budget::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET;
 pub use helpers::{ascii_lowercase_cow, parse_expand_template, sigma_string_to_regex};
 
 use aho_corasick::AhoCorasick;
@@ -302,7 +304,11 @@ impl CompiledMatcher {
                 children,
                 mode: GroupMode::All,
             } => children.iter().all(|m| m.matches_keyword(event)),
-            CompiledMatcher::Not(inner) => !inner.matches_keyword(event),
+            CompiledMatcher::Not(inner) => {
+                let exceeded = budget::exceeded_count();
+                let matched = inner.matches_keyword(event);
+                !matched && budget::exceeded_count() == exceeded
+            }
             CompiledMatcher::AnyOf(children) if children.iter().any(Self::reads_event) => {
                 children.iter().any(|m| m.matches_keyword(event))
             }
@@ -310,11 +316,14 @@ impl CompiledMatcher {
                 template,
                 op,
                 case_insensitive,
-            } => {
-                candidates::with_resolved_template(template, event, *case_insensitive, |resolved| {
-                    event.any_string_value(&|s| resolved.matches(*op, s, *case_insensitive))
-                })
-            }
+            } => candidates::with_resolved_template(
+                template,
+                event,
+                *case_insensitive,
+                |resolved, steps| {
+                    event.any_string_value(&|s| resolved.matches(*op, s, *case_insensitive, steps))
+                },
+            ),
             _ => event.any_string_value(&|s| self.matches_str(s)),
         }
     }

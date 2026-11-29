@@ -36,6 +36,10 @@ pub fn compile_to_compiled(ir: &IrRule) -> Result<CompiledRule> {
         .and_then(|v| v.as_str())
         == Some("true");
 
+    let reads_runtime_placeholders = detections
+        .values()
+        .any(CompiledDetection::reads_runtime_placeholders);
+
     Ok(CompiledRule {
         title: ir.metadata.title.clone(),
         id: ir.metadata.id.clone(),
@@ -49,6 +53,7 @@ pub fn compile_to_compiled(ir: &IrRule) -> Result<CompiledRule> {
         conditions,
         include_event,
         custom_attributes: Arc::new(ir.metadata.custom_attributes.clone()),
+        reads_runtime_placeholders,
     })
 }
 

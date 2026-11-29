@@ -80,6 +80,9 @@ pub struct CompiledRule {
     /// and pipeline `SetCustomAttribute` additions). Propagated to match
     /// results. Wrapped in `Arc` so per-match cloning is a pointer bump.
     pub custom_attributes: Arc<HashMap<String, serde_json::Value>>,
+    /// Whether a detection holds a runtime placeholder, which the engine
+    /// then evaluates under its placeholder budget.
+    pub(crate) reads_runtime_placeholders: bool,
 }
 
 /// A compiled detection definition.
@@ -171,6 +174,37 @@ impl RuntimePlaceholderRule {
     }
 }
 
+/// A rule whose runtime placeholder matches ran out of their step budget,
+/// as listed by [`Engine::runtime_placeholder_budget_exceeded_rules`](crate::Engine::runtime_placeholder_budget_exceeded_rules).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BudgetRunOut {
+    /// The rule title.
+    pub title: String,
+    /// The rule id, when it has one.
+    pub id: Option<String>,
+    /// The evaluations of the rule, one per event, in which a runtime
+    /// placeholder match ran out.
+    pub evaluations: u64,
+}
+
+impl BudgetRunOut {
+    /// Merge lists from several engines: one entry per rule, with the sum of
+    /// its evaluations, in first-seen order.
+    pub fn merge(lists: impl IntoIterator<Item = Vec<BudgetRunOut>>) -> Vec<Self> {
+        let mut merged: Vec<BudgetRunOut> = Vec::new();
+        for entry in lists.into_iter().flatten() {
+            match merged
+                .iter_mut()
+                .find(|m| m.title == entry.title && m.id == entry.id)
+            {
+                Some(existing) => existing.evaluations += entry.evaluations,
+                None => merged.push(entry),
+            }
+        }
+        merged
+    }
+}
+
 impl CompiledRule {
     /// This rule's [`RuntimePlaceholderRule`] entry, or `None` when every
     /// placeholder was resolved.
@@ -201,6 +235,13 @@ impl CompiledRule {
 }
 
 impl CompiledDetection {
+    /// Whether this detection fills a placeholder from the event.
+    pub(crate) fn reads_runtime_placeholders(&self) -> bool {
+        let mut names = Vec::new();
+        self.collect_placeholders(&mut names);
+        !names.is_empty()
+    }
+
     /// Append the runtime placeholder names this detection uses to `out`.
     pub(crate) fn collect_placeholders<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {

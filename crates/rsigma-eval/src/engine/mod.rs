@@ -114,6 +114,16 @@ pub struct Engine<L = LogSourceExtractor> {
     /// Refuse rules and filters that fill `expand` placeholders from event
     /// fields. See [`Engine::set_reject_runtime_placeholders`].
     reject_runtime_placeholders: bool,
+    /// Steps one runtime placeholder match may take. See
+    /// [`Engine::set_runtime_placeholder_budget`].
+    runtime_placeholder_budget: u64,
+    /// Runtime placeholder matches that ran out of budget, surfaced via
+    /// [`Engine::runtime_placeholder_budget_exceeded_total`].
+    runtime_placeholder_budget_exceeded: AtomicU64,
+    /// The rules behind `runtime_placeholder_budget_exceeded`, keyed by title
+    /// and id, with their counts.
+    budget_exceeded_rules:
+        std::sync::Mutex<std::collections::BTreeMap<(String, Option<String>), u64>>,
     /// Witness-based inverted index from event shape to candidate rule
     /// indices. Rebuilt after every rule mutation (add, filter).
     rule_index: CandidateIndex,
@@ -195,6 +205,9 @@ impl<L> Engine<L> {
             match_detail: MatchDetailLevel::Off,
             filter_counter: 0,
             reject_runtime_placeholders: false,
+            runtime_placeholder_budget: crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+            runtime_placeholder_budget_exceeded: AtomicU64::new(0),
+            budget_exceeded_rules: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rule_index: CandidateIndex::empty(),
             bloom_index: FieldBloomIndex::empty(),
             bloom_prefilter: false,
@@ -420,6 +433,50 @@ impl<L> Engine<L> {
     /// Returns whether rules with runtime placeholders are refused.
     pub fn reject_runtime_placeholders(&self) -> bool {
         self.reject_runtime_placeholders
+    }
+
+    /// Set the steps one runtime placeholder match may take (default
+    /// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`](crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET)).
+    ///
+    /// A runtime placeholder match counts the candidates it reads, the
+    /// comparisons it makes, and the bytes and matches its automata scan.
+    /// A match that runs out stops and does not match, and neither does its
+    /// `neq` form, so under a condition's `not` the negated detection
+    /// matches: an event cannot exhaust the budget to make a filter
+    /// suppress a detection. Each run-out is counted in
+    /// [`runtime_placeholder_budget_exceeded_total`](Self::runtime_placeholder_budget_exceeded_total)
+    /// and logged, naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.runtime_placeholder_budget = steps;
+    }
+
+    /// The steps one runtime placeholder match may take.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.runtime_placeholder_budget
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget, with
+    /// the evaluations in which they did, ordered by title.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        let rules = self
+            .budget_exceeded_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rules
+            .iter()
+            .map(|((title, id), evaluations)| crate::BudgetRunOut {
+                title: title.clone(),
+                id: id.clone(),
+                evaluations: *evaluations,
+            })
+            .collect()
+    }
+
+    /// Rule evaluations, one per rule and event, in which a runtime
+    /// placeholder match ran out of budget, since the engine was created.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.runtime_placeholder_budget_exceeded
+            .load(Ordering::Relaxed)
     }
 
     /// Fail with [`EvalError::RuntimePlaceholder`] when runtime placeholders
@@ -748,6 +805,7 @@ impl<L> Engine<L> {
                 continue;
             }
             for (name, compiled) in &filter_detections {
+                rule.reads_runtime_placeholders |= compiled.reads_runtime_placeholders();
                 rule.detections
                     .insert(filter_detection_key(fc, name), compiled.clone());
             }
@@ -1019,7 +1077,18 @@ impl<L> Engine<L> {
         event: &E,
         bloom: &B,
     ) -> Option<EvaluationResult> {
-        let mut m = evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)?;
+        let mut m = if rule.reads_runtime_placeholders {
+            let (m, exceeded) =
+                crate::matcher::budget::scoped(self.runtime_placeholder_budget, || {
+                    evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)
+                });
+            if exceeded > 0 {
+                self.record_budget_exceeded(rule);
+            }
+            m?
+        } else {
+            evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)?
+        };
         if self.include_event
             && let Some(d) = m.as_detection_mut()
             && d.event.is_none()
@@ -1027,6 +1096,35 @@ impl<L> Engine<L> {
             d.event = Some(event.to_json());
         }
         Some(m)
+    }
+
+    /// Count one evaluation of `rule` in which a runtime placeholder match
+    /// ran out of budget, logging when the total reaches a power of two.
+    fn record_budget_exceeded(&self, rule: &CompiledRule) {
+        let after = self
+            .runtime_placeholder_budget_exceeded
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        *self
+            .budget_exceeded_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((rule.title.clone(), rule.id.clone()))
+            .or_insert(0) += 1;
+        if after.is_power_of_two() {
+            let id = rule
+                .id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            log::warn!(
+                "rule '{}'{id} ran out of its runtime placeholder budget of {} steps; the runtime \
+                 placeholder items that ran out do not match ({} run-outs so far)",
+                rule.title,
+                self.runtime_placeholder_budget,
+                after
+            );
+        }
     }
 
     /// Fold one event's residual logsource-conflict tally into the counter.

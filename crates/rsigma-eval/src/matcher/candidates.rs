@@ -6,6 +6,7 @@
 //! array holding none) cannot be compared, so the item does not match.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 use ahash::AHashSet;
 use aho_corasick::{
@@ -14,6 +15,7 @@ use aho_corasick::{
 use rsigma_ir::IrStrOp;
 
 use super::ExpandPart;
+use super::budget::Steps;
 use crate::event::{Event, EventValue};
 
 /// Above this many start offsets times candidates in a template, matching
@@ -194,7 +196,78 @@ pub(super) fn field_ref_matches(
 /// A template part with its placeholder resolved to candidates.
 pub(super) enum Segment<'t> {
     Literal(Cow<'t, str>),
-    Candidates(Vec<Cow<'t, str>>),
+    Candidates(Candidates<'t>),
+}
+
+/// The candidates of one placeholder, with the automaton or set that tests
+/// them, built on first use and kept for every value the template is
+/// matched against.
+pub(super) struct Candidates<'t> {
+    texts: Vec<Cow<'t, str>>,
+    /// The candidates' total length, which is what building an automaton or
+    /// set over them costs.
+    bytes: usize,
+    automaton: OnceCell<Option<AhoCorasick>>,
+    substrings: OnceCell<Option<SubstringSet>>,
+    exact: OnceCell<AHashSet<String>>,
+}
+
+impl<'t> Candidates<'t> {
+    pub(super) fn new(texts: Vec<Cow<'t, str>>) -> Self {
+        let bytes = texts.iter().map(|t| t.len() + 1).sum();
+        Self {
+            texts,
+            bytes,
+            automaton: OnceCell::new(),
+            substrings: OnceCell::new(),
+            exact: OnceCell::new(),
+        }
+    }
+
+    /// Every match of any candidate in `haystack`, overlapping.
+    fn automaton(&self, steps: &Steps) -> Option<&AhoCorasick> {
+        if self.automaton.get().is_none() && !steps.charge(self.bytes) {
+            return None;
+        }
+        self.automaton
+            .get_or_init(|| {
+                AhoCorasickBuilder::new()
+                    .kind(Some(AhoCorasickKind::ContiguousNFA))
+                    .build(self.texts.iter().map(|t| t.as_bytes()))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Whether `haystack` satisfies `op` against any candidate.
+    fn any(&self, op: IrStrOp, haystack: &str, steps: &Steps) -> bool {
+        let n = self.texts.len();
+        if op == IrStrOp::Exact {
+            if n <= 64 {
+                return steps.charge(n) && self.texts.iter().any(|t| t.as_ref() == haystack);
+            }
+            if self.exact.get().is_none() && !steps.charge(self.bytes) {
+                return false;
+            }
+            let set = self
+                .exact
+                .get_or_init(|| self.texts.iter().map(|t| t.to_string()).collect());
+            return steps.charge(1) && set.contains(haystack);
+        }
+        if n <= SUBSTRING_PAIRWISE_LIMIT {
+            return steps.charge(n) && self.texts.iter().any(|t| str_cmp(op, haystack, t));
+        }
+        if self.substrings.get().is_none() && !steps.charge(self.bytes) {
+            return false;
+        }
+        match self
+            .substrings
+            .get_or_init(|| SubstringSet::new(op, &self.texts))
+        {
+            Some(set) => steps.charge(haystack.len()) && set.matches(haystack),
+            None => steps.charge(n) && self.texts.iter().any(|t| str_cmp(op, haystack, t)),
+        }
+    }
 }
 
 /// An `expand` template resolved against one event, with every text
@@ -208,12 +281,13 @@ pub(super) enum ResolvedTemplate<'t> {
 }
 
 /// Whether `template`, resolved from `event`, satisfies `test`; `false` when
-/// a placeholder field is missing or has no candidates.
+/// a placeholder field is missing or has no candidates, and when the match
+/// runs out of its [budget](super::budget).
 pub(super) fn with_resolved_template(
     template: &[ExpandPart],
     event: &impl Event,
     case_insensitive: bool,
-    test: impl FnOnce(&ResolvedTemplate<'_>) -> bool,
+    test: impl FnOnce(&ResolvedTemplate<'_>, &Steps) -> bool,
 ) -> bool {
     let mut values = Vec::new();
     for part in template {
@@ -224,7 +298,10 @@ pub(super) fn with_resolved_template(
             }
         }
     }
-    ResolvedTemplate::resolve(template, &values, case_insensitive).is_some_and(|r| test(&r))
+    let steps = Steps::new();
+    let matched = ResolvedTemplate::resolve(template, &values, case_insensitive, &steps)
+        .is_some_and(|r| test(&r, &steps));
+    steps.finish(matched)
 }
 
 impl<'t> ResolvedTemplate<'t> {
@@ -234,6 +311,7 @@ impl<'t> ResolvedTemplate<'t> {
         template: &'t [ExpandPart],
         values: &'t [EventValue<'_>],
         case_insensitive: bool,
+        steps: &Steps,
     ) -> Option<Self> {
         let mut values = values.iter();
         if !values.clone().any(|v| matches!(v, EventValue::Array(_))) {
@@ -257,10 +335,10 @@ impl<'t> ResolvedTemplate<'t> {
                 ExpandPart::Placeholder(_) => {
                     let mut texts = Vec::new();
                     push_candidates(values.next()?, &mut texts);
-                    if texts.is_empty() {
+                    if texts.is_empty() || !steps.charge(texts.len()) {
                         return None;
                     }
-                    Segment::Candidates(lowered(texts, case_insensitive))
+                    Segment::Candidates(Candidates::new(lowered(texts, case_insensitive)))
                 }
             });
         }
@@ -268,15 +346,24 @@ impl<'t> ResolvedTemplate<'t> {
     }
 
     /// Whether `haystack` satisfies `op` against the resolved template.
-    pub(super) fn matches(&self, op: IrStrOp, haystack: &str, case_insensitive: bool) -> bool {
+    pub(super) fn matches(
+        &self,
+        op: IrStrOp,
+        haystack: &str,
+        case_insensitive: bool,
+        steps: &Steps,
+    ) -> bool {
+        if steps.exhausted() {
+            return false;
+        }
         let haystack = fold_if(Cow::Borrowed(haystack), case_insensitive);
         match self {
-            Self::Single(text) => str_cmp(op, &haystack, text),
+            Self::Single(text) => steps.charge(1) && str_cmp(op, &haystack, text),
             Self::Product(segments) => {
-                if let [Segment::Candidates(needles)] = segments.as_slice() {
-                    return any_pair(op, &[haystack], needles);
+                if let [Segment::Candidates(candidates)] = segments.as_slice() {
+                    return candidates.any(op, &haystack, steps);
                 }
-                product_matches(op, haystack.as_bytes(), segments)
+                product_matches(op, haystack.as_bytes(), segments, steps)
             }
         }
     }
@@ -287,19 +374,26 @@ impl<'t> ResolvedTemplate<'t> {
 ///
 /// Tracks the haystack offsets each prefix of the template can end at, so
 /// the work grows with the haystack and the candidates, not with the number
-/// of combinations.
-fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bool {
+/// of combinations: each segment costs at most the offsets times its
+/// candidates, or one automaton scan of the haystack and its matches.
+fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>], steps: &Steps) -> bool {
     let n = haystack.len();
     let anchored_start = matches!(op, IrStrOp::Exact | IrStrOp::StartsWith);
     let mut reach = vec![!anchored_start; n + 1];
     reach[0] = true;
     let mut next = vec![false; n + 1];
     for segment in segments {
+        if !steps.charge(n + 1) {
+            return false;
+        }
         next.fill(false);
         let mut any = false;
         let reached = reach.iter().filter(|&&r| r).count();
         match segment {
             Segment::Literal(text) => {
+                if !steps.charge(reached) {
+                    return false;
+                }
                 let text = text.as_bytes();
                 for start in reach_positions(&reach) {
                     if haystack[start..].starts_with(text) {
@@ -308,16 +402,13 @@ fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bo
                     }
                 }
             }
-            Segment::Candidates(texts) => {
-                let automaton = (reached.saturating_mul(texts.len()) > PAIRWISE_LIMIT)
-                    .then(|| {
-                        AhoCorasickBuilder::new()
-                            .kind(Some(AhoCorasickKind::ContiguousNFA))
-                            .build(texts.iter().map(|t| t.as_bytes()))
-                            .ok()
-                    })
-                    .flatten();
-                let Some(automaton) = automaton else {
+            Segment::Candidates(candidates) => {
+                let texts = &candidates.texts;
+                let pairs = reached.saturating_mul(texts.len());
+                if pairs <= PAIRWISE_LIMIT {
+                    if !steps.charge(pairs) {
+                        return false;
+                    }
                     for start in reach_positions(&reach) {
                         for text in texts {
                             if haystack[start..].starts_with(text.as_bytes()) {
@@ -326,22 +417,27 @@ fn product_matches(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bo
                             }
                         }
                     }
-                    if !any {
+                } else {
+                    let Some(automaton) = candidates.automaton(steps) else {
+                        return false;
+                    };
+                    if !steps.charge(n) {
                         return false;
                     }
-                    std::mem::swap(&mut reach, &mut next);
-                    continue;
-                };
-                for found in automaton.find_overlapping_iter(haystack) {
-                    if reach[found.start()] {
-                        next[found.end()] = true;
-                        any = true;
+                    for found in automaton.find_overlapping_iter(haystack) {
+                        if !steps.charge(1) {
+                            return false;
+                        }
+                        if reach[found.start()] {
+                            next[found.end()] = true;
+                            any = true;
+                        }
                     }
-                }
-                if texts.iter().any(|t| t.is_empty()) {
-                    for start in reach_positions(&reach) {
-                        next[start] = true;
-                        any = true;
+                    if texts.iter().any(|t| t.is_empty()) {
+                        for start in reach_positions(&reach) {
+                            next[start] = true;
+                            any = true;
+                        }
                     }
                 }
             }
@@ -368,6 +464,10 @@ fn reach_positions(reach: &[bool]) -> impl Iterator<Item = usize> + '_ {
 mod tests {
     use super::*;
 
+    fn product(op: IrStrOp, haystack: &[u8], segments: &[Segment<'_>]) -> bool {
+        product_matches(op, haystack, segments, &Steps::new())
+    }
+
     fn texts(items: &[&str]) -> Vec<Cow<'static, str>> {
         items.iter().map(|t| Cow::Owned((*t).to_owned())).collect()
     }
@@ -390,18 +490,12 @@ mod tests {
             };
             let segments = vec![
                 Segment::Literal(Cow::Borrowed("a")),
-                Segment::Candidates(candidates),
+                Segment::Candidates(Candidates::new(candidates)),
                 Segment::Literal(Cow::Borrowed("b")),
             ];
-            assert!(product_matches(IrStrOp::Exact, b"ab", &segments), "{label}");
-            assert!(
-                product_matches(IrStrOp::Contains, b"xxabyy", &segments),
-                "{label}"
-            );
-            assert!(
-                !product_matches(IrStrOp::Exact, b"axb", &segments),
-                "{label}"
-            );
+            assert!(product(IrStrOp::Exact, b"ab", &segments), "{label}");
+            assert!(product(IrStrOp::Contains, b"xxabyy", &segments), "{label}");
+            assert!(!product(IrStrOp::Exact, b"axb", &segments), "{label}");
         }
         let needles = many_with(&[""]);
         let haystacks: Vec<Cow<'_, str>> = (0..300).map(|i| Cow::Owned(format!("h{i}"))).collect();
@@ -414,34 +508,14 @@ mod tests {
     fn automaton_product_handles_overlaps_and_unicode() {
         let candidates = many_with(&["ä", "äa", "aä"]);
         let segments = vec![
-            Segment::Candidates(candidates.clone()),
+            Segment::Candidates(Candidates::new(candidates.clone())),
             Segment::Literal(Cow::Borrowed("-")),
-            Segment::Candidates(candidates),
+            Segment::Candidates(Candidates::new(candidates)),
         ];
-        assert!(product_matches(
-            IrStrOp::Exact,
-            "äa-aä".as_bytes(),
-            &segments
-        ));
-        assert!(product_matches(
-            IrStrOp::Exact,
-            "ä-n19".as_bytes(),
-            &segments
-        ));
-        assert!(product_matches(
-            IrStrOp::EndsWith,
-            "xxn3-ä".as_bytes(),
-            &segments
-        ));
-        assert!(!product_matches(
-            IrStrOp::Exact,
-            "äb-ä".as_bytes(),
-            &segments
-        ));
-        assert!(!product_matches(
-            IrStrOp::StartsWith,
-            "xä-ä".as_bytes(),
-            &segments
-        ));
+        assert!(product(IrStrOp::Exact, "äa-aä".as_bytes(), &segments));
+        assert!(product(IrStrOp::Exact, "ä-n19".as_bytes(), &segments));
+        assert!(product(IrStrOp::EndsWith, "xxn3-ä".as_bytes(), &segments));
+        assert!(!product(IrStrOp::Exact, "äb-ä".as_bytes(), &segments));
+        assert!(!product(IrStrOp::StartsWith, "xä-ä".as_bytes(), &segments));
     }
 }

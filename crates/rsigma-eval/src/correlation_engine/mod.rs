@@ -308,6 +308,28 @@ impl<L> CorrelationEngine<L> {
         self.engine.set_logsource_extractor(extractor);
     }
 
+    /// Forward to [`crate::Engine::set_runtime_placeholder_budget`].
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.engine.set_runtime_placeholder_budget(steps);
+    }
+
+    /// The steps one runtime placeholder match may take.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.engine.runtime_placeholder_budget()
+    }
+
+    /// Runtime placeholder matches that ran out of budget on the inner
+    /// engine.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.engine.runtime_placeholder_budget_exceeded_total()
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget on the
+    /// inner engine.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        self.engine.runtime_placeholder_budget_exceeded_rules()
+    }
+
     /// Total rule candidates pruned by logsource on the inner engine.
     pub fn logsource_pruned_total(&self) -> u64 {
         self.engine.logsource_pruned_total()
