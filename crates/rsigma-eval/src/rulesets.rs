@@ -93,6 +93,21 @@ pub struct RulesetUnit {
     pub field_set: RuleFieldSet,
 }
 
+/// Whether a ruleset bound to `bound` evaluates events of `tenant`: an
+/// unbound ruleset takes every event, and a bound one only events of a tenant
+/// it names, so an untenanted event reaches only unbound rulesets.
+pub fn ruleset_admits_tenant(bound: &[TenantId], tenant: Option<&TenantId>) -> bool {
+    bound.is_empty() || tenant.is_some_and(|tenant| bound.contains(tenant))
+}
+
+/// Whether a ruleset bound to `bound` is visible to a reader scoped to
+/// `reader`: a reader scoped to no tenant (an `all_tenants` caller, or a
+/// daemon without tenancy) sees every ruleset, and a scoped reader sees the
+/// unbound rulesets and those bound to its tenant.
+pub fn ruleset_visible_to(bound: &[TenantId], reader: Option<&TenantId>) -> bool {
+    reader.is_none() || ruleset_admits_tenant(bound, reader)
+}
+
 /// One ruleset's loaded rule counts and schema bindings, for status and stats.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RulesetStats {
@@ -433,8 +448,27 @@ impl RulesetEngines {
     /// Resolve a rule key across every unit. Differently overlaid copies of the
     /// same rule report [`RuleMetadataLookup::Ambiguous`].
     pub fn rule_metadata(&self, key: &str) -> RuleMetadataLookup {
+        self.collect_metadata(key, |_| true)
+    }
+
+    /// Resolve a rule key across the units that evaluate events of `tenant`
+    /// (see [`ruleset_admits_tenant`]), so documentation for one tenant's
+    /// incident never comes from a ruleset bound only to other tenants.
+    pub fn rule_metadata_for_tenant(
+        &self,
+        key: &str,
+        tenant: Option<&TenantId>,
+    ) -> RuleMetadataLookup {
+        self.collect_metadata(key, |unit| ruleset_admits_tenant(&unit.tenants, tenant))
+    }
+
+    fn collect_metadata(
+        &self,
+        key: &str,
+        include: impl Fn(&RulesetUnit) -> bool,
+    ) -> RuleMetadataLookup {
         let mut variants = Vec::new();
-        for unit in &self.units {
+        for unit in self.units.iter().filter(|unit| include(unit)) {
             match &unit.engine {
                 UnitEngine::Detection(engine) => engine.collect_rule_metadata(key, &mut variants),
                 UnitEngine::Correlation(engine) => engine.collect_rule_metadata(key, &mut variants),
@@ -909,8 +943,10 @@ impl RulesetEngines {
         self.introspect_filtered_for_tenant(id, group, None)
     }
 
-    /// Like [`introspect_filtered`](Self::introspect_filtered), keeping only
-    /// groups owned by `tenant` when it is set.
+    /// Like [`introspect_filtered`](Self::introspect_filtered), scoped to a
+    /// reader of `tenant` when it is set: only the rulesets visible to that
+    /// reader (see [`ruleset_visible_to`]) contribute definitions, and only
+    /// groups owned by `tenant` are kept.
     pub fn introspect_filtered_for_tenant(
         &self,
         id: Option<&str>,
@@ -918,7 +954,11 @@ impl RulesetEngines {
         tenant: Option<&TenantId>,
     ) -> BTreeMap<String, CorrelationIntrospection> {
         let mut out = BTreeMap::new();
-        for unit in &self.units {
+        for unit in self
+            .units
+            .iter()
+            .filter(|unit| ruleset_visible_to(&unit.tenants, tenant))
+        {
             let snapshot = match &unit.engine {
                 UnitEngine::Detection(_) => None,
                 UnitEngine::Correlation(engine) => {
@@ -975,9 +1015,7 @@ impl RulesetEngines {
                             .iter()
                             .any(|name| classifier.satisfies(schema, name))
                     });
-                let tenant_ok = unit.tenants.is_empty()
-                    || tenant.is_some_and(|tenant| unit.tenants.iter().any(|t| t == tenant));
-                schema_ok && tenant_ok
+                schema_ok && ruleset_admits_tenant(&unit.tenants, tenant)
             })
             .collect()
     }
@@ -1721,6 +1759,55 @@ detection:
 
         let skipped = engines.skipped_totals();
         assert_eq!(skipped[0].1, 2);
+    }
+
+    #[test]
+    fn tenant_admission_and_visibility() {
+        let a = TenantId::new("a").unwrap();
+        let b = TenantId::new("b").unwrap();
+        let bound = [a.clone()];
+        assert!(ruleset_admits_tenant(&[], None));
+        assert!(ruleset_admits_tenant(&[], Some(&b)));
+        assert!(ruleset_admits_tenant(&bound, Some(&a)));
+        assert!(!ruleset_admits_tenant(&bound, Some(&b)));
+        assert!(!ruleset_admits_tenant(&bound, None));
+        assert!(ruleset_visible_to(&bound, None));
+        assert!(ruleset_visible_to(&bound, Some(&a)));
+        assert!(!ruleset_visible_to(&bound, Some(&b)));
+        assert!(ruleset_visible_to(&[], Some(&b)));
+    }
+
+    #[test]
+    fn rule_metadata_for_a_tenant_reads_only_the_rulesets_it_reaches() {
+        let a = TenantId::new("a").unwrap();
+        let b = TenantId::new("b").unwrap();
+        let engines = RulesetEngines::new(
+            vec![
+                tenant_bound_unit("for-a", &["a"]),
+                tenant_bound_unit("for-b", &["b"]),
+            ],
+            None,
+        )
+        .unwrap();
+        let variants = |lookup: RuleMetadataLookup| lookup.variants().len();
+        assert_eq!(variants(engines.rule_metadata("whoami")), 1);
+        assert_eq!(
+            variants(engines.rule_metadata_for_tenant("whoami", Some(&a))),
+            1
+        );
+        assert_eq!(
+            variants(engines.rule_metadata_for_tenant("whoami", Some(&b))),
+            1
+        );
+        assert!(matches!(
+            engines.rule_metadata_for_tenant("whoami", None),
+            RuleMetadataLookup::Missing
+        ));
+        let c = TenantId::new("c").unwrap();
+        assert!(matches!(
+            engines.rule_metadata_for_tenant("whoami", Some(&c)),
+            RuleMetadataLookup::Missing
+        ));
     }
 
     #[test]

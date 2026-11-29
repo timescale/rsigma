@@ -1192,6 +1192,20 @@ impl RuntimeEngine {
         }
     }
 
+    /// Like [`rule_metadata`](Self::rule_metadata), resolving only against the
+    /// rulesets that evaluate events of `tenant`. Without rulesets there are no
+    /// tenant bindings, so this is the same as `rule_metadata`.
+    pub fn rule_metadata_for_tenant(
+        &self,
+        key: &str,
+        tenant: Option<&rsigma_eval::TenantId>,
+    ) -> RuleMetadataLookup {
+        match &self.engine {
+            EngineVariant::Rulesets(engines) => engines.rule_metadata_for_tenant(key, tenant),
+            _ => self.rule_metadata(key),
+        }
+    }
+
     /// Return the path from which rules are loaded.
     pub fn rules_path(&self) -> &Path {
         &self.rules_path

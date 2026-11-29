@@ -877,3 +877,164 @@ fn tenant_metrics_are_exported() {
         "{body}"
     );
 }
+
+/// Two rulesets over the same rules, one bound to each tenant, with differently
+/// overlaid documentation for the detection and the correlation.
+fn per_tenant_rulesets_config(dir: &Path) -> String {
+    for (name, variant) in [("a", "Variant A"), ("b", "Variant B")] {
+        std::fs::write(
+            dir.join(format!("overlay-{name}.yml")),
+            format!(
+                "- id: login-rule\n  set:\n    description: {variant} login documentation\n- id: many-logins\n  set:\n    description: {variant} correlation documentation\n"
+            ),
+        )
+        .unwrap();
+    }
+    let config = tenancy_config(dir, "");
+    let rules_source = format!("    sources: [\"{}\"]\n", yaml_path(&dir.join("rules")));
+    let rulesets = format!(
+        "rulesets:\n  ra:\n{rules_source}    overlays:\n      - file: \"{}\"\n  rb:\n{rules_source}    overlays:\n      - file: \"{}\"\n",
+        yaml_path(&dir.join("overlay-a.yml")),
+        yaml_path(&dir.join("overlay-b.yml")),
+    );
+    let config = config
+        .replacen(&format!("rulesets:\n  shared:\n{rules_source}"), &rulesets, 1)
+        .replace(
+            "  rulesets:\n    - shared\n",
+            "  rulesets:\n    - name: ra\n      tenants: [tenant-a]\n    - name: rb\n      tenants: [tenant-b]\n",
+        );
+    assert!(config.contains("tenants: [tenant-b]"), "{config}");
+    config
+}
+
+fn spawn_per_tenant_rulesets(dir: &Path) -> (DaemonProcess, tempfile::NamedTempFile) {
+    let config = temp_file(".yaml", &per_tenant_rulesets_config(dir));
+    let daemon = DaemonProcess::spawn_with_env(
+        &[
+            "engine",
+            "daemon",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--api-addr",
+            "127.0.0.1:0",
+        ],
+        &[
+            ("A_INGEST", A_INGEST),
+            ("B_INGEST", B_INGEST),
+            ("A_OPERATOR", A_OPERATOR),
+            ("ADMIN", ADMIN),
+        ],
+    );
+    (daemon, config)
+}
+
+/// The id of the one open incident `token` sees, waiting for it to clear
+/// `group_wait`.
+fn only_incident(daemon: &DaemonProcess, token: &str, query: &str) -> String {
+    poll_until(Duration::from_secs(10), || {
+        let (status, body) =
+            http_get_bearer(&daemon.url(&format!("/api/v1/incidents{query}")), token);
+        if status != 200 {
+            return None;
+        }
+        let listed: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let incidents = listed["incidents"].as_array()?;
+        let incident = incidents.first()?;
+        (incidents.len() == 1 && incident["bundle_ready"] == serde_json::json!(true))
+            .then(|| incident["incident_id"].as_str().unwrap().to_string())
+    })
+    .expect("an open incident")
+}
+
+#[test]
+fn each_tenants_bundle_documents_only_its_own_ruleset_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _config) = spawn_per_tenant_rulesets(dir.path());
+    let url = daemon.url("/api/v1/events");
+    for (token, user) in [(A_INGEST, "alice"), (B_INGEST, "bob")] {
+        for _ in 0..2 {
+            let (status, _) = http_post_bearer(&url, token, &event(user));
+            assert_eq!(status, 200);
+        }
+    }
+
+    let a = only_incident(&daemon, A_OPERATOR, "");
+    let b = only_incident(&daemon, ADMIN, "?tenant=tenant-b");
+    for (id, token, own, other) in [
+        (&a, A_OPERATOR, "Variant A", "Variant B"),
+        (&a, ADMIN, "Variant A", "Variant B"),
+        (&b, ADMIN, "Variant B", "Variant A"),
+    ] {
+        for format in ["json", "markdown"] {
+            let (status, body) = http_get_bearer(
+                &daemon.url(&format!("/api/v1/incidents/{id}/bundle?format={format}")),
+                token,
+            );
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(own), "{format}: {body}");
+            assert!(!body.contains(other), "{format}: {body}");
+            assert!(
+                !body.contains("differing documentation"),
+                "{format}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn correlation_definitions_of_another_tenants_ruleset_stay_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _config) = spawn_per_tenant_rulesets(dir.path());
+    let url = daemon.url("/api/v1/events");
+    for (token, user) in [(A_INGEST, "alice"), (B_INGEST, "bob")] {
+        let (status, _) = http_post_bearer(&url, token, &event(user));
+        assert_eq!(status, 200);
+    }
+    // Both tenants have a live group once each event has been processed.
+    poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get_bearer(&daemon.url("/api/v1/correlations/state"), ADMIN);
+        let state: serde_json::Value = serde_json::from_str(&body).ok()?;
+        (state["groups"].as_array()?.len() == 2).then_some(())
+    })
+    .expect("both tenants' correlation groups");
+
+    let rulesets_of = |body: &str, key: &str| -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        let mut names: Vec<String> = value[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ruleset"].as_str().unwrap_or_default().to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+
+    for path in [
+        "/api/v1/correlations",
+        "/api/v1/correlations/state",
+        "/api/v1/correlations/state?id=many-logins",
+        "/api/v1/correlations/state?group=bob",
+        "/api/v1/correlations/state?id=many-logins&group=alice",
+    ] {
+        let (status, body) = http_get_bearer(&daemon.url(path), A_OPERATOR);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(
+            !body.contains("rb") && !body.contains("bob"),
+            "{path}: {body}"
+        );
+        assert!(!body.contains("Variant B"), "{path}: {body}");
+        assert_eq!(rulesets_of(&body, "correlations"), ["ra"], "{path}: {body}");
+
+        let (status, body) = http_get_bearer(&daemon.url(path), ADMIN);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            rulesets_of(&body, "correlations"),
+            ["ra", "rb"],
+            "{path}: {body}"
+        );
+    }
+    let (_, body) = http_get_bearer(&daemon.url("/api/v1/correlations/state"), ADMIN);
+    assert_eq!(rulesets_of(&body, "groups"), ["ra", "rb"], "{body}");
+}

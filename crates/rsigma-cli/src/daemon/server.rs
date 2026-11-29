@@ -4551,9 +4551,7 @@ async fn list_rules(
     if let Some(tenant) = &tenant
         && ruleset_mode
     {
-        rulesets.retain(|ruleset| {
-            ruleset.tenants.is_empty() || ruleset.tenants.iter().any(|t| t == tenant)
-        });
+        rulesets.retain(|ruleset| rsigma_eval::ruleset_visible_to(&ruleset.tenants, Some(tenant)));
         // Counts and bindings describe only what this tenant can see, so a
         // shared binding does not reveal the other tenants it names.
         for ruleset in &mut rulesets {
@@ -4755,7 +4753,9 @@ async fn get_incident_bundle(
     // Each component is read in turn and released before the next is taken, so
     // assembling a bundle can never hold two of the daemon's locks at once.
     let keys: Vec<&str> = incident.rule_counts.keys().map(String::as_str).collect();
-    let metadata = state.processor.rule_metadata_batch(keys);
+    let metadata = state
+        .processor
+        .rule_metadata_batch_for_tenant(keys, incident.tenant_id.as_ref());
 
     let risk_snapshot = state.risk_swap.load_full();
     let risk = risk_snapshot
@@ -4867,28 +4867,11 @@ async fn list_correlations(
         Ok(tenant) => tenant,
         Err(response) => return response,
     };
-    let mut correlations = state
+    let correlations = state
         .processor
         .introspect_correlations_for_tenant(None, None, tenant.as_ref())
         .map(|s| s.correlations)
         .unwrap_or_default();
-    if let Some(tenant) = &tenant {
-        let allowed: std::collections::HashSet<String> = state
-            .processor
-            .ruleset_stats()
-            .into_iter()
-            .filter(|ruleset| {
-                ruleset.tenants.is_empty() || ruleset.tenants.iter().any(|t| t == tenant)
-            })
-            .map(|ruleset| ruleset.name.to_string())
-            .collect();
-        correlations.retain(|correlation| {
-            correlation
-                .ruleset
-                .as_deref()
-                .is_none_or(|ruleset| allowed.contains(ruleset))
-        });
-    }
     let count = correlations.len();
     Json(serde_json::json!({ "correlations": correlations, "count": count })).into_response()
 }
