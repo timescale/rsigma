@@ -27,30 +27,32 @@ fn is_hidden(c: char) -> bool {
         )
 }
 
-/// Whether the ASCII punctuation character at `chars[i]` can form markup.
+/// Whether the ASCII punctuation character at byte `i` of `bytes` can form
+/// markup.
 ///
 /// `,`, `;`, `/`, `?`, and `(` never do (brackets are always written as
 /// references, so a parenthesis cannot close a link). `.` does in a run
 /// (`...`), after `www` (an autolink), and after leading digits (an ordered
-/// list marker), as `)` does after leading digits. `-` does
-/// in a run (`--`) and at the start (a list marker or rule). `:` does at the
-/// start (a definition) and anywhere a word follows it (a URL scheme or an
-/// emoji shortcode). Everything else always may.
-fn is_markup(chars: &[char], i: usize, leading_digits: usize) -> bool {
-    let prev = i.checked_sub(1).map(|p| chars[p]);
-    let next = chars.get(i + 1).copied();
+/// list marker), as `)` does after leading digits. `-` does in a run (`--`)
+/// and at the start (a list marker or rule). `:` does at the start (a
+/// definition) and anywhere a word follows it (a URL scheme or an emoji
+/// shortcode). Everything else always may. Every character tested is ASCII,
+/// so neighbouring bytes stand for neighbouring characters.
+fn is_markup(bytes: &[u8], i: usize, leading_digits: usize) -> bool {
+    let prev = i.checked_sub(1).map(|p| bytes[p]);
+    let next = bytes.get(i + 1).copied();
     let after_leading_digits = i > 0 && i == leading_digits;
-    match chars[i] {
-        ',' | ';' | '/' | '?' | '(' => false,
-        ')' => after_leading_digits,
-        '.' => {
-            prev == Some('.')
-                || next == Some('.')
+    match bytes[i] {
+        b',' | b';' | b'/' | b'?' | b'(' => false,
+        b')' => after_leading_digits,
+        b'.' => {
+            prev == Some(b'.')
+                || next == Some(b'.')
                 || after_leading_digits
-                || (i >= 3 && chars[i - 3..i].iter().all(|c| c.eq_ignore_ascii_case(&'w')))
+                || (i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"www"))
         }
-        '-' => i == 0 || prev == Some('-') || next == Some('-'),
-        ':' => i == 0 || next.is_some_and(|c| c != ' '),
+        b'-' => i == 0 || prev == Some(b'-') || next == Some(b'-'),
+        b':' => i == 0 || next.is_some_and(|b| b != b' '),
         _ => true,
     }
 }
@@ -65,39 +67,65 @@ fn is_markup(chars: &[char], i: usize, leading_digits: usize) -> bool {
 /// either end are written as references so a reader does not trim them. NUL,
 /// which Markdown reads as U+FFFD, is written as U+FFFD.
 pub(crate) fn inline(value: &str) -> String {
-    let chars: Vec<char> = value
-        .chars()
-        .map(|c| if is_line_break(c) { ' ' } else { c })
-        .collect();
-    let first = chars.iter().position(|c| *c != ' ');
-    let last = chars.iter().rposition(|c| *c != ' ');
-    let leading_digits = chars.iter().take_while(|c| c.is_ascii_digit()).count();
+    let blank = |c: char| c == ' ' || is_line_break(c);
+    let bytes = value.as_bytes();
+    let start = value.find(|c| !blank(c)).unwrap_or(value.len());
+    let end = value
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !blank(*c))
+        .map_or(start, |(i, c)| i + c.len_utf8());
+    let leading_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     let mut out = String::with_capacity(value.len() + value.len() / 4);
-    for (i, &c) in chars.iter().enumerate() {
-        let edge = match (first, last) {
-            (Some(first), Some(last)) => i < first || i > last,
-            _ => true,
+    // Characters written as they are are copied a run at a time.
+    let mut copied = 0;
+    let mut next = 0;
+    while next < bytes.len() {
+        let i = next;
+        if bytes[i].is_ascii_alphanumeric() {
+            next += 1;
+            continue;
+        }
+        let Some(c) = value[i..].chars().next() else {
+            break;
+        };
+        next += c.len_utf8();
+        let mut escape = |out: &mut String, replacement: &dyn Fn(&mut String)| {
+            out.push_str(&value[copied..i]);
+            replacement(out);
+            copied = i + c.len_utf8();
         };
         match c {
-            ' ' if edge => out.push_str("&#x20;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
+            ' ' if i >= start && i < end => {}
+            c if blank(c) => {
+                let edge = i < start || i >= end;
+                escape(&mut out, &|out| {
+                    out.push_str(if edge { "&#x20;" } else { " " });
+                });
+            }
+            '<' => escape(&mut out, &|out| out.push_str("&lt;")),
+            '>' => escape(&mut out, &|out| out.push_str("&gt;")),
+            '&' => escape(&mut out, &|out| out.push_str("&amp;")),
             // `\[` opens LaTeX math in some readers.
-            '[' => out.push_str("&#91;"),
-            ']' => out.push_str("&#93;"),
-            ')' if is_markup(&chars, i, leading_digits) => out.push_str("&#41;"),
-            '\0' => out.push('\u{FFFD}'),
-            c if c.is_ascii_punctuation() && is_markup(&chars, i, leading_digits) => {
-                out.push('\\');
-                out.push(c);
+            '[' => escape(&mut out, &|out| out.push_str("&#91;")),
+            ']' => escape(&mut out, &|out| out.push_str("&#93;")),
+            ')' if is_markup(bytes, i, leading_digits) => {
+                escape(&mut out, &|out| out.push_str("&#41;"));
             }
-            c if is_hidden(c) => {
+            '\0' => escape(&mut out, &|out| out.push('\u{FFFD}')),
+            c if c.is_ascii_punctuation() && is_markup(bytes, i, leading_digits) => {
+                escape(&mut out, &|out| {
+                    out.push('\\');
+                    out.push(c);
+                });
+            }
+            c if is_hidden(c) => escape(&mut out, &|out| {
                 let _ = write!(out, "&#x{:X};", c as u32);
-            }
-            c => out.push(c),
+            }),
+            _ => {}
         }
     }
+    out.push_str(&value[copied..]);
     out
 }
 
@@ -115,17 +143,23 @@ const MAX_FENCE: usize = 32;
 /// [`MAX_FENCE`] (readers stop matching long fences) cannot be shown literally
 /// in a code span, so it is written as [`inline`] text instead.
 pub(crate) fn code(value: &str) -> String {
-    let value: String = value
-        .chars()
-        .map(|c| if is_line_break(c) { ' ' } else { c })
-        .collect();
-    if value.is_empty() || value.contains(is_hidden) {
+    let printable_ascii = value.bytes().all(|b| (0x20..0x7f).contains(&b));
+    let value: std::borrow::Cow<'_, str> = if !printable_ascii && value.contains(is_line_break) {
+        value
+            .chars()
+            .map(|c| if is_line_break(c) { ' ' } else { c })
+            .collect::<String>()
+            .into()
+    } else {
+        value.into()
+    };
+    if value.is_empty() || (!printable_ascii && value.contains(is_hidden)) {
         return inline(&value);
     }
     let mut longest = 0;
     let mut run = 0;
-    for c in value.chars() {
-        if c == '`' {
+    for &b in value.as_bytes() {
+        if b == b'`' {
             run += 1;
             longest = longest.max(run);
         } else {
@@ -135,13 +169,25 @@ pub(crate) fn code(value: &str) -> String {
     if longest >= MAX_FENCE {
         return inline(&value);
     }
-    let fence = "`".repeat(longest + 1);
-    let all_spaces = value.chars().all(|c| c == ' ');
+    let all_spaces = value.bytes().all(|b| b == b' ');
     let pad = value.starts_with('`')
         || value.ends_with('`')
         || (!all_spaces && value.starts_with(' ') && value.ends_with(' '));
-    let pad = if pad { " " } else { "" };
-    format!("{fence}{pad}{value}{pad}{fence}")
+    let mut out = String::with_capacity(value.len() + 2 * (longest + 2));
+    for _ in 0..=longest {
+        out.push('`');
+    }
+    if pad {
+        out.push(' ');
+    }
+    out.push_str(&value);
+    if pad {
+        out.push(' ');
+    }
+    for _ in 0..=longest {
+        out.push('`');
+    }
+    out
 }
 
 /// Escape a multi-line `value` as Markdown paragraphs.
