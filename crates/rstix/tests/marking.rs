@@ -466,6 +466,13 @@ fn malformed_marking_entries_on_a_custom_object_never_permit_disclosure() {
             true,
         ),
         (json!({ "granular_markings": [{ "selectors": [] }] }), true),
+        (
+            json!({ "granular_markings": [
+                { "selectors": ["name"], "marking_ref": "not-an-id" },
+                { "selectors": ["no_such_property"], "marking_ref": TLP2_GREEN_ID }
+            ] }),
+            true,
+        ),
     ] {
         let objects = vec![creator_identity(), custom(markings.clone())];
         let json = json!({

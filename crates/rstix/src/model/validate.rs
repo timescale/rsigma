@@ -728,19 +728,10 @@ pub fn validate_sco_string_encoding_pair(
 }
 
 /// Parse `granular_markings` from wire JSON (typed objects and custom objects).
-///
-/// Each entry is read on its own, so one that does not parse leaves the
-/// others in place.
 #[cfg(feature = "serde")]
 pub fn granular_markings_from_wire(wire: &serde_json::Value) -> Vec<GranularMarking> {
     wire.get("granular_markings")
-        .and_then(serde_json::Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
-                .collect()
-        })
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
         .unwrap_or_default()
 }
 
