@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Runtime `expand` placeholders, `fieldref` and array matching across eval and backends, continuous aggregates, and JSON numbers
+### Runtime `expand` placeholders, `fieldref` and array matching across eval and backends, continuous aggregates, and JSON numbers (#825)
 
 A `|expand` placeholder that no pipeline resolved was filled from the event with an empty string when the field was missing, `null`, an object, or an array. With `contains`, `startswith`, or `endswith`, the empty needle matched every value, so a `not` filter such as the SigmaHQ Certighost rules' `Attributes|contains|expand: '%known_cdcs%'` suppressed every hit, and a selection such as `proc_creation_win_userdomain_variable_enumeration`'s matched every `echo` command line ([sigmacatch#129](https://github.com/frack113/sigmacatch/issues/129)). An unresolved placeholder now makes the item not match, as `fieldref` does for a missing field. Numbers and booleans resolve to their text, a present empty string resolves to itself, and an array field resolves to each of its strings, numbers, and booleans at any depth, so the item matches when any value does; with several array placeholders every combination is tried, matched without building the combinations, so no size limit changes the result. `|expand|neq` matches an unresolved value. Field-less items such as `'|contains|expand': 'run %user%'` resolve from the event and search every event value, where they never matched before.
 
