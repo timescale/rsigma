@@ -546,6 +546,40 @@ async fn http_response_cache_eliminates_second_call() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http_response_cache_stays_bounded_under_unique_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"v": "x".repeat(4096)})))
+        .mount(&server)
+        .await;
+
+    let cache = HttpResponseCache::bounded(Duration::from_secs(3600), 20, 256 * 1024);
+    let enricher = Box::new(HttpEnricher::new(
+        "bounded".to_string(),
+        EnricherKind::Detection,
+        "out".to_string(),
+        "GET".to_string(),
+        format!("{}/r/${{detection.rule.id}}", server.uri()),
+        Vec::new(),
+        None,
+        Duration::from_secs(5),
+        OnError::Skip,
+        Scope::default(),
+        None,
+        http_client_for_test(),
+        cache.clone(),
+    )) as Box<dyn rsigma_runtime::Enricher>;
+    let pipeline = EnrichmentPipeline::new(vec![enricher], 8);
+    let mut results: Vec<_> = (0..200)
+        .map(|i| detection(&format!("rule-{i}"), "x"))
+        .collect();
+    pipeline.run(&mut results).await;
+    assert!(results.iter().all(|r| r.header.enrichments.is_some()));
+    assert!(cache.len() <= 20, "{}", cache.len());
+    assert!(cache.bytes() <= 256 * 1024, "{}", cache.bytes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_response_cache_never_crosses_tenants_in_a_header() {
     let server = MockServer::start().await;
     for tenant in ["a", "b"] {

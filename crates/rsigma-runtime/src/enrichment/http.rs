@@ -8,7 +8,8 @@
 //! so operators learn one mental model, not two.
 //!
 //! Optional in-memory response cache via [`super::http_cache::HttpResponseCache`]
-//! keyed on `(method, url, body, headers)` with configurable TTL. Mandatory
+//! keyed on a digest of `(method, url, body, headers)` with configurable TTL
+//! and entry and byte bounds. Mandatory
 //! in practice for rate-limited APIs (VirusTotal: 4 req/min free tier).
 //!
 //! When the 2xx body, after the optional extract, is `null`, the configured
@@ -250,7 +251,7 @@ impl HttpEnricher {
         self.miss_cache = if statuses.is_empty() {
             None
         } else {
-            Some(HttpResponseCache::new(self.cache.ttl()))
+            Some(self.cache.empty_like())
         };
         self.miss_status = statuses;
         self
@@ -411,7 +412,7 @@ impl Enricher for HttpEnricher {
         let status = resp.status();
         if self.miss_status.contains(&status.as_u16()) {
             if let Some(miss_cache) = &self.miss_cache {
-                miss_cache.insert(cache_key, Value::from(status.as_u16()));
+                miss_cache.insert_sized(cache_key, Value::from(status.as_u16()), 0);
             }
             return self.miss_status_outcome(result, status.as_u16());
         }
@@ -442,10 +443,10 @@ impl Enricher for HttpEnricher {
             kind: EnrichErrorKind::Parse(format!("JSON: {e}")),
         })?;
 
-        // Cache the parsed value before extract: a different enricher
-        // sharing the same URL with a different `extract` benefits from
-        // the cached upstream JSON.
-        self.cache.insert(cache_key, parsed.clone());
+        // Cache the parsed value before extract, since the extract may read
+        // the result. The response size is what counts against the budget.
+        self.cache
+            .insert_sized(cache_key, parsed.clone(), bytes.len());
 
         let extracted = self.maybe_extract(parsed, result).await?;
         self.inject_result(result, extracted);

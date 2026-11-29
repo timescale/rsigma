@@ -24,6 +24,7 @@ use rsigma_eval::TenantId;
 use super::dns::{
     DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_DNS_NEGATIVE_CACHE_TTL,
 };
+use super::http_cache::{DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES};
 #[cfg(feature = "mmdb-enrich")]
 use super::mmdb::DEFAULT_MMDB_CHECK_INTERVAL;
 use crate::{
@@ -239,9 +240,14 @@ pub struct EnricherConfig {
     /// minute.
     #[serde(default, with = "humantime_opt")]
     pub negative_cache_ttl: Option<Duration>,
-    /// `dns`: maximum number of cached responses. Defaults to 10000.
+    /// `http` / `dns`: maximum number of cached responses. Defaults to
+    /// 10000.
     #[serde(default)]
     pub cache_max_entries: Option<u64>,
+    /// `http`: maximum bytes of cached responses, counted as the size of
+    /// the response bodies. Defaults to 64 MiB.
+    #[serde(default)]
+    pub cache_max_bytes: Option<u64>,
 
     /// Keys the built-in schema does not recognize, kept as written so
     /// bespoke factories registered through
@@ -291,6 +297,8 @@ fn type_keys(type_name: &str) -> Option<&'static [&'static str]> {
             "headers",
             "body",
             "cache_ttl",
+            "cache_max_entries",
+            "cache_max_bytes",
             "extract",
             "extract_type",
             "default",
@@ -368,6 +376,7 @@ impl EnricherConfig {
         push(!self.nameservers.is_empty(), "nameservers");
         push(self.negative_cache_ttl.is_some(), "negative_cache_ttl");
         push(self.cache_max_entries.is_some(), "cache_max_entries");
+        push(self.cache_max_bytes.is_some(), "cache_max_bytes");
         keys
     }
 
@@ -771,6 +780,10 @@ pub fn build_enrichers_full(
     Ok(pipeline)
 }
 
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 /// State shared by every [`build_one`] call in one
 /// [`build_enrichers_full`] invocation.
 struct BuildContext<'a> {
@@ -849,6 +862,18 @@ fn validate_values(cfg: &EnricherConfig) -> Result<(), EnrichersConfigError> {
         });
     }
     if cfg.type_name == "http" {
+        for (field, value) in [
+            ("cache_max_entries", cfg.cache_max_entries),
+            ("cache_max_bytes", cfg.cache_max_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(EnrichersConfigError::InvalidValue {
+                    enricher_id: cfg.id.clone(),
+                    field,
+                    message: "must be greater than 0".to_string(),
+                });
+            }
+        }
         if let Some(method) = &cfg.method
             && reqwest::Method::from_bytes(method.as_bytes()).is_err()
         {
@@ -952,8 +977,13 @@ fn build_one(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let extract = build_extract_expr(&cfg)?;
-            let cache_ttl = cfg.cache_ttl.unwrap_or_default();
-            let cache = HttpResponseCache::new(cache_ttl);
+            let cache = HttpResponseCache::bounded(
+                cfg.cache_ttl.unwrap_or_default(),
+                cfg.cache_max_entries
+                    .map_or(DEFAULT_HTTP_CACHE_MAX_ENTRIES, saturating_usize),
+                cfg.cache_max_bytes
+                    .map_or(DEFAULT_HTTP_CACHE_MAX_BYTES, saturating_usize),
+            );
             let default = cfg.default.clone();
             let miss_status = cfg.miss_status.clone();
             Ok(Box::new(
@@ -1524,6 +1554,9 @@ impl serde::Serialize for EnricherConfig {
         }
         if let Some(max) = &self.cache_max_entries {
             m.serialize_entry("cache_max_entries", max)?;
+        }
+        if let Some(max) = &self.cache_max_bytes {
+            m.serialize_entry("cache_max_bytes", max)?;
         }
         for (k, v) in &self.extra {
             m.serialize_entry(k, v)?;
@@ -2382,7 +2415,7 @@ enrichers:
             ),
             (
                 "http",
-                "url: \"https://example.com/${detection.rule.id}\"\nmethod: POST\nheaders: { X-Token: abc }\nbody: \"{}\"\ncache_ttl: 1m\nextract: \".a\"\nextract_type: jq\ndefault: {}\nmiss_status: [404]\non_miss: skip",
+                "url: \"https://example.com/${detection.rule.id}\"\nmethod: POST\nheaders: { X-Token: abc }\nbody: \"{}\"\ncache_ttl: 1m\ncache_max_entries: 100\ncache_max_bytes: 1048576\nextract: \".a\"\nextract_type: jq\ndefault: {}\nmiss_status: [404]\non_miss: skip",
             ),
             (
                 "command",
@@ -2442,7 +2475,7 @@ enrichers:
 
     #[test]
     fn key_tables_match_the_config_fields() {
-        let all_keys = "template: x\nurl: x\nmethod: x\nheaders: { a: b }\nbody: x\ncache_ttl: 1s\nextract: x\nextract_type: jq\ncommand: [x]\nenv: { a: b }\noutput: json\nsource: x\ndefault: x\nmiss_status: [404]\non_miss: skip\nstix_id: x\ntext_search: x\ntext_match: exact\nattack_technique: true\ntype_filter: [x]\nmax_results: 1\ndb_path: x\nkey: x\nfields: { a: b }\nmmap: true\nrecord_type: A\nnameservers: [x]\nnegative_cache_ttl: 1s\ncache_max_entries: 1";
+        let all_keys = "template: x\nurl: x\nmethod: x\nheaders: { a: b }\nbody: x\ncache_ttl: 1s\nextract: x\nextract_type: jq\ncommand: [x]\nenv: { a: b }\noutput: json\nsource: x\ndefault: x\nmiss_status: [404]\non_miss: skip\nstix_id: x\ntext_search: x\ntext_match: exact\nattack_technique: true\ntype_filter: [x]\nmax_results: 1\ndb_path: x\nkey: x\nfields: { a: b }\nmmap: true\nrecord_type: A\nnameservers: [x]\nnegative_cache_ttl: 1s\ncache_max_entries: 1\ncache_max_bytes: 1";
         let cfg = first_entry(&entry_yaml("template", all_keys));
         assert!(cfg.extra.is_empty(), "unexpected extra: {:?}", cfg.extra);
 
@@ -2608,6 +2641,41 @@ enrichers:
             let parsed = parse_enrichers_config(&yaml).unwrap_err();
             assert_eq!(parsed.to_string(), built.to_string());
         }
+    }
+
+    #[test]
+    fn http_cache_bounds_are_validated_and_applied() {
+        for field in ["cache_max_entries", "cache_max_bytes"] {
+            let yaml = entry_yaml(
+                "http",
+                &format!("url: \"https://example.com/\"\ncache_ttl: 1m\n{field}: 0"),
+            );
+            let built = build_err(&yaml);
+            assert!(
+                matches!(&built, EnrichersConfigError::InvalidValue { field: f, .. } if *f == field),
+                "{built}"
+            );
+        }
+        let pipeline = build_enrichers(
+            parse_enrichers_config(&entry_yaml(
+                "http",
+                "url: \"https://example.com/\"\ncache_ttl: 1m\ncache_max_entries: 5\ncache_max_bytes: 4096",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pipeline.len(), 1);
+        let err = build_err(&entry_yaml("lookup", "source: users\ncache_max_bytes: 1"));
+        assert!(
+            matches!(
+                err,
+                EnrichersConfigError::InapplicableField {
+                    field: "cache_max_bytes",
+                    ..
+                }
+            ),
+            "got {err}"
+        );
     }
 
     #[test]
