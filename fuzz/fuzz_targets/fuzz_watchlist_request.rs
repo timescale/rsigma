@@ -30,6 +30,7 @@ fn registry() -> WatchlistRegistry {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     }])
 }
 

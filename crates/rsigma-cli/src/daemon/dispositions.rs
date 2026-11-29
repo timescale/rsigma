@@ -930,6 +930,7 @@ mod tests {
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         };
 
         let state = state(1);

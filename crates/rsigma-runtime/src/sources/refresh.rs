@@ -673,6 +673,7 @@ mod tests {
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }
     }
 
@@ -718,6 +719,7 @@ mod tests {
             on_error: ErrorPolicy::UseCached,
             required: true,
             default: None,
+            wildcards: false,
         }
     }
 
@@ -739,6 +741,7 @@ mod tests {
             on_error: ErrorPolicy::Fail,
             required: false,
             default: None,
+            wildcards: false,
         }
     }
 

@@ -109,6 +109,7 @@ async fn resolve(name: &str) -> Value {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
     DefaultSourceResolver::new()
         .with_stix_clock(clock())

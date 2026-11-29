@@ -52,6 +52,7 @@ fn source(
         on_error,
         required: true,
         default: None,
+        wildcards: false,
     }
 }
 
@@ -436,6 +437,7 @@ fn capped(
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
     let mut resolver = DefaultSourceResolver::new().with_stix_clock(clock());
     resolver
@@ -719,6 +721,7 @@ async fn a_hung_taxii_source_holds_startup_only_until_its_poll_timeout() {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
     let resolver = prepared(&hung);
     let started = std::time::Instant::now();

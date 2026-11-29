@@ -1483,7 +1483,8 @@ async fn resolve_pipelines_async(
     let mut resolved_pipelines = Vec::with_capacity(pipelines.len());
     for pipeline in pipelines {
         if pipeline.is_dynamic() {
-            let mut expanded = TemplateExpander::expand(pipeline, &resolved_data);
+            let mut expanded =
+                TemplateExpander::expand_with_sources(pipeline, &resolved_data, external);
             sources::include::expand_includes(
                 &mut expanded,
                 &resolved_data,
@@ -1621,6 +1622,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }];
 
         let mut engine = RuntimeEngine::new(
@@ -1672,6 +1674,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]);
 
         let err = engine
@@ -1730,6 +1733,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }
     }
 
@@ -1923,6 +1927,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]
     }
 

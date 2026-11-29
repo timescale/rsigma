@@ -35,6 +35,12 @@ pub struct DynamicSource {
     pub required: bool,
     /// Fallback value if the source cannot be resolved.
     pub default: Option<yaml_serde::Value>,
+    /// Whether values expanded from this source keep Sigma wildcard meaning.
+    ///
+    /// `false` (the default) escapes `\`, `*`, and `?` in every value spliced
+    /// into a pipeline variable, so a feed value matches only identical text.
+    /// `true` passes values through, so `*` and `?` act as wildcards.
+    pub wildcards: bool,
 }
 
 /// Type-specific configuration for a dynamic source.

@@ -329,6 +329,7 @@ pub struct WatchlistRestore {
 ///     on_error: ErrorPolicy::UseCached,
 ///     required: true,
 ///     default: None,
+///     wildcards: false,
 /// }]);
 /// let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
 /// let summary = registry
@@ -754,6 +755,7 @@ mod tests {
             on_error: rsigma_eval::pipeline::sources::ErrorPolicy::UseCached,
             required: true,
             default: None,
+            wildcards: false,
         }])
     }
 

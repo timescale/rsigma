@@ -106,6 +106,7 @@ async fn resolve_recipe(recipe: &str, sample: &str) -> serde_json::Value {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     DefaultSourceResolver::new()

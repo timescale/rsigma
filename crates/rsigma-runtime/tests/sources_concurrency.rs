@@ -72,6 +72,7 @@ fn source(id: &str, required: bool) -> DynamicSource {
         on_error: ErrorPolicy::Fail,
         required,
         default: None,
+        wildcards: false,
     }
 }
 

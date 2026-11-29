@@ -825,6 +825,7 @@ mod blocking {
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }
     }
 

@@ -32,6 +32,7 @@ fn nats_source(id: &str, url: &str, subject: &str, refresh: RefreshPolicy) -> Dy
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     }
 }
 

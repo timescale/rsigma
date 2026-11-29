@@ -2605,6 +2605,7 @@ transformations:
             on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]);
         engine.load_rules().unwrap();
         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));

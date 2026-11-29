@@ -1562,6 +1562,12 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         })?,
     };
     let default = obj.get(ykey("default")).cloned();
+    let wildcards = match obj.get(ykey("wildcards")) {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            EvalError::Pipeline(format!("source '{id}': wildcards must be true or false"))
+        })?,
+    };
 
     Ok(DynamicSource {
         id,
@@ -1571,6 +1577,7 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         on_error,
         required,
         default,
+        wildcards,
     })
 }
 
@@ -1697,7 +1704,7 @@ fn parse_extract_expr(
 }
 
 /// Keys every dynamic source type accepts.
-const SOURCE_COMMON_KEYS: &[&str] = &["id", "type", "on_error", "required", "default"];
+const SOURCE_COMMON_KEYS: &[&str] = &["id", "type", "on_error", "required", "default", "wildcards"];
 
 /// Type-specific keys each dynamic source type accepts, or `None` for an
 /// unknown type.
