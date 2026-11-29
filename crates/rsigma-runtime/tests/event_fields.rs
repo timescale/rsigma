@@ -84,7 +84,8 @@ fn a_repeated_logfmt_key_resolves_to_its_first_value_everywhere() {
 #[cfg(feature = "cef")]
 #[test]
 fn a_cef_extension_cannot_replace_a_header_field() {
-    let line = "CEF:0|Vendor|Product|1.0|100|Real Name|5|name=Forged severity=1 src=10.0.0.1 src=10.0.0.2";
+    let line =
+        "CEF:0|Vendor|Product|1.0|100|Real Name|5|name=Forged severity=1 src=10.0.0.1 src=10.0.0.2";
     let (proc, _dir) = processor(&rule("name", "Real Name"));
     let result = detect(&proc, line, &InputFormat::Cef).expect("header value matches");
     assert_agree(&result, "name", "Real Name");
@@ -109,6 +110,87 @@ fn a_flat_dotted_key_wins_over_the_nested_path_everywhere() {
 
     let (proc, _dir) = processor(&rule("actor.id", "nested"));
     assert!(detect(&proc, line, &InputFormat::Json).is_none());
+}
+
+const SYSLOG_RULES: &str = r#"
+title: SSH Login
+id: 5d6a1a64-6f43-4d0e-9a54-3a1f1c3b2f10
+name: ssh_login
+status: test
+logsource:
+    product: linux
+detection:
+    selection:
+        syslog.hostname: web01
+        syslog.appname: sshd
+    condition: selection
+level: low
+---
+title: Repeated SSH Logins
+status: test
+correlation:
+    type: event_count
+    rules:
+        - ssh_login
+    group-by:
+        - syslog.hostname
+    timespan: 1m
+    condition:
+        gte: 2
+level: high
+"#;
+
+/// A syslog line from `web01`/`sshd` at `time`, whose body forges the header
+/// fields and claims `body_time` as its own timestamp.
+fn syslog_line(time: &str, body_time: &str, json: bool) -> String {
+    let body = if json {
+        format!(
+            r#"{{"syslog.hostname": "forged", "syslog_hostname": "forged", "syslog": {{"appname": "forged"}}, "@timestamp": "{body_time}", "timestamp": "{body_time}"}}"#
+        )
+    } else {
+        format!("login at {body_time}")
+    };
+    format!("<38>1 {time} web01 sshd 77 - - {body}")
+}
+
+#[test]
+fn syslog_rules_and_windows_behave_the_same_for_plain_and_json_bodies() {
+    for json in [false, true] {
+        let (proc, _dir) = processor(SYSLOG_RULES);
+        let syslog = InputFormat::Syslog(rsigma_runtime::input::SyslogConfig::default());
+        // Two minutes apart by the relay clock, one second apart by the body.
+        let batch = vec![
+            syslog_line("2024-01-15T10:00:00Z", "2024-01-15T10:00:00Z", json),
+            syslog_line("2024-01-15T10:02:00Z", "2024-01-15T10:00:01Z", json),
+            syslog_line("2024-01-15T10:02:30Z", "2024-01-15T09:00:00Z", json),
+        ];
+        let results = proc.process_batch_with_format(&batch, &syslog, None);
+        let correlations: Vec<usize> = results.iter().map(|r| r.correlation_count()).collect();
+        assert_eq!(
+            correlations,
+            [0, 0, 1],
+            "the window follows the relay time (json body: {json})"
+        );
+        let correlation = results[2].correlations().next().unwrap();
+        assert_eq!(
+            correlation.as_correlation().unwrap().group_key,
+            [("syslog.hostname".to_string(), "web01".to_string())]
+        );
+
+        for (field, value, matches) in [
+            ("syslog.hostname", "web01", true),
+            ("syslog.appname", "sshd", true),
+            ("syslog.hostname", "forged", false),
+            ("syslog.appname", "forged", false),
+        ] {
+            let (proc, _dir) = processor(&rule(field, value));
+            assert_eq!(
+                detect(&proc, &batch[0], &syslog).is_some(),
+                matches,
+                "{field}={value} (json body: {json})"
+            );
+        }
+    }
 }
 
 #[test]
