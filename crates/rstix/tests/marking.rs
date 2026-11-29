@@ -436,3 +436,89 @@ fn marking_resolver_custom_object_markings() {
     let effective = resolver.effective_for_object(custom);
     assert_eq!(effective.tlp_level, Some(TlpV2Level::Red));
 }
+
+#[test]
+fn malformed_marking_entries_on_a_custom_object_never_permit_disclosure() {
+    let custom = |markings: Value| {
+        let mut object = json!({
+            "type": "x-acme-sighting",
+            "spec_version": "2.1",
+            "id": "x-acme-sighting--cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "created": "2016-05-12T08:17:27.000Z",
+            "modified": "2016-05-12T08:17:27.000Z",
+            "created_by_ref": CREATOR,
+            "name": "custom"
+        });
+        for (key, value) in markings.as_object().expect("markings") {
+            object[key] = value.clone();
+        }
+        object
+    };
+    for (markings, granular_only) in [
+        (
+            json!({ "object_marking_refs": ["marking-definition--e<<<828b379"] }),
+            false,
+        ),
+        (json!({ "object_marking_refs": [7] }), false),
+        (json!({ "object_marking_refs": TLP2_CLEAR_ID }), false),
+        (
+            json!({ "granular_markings": [{ "selectors": ["name"], "marking_ref": "not-an-id" }] }),
+            true,
+        ),
+        (json!({ "granular_markings": [{ "selectors": [] }] }), true),
+    ] {
+        let objects = vec![creator_identity(), custom(markings.clone())];
+        let json = json!({
+            "type": "bundle",
+            "id": "bundle--44444444-4444-4444-8444-444444444446",
+            "objects": objects
+        });
+        let bundle = Bundle::parse_with_options(
+            &json.to_string(),
+            &ParseOptions::default().allow_custom(true).interop_bundle(),
+        )
+        .expect("custom bundle parses");
+        let resolver = MarkingResolver::new(&bundle);
+        let object = bundle
+            .objects()
+            .iter()
+            .find(|object| object.type_name() == "x-acme-sighting")
+            .expect("custom");
+        assert!(
+            !resolver.permits_disclosure(object, &identity_id(CREATOR)),
+            "{markings}"
+        );
+        assert!(
+            !resolver.permits_property_disclosure(object, "name", &identity_id(CREATOR)),
+            "{markings}"
+        );
+        let property = resolver.effective_for_selector(object, "name");
+        assert_eq!(property.invalid_marking_refs.len(), 1, "{markings}");
+        assert_eq!(
+            resolver.effective_for_object(object).is_resolved(),
+            granular_only,
+            "{markings}"
+        );
+    }
+}
+
+#[test]
+fn repeated_refs_are_listed_once() {
+    let unknown: Vec<String> = (0..20_000)
+        .map(|n| format!("marking-definition--00000000-0000-4000-8000-{n:012x}"))
+        .collect();
+    let mut refs: Vec<&str> = unknown.iter().map(String::as_str).collect();
+    refs.extend(unknown.iter().map(String::as_str));
+    refs.extend([TLP2_RED_ID, TLP2_RED_ID]);
+    let bundle = bundle_from_objects(vec![
+        creator_identity(),
+        indicator(json!({ "object_marking_refs": refs })),
+    ]);
+    let resolver = MarkingResolver::new(&bundle);
+    let object = indicator_in(&bundle);
+    let effective = resolver.effective_for_object(object);
+    assert_eq!(effective.all_marking_ids.len(), unknown.len() + 1);
+    assert_eq!(effective.unresolved_marking_refs.len(), unknown.len());
+    assert_eq!(effective.tlp_level, Some(TlpV2Level::Red));
+    assert!(!resolver.permits_disclosure(object, &identity_id(CREATOR)));
+}

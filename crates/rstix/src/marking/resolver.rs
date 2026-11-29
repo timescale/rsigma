@@ -35,13 +35,19 @@ pub struct EffectiveMarking {
     /// Marking definitions that claim a TLP level, by the TLP 2.0 extension,
     /// a `tlp` definition, or a `TLP:` name, that is not a known level.
     pub unrecognized_tlp_refs: Vec<MarkingDefinitionId>,
+    /// Entries of a custom object's `object_marking_refs` that are not
+    /// marking-definition ids, and of its `granular_markings` that are not
+    /// granular markings, as written. Parsing rejects both on typed objects.
+    pub invalid_marking_refs: Vec<String>,
 }
 
 impl EffectiveMarking {
     /// True when every contributing marking resolved to a definition whose
-    /// TLP level, if it claims one, is known.
+    /// TLP level, if it claims one, is known, and every marking entry parsed.
     pub fn is_resolved(&self) -> bool {
-        self.unresolved_marking_refs.is_empty() && self.unrecognized_tlp_refs.is_empty()
+        self.unresolved_marking_refs.is_empty()
+            && self.unrecognized_tlp_refs.is_empty()
+            && self.invalid_marking_refs.is_empty()
     }
 
     /// True if this marking permits disclosure in `context`.
@@ -53,12 +59,6 @@ impl EffectiveMarking {
             && self
                 .tlp_level
                 .is_none_or(|level| level.permits_disclosure(context))
-    }
-
-    fn push_unique(list: &mut Vec<MarkingDefinitionId>, id: &MarkingDefinitionId) {
-        if !list.contains(id) {
-            list.push(id.clone());
-        }
     }
 }
 
@@ -110,7 +110,9 @@ impl<'b> MarkingResolver<'b> {
     /// Effective marking for the whole object (object-level refs; most restrictive wins).
     pub fn effective_for_object(&self, obj: &StixObject) -> EffectiveMarking {
         let refs = object_marking_refs(obj);
-        self.resolve_marking_refs(obj, &refs, &[])
+        let mut effective = self.resolve_marking_refs(obj, &refs, &[]);
+        effective.invalid_marking_refs = invalid_marking_entries(obj, false);
+        effective
     }
 
     /// Effective marking for a specific property path or granular selector (e.g. `name`, `labels.[0]`).
@@ -124,7 +126,9 @@ impl<'b> MarkingResolver<'b> {
     /// whose selectors cover `selector` add to them; the most restrictive TLP
     /// level wins. Selectors resolve against the object together with the
     /// custom and extension properties the bundle captured for it, as at
-    /// parse time.
+    /// parse time. A granular marking that does not parse may cover any
+    /// selector, so it is listed in
+    /// [`invalid_marking_refs`](EffectiveMarking::invalid_marking_refs).
     pub fn effective_for_selector(&self, obj: &StixObject, selector: &str) -> EffectiveMarking {
         let mut refs = object_marking_refs(obj);
         let (granular_refs, language_tags) = match self.bundle.object_wire_value(obj) {
@@ -132,19 +136,23 @@ impl<'b> MarkingResolver<'b> {
             None => all_granular_contributions(obj),
         };
         refs.extend(granular_refs);
-        self.resolve_marking_refs(obj, &refs, &language_tags)
+        let mut effective = self.resolve_marking_refs(obj, &refs, &language_tags);
+        effective.invalid_marking_refs = invalid_marking_entries(obj, true);
+        effective
     }
 
     /// True if disclosure of all of `obj` to `audience` is permitted under effective TLP rules.
     ///
     /// Counts the object-level markings and every granular marking, since
     /// disclosing the object discloses each marked property. False while any
-    /// of those markings is unresolved or claims an unknown TLP level.
+    /// of those markings is unresolved, claims an unknown TLP level, or does
+    /// not parse.
     pub fn permits_disclosure(&self, obj: &StixObject, audience: &IdentityId) -> bool {
         let mut refs = object_marking_refs(obj);
         refs.extend(all_granular_contributions(obj).0);
-        self.resolve_marking_refs(obj, &refs, &[])
-            .permits_disclosure(disclosure_context_for_audience(obj, audience))
+        let mut effective = self.resolve_marking_refs(obj, &refs, &[]);
+        effective.invalid_marking_refs = invalid_marking_entries(obj, true);
+        effective.permits_disclosure(disclosure_context_for_audience(obj, audience))
     }
 
     /// True if disclosure of the content `selector` picks out of `obj` to
@@ -165,66 +173,81 @@ impl<'b> MarkingResolver<'b> {
         refs: &[MarkingDefinitionId],
         language_tags: &[String],
     ) -> EffectiveMarking {
-        let mut effective = EffectiveMarking {
-            language_tags: language_tags.to_vec(),
-            ..EffectiveMarking::default()
-        };
+        let mut built = Resolution::default();
+        built.effective.language_tags = language_tags.to_vec();
         let self_id = obj.id().as_str();
-        let mut inherited_seen = HashSet::new();
         for marking_id in refs {
-            if marking_id.as_stix_id().as_str() == self_id
-                || effective.all_marking_ids.contains(marking_id)
-            {
+            let key = marking_id.as_stix_id().as_str();
+            if key == self_id || !built.listed.insert(key) {
                 continue;
             }
-            effective.all_marking_ids.push(marking_id.clone());
-            let Some(marking) = self.markings.get(marking_id.as_stix_id().as_str()) else {
-                EffectiveMarking::push_unique(&mut effective.unresolved_marking_refs, marking_id);
+            built.effective.all_marking_ids.push(marking_id.clone());
+            let Some(marking) = self.markings.get(key) else {
+                built.unresolved(marking_id);
                 continue;
             };
-            apply_tlp(&mut effective, marking_id, marking);
+            built.apply_tlp(marking_id, marking);
             for statement in &marking.statements {
-                if !effective.statement_markings.contains(statement) {
-                    effective.statement_markings.push(statement.clone());
+                if built.statements.insert(statement) {
+                    built.effective.statement_markings.push(statement.clone());
                 }
             }
-            self.apply_inherited(&mut effective, marking, self_id, &mut inherited_seen);
+            self.apply_inherited(&mut built, marking, self_id);
         }
-        effective
+        built.effective
     }
 
     /// Apply the TLP markings on `marking`, and on the definitions those
-    /// markings name, to `effective`.
+    /// markings name, to `built`.
     fn apply_inherited<'a>(
         &'a self,
-        effective: &mut EffectiveMarking,
+        built: &mut Resolution<'a>,
         marking: &'a IndexedMarking,
         self_id: &str,
-        seen: &mut HashSet<&'a str>,
     ) {
         let mut pending: Vec<&MarkingDefinitionId> = marking.marked_by.iter().collect();
         while let Some(id) = pending.pop() {
             let key = id.as_stix_id().as_str();
-            if key == self_id || !seen.insert(key) {
+            if key == self_id || !built.inherited.insert(key) {
                 continue;
             }
             match self.markings.get(key) {
                 Some(inherited) => {
-                    apply_tlp(effective, id, inherited);
+                    built.apply_tlp(id, inherited);
                     pending.extend(&inherited.marked_by);
                 }
-                None => EffectiveMarking::push_unique(&mut effective.unresolved_marking_refs, id),
+                None => built.unresolved(id),
             }
         }
     }
 }
 
-fn apply_tlp(effective: &mut EffectiveMarking, id: &MarkingDefinitionId, marking: &IndexedMarking) {
-    if let Some(level) = marking.tlp_level {
-        effective.tlp_level = Some(most_restrictive(effective.tlp_level, level));
+/// An [`EffectiveMarking`] being built, with the sets that keep each of its
+/// lists free of repeats in time linear in the markings read.
+#[derive(Default)]
+struct Resolution<'a> {
+    effective: EffectiveMarking,
+    listed: HashSet<&'a str>,
+    inherited: HashSet<&'a str>,
+    unresolved: HashSet<&'a str>,
+    unrecognized: HashSet<&'a str>,
+    statements: HashSet<&'a str>,
+}
+
+impl<'a> Resolution<'a> {
+    fn unresolved(&mut self, id: &'a MarkingDefinitionId) {
+        if self.unresolved.insert(id.as_stix_id().as_str()) {
+            self.effective.unresolved_marking_refs.push(id.clone());
+        }
     }
-    if marking.unrecognized_tlp {
-        EffectiveMarking::push_unique(&mut effective.unrecognized_tlp_refs, id);
+
+    fn apply_tlp(&mut self, id: &'a MarkingDefinitionId, marking: &IndexedMarking) {
+        if let Some(level) = marking.tlp_level {
+            self.effective.tlp_level = Some(most_restrictive(self.effective.tlp_level, level));
+        }
+        if marking.unrecognized_tlp && self.unrecognized.insert(id.as_stix_id().as_str()) {
+            self.effective.unrecognized_tlp_refs.push(id.clone());
+        }
     }
 }
 
@@ -240,16 +263,12 @@ fn index_definition(indexed: &mut IndexedMarking, marking: &MarkingDefinition) {
         }
         indexed.unrecognized_tlp |= claim.unrecognized;
     }
-    if let Some(statement) = StatementMarking::from_marking_definition(marking)
-        && !indexed.statements.contains(&statement.statement)
-    {
+    if let Some(statement) = StatementMarking::from_marking_definition(marking) {
         indexed.statements.push(statement.statement);
     }
-    for marked_by in &marking.object_marking_refs {
-        if !indexed.marked_by.contains(marked_by) {
-            indexed.marked_by.push(marked_by.clone());
-        }
-    }
+    indexed
+        .marked_by
+        .extend(marking.object_marking_refs.iter().cloned());
 }
 
 #[derive(Default)]
@@ -373,7 +392,7 @@ fn object_marking_refs(object: &StixObject) -> Vec<MarkingDefinitionId> {
             sdo_sro_marking_refs(&content.common)
         }
         StixObject::Meta(MetaObject::ExtensionDefinition(ext)) => sdo_sro_marking_refs(&ext.common),
-        StixObject::Custom(custom) => custom_object_marking_refs(custom),
+        StixObject::Custom(custom) => custom_object_marking_refs(custom).valid,
     }
 }
 
@@ -414,6 +433,20 @@ fn all_granular_contributions(object: &StixObject) -> (Vec<MarkingDefinitionId>,
     (marking_refs, language_tags)
 }
 
+/// Marking entries on a custom object that do not parse, as written: refs
+/// that are not marking-definition ids, and, with `granular`, granular
+/// markings. Parsing rejects both on typed objects.
+fn invalid_marking_entries(object: &StixObject, granular: bool) -> Vec<String> {
+    let StixObject::Custom(custom) = object else {
+        return Vec::new();
+    };
+    let mut invalid = custom_object_marking_refs(custom).invalid;
+    if granular {
+        invalid.extend(custom_granular_markings(custom).invalid);
+    }
+    invalid
+}
+
 fn granular_markings(object: &StixObject) -> Vec<GranularMarking> {
     match object {
         StixObject::Sdo(sdo) => sdo.common_props().granular_markings.clone(),
@@ -428,7 +461,7 @@ fn granular_markings(object: &StixObject) -> Vec<GranularMarking> {
         StixObject::Meta(MetaObject::ExtensionDefinition(ext)) => {
             ext.common.granular_markings.clone()
         }
-        StixObject::Custom(custom) => custom_granular_markings(custom),
+        StixObject::Custom(custom) => custom_granular_markings(custom).valid,
     }
 }
 
