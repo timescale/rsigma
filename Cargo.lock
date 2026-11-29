@@ -4666,6 +4666,7 @@ dependencies = [
  "criterion",
  "daachorse",
  "flate2",
+ "hashbrown 0.17.1",
  "ipnet",
  "log",
  "proptest",
