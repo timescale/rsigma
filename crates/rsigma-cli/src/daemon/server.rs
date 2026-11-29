@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use futures_util::stream::FuturesUnordered;
+use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use rsigma_eval::{
     CorrelationConfig, MatchDetailLevel, OnUnknown, Pipeline, ProcessResult, RoutingPlan, TenantId,
     load_schema_config,
@@ -2972,20 +2972,24 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let mut alert_tick = tokio::time::interval(tokio::time::Duration::from_secs(1));
         alert_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Enrichment runs in its own tasks, so a slow enricher holds up
-        // neither the tick below nor the batches behind it: each batch is
-        // delivered, and its events acknowledged, as soon as its own
-        // enrichment finishes. The results of one batch keep their order.
-        let mut enriching = FuturesUnordered::new();
+        // neither the tick below nor, unless the enrichers ask for ordered
+        // delivery, the batches behind it: each batch is delivered, and its
+        // events acknowledged, as soon as its own enrichment finishes. The
+        // results of one batch keep their order.
+        let mut enriching = EnrichingBatches::new(false);
         let mut input_open = true;
         loop {
             if !input_open && enriching.is_empty() {
                 break;
             }
-            let max_enriching = enrichment_swap_for_sink
-                .load()
-                .as_ref()
-                .as_ref()
-                .map_or(1, |p| pending_enrichment_batches(p.max_concurrent()));
+            let current = enrichment_swap_for_sink.load_full();
+            let current = current.as_ref().as_ref();
+            let max_enriching =
+                current.map_or(1, |p| pending_enrichment_batches(p.max_concurrent()));
+            let ordered = current.is_some_and(|p| p.ordered_delivery());
+            if enriching.is_empty() && enriching.ordered() != ordered {
+                enriching = EnrichingBatches::new(ordered);
+            }
             let ready = tokio::select! {
                 maybe = sink_rx.recv(), if input_open && enriching.len() < max_enriching => {
                     match maybe {
@@ -3001,7 +3005,15 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                                 .clone()
                                 .filter(|p| !p.is_empty());
                             match pipeline {
-                                None => Some((result, ack_tokens, false)),
+                                None if !enriching.ordered() || enriching.is_empty() => {
+                                    Some((result, ack_tokens, false))
+                                }
+                                None => {
+                                    enriching.push(tokio::spawn(async move {
+                                        (result, ack_tokens, false)
+                                    }));
+                                    None
+                                }
                                 Some(pipeline) => {
                                     enriching.push(tokio::spawn(async move {
                                         let mut result = result;
@@ -5991,6 +6003,52 @@ fn ingest_tenant(
         )
             .into_response()
     })
+}
+
+/// Batches being enriched off the sink loop, handed back in arrival order
+/// or as each finishes.
+enum EnrichingBatches<T> {
+    Ordered(FuturesOrdered<tokio::task::JoinHandle<T>>),
+    AsCompleted(FuturesUnordered<tokio::task::JoinHandle<T>>),
+}
+
+impl<T> EnrichingBatches<T> {
+    fn new(ordered: bool) -> Self {
+        if ordered {
+            Self::Ordered(FuturesOrdered::new())
+        } else {
+            Self::AsCompleted(FuturesUnordered::new())
+        }
+    }
+
+    fn ordered(&self) -> bool {
+        matches!(self, Self::Ordered(_))
+    }
+
+    fn push(&mut self, task: tokio::task::JoinHandle<T>) {
+        match self {
+            Self::Ordered(queue) => queue.push_back(task),
+            Self::AsCompleted(queue) => queue.push(task),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Ordered(queue) => queue.len(),
+            Self::AsCompleted(queue) => queue.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    async fn next(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        match self {
+            Self::Ordered(queue) => queue.next().await,
+            Self::AsCompleted(queue) => queue.next().await,
+        }
+    }
 }
 
 /// Batches the sink enriches at once for a pipeline with

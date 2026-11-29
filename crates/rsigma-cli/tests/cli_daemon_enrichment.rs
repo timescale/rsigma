@@ -526,10 +526,11 @@ fn reloading_enrichers_that_read_the_event_turns_retention_on() {
 // ---------------------------------------------------------------------------
 
 /// An `http` enricher keyed by the event's `User`, with the given timeout.
-fn owner_enrichers_yaml(http_base: &str, timeout: &str) -> String {
+fn owner_enrichers_yaml(http_base: &str, timeout: &str, top_level: &str) -> String {
     format!(
         r#"
 max_concurrent_enrichments: 16
+{top_level}
 enrichers:
   - id: owner
     kind: detection
@@ -567,11 +568,23 @@ fn spawn_owner_daemon(
     upstream: &MockServer,
     timeout: &str,
 ) -> (DaemonProcess, tempfile::TempDir, tempfile::NamedTempFile) {
+    spawn_owner_daemon_with(upstream, timeout, "")
+}
+
+fn spawn_owner_daemon_with(
+    upstream: &MockServer,
+    timeout: &str,
+    top_level: &str,
+) -> (DaemonProcess, tempfile::TempDir, tempfile::NamedTempFile) {
     let dir = tempfile::tempdir().unwrap();
     let rule = dir.path().join("rule.yml");
     std::fs::write(&rule, common::SIMPLE_RULE).unwrap();
     let enrichers = dir.path().join("enrichers.yml");
-    std::fs::write(&enrichers, owner_enrichers_yaml(&upstream.uri(), timeout)).unwrap();
+    std::fs::write(
+        &enrichers,
+        owner_enrichers_yaml(&upstream.uri(), timeout, top_level),
+    )
+    .unwrap();
     let output = tempfile::NamedTempFile::new().unwrap();
     let daemon = DaemonProcess::spawn(&[
         "engine",
@@ -646,6 +659,27 @@ fn timing_out_enrichments_do_not_queue_behind_each_other() {
         6,
         "{owners:?}"
     );
+}
+
+#[test]
+fn ordered_delivery_keeps_arrival_order() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let upstream = owner_upstream(&rt);
+    let (daemon, _files, output) =
+        spawn_owner_daemon_with(&upstream, "1s", "ordered_delivery: true");
+    std::thread::sleep(Duration::from_millis(1500));
+    for i in 0..3 {
+        post_user(&daemon, &format!("slow-{i}"));
+    }
+    post_user(&daemon, "fast");
+    let lines = sink_lines(&output, 4, Duration::from_secs(15));
+    let owners: Vec<&serde_json::Value> =
+        lines.iter().map(|l| &l["enrichments"]["owner"]).collect();
+    assert_eq!(owners[3], "fast", "{owners:?}");
+    assert!(owners[..3].iter().all(|o| o.is_null()), "{owners:?}");
 }
 
 #[test]

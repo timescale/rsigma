@@ -2142,6 +2142,36 @@ async fn an_abandoned_probe_frees_the_probe_slot() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_queue_timeout_lets_calls_wait_longer_for_a_permit() {
+    let timeout = Duration::from_millis(200);
+    let (enricher, calls) = keyed(timeout);
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(vec![enricher], 2)
+            .with_failure_cache_ttl(Duration::ZERO)
+            .with_queue_timeout(Some(Duration::from_secs(1))),
+    );
+    let started = tokio::time::Instant::now();
+    let runs: Vec<_> = (0..4)
+        .map(|i| {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let mut results = vec![detection_for(&format!("slow-{i}"))];
+                pipeline.run(&mut results).await;
+            })
+        })
+        .collect();
+    for run in runs {
+        run.await.unwrap();
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(
+        started.elapsed(),
+        timeout * 2,
+        "queued calls ran after the first two"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_enricher_holds_at_most_its_share_of_the_pool() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let dead = DeadUpstream {

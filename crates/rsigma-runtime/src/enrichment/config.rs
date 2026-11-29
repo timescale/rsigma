@@ -65,6 +65,8 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 /// ```yaml
 /// max_concurrent_enrichments: 16
 /// max_concurrent_per_enricher: 8
+/// queue_timeout: 5s
+/// ordered_delivery: false
 /// failure_cache_ttl: 60s
 /// circuit_breaker:
 ///   failures: 10
@@ -97,6 +99,19 @@ pub struct EnrichersFile {
     /// When an enricher's circuit breaker opens and fails its calls fast.
     #[serde(default)]
     pub circuit_breaker: Option<CircuitBreakerFile>,
+
+    /// How long a call to such an enricher may wait for a free call before
+    /// it fails with a timeout. Defaults to each enricher's own `timeout`.
+    /// The call then has its full `timeout`.
+    #[serde(default, with = "humantime_opt")]
+    pub queue_timeout: Option<Duration>,
+
+    /// Deliver detections, and acknowledge their events, in arrival order,
+    /// so one waiting on a slow enricher holds back the ones behind it.
+    /// Defaults to `false`: each batch goes out as soon as its enrichment
+    /// finishes.
+    #[serde(default)]
+    pub ordered_delivery: bool,
 
     /// How long a timeout or fetch failure of an `http`, `dns`, or `command`
     /// enricher is remembered for the same request, so later detections with
@@ -768,6 +783,7 @@ pub fn load_enrichers_file(path: &Path) -> Result<EnrichersFile, EnrichersConfig
 /// before building each enricher.
 pub fn parse_enrichers_config(text: &str) -> Result<EnrichersFile, EnrichersConfigError> {
     let parsed: EnrichersFile = yaml_serde::from_str(text).map_err(EnrichersConfigError::Yaml)?;
+    validate_queue_timeout(parsed.queue_timeout)?;
     parsed
         .circuit_breaker
         .clone()
@@ -830,9 +846,12 @@ pub fn build_enrichers_full(
         .max_concurrent_enrichments
         .unwrap_or(DEFAULT_MAX_CONCURRENT_ENRICHMENTS);
     let breaker = file.circuit_breaker.unwrap_or_default().resolve()?;
+    validate_queue_timeout(file.queue_timeout)?;
     let mut pipeline = EnrichmentPipeline::new(enrichers, cap)
         .with_max_concurrent_per_enricher(file.max_concurrent_per_enricher.unwrap_or(0))
         .with_circuit_breaker(breaker)
+        .with_queue_timeout(file.queue_timeout)
+        .with_ordered_delivery(file.ordered_delivery)
         .with_failure_cache_ttl(
             file.failure_cache_ttl
                 .unwrap_or(super::DEFAULT_FAILURE_CACHE_TTL),
@@ -840,6 +859,17 @@ pub fn build_enrichers_full(
         .with_metrics(metrics);
     pipeline.set_needs_event(needs_event);
     Ok(pipeline)
+}
+
+fn validate_queue_timeout(queue_timeout: Option<Duration>) -> Result<(), EnrichersConfigError> {
+    if queue_timeout.is_some_and(|t| t.is_zero()) {
+        return Err(EnrichersConfigError::InvalidValue {
+            enricher_id: "<global>".to_string(),
+            field: "queue_timeout",
+            message: "must be greater than 0".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn saturating_usize(value: u64) -> usize {
@@ -2715,6 +2745,19 @@ enrichers:
         let pipeline = build_enrichers(parsed).unwrap();
         assert_eq!(pipeline.max_concurrent(), 12);
         assert_eq!(pipeline.max_concurrent_per_enricher(), 5);
+        assert_eq!(pipeline.queue_timeout(), None);
+        assert!(!pipeline.ordered_delivery());
+
+        let queued =
+            parse_enrichers_config("queue_timeout: 30s\nordered_delivery: true\nenrichers: []\n")
+                .unwrap();
+        let pipeline = build_enrichers(queued).unwrap();
+        assert_eq!(pipeline.queue_timeout(), Some(Duration::from_secs(30)));
+        assert!(pipeline.ordered_delivery());
+        let err = parse_enrichers_config("queue_timeout: 0s\nenrichers: []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("queue_timeout"), "{err}");
 
         let off = "circuit_breaker:\n  failures: 0\n  window: 0s\nenrichers: []\n";
         assert!(

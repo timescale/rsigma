@@ -30,9 +30,10 @@
 //! pipeline (`max_concurrent_enrichments` permits, one per call in flight),
 //! and by a per-enricher share of those permits (`max_concurrent_per_enricher`,
 //! by default `max_concurrent_enrichments` divided among such enrichers), so
-//! one slow enricher cannot take every permit. Waiting for a permit counts
-//! against the enricher's timeout. Within a single result the enricher chain
-//! runs in order. Output order is preserved.
+//! one slow enricher cannot take every permit. A call waits for its permits
+//! at most the pipeline's queue timeout (by default the enricher's own
+//! timeout), then has the enricher's full timeout. Within a single result
+//! the enricher chain runs in order. Output order is preserved.
 //!
 //! # Circuit breaker
 //!
@@ -363,6 +364,10 @@ pub struct EnrichmentPipeline {
     /// Circuit breakers by enricher index for enrichers that call out, or
     /// none when turned off.
     breakers: Vec<Option<Arc<CircuitBreaker>>>,
+    /// How long a call waits for its permits, or `None` for the enricher's
+    /// own timeout.
+    queue_timeout: Option<Duration>,
+    ordered_delivery: bool,
     metrics: Arc<dyn MetricsHook>,
     needs_event: bool,
     failure_logs: Arc<FailureLogs>,
@@ -711,6 +716,8 @@ impl EnrichmentPipeline {
             shares: Vec::new(),
             max_per_enricher: 0,
             breakers: Vec::new(),
+            queue_timeout: None,
+            ordered_delivery: false,
             metrics: Arc::new(NoopMetrics),
             needs_event: false,
             failure_logs: Arc::default(),
@@ -747,6 +754,32 @@ impl EnrichmentPipeline {
     /// The calls one enricher that calls out may have in flight.
     pub fn max_concurrent_per_enricher(&self) -> usize {
         self.max_per_enricher
+    }
+
+    /// How long a call to an enricher that calls out may wait for a free
+    /// permit before it fails with a timeout; `None` waits up to the
+    /// enricher's own timeout. Once it has its permits, the call has the
+    /// enricher's full timeout.
+    pub fn with_queue_timeout(mut self, queue_timeout: Option<Duration>) -> Self {
+        self.queue_timeout = queue_timeout;
+        self
+    }
+
+    /// The configured wait for a free permit, if any.
+    pub fn queue_timeout(&self) -> Option<Duration> {
+        self.queue_timeout
+    }
+
+    /// Ask a caller that runs batches concurrently, like the daemon's sink,
+    /// to deliver them in arrival order rather than as each finishes.
+    pub fn with_ordered_delivery(mut self, ordered: bool) -> Self {
+        self.ordered_delivery = ordered;
+        self
+    }
+
+    /// Whether batches should be delivered in arrival order.
+    pub fn ordered_delivery(&self) -> bool {
+        self.ordered_delivery
     }
 
     /// Set when each enricher's circuit breaker opens. A `failures` of zero
@@ -1043,9 +1076,10 @@ impl EnrichmentPipeline {
                 }
 
                 metrics.on_enrichment_queue_depth_change(1);
-                let deadline = tokio::time::Instant::now() + enricher.timeout();
+                let queue_deadline = tokio::time::Instant::now()
+                    + self.queue_timeout.unwrap_or_else(|| enricher.timeout());
                 let permits = if enricher.calls_out() {
-                    self.permits(index, enricher, deadline).await
+                    self.permits(index, enricher, queue_deadline).await
                 } else {
                     Some(Permits {
                         _share: None,
@@ -1058,7 +1092,9 @@ impl EnrichmentPipeline {
                 let outcome = match permits {
                     Some(_) if opened => None,
                     Some(_permits) => Some(
-                        match tokio::time::timeout_at(deadline, enricher.enrich(result)).await {
+                        match tokio::time::timeout(enricher.timeout(), enricher.enrich(result))
+                            .await
+                        {
                             Ok(outcome) => outcome,
                             Err(_) => Err(EnrichError {
                                 enricher_id: id.clone(),
@@ -1271,6 +1307,8 @@ impl Clone for EnrichmentPipeline {
             shares: Vec::new(),
             max_per_enricher: self.max_per_enricher,
             breakers: Vec::new(),
+            queue_timeout: self.queue_timeout,
+            ordered_delivery: self.ordered_delivery,
             metrics: Arc::clone(&self.metrics),
             needs_event: self.needs_event,
             failure_logs: Arc::clone(&self.failure_logs),
