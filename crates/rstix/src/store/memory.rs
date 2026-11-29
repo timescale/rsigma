@@ -345,7 +345,7 @@ impl StixStore for MemoryStore {
             .iter()
             .map(|object| object.id().clone())
             .collect();
-        let mut report = self.import_objects(bundle.objects())?;
+        let mut report = self.import_objects(&bundle.objects_with_extra_properties())?;
         report.unresolved_references = audit_unresolved_refs(self, &source_ids)?;
         Ok(report)
     }
