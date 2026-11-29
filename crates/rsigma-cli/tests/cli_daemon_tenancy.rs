@@ -1094,7 +1094,7 @@ fn one_tenant_writing_past_max_entries_keeps_every_other_principals_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (daemon, _config) = spawn_with_audit(
         dir.path(),
-        "      max_entries: 20\n      min_entries_per_principal: 2\n      rate_limit:\n        requests: 0\n",
+        "      max_entries: 20\n      rate_limit:\n        requests: 0\n",
     );
     let silences = daemon.url("/api/v1/silences");
     for _ in 0..3 {
@@ -1122,7 +1122,7 @@ fn one_tenant_writing_past_max_entries_keeps_every_other_principals_rows() {
         .filter(|r| r["token"] == "admin" && r["tenant"].is_null())
         .count();
     assert_eq!(untenanted, 1, "{rows:#?}");
-    assert!(rows.len() <= 20, "{}", rows.len());
+    assert_eq!(rows.len(), 20, "{rows:#?}");
 
     let (status, body) = http_get_bearer(&daemon.url("/metrics"), ADMIN);
     assert_eq!(status, 200);
