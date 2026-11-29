@@ -60,7 +60,7 @@ pub async fn resolve_nats_initial(
         Ok(Some(msg)) => {
             check_payload_size(&msg.payload, MAX_SOURCE_RESPONSE_BYTES)?;
             let payload = msg.payload;
-            let parsed = super::run_blocking(move || {
+            let parsed = super::run_blocking(super::DEFAULT_SOURCE_TIMEOUT, move || {
                 let raw = std::str::from_utf8(&payload).map_err(|e| SourceError {
                     source_id: String::new(),
                     kind: SourceErrorKind::Parse(format!("NATS message is not valid UTF-8: {e}")),

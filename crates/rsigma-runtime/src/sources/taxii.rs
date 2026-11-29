@@ -24,6 +24,11 @@ use crate::EgressPolicy;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// How long past its deadline a value build may run before the poll gives
+/// up on it. The build checks the deadline itself and hands the indicator
+/// set back, so the pages it applied are kept.
+const BUILD_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(crate) struct Prepared {
     source_id: String,
@@ -32,6 +37,8 @@ pub(crate) struct Prepared {
     collection: String,
     page_size: usize,
     poll_timeout: Duration,
+    /// How long building the value after a poll may take.
+    parse_timeout: Duration,
     options: StixOptions,
 }
 
@@ -90,6 +97,7 @@ impl TaxiiSources {
                     collection: collection.clone(),
                     page_size: *page_size,
                     poll_timeout: *poll_timeout,
+                    parse_timeout: source.timeout.unwrap_or(super::DEFAULT_SOURCE_TIMEOUT),
                     options: stix.clone(),
                 },
             );
@@ -222,13 +230,17 @@ pub(crate) async fn poll(
     };
     let options = prepared.options.clone();
     let now = now.clone();
-    let built = super::run_blocking(move || {
-        let (value, skips, active) = set.build(&options, &now, Some(&received_ids));
-        Ok((set, value, skips, active))
-    })
+    let deadline = super::parse_deadline(prepared.parse_timeout);
+    let built = super::run_blocking(
+        prepared.parse_timeout.saturating_add(BUILD_GRACE),
+        move || {
+            let built = set.build_until(&options, &now, Some(&received_ids), deadline);
+            Ok((set, built))
+        },
+    )
     .await;
     match built {
-        Ok((set, value, skips, active)) => (
+        Ok((set, Ok((value, skips, active)))) => (
             PollState { set, added_after },
             Ok(StixBuild {
                 value,
@@ -237,6 +249,7 @@ pub(crate) async fn poll(
                 objects: received,
             }),
         ),
+        Ok((set, Err(err))) => (kept(set), Err(err)),
         Err(err) => (
             PollState {
                 set: IndicatorSet::default(),
@@ -318,4 +331,71 @@ fn apply_auth(
         return Ok(config.auth(ApiKeyHeader::new(header, read(name)?)));
     }
     Ok(config)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/common/taxii.rs"]
+mod test_server;
+
+#[cfg(test)]
+mod build_deadline {
+    use rsigma_eval::pipeline::sources::{DEFAULT_TAXII_POLL_TIMEOUT, ErrorPolicy, RefreshPolicy};
+
+    use super::test_server as server;
+    use super::*;
+    use crate::sources::SourceErrorKind;
+
+    const COLLECTION: &str = "91a7b528-80eb-42ed-a74d-c6fbd5a26116";
+
+    #[tokio::test]
+    async fn a_build_past_its_deadline_keeps_the_pages_it_applied() {
+        let server = server::Server::start(COLLECTION).await;
+        server.push(
+            "2024-01-01T00:00:00.000001Z",
+            server::indicator(
+                1,
+                "2024-01-01T00:00:00.000Z",
+                "[ipv4-addr:value = '198.51.100.7']",
+                "",
+            ),
+        );
+        let declared = DynamicSource {
+            id: "ti".to_owned(),
+            source_type: SourceType::Taxii {
+                url: server.url.clone(),
+                collection: COLLECTION.to_owned(),
+                auth: TaxiiAuthConfig::default(),
+                page_size: 10,
+                poll_timeout: DEFAULT_TAXII_POLL_TIMEOUT,
+                stix: StixOptions::all(),
+            },
+            refresh: RefreshPolicy::OnDemand,
+            timeout: Some(Duration::from_secs(30)),
+            on_error: ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        };
+        let mut sources = TaxiiSources::default();
+        sources
+            .prepare(
+                std::slice::from_ref(&declared),
+                EgressPolicy::permissive(),
+                true,
+            )
+            .expect("prepare");
+        let (mut prepared, previous) = sources.take_poll("ti").expect("prepared");
+        assert_eq!(prepared.parse_timeout, Duration::from_secs(30));
+        prepared.parse_timeout = Duration::ZERO;
+        let now = StixTimestamp::parse("2026-06-01T00:00:00.000Z").unwrap();
+
+        let (mut state, built) = poll(&prepared, previous, &now).await;
+        let err = built.expect_err("no time to build");
+        assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err:?}");
+        assert_eq!(state.added_after, None, "the cursor does not move");
+        let (value, _, active) = state.set.build(&StixOptions::all(), &now, None);
+        assert_eq!(active, 1, "the applied page is kept");
+        assert_eq!(value["ipv4"], serde_json::json!(["198.51.100.7"]));
+    }
 }

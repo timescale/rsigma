@@ -507,7 +507,7 @@ async fn nats_push_loop(
 
     while let Some(msg) = subscriber.next().await {
         let extract_expr = extract_expr.cloned();
-        let parsed = super::run_blocking(move || {
+        let parsed = super::run_blocking(super::DEFAULT_SOURCE_TIMEOUT, move || {
             super::nats::parse_nats_message(&msg.payload, format, extract_expr.as_ref())
         })
         .await;

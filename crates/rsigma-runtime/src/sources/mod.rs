@@ -282,7 +282,9 @@ impl DefaultSourceResolver {
         format: DataFormat,
         extract: Option<&rsigma_eval::pipeline::sources::ExtractExpr>,
         stix: Option<&rsigma_eval::pipeline::sources::StixOptions>,
+        timeout: Option<Duration>,
     ) -> Result<ResolvedValue, SourceError> {
+        let parse_timeout = timeout.unwrap_or(DEFAULT_SOURCE_TIMEOUT);
         #[cfg(feature = "stix-source")]
         if format == DataFormat::Stix {
             let contents = tokio::fs::read_to_string(path)
@@ -295,14 +297,18 @@ impl DefaultSourceResolver {
                 .cloned()
                 .unwrap_or_else(rsigma_eval::pipeline::sources::StixOptions::all);
             let now = self.stix_now();
-            let built = run_blocking(move || stix::build(&contents, &options, &now)).await?;
+            let deadline = parse_deadline(parse_timeout);
+            let built = run_blocking(parse_timeout, move || {
+                stix::build_until(&contents, &options, &now, deadline)
+            })
+            .await?;
             return Ok(self.finish_stix(source_id, built));
         } else {
             let _ = (source_id, stix);
         }
         #[cfg(not(feature = "stix-source"))]
         let _ = (source_id, stix);
-        file::resolve_file(path, format, extract).await
+        file::resolve_file_within(path, format, extract, parse_timeout).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -335,8 +341,8 @@ impl DefaultSourceResolver {
                 extract,
                 timeout,
                 max_body_size,
-                move |text| {
-                    let built = stix::build(text, &options, &now)?;
+                move |text, deadline| {
+                    let built = stix::build_until(text, &options, &now, deadline)?;
                     if let Some(metrics) = &metrics {
                         stix::observe(metrics.as_ref(), &id, &built);
                     }
@@ -357,7 +363,7 @@ impl DefaultSourceResolver {
             extract,
             timeout,
             max_body_size,
-            move |text| file::parse_data(text, format),
+            move |text, _| file::parse_data(text, format),
         )
         .await
     }
@@ -417,8 +423,15 @@ impl DefaultSourceResolver {
                 extract,
                 stix,
             } => {
-                self.resolve_file_source(&source.id, path, *format, extract.as_ref(), stix.as_ref())
-                    .await
+                self.resolve_file_source(
+                    &source.id,
+                    path,
+                    *format,
+                    extract.as_ref(),
+                    stix.as_ref(),
+                    source.timeout,
+                )
+                .await
             }
             SourceType::Command {
                 command,
@@ -598,20 +611,36 @@ const WATCHLIST_SLOW_APPLY: Duration = Duration::from_secs(5);
 /// Most sources one [`resolve_all`] call fetches at the same time.
 pub const MAX_CONCURRENT_RESOLVES: usize = 8;
 
+/// How long a source fetch, and then the parse of what it fetched, may take
+/// when the source sets no `timeout`.
+pub(crate) const DEFAULT_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Run `job` on the blocking pool, so parsing a large payload does not stall
-/// the async runtime. A panic in `job` resumes in the caller, where
+/// the async runtime, and fail with [`SourceErrorKind::Timeout`] once
+/// `timeout` passes. A panic in `job` resumes in the caller, where
 /// [`catch_resolver_panic`] reports it.
 pub(crate) async fn run_blocking<T: Send + 'static>(
+    timeout: Duration,
     job: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
 ) -> Result<T, SourceError> {
-    match tokio::task::spawn_blocking(job).await {
-        Ok(result) => result,
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        Err(err) => Err(SourceError {
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(job)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Ok(Err(err)) => Err(SourceError {
             source_id: String::new(),
             kind: SourceErrorKind::Fetch(format!("source task did not finish: {err}")),
         }),
+        Err(_) => Err(SourceError {
+            source_id: String::new(),
+            kind: SourceErrorKind::Timeout,
+        }),
     }
+}
+
+/// When a parse given `timeout` must stop, or `None` when that is too far
+/// away to represent.
+pub(crate) fn parse_deadline(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
 }
 
 /// Run `resolve`, turning a panic into a [`SourceErrorKind::Panic`] error for `source`.
@@ -831,10 +860,19 @@ mod blocking {
 
     #[tokio::test(flavor = "current_thread")]
     async fn blocking_job_result_and_panic_reach_the_caller() {
-        assert_eq!(run_blocking(|| Ok(7)).await.expect("value"), 7);
+        assert_eq!(
+            run_blocking(DEFAULT_SOURCE_TIMEOUT, || Ok(7))
+                .await
+                .expect("value"),
+            7
+        );
         let source = source();
         let err = catch_resolver_panic(&source, async {
-            run_blocking(|| -> Result<ResolvedValue, SourceError> { panic!("parser bug") }).await
+            run_blocking(
+                DEFAULT_SOURCE_TIMEOUT,
+                || -> Result<ResolvedValue, SourceError> { panic!("parser bug") },
+            )
+            .await
         })
         .await
         .unwrap_err();
@@ -842,5 +880,23 @@ mod blocking {
             matches!(&err.kind, SourceErrorKind::Panic(message) if message == "parser bug"),
             "{err:?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_job_fails_with_a_timeout_when_its_time_is_up() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let err = run_blocking(Duration::from_millis(50), move || {
+            let _ = released.recv_timeout(Duration::from_secs(60));
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the caller returns at the timeout, not when the job ends"
+        );
+        let _ = release.send(());
     }
 }

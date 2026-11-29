@@ -9,16 +9,26 @@
 //! stays exact.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use rsigma_eval::pipeline::sources::StixOptions;
 use rstix::core::StixTimestamp;
 use rstix::model::sdo::SdoObject;
-use rstix::{Bundle, ObservableExtraction, ParseOptions, StixObject};
+use rstix::{Bundle, ObservableExtraction, ParseError, ParseOptions, StixObject};
 
 use super::{SourceError, SourceErrorKind};
 
 const METADATA_CAP: usize = 16;
 const PARSE_OBJECT_CAP: usize = 1_000_000;
+/// Indicators read between two deadline checks while building a value.
+const DEADLINE_CHECK_INTERVAL: usize = 256;
+
+fn timeout_error() -> SourceError {
+    SourceError {
+        source_id: String::new(),
+        kind: SourceErrorKind::Timeout,
+    }
+}
 
 /// Why an indicator or one of its observables was left out of the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +222,36 @@ impl IndicatorSet {
         now: &StixTimestamp,
         received: Option<&HashSet<String>>,
     ) -> (serde_json::Value, SkipCounts, usize) {
+        let Ok(built) = self.build_checked(options, now, received, || {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        built
+    }
+
+    /// [`build`](Self::build), failing with a timeout once `deadline` has
+    /// passed. The set is unchanged when it fails.
+    pub(crate) fn build_until(
+        &mut self,
+        options: &StixOptions,
+        now: &StixTimestamp,
+        received: Option<&HashSet<String>>,
+        deadline: Option<Instant>,
+    ) -> Result<(serde_json::Value, SkipCounts, usize), SourceError> {
+        self.build_checked(options, now, received, || match deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(timeout_error()),
+            _ => Ok(()),
+        })
+    }
+
+    /// The build, calling `check` every [`DEADLINE_CHECK_INTERVAL`]
+    /// indicators while it reads them and before it changes the set.
+    fn build_checked<E>(
+        &mut self,
+        options: &StixOptions,
+        now: &StixTimestamp,
+        received: Option<&HashSet<String>>,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<(serde_json::Value, SkipCounts, usize), E> {
         let mut skips = SkipCounts::default();
         let configured: BTreeSet<&str> = options.observables.iter().map(String::as_str).collect();
         let mut kept = Vec::new();
@@ -220,7 +260,10 @@ impl IndicatorSet {
         let mut waiting: Vec<(String, StixTimestamp)> = Vec::new();
         let mut drop_ids: Vec<String> = Vec::new();
         let ids: Vec<String> = self.by_id.keys().cloned().collect();
-        for id in ids {
+        for (index, id) in ids.into_iter().enumerate() {
+            if index % DEADLINE_CHECK_INTERVAL == 0 {
+                check()?;
+            }
             let Some(candidate) = self.by_id.get(&id) else {
                 continue;
             };
@@ -250,6 +293,7 @@ impl IndicatorSet {
                 }
             }
         }
+        check()?;
         for id in drop_ids {
             self.by_id.remove(&id);
         }
@@ -347,7 +391,7 @@ impl IndicatorSet {
             serde_json::Value::Object(indicator_map),
         );
         let active = kept.len();
-        (serde_json::Value::Object(object), skips, active)
+        Ok((serde_json::Value::Object(object), skips, active))
     }
 
     fn evict_tombstones(&mut self, cap: usize) {
@@ -496,14 +540,28 @@ pub fn build(
     options: &StixOptions,
     now: &StixTimestamp,
 ) -> Result<StixBuild, SourceError> {
+    build_until(raw, options, now, None)
+}
+
+/// [`build`], failing with [`SourceErrorKind::Timeout`] once `deadline` has passed.
+pub(crate) fn build_until(
+    raw: &str,
+    options: &StixOptions,
+    now: &StixTimestamp,
+    deadline: Option<Instant>,
+) -> Result<StixBuild, SourceError> {
     let parse_options = ParseOptions {
         allow_custom: true,
         max_object_count: PARSE_OBJECT_CAP,
+        deadline,
         ..ParseOptions::default()
     };
-    let bundle = Bundle::parse_with_options(raw, &parse_options).map_err(|err| SourceError {
-        source_id: String::new(),
-        kind: SourceErrorKind::Parse(format!("invalid STIX bundle: {err}")),
+    let bundle = Bundle::parse_with_options(raw, &parse_options).map_err(|err| match err {
+        ParseError::DeadlineExceeded => timeout_error(),
+        err => SourceError {
+            source_id: String::new(),
+            kind: SourceErrorKind::Parse(format!("invalid STIX bundle: {err}")),
+        },
     })?;
     let objects = bundle.objects().len();
     let mut set = IndicatorSet::new();
@@ -512,7 +570,7 @@ pub fn build(
             set.upsert(indicator);
         }
     }
-    let (value, skips, active) = set.build(options, now, None);
+    let (value, skips, active) = set.build_until(options, now, None, deadline)?;
     Ok(StixBuild {
         value,
         skips,
@@ -980,5 +1038,52 @@ mod tests {
         let (_, skips, _) = set.build(&StixOptions::all(), &now(), Some(&HashSet::new()));
         assert_eq!(skips.not_yet_valid, 0);
         assert_eq!(set.retained_ids(), 1);
+    }
+
+    #[test]
+    fn a_build_past_its_deadline_times_out_and_leaves_the_set_unchanged() {
+        let raw = bundle(&[
+            &indicator(
+                1,
+                "2025-01-01T00:00:00.000Z",
+                "[ipv4-addr:value = '198.51.100.7']",
+                "",
+            ),
+            &indicator(
+                2,
+                "2025-01-01T00:00:00.000Z",
+                "[ipv4-addr:value = '198.51.100.8']",
+                r#","revoked":true"#,
+            ),
+        ]);
+        let passed = Some(Instant::now());
+        let err = build_until(&raw, &StixOptions::all(), &now(), passed).unwrap_err();
+        assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err:?}");
+
+        let mut set = IndicatorSet::new();
+        for object in Bundle::parse(&raw).unwrap().into_objects() {
+            if let StixObject::Sdo(SdoObject::Indicator(indicator)) = object {
+                set.upsert(indicator);
+            }
+        }
+        let err = set
+            .build_until(&StixOptions::all(), &now(), None, passed)
+            .unwrap_err();
+        assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err:?}");
+        assert_eq!(set.by_id.len(), 2, "the revoked id is not moved yet");
+        assert!(set.tombstones.is_empty());
+
+        let later = Instant::now().checked_add(std::time::Duration::from_secs(3600));
+        let (value, skips, active) = set
+            .build_until(&StixOptions::all(), &now(), None, later)
+            .expect("time left");
+        assert_eq!((active, skips.revoked), (1, 1));
+        assert_eq!(keys(&value), vec!["198.51.100.7"]);
+        assert_eq!(
+            build_until(&raw, &StixOptions::all(), &now(), later)
+                .expect("time left")
+                .value,
+            value
+        );
     }
 }
