@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Project config files cannot run sigma-cli, overwrite version-control files, or choose the state database, alert-pipeline, or risk files
+### Project config files cannot run sigma-cli, overwrite version-control files, or choose the state database, alert-pipeline, or risk files (#827)
 
 `backend build` handed sigma-cli the `target`, `format`, `pipelines`, and `options` of any group, including a group or `convert.defaults` from a project config file (`./rsigma.yaml`, `./rsigma.yml`, `.rsigmarc`), so building in a cloned repository ran pySigma backends and pipelines the repository chose. Such a group now fails with exit `3` before sigma-cli is spawned, in `build` and `build --check`, unless the operator passes `--allow-delegation`, sets `convert.allow_delegation: true` in an operator layer, or sets `RSIGMA_CONVERT__ALLOW_DELEGATION=true`. Native targets are unaffected. `config validate` and `config show` list the groups under `refused_delegations`.
 
