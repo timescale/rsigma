@@ -529,7 +529,7 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Denied(denial) => denial.fmt(f),
-            Self::Request(e) => f.write_str(&error_chain(e)),
+            Self::Request(e) => f.write_str(&request_error(e)),
             Self::Redirect(reason) => f.write_str(reason),
         }
     }
@@ -577,7 +577,7 @@ pub(crate) async fn send_checked(
         };
         let target = current
             .join(location)
-            .map_err(|e| SendError::Redirect(format!("invalid redirect to {location}: {e}")))?;
+            .map_err(|e| SendError::Redirect(format!("invalid redirect location: {e}")))?;
         if matches!(
             status,
             StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
@@ -652,16 +652,40 @@ pub(crate) async fn connect_checked(
     Err(first_error.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("no addresses resolved for '{host}'"),
+            "no addresses resolved".to_string(),
         )
     }))
 }
 
-/// Render `err` followed by each error in its source chain, so a resolver or
-/// redirect denial wrapped inside a `reqwest::Error` reaches the operator.
-pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut source = err.source();
+/// Describe a failed request without its URL: the kind of failure (timeout,
+/// connect, redirect, status, body, decode, invalid request) followed by each
+/// error in its cause chain, with any part of the request URL that still
+/// appears in a cause (its host, user name, password, path, query, or
+/// fragment) replaced by `<redacted>`.
+///
+/// A rendered URL can carry secrets from `${ENV}` references or event data,
+/// so a request error never reaches a log, a metric, or a dead-letter record
+/// through `reqwest::Error`'s own `Display`, which prints the URL.
+pub(crate) fn request_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "request timed out"
+    } else if err.is_connect() {
+        "connection failed"
+    } else if err.is_redirect() {
+        "redirect failed"
+    } else if let Some(status) = err.status() {
+        return format!("HTTP {status}");
+    } else if err.is_body() {
+        "request or response body failed"
+    } else if err.is_decode() {
+        "response body could not be decoded"
+    } else if err.is_builder() {
+        "invalid request"
+    } else {
+        "request failed"
+    };
+    let mut out = kind.to_string();
+    let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
         let text = cause.to_string();
         if !out.contains(&text) {
@@ -670,7 +694,83 @@ pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
         }
         source = cause.source();
     }
+    match err.url() {
+        Some(url) => redact_url_parts(&out, url),
+        None => out,
+    }
+}
+
+/// Replace every part of `url` that could carry a secret (the whole URL, its
+/// host, user name, password, path, query, fragment, and any path segment or
+/// query value of at least 8 bytes, raw and percent-decoded) wherever it
+/// appears in `text`.
+pub(crate) fn redact_url_parts(text: &str, url: &reqwest::Url) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |part: &str| {
+        if part.len() >= 3 && !parts.iter().any(|p| p == part) {
+            parts.push(part.to_string());
+        }
+        if let Ok(decoded) = percent_encoding::percent_decode_str(part).decode_utf8()
+            && decoded.len() >= 3
+            && !parts.iter().any(|p| p == decoded.as_ref())
+        {
+            parts.push(decoded.into_owned());
+        }
+    };
+    push(url.as_str());
+    if let Some(host) = url.host_str() {
+        push(host);
+    }
+    push(url.username());
+    if let Some(password) = url.password() {
+        push(password);
+    }
+    if url.path() != "/" {
+        push(url.path());
+    }
+    if let Some(query) = url.query() {
+        push(query);
+    }
+    // A cause may quote one segment or one query value on its own; short ones
+    // are ordinary words more often than secrets.
+    let pieces: Vec<String> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .chain(url.query_pairs().map(|(_, value)| value.into_owned()))
+        .filter(|piece| piece.len() >= 8)
+        .collect();
+    for piece in &pieces {
+        push(piece);
+    }
+    if let Some(fragment) = url.fragment() {
+        push(fragment);
+    }
+    parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+    let mut out = text.to_string();
+    for part in &parts {
+        if out.contains(part.as_str()) {
+            out = out.replace(part.as_str(), "<redacted>");
+        }
+    }
     out
+}
+
+/// `url` as it can be shown in a log: scheme, host, port, and path, without
+/// the user name, password, query, or fragment, which can carry credentials.
+/// A string that does not parse as a URL is shown as `<unparseable URL>`.
+pub fn display_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<unparseable URL>".to_string(),
+    }
 }
 
 /// A [`reqwest::dns::Resolve`] implementation that delegates to
@@ -743,7 +843,7 @@ impl Resolve for EgressFilteredResolver {
             if allowed.is_empty() {
                 let message: String = match first_denial {
                     Some(d) => d.to_string(),
-                    None => format!("no addresses resolved for '{host}'"),
+                    None => "no addresses resolved".to_string(),
                 };
                 return Err(Box::<dyn std::error::Error + Send + Sync>::from(message));
             }
@@ -937,25 +1037,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn error_chain_appends_causes_once() {
-        #[derive(Debug)]
-        struct Outer(EgressDenial);
-        impl std::fmt::Display for Outer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("error sending request")
-            }
+    const MARKER: &str = "UrlSecretMarker7f3a";
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    async fn send_error(url: &str, timeout: Option<std::time::Duration>) -> String {
+        let routes = ProxyRoutes::direct();
+        let client = egress_client_builder(EgressPolicy::default(), &routes)
+            .build()
+            .unwrap();
+        let mut request = client.post(url).body("x");
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
         }
-        impl std::error::Error for Outer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
-            }
+        let request = request.build().unwrap();
+        match send_checked(&client, request, EgressPolicy::default(), &routes).await {
+            Ok(response) => panic!("expected a failure, got HTTP {}", response.status()),
+            Err(error) => error.to_string(),
         }
-        let err = Outer(EgressDenial::LinkLocal(v4(169, 254, 169, 254)));
-        assert_eq!(
-            error_chain(&err),
-            "error sending request: egress policy denied link-local address 169.254.169.254"
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_errors_never_show_the_url() {
+        let port = closed_port();
+        let refused = send_error(
+            &format!("http://user:{MARKER}@127.0.0.1:{port}/hook/{MARKER}?token={MARKER}#{MARKER}"),
+            None,
+        )
+        .await;
+        assert!(refused.starts_with("connection failed"), "{refused}");
+        assert!(!refused.contains(MARKER), "{refused}");
+        assert!(!refused.contains(&port.to_string()), "{refused}");
+
+        let unresolved = send_error(&format!("http://{MARKER}.invalid/hook"), None).await;
+        assert!(
+            !unresolved.to_lowercase().contains(&MARKER.to_lowercase()),
+            "{unresolved}"
         );
+
+        // An origin that accepts and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = listener.local_addr().unwrap().port();
+        let timed_out = send_error(
+            &format!("http://127.0.0.1:{silent}/hook/{MARKER}"),
+            Some(std::time::Duration::from_millis(200)),
+        )
+        .await;
+        drop(listener);
+        assert!(timed_out.starts_with("request timed out"), "{timed_out}");
+        assert!(!timed_out.contains(MARKER), "{timed_out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn redirect_errors_never_show_a_url() {
+        let closed = closed_port();
+        for location in [
+            format!("http://127.0.0.1:{closed}/next/{MARKER}?again={MARKER}"),
+            format!("http://[{MARKER}"),
+        ] {
+            let (port, _) = origin(vec![redirect("307 Temporary Redirect", &location)]);
+            let error = send_error(&format!("http://127.0.0.1:{port}/hook/{MARKER}"), None).await;
+            assert!(!error.contains(MARKER), "{location}: {error}");
+        }
+        let hops: Vec<String> = (0..=MAX_REDIRECTS)
+            .map(|_| redirect("307 Temporary Redirect", &format!("/again/{MARKER}")))
+            .collect();
+        let (port, _) = origin(hops);
+        let error = send_error(&format!("http://127.0.0.1:{port}/hook/{MARKER}"), None).await;
+        assert_eq!(error, "too many redirects");
+    }
+
+    #[test]
+    fn redact_url_parts_covers_raw_and_decoded_parts() {
+        let url = reqwest::Url::parse(&format!(
+            "https://u:p%40ss{MARKER}@{MARKER}.example/a%20b/{MARKER}?q={MARKER}#f{MARKER}"
+        ))
+        .unwrap();
+        let text = format!(
+            "x {url} {} segment {MARKER} p@ss{MARKER} invalid peer certificate for {}",
+            url.path(),
+            url.host_str().unwrap()
+        );
+        let redacted = redact_url_parts(&text, &url);
+        assert!(
+            !redacted.to_lowercase().contains(&MARKER.to_lowercase()),
+            "{redacted}"
+        );
+        assert_eq!(redact_url_parts("plain", &url), "plain");
+    }
+
+    #[test]
+    fn display_url_drops_credentials_query_and_fragment() {
+        assert_eq!(
+            display_url("nats://user:pass@nats.example:4222/x?token=t#f"),
+            "nats://nats.example:4222/x"
+        );
+        assert_eq!(display_url("not a url"), "<unparseable URL>");
     }
 
     #[tokio::test(flavor = "multi_thread")]

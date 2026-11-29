@@ -642,3 +642,102 @@ fn delivery_failures_without_dlq_log_one_rate_limited_warning() {
         "{warning}"
     );
 }
+
+/// The secret a webhook URL takes from the environment in the transport
+/// failure tests.
+const URL_SECRET: &str = "UrlSecretMarker7f3a";
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Deliver one detection to `url` (a webhook URL template), with one retry
+/// and every log level enabled, and return the DLQ contents and the daemon's
+/// log once the delivery has been parked.
+fn failed_delivery_record(url: &str) -> (String, Vec<String>) {
+    let cfg = format!(
+        r#"
+webhooks:
+  - id: leaky
+    kind: detection
+    url: {url}
+    body: '{{"text":"${{detection.rule.title}}"}}'
+    retry:
+      attempts: 2
+      backoff: 50ms
+      max_backoff: 100ms
+"#
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args_env(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--dlq",
+            &dlq_spec,
+        ],
+        &[
+            ("RSIGMA_TEST_WEBHOOK_URL_SECRET", URL_SECRET),
+            ("RUST_LOG", "trace"),
+        ],
+    );
+    let (status, _) = http_post(&daemon.url("/api/v1/events"), MATCHING_EVENT);
+    assert_eq!(status, 200);
+    let parked = poll_until(Duration::from_secs(15), || {
+        let s = std::fs::read_to_string(dlq.path()).unwrap_or_default();
+        s.contains("webhook leaky").then_some(s)
+    })
+    .expect("the failed delivery never reached the DLQ");
+    (parked, daemon.stderr_lines())
+}
+
+fn assert_secret_absent(parked: &str, logs: &[String]) {
+    assert!(!parked.contains(URL_SECRET), "DLQ leaked the URL: {parked}");
+    let leaked: Vec<&String> = logs.iter().filter(|l| l.contains(URL_SECRET)).collect();
+    assert!(leaked.is_empty(), "logs leaked the URL: {leaked:#?}");
+}
+
+#[test]
+fn webhook_transport_failure_never_shows_the_rendered_url() {
+    let url = format!(
+        "http://127.0.0.1:{}/hook/${{RSIGMA_TEST_WEBHOOK_URL_SECRET}}?token=${{RSIGMA_TEST_WEBHOOK_URL_SECRET}}",
+        closed_port()
+    );
+    let (parked, logs) = failed_delivery_record(&url);
+    assert!(parked.contains("connection failed"), "{parked}");
+    assert_secret_absent(&parked, &logs);
+}
+
+#[test]
+fn webhook_redirect_failures_never_show_a_url() {
+    let rt = rt();
+    let closed = closed_port();
+    for location in [
+        format!("http://127.0.0.1:{closed}/next/{URL_SECRET}?again={URL_SECRET}"),
+        format!("http://[{URL_SECRET}"),
+    ] {
+        let server = rt.block_on(async {
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(307).insert_header("location", location.as_str()),
+                )
+                .mount(&s)
+                .await;
+            s
+        });
+        let url = format!("{}/hook/${{RSIGMA_TEST_WEBHOOK_URL_SECRET}}", server.uri());
+        let (parked, logs) = failed_delivery_record(&url);
+        assert!(
+            parked.contains("redirect") || parked.contains("connection failed"),
+            "{parked}"
+        );
+        assert_secret_absent(&parked, &logs);
+    }
+}

@@ -2358,11 +2358,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>),
                         ),
                     };
-                    tracing::info!(url = url, subject = subject, "NATS source started");
+                    tracing::info!(
+                        url = %rsigma_runtime::egress::display_url(&url),
+                        subject = subject,
+                        "NATS source started"
+                    );
                     Some(h)
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, url = url, "Failed to connect NATS source");
+                    tracing::error!(
+                        error = %e,
+                        url = %rsigma_runtime::egress::display_url(&url),
+                        "Failed to connect NATS source"
+                    );
                     std::process::exit(crate::exit_code::CONFIG_ERROR);
                 }
             }
@@ -4145,7 +4153,11 @@ async fn build_sink(
         nats_cfg.url = url.clone();
         return match rsigma_runtime::NatsSink::connect(&nats_cfg, &subject).await {
             Ok(nats_sink) => {
-                tracing::info!(url = url, subject = subject, "NATS sink started");
+                tracing::info!(
+                    url = %rsigma_runtime::egress::display_url(&url),
+                    subject = subject,
+                    "NATS sink started"
+                );
                 (
                     Sink::Nats(Box::new(
                         nats_sink
@@ -4157,7 +4169,11 @@ async fn build_sink(
                 )
             }
             Err(e) => {
-                tracing::error!(error = %e, url = url, "Failed to connect NATS sink");
+                tracing::error!(
+                    error = %e,
+                    url = %rsigma_runtime::egress::display_url(&url),
+                    "Failed to connect NATS sink"
+                );
                 std::process::exit(crate::exit_code::CONFIG_ERROR);
             }
         };
