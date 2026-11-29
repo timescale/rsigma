@@ -393,10 +393,83 @@ fn fix_path(det_name: &str, field_key: &str) -> String {
     )
 }
 
+/// Flag `|expand` keys whose values hold no placeholder, in `m` and in the
+/// array-block bodies nested under it. `path` is the location of `m` as
+/// `(raw, pointer)` segments after `/detection`.
+fn check_expand_without_placeholder(
+    m: &yaml_serde::Mapping,
+    det_name: &str,
+    path: &[String],
+    warnings: &mut Vec<LintWarning>,
+) {
+    for (field_key, field_val) in m {
+        let Some(field_key_str) = field_key.as_str() else {
+            continue;
+        };
+        if let Value::Mapping(body) = field_val {
+            let mut nested = path.to_vec();
+            nested.push(field_key_str.to_string());
+            check_expand_without_placeholder(body, det_name, &nested, warnings);
+            continue;
+        }
+        if !field_key_str.split('|').skip(1).any(|m| m == "expand") {
+            continue;
+        }
+        let strings: Vec<&str> = match field_val {
+            Value::String(s) => vec![s.as_str()],
+            Value::Sequence(seq) => seq.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        if strings.is_empty()
+            || strings
+                .iter()
+                .any(|s| !crate::value::expand_placeholder_names(s).is_empty())
+        {
+            continue;
+        }
+        let mut raw = format!("/detection/{det_name}");
+        let mut pointer = format!("/detection/{}", pointer_segment(det_name));
+        for segment in path
+            .iter()
+            .chain(std::iter::once(&field_key_str.to_string()))
+        {
+            raw.push('/');
+            raw.push_str(segment);
+            pointer.push('/');
+            pointer.push_str(&pointer_segment(segment));
+        }
+        let mut w = warning(
+            LintRule::ExpandWithoutPlaceholder,
+            format!(
+                "'{field_key_str}' in '{det_name}' uses |expand, but no value has a %placeholder%, so the modifier does nothing"
+            ),
+            raw,
+        );
+        // Without `expand`, `\%` is no longer an escape, so the value would
+        // change meaning.
+        if !strings.iter().any(|s| s.contains("\\%")) {
+            let new_key = field_key_str
+                .split('|')
+                .filter(|m| *m != "expand")
+                .collect::<Vec<_>>()
+                .join("|");
+            w.fix = safe_fix(
+                format!("remove |expand from '{field_key_str}'"),
+                vec![FixPatch::ReplaceKey {
+                    path: pointer,
+                    new_key,
+                }],
+            );
+        }
+        warnings.push(w);
+    }
+}
+
 fn lint_detection_value(value: &Value, det_name: &str, warnings: &mut Vec<LintWarning>) {
     match value {
         Value::Mapping(m) => {
             check_flattened_array_correlation(m, det_name, warnings);
+            check_expand_without_placeholder(m, det_name, &[], warnings);
             for (field_key, field_val) in m {
                 let field_key_str = field_key.as_str().unwrap_or("");
 
@@ -1923,6 +1996,63 @@ detection:
         title: remove |all from 'Cmd|all|contains'
         disposition: Safe
         patch[0]: ReplaceKey /detection/sel/Cmd|all|contains -> Cmd|contains
+        ");
+    }
+
+    #[test]
+    fn expand_without_placeholder() {
+        let rule = |key: &str, value: &str| {
+            format!(
+                "title: Test\nlogsource:\n    category: test\ndetection:\n    sel:\n        {key}: {value}\n    condition: sel\n"
+            )
+        };
+        for (key, value, fires) in [
+            ("F|expand", "'plain'", true),
+            ("F|expand", r"'100\%'", true),
+            ("F|contains|expand", "['a', 'b']", true),
+            ("F|expand", "'%x%'", false),
+            ("F|expand", "['plain', 'C:\\Users\\\\%user%']", false),
+            ("F|contains", "'plain'", false),
+            ("F|expanded", "'plain'", false),
+        ] {
+            let w = lint(&rule(key, value));
+            assert_eq!(
+                has_rule(&w, LintRule::ExpandWithoutPlaceholder),
+                fires,
+                "{key}: {value}"
+            );
+        }
+        let w = lint(&rule("F|contains|expand", "'plain'"));
+        let fix = find_fix(&w, LintRule::ExpandWithoutPlaceholder).expect("should have fix");
+        insta::assert_snapshot!(fix_summary(fix), @r"
+        title: remove |expand from 'F|contains|expand'
+        disposition: Safe
+        patch[0]: ReplaceKey /detection/sel/F|contains|expand -> F|contains
+        ");
+        let w = lint(&rule("F|expand", r"'100\%'"));
+        assert!(find_fix(&w, LintRule::ExpandWithoutPlaceholder).is_none());
+    }
+
+    #[test]
+    fn expand_without_placeholder_in_array_blocks() {
+        let w = lint(
+            r#"
+title: Test
+sigma-version: 3
+logsource:
+    category: test
+detection:
+    sel:
+        hosts[any]:
+            name|expand: 'dc1'
+    condition: sel
+"#,
+        );
+        let fix = find_fix(&w, LintRule::ExpandWithoutPlaceholder).expect("should have fix");
+        insta::assert_snapshot!(fix_summary(fix), @r"
+        title: remove |expand from 'name|expand'
+        disposition: Safe
+        patch[0]: ReplaceKey /detection/sel/hosts[any]/name|expand -> name
         ");
     }
 

@@ -1,0 +1,22 @@
+description: A boolean matches JSON booleans, the strings true, 1, and yes in any case, and the numbers 1 and 1.0, in a scalar or any element of an array.
+rule:
+  title: array bool
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults: true
+    condition: selection
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryResults: true}
+  - {QueryResults: [false, 'YES']}
+  - {QueryResults: ['no', 0]}
+  - {QueryResults: [1.0]}
+  - {QueryResults: [[1]]}
+  - {QueryResults: 'TRUE'}
+  - {QueryResults: [2, 'truthy']}
+  - {QueryResults: [{v: true}]}
+matches: [0, 1, 3, 4, 5]

@@ -1,0 +1,30 @@
+title: Values
+sigma-version: 3
+logsource:
+    category: test
+detection:
+    top:
+        CommandLine|contains: whoami
+        Image|endswith: '\cmd.exe'
+        User|cased: Admin
+        Path: 'C:\*\x?.dll'
+        Hash|re: '^[0-9a-f]{32}$'
+        DestinationIp|cidr: '10.0.0.0/8'
+        EventID: 4624
+        Port|gt: 1024
+        Ratio|lte: 0.5
+        Elevated: true
+        Shell: null
+        Token|exists: true
+        Action:
+            - allow
+            - accept
+    dotted:
+        actor.name|startswith: adm
+        process.pid|gte: 4
+        process.parent|exists: true
+        process.session: null
+        args[0]: 'cmd.exe'
+    filter:
+        Status|neq: ok
+    condition: (top or dotted) and filter

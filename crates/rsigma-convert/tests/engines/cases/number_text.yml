@@ -1,0 +1,28 @@
+description: Numbers match string values as the evaluator prints them, with floats in their shortest round-trip digits and no exponent.
+rule:
+  title: number text
+  logsource: {category: test}
+  detection:
+    one:
+      A: '1'
+    big:
+      B: '1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'
+    small:
+      C: '0.00000015'
+    two_pow_63:
+      D: '9223372036854776000'
+    condition: one or big or small or two_pow_63
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+  lynxdb: "LynxDB reads numbers and numeric strings as 64-bit floats, so it cannot keep an exponent-form integer exact, negative zero apart from zero, or the text the evaluator prints for a number"
+events_json: |
+  {"A": 1.0}
+  {"A": 1.5}
+  {"B": 1e300}
+  {"B": 1e299}
+  {"C": 1.5e-7}
+  {"C": 0.0000001500000001}
+  {"D": 9223372036854775808}
+  {"D": 9223372036854775807}
+matches: [0, 2, 4, 6]

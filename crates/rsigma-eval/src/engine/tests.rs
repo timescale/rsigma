@@ -955,6 +955,349 @@ level: medium
     assert!(engine.evaluate(&JsonEvent::borrow(&ev2)).is_empty());
 }
 
+const CERTIGHOST_REQUEST: &str = include_str!(
+    "../../tests/fixtures/certighost/win_security_adcs_certighost_cdc_chase_request.yml"
+);
+const CERTIGHOST_ISSUED: &str = include_str!(
+    "../../tests/fixtures/certighost/win_security_adcs_certighost_cert_issued_via_chase.yml"
+);
+
+fn certighost_hits(rule: &str, event_id: u32, known_cdcs: Option<serde_json::Value>) -> usize {
+    let engine = make_engine_with_rule(rule);
+    let mut ev = json!({
+        "EventID": event_id,
+        "Computer": "DC01.lab.local",
+        "EventRecordID": 5526,
+        "Attributes": "\ncdc:DC01.lab.local\nrmd:DC01.lab.local\n\nccm:DC01.lab.local"
+    });
+    if let Some(known) = known_cdcs {
+        ev["known_cdcs"] = known;
+    }
+    engine.evaluate(&JsonEvent::borrow(&ev)).len()
+}
+
+#[test]
+fn certighost_filter_on_a_missing_placeholder_field_does_not_suppress() {
+    for (rule, event_id) in [(CERTIGHOST_REQUEST, 4886), (CERTIGHOST_ISSUED, 4887)] {
+        assert_eq!(certighost_hits(rule, event_id, None), 1, "{event_id}");
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!("DC02.lab.local"))),
+            1,
+            "{event_id}"
+        );
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!("DC01.lab.local"))),
+            0,
+            "{event_id}"
+        );
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!(["DC09", "DC01.lab.local"]))),
+            0,
+            "{event_id}"
+        );
+        assert_eq!(
+            certighost_hits(rule, event_id, Some(json!(null))),
+            1,
+            "{event_id}"
+        );
+    }
+}
+
+#[test]
+fn runtime_placeholders_lists_names_left_after_pipelines() {
+    let engine = make_engine_with_rule(CERTIGHOST_REQUEST);
+    assert_eq!(engine.rules()[0].runtime_placeholders(), ["known_cdcs"]);
+
+    let pipeline = crate::pipeline::parse_pipeline(
+        "name: p\nvars:\n  known_cdcs: [DC01.lab.local]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    let mut resolved = Engine::new_with_pipeline(pipeline);
+    resolved
+        .add_collection(&parse_sigma_yaml(CERTIGHOST_REQUEST).unwrap())
+        .unwrap();
+    assert!(resolved.rules()[0].runtime_placeholders().is_empty());
+
+    let yaml = "title: t\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  kw:\n    '|contains|expand': '%z%'\n  arr:\n    hosts[any]:\n      .|expand: '%b%'\n  sel:\n    F|expand|neq: '%a%-%b%'\n  condition: kw or arr or sel\n";
+    let engine = make_engine_with_rule(yaml);
+    assert_eq!(engine.rules()[0].runtime_placeholders(), ["a", "b", "z"]);
+}
+
+const PLACEHOLDER_FILTER: &str = r#"
+title: Base
+id: 5c4b5f8e-0000-4000-8000-000000000001
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Known Hosts Filter
+logsource:
+    category: test
+filter:
+    rules:
+        - 5c4b5f8e-0000-4000-8000-000000000001
+    selection:
+        Host|contains|expand: '%known_hosts%'
+    condition: not selection
+"#;
+
+#[test]
+fn runtime_placeholders_include_injected_filters() {
+    let engine = make_engine_with_rule(PLACEHOLDER_FILTER);
+    assert_eq!(engine.rules()[0].runtime_placeholders(), ["known_hosts"]);
+}
+
+#[test]
+fn rejecting_runtime_placeholders_refuses_rules_and_filters() {
+    let plain = "title: Plain\nlogsource: {category: test}\ndetection:\n  sel:\n    F: x\n  condition: sel\n";
+    let mut yaml = String::from(CERTIGHOST_REQUEST);
+    yaml.push_str("\n---\n");
+    yaml.push_str(plain);
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    assert!(engine.reject_runtime_placeholders());
+    let errors = engine.add_rules(&collection.rules);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, 0);
+    match &errors[0].1 {
+        EvalError::RuntimePlaceholder { rule, placeholders } => {
+            assert_eq!(
+                rule,
+                "ADCS - Certighost CDC Chase Certificate Request (CVE-2026-54121)"
+            );
+            assert_eq!(placeholders, &["known_cdcs"]);
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(engine.rules().len(), 1);
+    assert!(errors[0].1.to_string().contains("%known_cdcs%"));
+
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        engine.add_collection(&collection),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        engine.add_rule(&collection.rules[0]),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+
+    let mut engine = Engine::new();
+    engine.set_reject_runtime_placeholders(true);
+    match engine.add_collection(&parse_sigma_yaml(PLACEHOLDER_FILTER).unwrap()) {
+        Err(EvalError::RuntimePlaceholder { rule, placeholders }) => {
+            assert_eq!(rule, "Known Hosts Filter");
+            assert_eq!(placeholders, ["known_hosts"]);
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+
+    let mut cached = Engine::new();
+    cached.set_retain_hir(true);
+    cached.add_rule(&collection.rules[0]).unwrap();
+    let blob = cached.save_hir().unwrap();
+    let mut warm = Engine::new();
+    warm.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        warm.load_hir(&blob),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+
+    let pipeline = crate::pipeline::parse_pipeline(
+        "name: p\nvars:\n  known_cdcs: [DC01.lab.local]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    let mut resolved = Engine::new_with_pipeline(pipeline);
+    resolved.set_reject_runtime_placeholders(true);
+    resolved.add_collection(&collection).unwrap();
+    assert_eq!(resolved.rules().len(), 2);
+}
+
+#[test]
+fn correlation_engine_forwards_the_runtime_placeholder_policy() {
+    use crate::{CorrelationConfig, CorrelationEngine};
+    let collection = parse_sigma_yaml(CERTIGHOST_REQUEST).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.set_reject_runtime_placeholders(true);
+    assert!(engine.reject_runtime_placeholders());
+    assert!(matches!(
+        engine.add_collection(&collection),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_pipeline(
+        crate::pipeline::parse_pipeline(
+            "name: p\ntransformations:\n  - type: field_name_suffix\n    suffix: ''\n",
+        )
+        .unwrap(),
+    );
+    engine.set_reject_runtime_placeholders(true);
+    assert!(matches!(
+        engine.add_rule(&collection.rules[0]),
+        Err(EvalError::RuntimePlaceholder { .. })
+    ));
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    assert_eq!(
+        engine.engine().rules()[0].runtime_placeholders(),
+        ["known_cdcs"]
+    );
+}
+
+const MAPPED_FILTER: &str = r#"
+title: Base
+id: 11111111-2222-4333-8444-555555555555
+logsource:
+    product: windows
+detection:
+    sel:
+        EventID: 1
+    condition: sel
+---
+title: Allowed
+logsource:
+    product: windows
+filter:
+    rules:
+        - 11111111-2222-4333-8444-555555555555
+    selection:
+        Host|expand: '%allowed%'
+    condition: not selection
+"#;
+
+const MAPPING_PIPELINE: &str = "name: p\nvars:\n  allowed: [dc1]\ntransformations:\n  - type: value_placeholders\n  - type: field_name_mapping\n    mapping:\n      Host: Computer\n";
+
+#[test]
+fn pipelines_reach_filter_rules() {
+    let collection = parse_sigma_yaml(MAPPED_FILTER).unwrap();
+    let pipeline = crate::pipeline::parse_pipeline(MAPPING_PIPELINE).unwrap();
+    let allowed = json!({"EventID": 1, "Computer": "dc1"});
+    let other = json!({"EventID": 1, "Computer": "dc2"});
+
+    let mut engine = Engine::new_with_pipeline(pipeline.clone());
+    engine.add_collection(&collection).unwrap();
+    assert!(engine.rules()[0].runtime_placeholders().is_empty());
+    assert!(engine.evaluate(&JsonEvent::borrow(&allowed)).is_empty());
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&other)).len(), 1);
+
+    let mut corr = crate::CorrelationEngine::new(crate::CorrelationConfig::default());
+    corr.add_pipeline(pipeline);
+    corr.add_collection(&collection).unwrap();
+    assert!(
+        corr.process_event_at(&JsonEvent::borrow(&allowed), 1)
+            .is_empty()
+    );
+    assert_eq!(
+        corr.process_event_at(&JsonEvent::borrow(&other), 2).len(),
+        1
+    );
+}
+
+#[test]
+fn filters_from_separate_collections_do_not_collide() {
+    let mut engine = Engine::new();
+    engine
+        .add_collection(&parse_sigma_yaml(MAPPED_FILTER).unwrap())
+        .unwrap();
+    let second = MAPPED_FILTER
+        .replace(
+            "11111111-2222-4333-8444-555555555555",
+            "11111111-2222-4333-8444-666666666666",
+        )
+        .replace("Host|expand: '%allowed%'", "User: admin");
+    engine
+        .add_collection(&parse_sigma_yaml(&second).unwrap())
+        .unwrap();
+    let mut keys: Vec<&String> = engine.rules()[1].detections.keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["__filter_1_v_selection", "sel"]);
+}
+
+#[test]
+fn field_less_expand_items_search_every_value() {
+    let rule = |item: &str, value: &str, condition: &str| {
+        format!(
+            "title: t\nlogsource: {{category: test}}\ndetection:\n  sel:\n    kind: x\n  kw:\n    '{item}': '{value}'\n  condition: {condition}\n"
+        )
+    };
+    let resolved = json!({"kind": "x", "msg": "hello world", "x": "world"});
+    let other = json!({"kind": "x", "msg": "hello world", "x": "mars"});
+    let unresolved = json!({"kind": "x", "msg": "hello world"});
+    let arrays = json!({"kind": "x", "msg": "hello world", "x": ["mars", "world"]});
+    for (item, value) in [
+        ("|expand", "hello %x%"),
+        ("|contains|expand", "lo %x%"),
+        ("|startswith|expand", "hello %x%"),
+        ("|endswith|expand", "o %x%"),
+    ] {
+        let kw = make_engine_with_rule(&rule(item, value, "kw"));
+        assert_eq!(
+            kw.evaluate(&JsonEvent::borrow(&resolved)).len(),
+            1,
+            "{item}"
+        );
+        assert_eq!(kw.evaluate(&JsonEvent::borrow(&arrays)).len(), 1, "{item}");
+        assert_eq!(kw.evaluate(&JsonEvent::borrow(&other)).len(), 0, "{item}");
+        assert_eq!(
+            kw.evaluate(&JsonEvent::borrow(&unresolved)).len(),
+            0,
+            "{item}"
+        );
+        let filtered = make_engine_with_rule(&rule(item, value, "sel and not kw"));
+        assert_eq!(
+            filtered.evaluate(&JsonEvent::borrow(&resolved)).len(),
+            0,
+            "{item}"
+        );
+        assert_eq!(
+            filtered.evaluate(&JsonEvent::borrow(&other)).len(),
+            1,
+            "{item}"
+        );
+        assert_eq!(
+            filtered.evaluate(&JsonEvent::borrow(&unresolved)).len(),
+            1,
+            "{item}"
+        );
+    }
+    // The placeholder field is one of the values searched.
+    let kw = make_engine_with_rule(&rule("|expand", "%x%", "kw"));
+    assert_eq!(kw.evaluate(&JsonEvent::borrow(&other)).len(), 1);
+    assert_eq!(kw.evaluate(&JsonEvent::borrow(&unresolved)).len(), 0);
+}
+
+#[test]
+fn keyword_lists_with_expand_values_resolve_each_value() {
+    let yaml = "title: t\nlogsource: {category: test}\ndetection:\n  kw:\n    '|expand':\n      - 'find %a%'\n      - 'find %b%'\n  condition: kw\n";
+    let engine = make_engine_with_rule(yaml);
+    let hit = json!({"msg": "find me", "b": "me"});
+    let miss = json!({"msg": "find me", "a": "you"});
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&hit)).len(), 1);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&miss)).len(), 0);
+}
+
+#[test]
+fn expand_inside_an_array_block_resolves_against_the_event() {
+    let yaml = "title: t\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  selection:\n    hosts[any]:\n      .|expand: '%dc%'\n  condition: selection\n";
+    let engine = make_engine_with_rule(yaml);
+    let hit = json!({"hosts": ["a", "dc2"], "dc": "dc2"});
+    let array_hit = json!({"hosts": ["a", "dc2"], "dc": ["dc9", "dc2"]});
+    let miss = json!({"hosts": ["a", "b"], "dc": "dc2"});
+    let unresolved = json!({"hosts": ["a", "dc2"]});
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&hit)).len(), 1);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&array_hit)).len(), 1);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&miss)).len(), 0);
+    assert_eq!(engine.evaluate(&JsonEvent::borrow(&unresolved)).len(), 0);
+}
+
 // =========================================================================
 // Timestamp modifier end-to-end
 // =========================================================================
@@ -2744,4 +3087,134 @@ detection:
     engine.set_retain_hir(true);
     engine.add_collection(&collection).unwrap();
     assert_eq!(engine.ir_rules.len(), 1);
+}
+
+const BUDGET_RULES: &str = r#"
+title: Shell Without Known Pair
+id: 00000000-0000-0000-0000-0000000000b1
+logsource: {category: process_creation, product: windows}
+detection:
+    selection:
+        Image|endswith: '\cmd.exe'
+    filter:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: selection and not filter
+---
+title: Known Pair Used
+id: 00000000-0000-0000-0000-0000000000b2
+logsource: {category: process_creation, product: windows}
+detection:
+    selection:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: selection
+"#;
+
+fn budget_event() -> serde_json::Value {
+    let users: Vec<String> = (0..64).map(|i| format!("user{i}")).collect();
+    let hosts: Vec<String> = (0..64).map(|i| format!("host{i}")).collect();
+    json!({
+        "Image": "C:\\Windows\\System32\\cmd.exe",
+        "CommandLine": "net use \\\\server user7@host9",
+        "users": users,
+        "hosts": hosts,
+    })
+}
+
+fn fired(engine: &Engine, event: &serde_json::Value) -> Vec<String> {
+    engine
+        .evaluate(&JsonEvent::borrow(event))
+        .iter()
+        .map(|m| m.header.rule_title.clone())
+        .collect()
+}
+
+#[test]
+fn a_run_out_fails_a_filter_open_and_does_not_match_a_selection() {
+    let collection = parse_sigma_yaml(BUDGET_RULES).unwrap();
+    let event = budget_event();
+
+    let mut engine = Engine::new();
+    engine.add_collection(&collection).unwrap();
+    assert_eq!(
+        engine.runtime_placeholder_budget(),
+        crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
+    );
+    assert_eq!(fired(&engine, &event), ["Known Pair Used"]);
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 0);
+
+    engine.set_runtime_placeholder_budget(50);
+    assert_eq!(fired(&engine, &event), ["Shell Without Known Pair"]);
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 2);
+
+    let events = [event.clone(), event.clone()];
+    let borrowed: Vec<JsonEvent> = events.iter().map(JsonEvent::borrow).collect();
+    let refs: Vec<&JsonEvent> = borrowed.iter().collect();
+    let batch = engine.evaluate_batch(&refs);
+    assert!(
+        batch
+            .iter()
+            .all(|r| r.len() == 1 && r[0].header.rule_title == "Shell Without Known Pair")
+    );
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 6);
+}
+
+#[test]
+fn the_budget_covers_injected_filters_correlations_and_cached_rules() {
+    let detection = parse_sigma_yaml(
+        r#"
+title: Shell
+id: 00000000-0000-0000-0000-0000000000b3
+logsource: {category: process_creation, product: windows}
+detection:
+    selection:
+        Image|endswith: '\cmd.exe'
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let filter = parse_sigma_yaml(
+        r#"
+title: Known Pairs
+logsource: {category: process_creation, product: windows}
+filter:
+    rules: [00000000-0000-0000-0000-0000000000b3]
+    selection:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: not selection
+"#,
+    )
+    .unwrap();
+    let event = budget_event();
+
+    let mut engine = Engine::new();
+    engine.add_collection(&detection).unwrap();
+    engine.apply_filter(&filter.filters[0]).unwrap();
+    assert!(fired(&engine, &event).is_empty());
+    engine.set_runtime_placeholder_budget(50);
+    assert_eq!(fired(&engine, &event), ["Shell"]);
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 1);
+
+    let mut cached = Engine::new();
+    cached.set_retain_hir(true);
+    cached
+        .add_collection(&parse_sigma_yaml(BUDGET_RULES).unwrap())
+        .unwrap();
+    let mut warm = Engine::new();
+    warm.load_hir(&cached.save_hir().unwrap()).unwrap();
+    warm.set_runtime_placeholder_budget(50);
+    assert_eq!(fired(&warm, &event), ["Shell Without Known Pair"]);
+    assert_eq!(warm.runtime_placeholder_budget_exceeded_total(), 2);
+
+    let mut correlation = crate::CorrelationEngine::new(crate::CorrelationConfig::default());
+    correlation
+        .add_collection(&parse_sigma_yaml(BUDGET_RULES).unwrap())
+        .unwrap();
+    correlation.set_runtime_placeholder_budget(50);
+    assert_eq!(correlation.runtime_placeholder_budget(), 50);
+    let result = correlation.process_event(&JsonEvent::borrow(&event));
+    assert_eq!(
+        crate::ProcessResultExt::detection_count(result.as_slice()),
+        1
+    );
+    assert_eq!(correlation.runtime_placeholder_budget_exceeded_total(), 2);
 }

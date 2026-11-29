@@ -1,0 +1,23 @@
+description: Inside an array block, fieldref compares the member's field with the referenced field of the whole event, element by element on both sides.
+rule:
+  title: fieldref array element
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    object_body:
+      conns[any]:
+        proto|fieldref: expected
+    scalar_body:
+      ports[any]|fieldref: port
+    condition: object_body or scalar_body
+unsupported: [lynxdb, fibratus, fibratus-nomacros, test-pysigma]
+events:
+  - {conns: [{proto: 'tcp'}], expected: 'TCP'}
+  - {conns: [{proto: 'udp'}, {proto: 'tcp'}], expected: ['x', 'tcp']}
+  - {conns: [{proto: 'udp'}], expected: 'tcp'}
+  - {conns: [{proto: 'tcp', expected: 'tcp'}], expected: 'udp'}
+  - {conns: [{proto: ['udp', 'tcp']}], expected: 'tcp'}
+  - {ports: [80, 443], port: '443'}
+  - {ports: [[443]], port: 443}
+  - {ports: [80], port: [8080, 443]}
+matches: [0, 1, 4, 5, 6]

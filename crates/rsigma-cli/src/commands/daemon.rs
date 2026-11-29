@@ -366,6 +366,23 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "strict-rules")]
     pub strict_rules: bool,
 
+    /// What to do with rules that fill `expand` placeholders from event
+    /// fields at match time, which an event without those fields never
+    /// matches: `allow` loads them silently, `warn` (the default) logs one
+    /// warning per rule on every load, and `reject` refuses the load as for a
+    /// compile error (at startup the daemon exits; on reload the current
+    /// rules stay active).
+    #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = ["allow", "warn", "reject"], default_value = config::defaults::RUNTIME_PLACEHOLDERS)]
+    pub runtime_placeholders: String,
+
+    /// Steps one runtime placeholder match may take. A match that runs out
+    /// stops and does not match, and neither does its `neq` form, so a
+    /// filter cannot suppress a detection that way; each run-out counts in
+    /// `rsigma_runtime_placeholder_budget_exceeded_total` and is logged,
+    /// naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    #[arg(long = "runtime-placeholder-budget", value_name = "STEPS", default_value_t = rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, value_parser = clap::value_parser!(u64).range(1..))]
+    pub runtime_placeholder_budget: u64,
+
     /// HTTP egress policy applied to dynamic-source and enrichment HTTP clients.
     ///
     /// `default` (the default) blocks link-local addresses (which include
@@ -942,6 +959,8 @@ pub(crate) fn cmd_daemon(
         consumer_group,
         allow_remote_include,
         strict_rules,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         egress_policy,
         bloom_prefilter,
         match_detail,
@@ -1138,6 +1157,8 @@ pub(crate) fn cmd_daemon(
         consumer_group,
         allow_remote_include,
         strict_rules,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         egress_policy,
         bloom_prefilter,
         match_detail,
@@ -1892,6 +1913,20 @@ fn apply_daemon_config(
         {
             args.strict_rules = v;
         }
+        if !explicit("runtime_placeholders")
+            && let Some(v) = engine.runtime_placeholders
+        {
+            args.runtime_placeholders = v;
+        }
+        if !explicit("runtime_placeholder_budget")
+            && let Some(v) = engine.runtime_placeholder_budget
+        {
+            if v == 0 {
+                eprintln!("runtime_placeholder_budget must be at least 1");
+                std::process::exit(crate::exit_code::CONFIG_ERROR);
+            }
+            args.runtime_placeholder_budget = v;
+        }
         if !explicit("egress_policy")
             && let Some(v) = engine.egress_policy
         {
@@ -2230,6 +2265,8 @@ fn run_daemon(
     #[cfg(feature = "daemon-nats")] consumer_group: Option<String>,
     allow_remote_include: bool,
     strict_rules: bool,
+    runtime_placeholders: String,
+    runtime_placeholder_budget: u64,
     egress_policy: String,
     bloom_prefilter: bool,
     match_detail: String,
@@ -2281,6 +2318,14 @@ fn run_daemon(
         }
     };
     let _ = rsigma_runtime::set_default_egress_policy(egress);
+    let runtime_placeholders: rsigma_runtime::RuntimePlaceholderPolicy =
+        match runtime_placeholders.parse() {
+            Ok(policy) => policy,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(exit_code::CONFIG_ERROR);
+            }
+        };
 
     // Daemon installs its own JSON subscriber unconditionally so that operators
     // get consistent structured logs regardless of CLI invocation flags.
@@ -2455,6 +2500,8 @@ fn run_daemon(
         state_restore_mode,
         allow_remote_include,
         strict_rules,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         bloom_prefilter,
         bloom_max_bytes,
         observe_fields,
@@ -2872,6 +2919,45 @@ mod tests {
         let base = partial("daemon:\n  correlation:\n    max_absence_entries: 5\n");
         apply_daemon_config(&mut args, &matches, base);
         assert_eq!(args.max_absence_entries, 5);
+    }
+
+    #[test]
+    fn runtime_placeholder_budget_merges_from_engine_config() {
+        let (mut args, matches) = parse(&["daemon"]);
+        assert_eq!(
+            args.runtime_placeholder_budget,
+            rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
+        );
+        apply_daemon_config(
+            &mut args,
+            &matches,
+            partial("daemon:\n  engine:\n    runtime_placeholder_budget: 900\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 900);
+        let (mut args, matches) = parse(&["daemon", "--runtime-placeholder-budget", "9"]);
+        apply_daemon_config(
+            &mut args,
+            &matches,
+            partial("daemon:\n  engine:\n    runtime_placeholder_budget: 900\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 9);
+    }
+
+    #[test]
+    fn runtime_placeholders_merges_like_strict_rules() {
+        let (mut args, matches) = parse(&["daemon"]);
+        assert_eq!(args.runtime_placeholders, "warn");
+        let base = partial(
+            "daemon:\n  engine:\n    runtime_placeholders: reject\n    strict_rules: true\n",
+        );
+        apply_daemon_config(&mut args, &matches, base);
+        assert_eq!(args.runtime_placeholders, "reject");
+        assert!(args.strict_rules);
+
+        let (mut args, matches) = parse(&["daemon", "--runtime-placeholders", "allow"]);
+        let base = partial("daemon:\n  engine:\n    runtime_placeholders: reject\n");
+        apply_daemon_config(&mut args, &matches, base);
+        assert_eq!(args.runtime_placeholders, "allow");
     }
 
     #[test]

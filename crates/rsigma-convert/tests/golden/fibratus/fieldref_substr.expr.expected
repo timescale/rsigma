@@ -1,1 +1,1 @@
-ps.cmdline icontains ps.exe and file.path istartswith folder and file.name endswith ext
+(ps.exe != '' and ps.cmdline icontains ps.exe) and (folder != '' and file.path istartswith folder) and (ext != '' and file.name endswith ext)

@@ -36,6 +36,10 @@ pub fn compile_to_compiled(ir: &IrRule) -> Result<CompiledRule> {
         .and_then(|v| v.as_str())
         == Some("true");
 
+    let reads_runtime_placeholders = detections
+        .values()
+        .any(CompiledDetection::reads_runtime_placeholders);
+
     Ok(CompiledRule {
         title: ir.metadata.title.clone(),
         id: ir.metadata.id.clone(),
@@ -49,6 +53,7 @@ pub fn compile_to_compiled(ir: &IrRule) -> Result<CompiledRule> {
         conditions,
         include_event,
         custom_attributes: Arc::new(ir.metadata.custom_attributes.clone()),
+        reads_runtime_placeholders,
     })
 }
 
@@ -260,6 +265,15 @@ fn compile_keyword_matcher(matcher: &IrMatcher) -> Result<CompiledMatcher> {
             pattern,
             case_insensitive,
         } => compile_encoded(encodings, IrStrOp::Contains, pattern, *case_insensitive),
+        IrMatcher::Expand {
+            template,
+            op: IrStrOp::Exact,
+            case_insensitive,
+        } => Ok(CompiledMatcher::Expand {
+            template: template.iter().map(ir_expand_part).collect(),
+            op: IrStrOp::Contains,
+            case_insensitive: *case_insensitive,
+        }),
         IrMatcher::NumericEq(n) => {
             let pattern = IrPattern {
                 parts: vec![IrPatternPart::Literal(ir_number_literal(n)?.to_string())],

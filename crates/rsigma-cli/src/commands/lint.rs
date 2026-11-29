@@ -64,6 +64,12 @@ pub(crate) struct LintArgs {
     /// Example: --tag-namespace myorg --tag-namespace internal
     #[arg(long = "tag-namespace")]
     pub tag_namespaces: Vec<String>,
+
+    /// Processing pipeline(s) for the `unresolved_placeholder` check
+    /// (repeatable): builtin names or YAML file paths. Replaces the lint
+    /// config's `pipelines:` list. Without pipelines the check does not run.
+    #[arg(short = 'p', long = "pipeline")]
+    pub pipelines: Vec<PathBuf>,
 }
 
 pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
@@ -77,6 +83,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         fix: apply_fix,
         fail_level: _,
         tag_namespaces,
+        pipelines: pipeline_paths,
     } = args;
     let p = Painter::new(ctx.color);
 
@@ -117,6 +124,25 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
     let mut all_results = results;
     if let Some(sr) = schema_results {
         merge_schema_results(&mut all_results, sr);
+    }
+
+    // 3b. Placeholders the pipelines leave for match time.
+    let pipeline_paths: Vec<PathBuf> = if pipeline_paths.is_empty() {
+        config.pipelines.iter().map(PathBuf::from).collect()
+    } else {
+        pipeline_paths
+    };
+    if !pipeline_paths.is_empty() {
+        let pipelines = crate::load_pipelines(&pipeline_paths);
+        for result in &mut all_results {
+            let Ok(text) = std::fs::read_to_string(&result.path) else {
+                continue;
+            };
+            let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
+            result
+                .warnings
+                .extend(lint::finalize_external_warnings(&text, found, &config));
+        }
     }
 
     // 4. Tally findings. The numeric summary is needed by both the human

@@ -1,0 +1,1 @@
+{"Host": ["dc1", 2, false, null], "dcs": [[["DC1"]], "2"], "CommandLine": ["x ALICE y", "bob"], "user": ["ALICE", {"n": 1}], "Image": ["a.EXE", "b.dll"], "suffixes": [".exe", ""]}

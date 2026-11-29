@@ -1,0 +1,21 @@
+title: List field values
+logsource:
+  category: test
+detection:
+  exact:
+    dns.answers: 10.0.0.1
+  cased:
+    ps.args|cased: '-enc'
+  wildcard:
+    ps.args: '*.ps1'
+  substrings:
+    ps.modules|contains: amsi
+    thread.callstack.symbols|startswith: ntdll
+    ps.handles|endswith|cased: '\Device'
+  values:
+    dns.answers|contains:
+      - evil
+      - bad*
+  present:
+    ps.envs|exists: true
+  condition: exact or cased or wildcard or substrings or values or present

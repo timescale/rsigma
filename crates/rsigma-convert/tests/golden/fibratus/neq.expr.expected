@@ -1,1 +1,1 @@
-not (ps.name ~= 'cmd.exe') and not (ps.exe ~= ps.parent.name) and not (ps.username iin ('root', 'admin'))
+not (ps.name ~= 'cmd.exe') and not (ps.parent.name != '' and ps.exe ~= ps.parent.name) and not (ps.username iin ('root', 'admin'))

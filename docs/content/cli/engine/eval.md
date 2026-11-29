@@ -61,6 +61,25 @@ For a narrative tutorial see [Evaluating Rules](../../guide/evaluating-rules.md)
 
 Dynamic sources referenced by pipelines are not resolved by `engine eval`. Dynamic references stay unresolved and a stderr note points you at [`pipeline resolve`](../pipeline/resolve.md) or [`engine daemon`](daemon.md).
 
+### Runtime placeholders
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--runtime-placeholders <POLICY>` | `warn` | What to do with rules that fill [`expand` placeholders](../../reference/modifiers.md#placeholders-and-expand) from event fields at match time, which an event without those fields never matches. `warn` prints one line per rule to stderr after loading, `allow` prints nothing, and `reject` refuses the rules as compile errors and exits `2`. `-q` silences the warning too. Config key: `eval.runtime_placeholders`. {{ added "unreleased" }} |
+| `--runtime-placeholder-budget <STEPS>` | `1000000` | Steps one runtime placeholder match may take; see [Runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). A match that runs out does not match, nor does its `neq` form, so a filter on it fails open, and each rule that ran out is named on stderr when the input ends (`-q` silences it). Config-file equivalent: `eval.runtime_placeholder_budget`. {{ added "unreleased" }} |
+
+The warning names the rule, its id, and its placeholders: {{ added "unreleased" }}
+
+```text
+warning: rule 'ADCS - Certighost CDC Chase Certificate Request (CVE-2026-54121)' (c4a1f389-2e6b-4d9a-8f0c-b73e5a12d947) fills %known_cdcs% from event fields at match time; an event without those fields does not match the item. Define them with a value_placeholders pipeline to use fixed values, or pass --runtime-placeholders allow to silence this.
+```
+
+A rule whose runtime placeholder matches ran out of the budget is named once the input ends: {{ added "unreleased" }}
+
+```text
+warning: rule 'Known DCs' (6b1b0a52-0000-4000-8000-000000000001) ran out of its runtime placeholder budget of 5 steps on 1 event; the items that ran out did not match there, so a filter on them did not suppress the rule. Raise --runtime-placeholder-budget to let them finish.
+```
+
 ### Output
 
 The global `--output-format`, `--color`, `--quiet`, and `--no-stats` flags apply here too; see [Output Formats](../../reference/output.md). The flags below are eval-specific.
@@ -257,7 +276,7 @@ rsigma engine eval -r rules/ --suppress 5m --action reset \
 |------|---------|
 | `0` | Events processed cleanly. With `--fail-on-detection`, no rule fired. Per-rule parse errors are logged as warnings but do not change the exit code. |
 | `1` | With `--fail-on-detection`, at least one detection or correlation fired. |
-| `2` | The rules path or `--event @path` file could not be read. Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
+| `2` | The rules path or `--event @path` file could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "unreleased" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
 | `3` | Configuration error: missing `--rules`/`--ruleset`/`eval.rules`/`eval.ruleset`/`eval.rulesets`, an unknown or broken ruleset, a duplicate name, an unknown `when` schema, an invalid schema-routing combination, bad `-p`, malformed `--suppress`, invalid `--jq` filter, bad logsource options, etc. |
 
 ## See also

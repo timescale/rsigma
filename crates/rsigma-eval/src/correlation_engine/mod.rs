@@ -282,6 +282,18 @@ impl<L> CorrelationEngine<L> {
         self.engine.set_match_detail(level);
     }
 
+    /// Forward to [`crate::Engine::set_reject_runtime_placeholders`]: refuse
+    /// detection rules and filters that fill `expand` placeholders from event
+    /// fields at match time.
+    pub fn set_reject_runtime_placeholders(&mut self, reject: bool) {
+        self.engine.set_reject_runtime_placeholders(reject);
+    }
+
+    /// Returns whether rules with runtime placeholders are refused.
+    pub fn reject_runtime_placeholders(&self) -> bool {
+        self.engine.reject_runtime_placeholders()
+    }
+
     /// Forward to [`crate::Engine::set_bloom_prefilter`] on the inner
     /// detection engine. Off by default; the optimization helps only on
     /// substring-heavy rule sets paired with mostly-non-matching events.
@@ -294,6 +306,28 @@ impl<L> CorrelationEngine<L> {
     /// `process_event` evaluates through this engine.
     pub fn set_logsource_extractor(&mut self, extractor: Option<L>) {
         self.engine.set_logsource_extractor(extractor);
+    }
+
+    /// Forward to [`crate::Engine::set_runtime_placeholder_budget`].
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.engine.set_runtime_placeholder_budget(steps);
+    }
+
+    /// The steps one runtime placeholder match may take.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.engine.runtime_placeholder_budget()
+    }
+
+    /// Runtime placeholder matches that ran out of budget on the inner
+    /// engine.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.engine.runtime_placeholder_budget_exceeded_total()
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget on the
+    /// inner engine.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        self.engine.runtime_placeholder_budget_exceeded_rules()
     }
 
     /// Total rule candidates pruned by logsource on the inner engine.
@@ -367,6 +401,7 @@ impl<L> CorrelationEngine<L> {
             ));
             // Use compile_rule + add_compiled_rule to bypass inner engine's pipelines
             let compiled = crate::compiler::compile_rule(&transformed)?;
+            self.engine.check_runtime_placeholders(&compiled)?;
             self.engine.add_compiled_rule(compiled);
         }
         Ok(())
@@ -470,33 +505,34 @@ impl<L> CorrelationEngine<L> {
     /// the whole collection. Without this batching, large rule sets
     /// (multi-thousand rules) hit an O(N²) rebuild cost on load.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
-        let mut compiled_batch = Vec::with_capacity(collection.rules.len());
-        if self.pipelines.is_empty() {
-            for rule in &collection.rules {
-                self.apply_custom_attributes(&rule.custom_attributes);
-                self.rule_ids
-                    .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
-                compiled_batch.push(crate::compiler::compile_rule(rule)?);
-            }
-        } else {
-            for rule in &collection.rules {
-                let mut transformed = rule.clone();
-                apply_pipelines(&self.pipelines, &mut transformed)?;
-                self.apply_custom_attributes(&transformed.custom_attributes);
-                self.rule_ids.push((
-                    transformed.id.clone(),
-                    transformed.name.clone(),
-                    transformed.title.clone(),
-                ));
-                // Bypass the inner engine's pipelines (would double-transform)
-                compiled_batch.push(crate::compiler::compile_rule(&transformed)?);
-            }
+        // Filters merge into their rules before the pipelines run, as in
+        // `Engine::add_collection`.
+        let first_counter = self.engine.filter_counter();
+        let rules = self.engine.merge_filters(collection);
+        let mut compiled_batch = Vec::with_capacity(rules.len());
+        for rule in &rules {
+            let transformed;
+            let rule = if self.pipelines.is_empty() {
+                rule
+            } else {
+                let mut owned = rule.clone();
+                apply_pipelines(&self.pipelines, &mut owned)?;
+                transformed = owned;
+                &transformed
+            };
+            self.apply_custom_attributes(&rule.custom_attributes);
+            self.rule_ids
+                .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
+            // Bypass the inner engine's pipelines (would double-transform)
+            let compiled = crate::compiler::compile_rule(rule)?;
+            self.engine.check_runtime_placeholders_with_filters(
+                &compiled,
+                &collection.filters,
+                first_counter,
+            )?;
+            compiled_batch.push(compiled);
         }
         self.engine.extend_compiled_rules(compiled_batch);
-        // Apply filter rules to the inner engine's detection rules
-        for filter in &collection.filters {
-            self.engine.apply_filter(filter)?;
-        }
         for corr in &collection.correlations {
             self.add_correlation(corr)?;
         }
@@ -3239,6 +3275,12 @@ impl<L> CorrelationEngine<L> {
     /// Access the inner stateless engine.
     pub fn engine(&self) -> &Engine<L> {
         &self.engine
+    }
+
+    /// Forward to [`crate::Engine::rules_with_runtime_placeholders`] on the
+    /// inner detection engine.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        self.engine.rules_with_runtime_placeholders()
     }
 
     /// Resolve a rule key (an id, or a title for a rule without one) to the

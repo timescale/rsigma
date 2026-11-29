@@ -1,0 +1,21 @@
+description: wildcard_placeholders turns each placeholder into a multi-character wildcard, so the value matches any text in its place.
+rule:
+  title: expand wildcard
+  logsource: {category: process_creation, product: windows}
+  detection:
+    selection:
+      CommandLine|expand: '%tool% -c %command%'
+    condition: selection
+pipeline:
+  name: wildcards
+  priority: 10
+  transformations:
+    - type: wildcard_placeholders
+events:
+  - {CommandLine: 'powershell.exe -c whoami'}
+  - {CommandLine: 'bash -c id'}
+  - {CommandLine: ' -c '}
+  - {CommandLine: 'cmd /c dir'}
+  - {CommandLine: 'cmd -c'}
+  - {Image: 'x'}
+matches: [0, 1, 2]

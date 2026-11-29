@@ -1,0 +1,15 @@
+title: Hourly suspicious commands
+id: 2c9a7c55-0e3d-4c6b-8d9e-5a1f7c3e2b40
+sigma-version: 3
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|contains: whoami
+        actor.roles: admin
+        Image|fieldref: ParentImage
+        connections[any]:
+            protocol: tcp
+    condition: selection
+fields:
+    - User

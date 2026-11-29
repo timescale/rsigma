@@ -2,7 +2,10 @@
 //!
 //! Each case runs in both storage modes the backend supports: events in one
 //! JSONB column (`json_field`), and events spread over typed columns, one per
-//! field (integers as `bigint`, everything else as `text`). The generated
+//! field: `bigint` for integers, `double precision` for other numbers,
+//! `boolean`, `text`, and `jsonb` for arrays, objects, and fields whose
+//! values differ in type, which the backend reads through the
+//! `array_fields` option. The generated
 //! query runs unmodified as a subquery, and the matched rows are compared with
 //! the case expectations. A second test runs SigmaHQ rules whose conditions
 //! need grouping against eval; it reads the checkout in `RSIGMA_SIGMA_CORPUS`.
@@ -29,13 +32,18 @@ enum Mode {
     Columns,
 }
 
-fn backend_for(table: &str, mode: Mode) -> PostgresBackend {
+fn backend_for(table: &str, mode: Mode, array_fields: &[String]) -> PostgresBackend {
     let mut opts = HashMap::from([
         ("table".to_string(), table.to_string()),
         ("timestamp_field".to_string(), "time".to_string()),
     ]);
-    if let Mode::Jsonb = mode {
-        opts.insert("json_field".to_string(), "data".to_string());
+    match mode {
+        Mode::Jsonb => {
+            opts.insert("json_field".to_string(), "data".to_string());
+        }
+        Mode::Columns => {
+            opts.insert("array_fields".to_string(), array_fields.join(","));
+        }
     }
     PostgresBackend::from_options(&opts)
 }
@@ -44,13 +52,58 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// The column type that holds every non-null value of a field.
+fn column_type(values: &[&serde_json::Value]) -> &'static str {
+    use serde_json::Value;
+    let kind = |v: &Value| match v {
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() => "bigint",
+        Value::Number(_) => "double precision",
+        Value::String(_) => "text",
+        _ => "jsonb",
+    };
+    let mut kinds = values.iter().filter(|v| !v.is_null()).map(|v| kind(v));
+    match kinds.next() {
+        None => "text",
+        Some(first) if kinds.all(|k| k == first) => first,
+        Some(_) => "jsonb",
+    }
+}
+
+/// Each field of the case's events with its column type, in name order.
+fn columns(case: &Case) -> BTreeMap<String, &'static str> {
+    let events = case.indexed_events();
+    let mut values: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    for event in &events {
+        for (k, v) in event.as_object().unwrap() {
+            values.entry(k.clone()).or_default().push(v.clone());
+        }
+    }
+    values
+        .into_iter()
+        .map(|(k, vs)| {
+            let ty = column_type(&vs.iter().collect::<Vec<_>>());
+            (k, ty)
+        })
+        .collect()
+}
+
+/// The columns of type `jsonb`, which the backend must read as JSON values.
+fn array_fields(case: &Case) -> Vec<String> {
+    columns(case)
+        .into_iter()
+        .filter(|(_, ty)| *ty == "jsonb")
+        .map(|(k, _)| k)
+        .collect()
+}
+
 async fn create_and_load(
     client: &tokio_postgres::Client,
     table: &str,
     mode: Mode,
     case: &Case,
 ) -> Result<(), tokio_postgres::Error> {
-    let events = case.indexed_events();
+    let events = case.indexed_event_texts();
     match mode {
         Mode::Jsonb => {
             client
@@ -62,24 +115,13 @@ async fn create_and_load(
                 client
                     .execute(
                         &format!("INSERT INTO {table} (data) VALUES ($1::text::jsonb)"),
-                        &[&event.to_string()],
+                        &[&event],
                     )
                     .await?;
             }
         }
         Mode::Columns => {
-            let mut columns: BTreeMap<String, &'static str> = BTreeMap::new();
-            for event in &events {
-                for (k, v) in event.as_object().unwrap() {
-                    let ty = if v.is_i64() || v.is_u64() {
-                        "bigint"
-                    } else {
-                        "text"
-                    };
-                    columns.entry(k.clone()).or_insert(ty);
-                }
-            }
-            let defs: Vec<String> = columns
+            let defs: Vec<String> = columns(case)
                 .iter()
                 .map(|(k, ty)| format!("{} {ty}", quote_ident(k)))
                 .collect();
@@ -97,13 +139,15 @@ async fn create_and_load(
                         &format!(
                             "INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, $1::text::jsonb || '{{\"time\": \"2026-01-01T00:00:00Z\"}}')"
                         ),
-                        &[&event.to_string()],
+                        &[&event],
                     )
                     .await?;
             }
         }
     }
-    Ok(())
+    // Without statistics the planner assumes a large table, and the value
+    // walks then cost enough to JIT-compile every query.
+    client.batch_execute(&format!("ANALYZE {table}")).await
 }
 
 async fn run_case(
@@ -112,7 +156,8 @@ async fn run_case(
     mode: Mode,
     case: &Case,
 ) -> Result<Outcome, String> {
-    let queries = match engines::convert(&backend_for(table, mode), case, &[], "default") {
+    let backend = backend_for(table, mode, &array_fields(case));
+    let queries = match engines::convert(&backend, case, &[], "default") {
         Ok(q) => q,
         Err(e) => return Ok(Outcome::ConversionRejected(e)),
     };
@@ -178,6 +223,9 @@ async fn run_cases(client: &tokio_postgres::Client, prefix: &str, cases: &[Case]
         ] {
             let mut results = Vec::new();
             for (i, case) in cases.iter().enumerate() {
+                if case.is_unrepresentable(label) {
+                    continue;
+                }
                 let table = format!("{prefix}_scs_{setting}_{}_{i}", label.replace('-', "_"));
                 results.push((case.clone(), run_case(client, &table, mode, case).await));
             }
@@ -573,21 +621,26 @@ fn reserved_backends() -> [(&'static str, PostgresBackend); 2] {
 }
 
 /// Run a generated query and return its rows. A view is created and read; a
-/// continuous aggregate is created, refreshed, and read.
+/// continuous aggregate is created with its helper functions, refreshed, and
+/// read.
 async fn run_generated(
     client: &tokio_postgres::Client,
     context: &str,
     sql: &str,
 ) -> Vec<tokio_postgres::Row> {
     let fail = |e: tokio_postgres::Error| -> ! { panic!("{context}: {}\n{sql}", db_error(&e)) };
+    let continuous = sql.contains("CREATE MATERIALIZED VIEW ");
     let view = sql
         .strip_prefix("CREATE OR REPLACE VIEW ")
-        .or_else(|| sql.strip_prefix("CREATE MATERIALIZED VIEW "))
+        .or_else(|| {
+            sql.split_once("CREATE MATERIALIZED VIEW ")
+                .map(|(_, rest)| rest)
+        })
         .map(|rest| rest.split_once(' ').unwrap().0);
     let query = match view {
         Some(name) => {
             client.batch_execute(sql).await.unwrap_or_else(|e| fail(e));
-            if sql.starts_with("CREATE MATERIALIZED VIEW ") {
+            if continuous {
                 client
                     .batch_execute(&format!(
                         "CALL refresh_continuous_aggregate('{name}', NULL, NULL)"
@@ -626,9 +679,7 @@ async fn check_reserved(client: &tokio_postgres::Client, formats: &[&str]) {
                     .queries
                     .iter()
                     .find(|r| r.rule_title == title)
-                    .map(|r| {
-                        r.queries[0].replacen(" VIEW sigma_", &format!(" VIEW sigma_{label}_"), 1)
-                    })
+                    .map(|r| r.queries[0].replace(" sigma_", &format!(" sigma_{label}_")))
             };
             let context = |title: &str| format!("{label} {format} {title}");
 
@@ -758,11 +809,7 @@ async fn timescaledb_runs_reserved_words_and_select_fields() {
         let output =
             rsigma_convert::convert_collection(&backend, &rule, &[], "continuous_aggregate")
                 .unwrap();
-        let sql = output.queries[0].queries[0].replacen(
-            " VIEW sigma_",
-            &format!(" VIEW sigma_{label}_"),
-            1,
-        );
+        let sql = output.queries[0].queries[0].replace(" sigma_", &format!(" sigma_{label}_"));
         let rows = run_generated(&client, label, &sql).await;
         let counts: Vec<i64> = rows.iter().map(|r| r.get("event_count")).collect();
         assert_eq!(counts, [4], "{label}: {sql}");
@@ -783,7 +830,7 @@ async fn postgres_agrees_with_eval_on_sigma_corpus() {
         return;
     };
     let sample = engines::corpus::grouping_cases(std::path::Path::new(&corpus), |case| {
-        engines::convert(&backend_for("t", Mode::Jsonb), case, &[], "default")
+        engines::convert(&backend_for("t", Mode::Jsonb, &[]), case, &[], "default")
             .is_ok_and(|q| q.len() == 1)
     });
     let with_both = sample

@@ -67,6 +67,18 @@ A backend without correlation support (`lynxdb` and `test`) reports each correla
 
 A `temporal` or `temporal_ordered` string condition that contains negated rule references is an absence correlation, evaluated by the RSigma engine at an event-time deadline. The PostgreSQL and Fibratus backends reject it with a message naming the deadline semantics, because neither can express "no B in the window" as a query. Other extended conditions keep their existing rejection message. {{ added "unreleased" }}
 
+## Unresolved placeholders
+
+{{ added "unreleased" }}
+
+A query is built before any event exists, so conversion cannot fill an [`expand` placeholder](../reference/modifiers.md#placeholders-and-expand) from an event field the way `engine eval` does. After the pipelines run, every native backend and output format reports a rule that still has one with a single error, before any backend-specific check:
+
+```text
+Error: rule 'Known DCs' failed: unresolved placeholder(s) %known_cdcs% in field 'Attributes' in selection 'filter_main'; define them with a value_placeholders or wildcard_placeholders pipeline, since conversion cannot fill them from event fields
+```
+
+The error names the placeholders and where they occur: a field and its selection, `keyword in selection 'kw'` for an item without a field, and `of filter rule '<title>'` when a filter rule added the selection. `--skip-unsupported` skips such rules, and `backend build`, `hunt`, and the MCP `convert_rules` tool report the same error. Define the placeholders with a `value_placeholders` pipeline, or replace them with wildcards with `wildcard_placeholders`. Delegated sigma-cli targets get the same check when no pipeline is passed; see [Checks before delegating](../reference/backends/sigma-cli.md#checks-before-delegating).
+
 ## Encoding modifiers
 
 Every native backend converts the encoding modifiers (`windash`, `wide`, `utf16le`, `utf16be`, `utf16`, `base64`, `base64offset`) the way pySigma does. Each variant the modifiers produce becomes a plain string match, and the variants are ORed together, so `CommandLine|windash|contains: ' -f '` converts to one `contains` match for each of `-`, `/`, `–`, `—`, and `―`, and `|base64offset|contains` converts to one match for each of the three byte alignments. The OR is grouped under an enclosing AND like any value list. A UTF-16 encoding without a following `base64` or `base64offset` produces NUL characters, which the PostgreSQL and Fibratus backends cannot carry in a query, so those rules fail with `UnsupportedValue`. {{ added "0.24.0" }}
@@ -96,6 +108,7 @@ The PostgreSQL backend is the most fully featured. It uses native operators that
 | `re` | `~` (case-sensitive regex), `~*` with `i` |
 | `cidr` | `field::inet <<= 'value'::cidr` |
 | `exists` | `IS NOT NULL` / `IS NULL` |
+| `fieldref` | every value of one field against every value of the other, as text: `lower(a) = lower(b)` for two strings, an `EXISTS` over both fields' values otherwise {{ added "unreleased" }} |
 | keywords | `to_tsvector() @@ plainto_tsquery()` |
 
 ### Basic conversion
@@ -121,6 +134,7 @@ SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'
 | `database` | Connection-level metadata used by some output formats. |
 | `timestamp_field` | Column name for the timestamp (default `time`). |
 | `json_field` | Treat fields as paths inside a JSONB column with that name (see JSONB mode below). |
+| `array_fields` | Comma-separated columns that hold arrays or other JSON values (`jsonb`, `text[]`), matched the way the evaluator matches event values. See [Array columns](../reference/backends/postgres.md#array-columns). {{ added "unreleased" }} |
 
 Combine options for production schemas:
 
@@ -148,6 +162,8 @@ data->'actor'->'detail'->>'alternateId'
 
 Intermediate path segments use `->` (returns `jsonb`) and the last segment uses `->>` (returns `text`), which mirrors how `rsigma-eval` walks nested JSON during streaming evaluation.
 
+Every value matcher and `fieldref` matches the way the evaluator does: a field holding an array matches when any scalar in it matches, a dotted path that crosses arrays visits every element, and numbers and booleans match string values as the evaluator prints them. String values keep the plain `->>` predicate, so an expression index on it still applies. See [JSONB mode](../reference/backends/postgres.md#jsonb-mode) for the SQL and the recommended indexes. {{ added "unreleased" }}
+
 ### Output formats
 
 #### `default`
@@ -168,15 +184,18 @@ Adds `time_bucket()` clauses and other TimescaleDB-specific optimizations. Use t
 
 #### `continuous_aggregate`
 
-Wraps each base detection rule in `CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous) AS ... WITH NO DATA`. For a Sigma `EventID: 4625` rule, you get:
+Wraps each base detection rule in `CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous) AS ... WITH NO DATA`, an hourly count of the matching events grouped by the rule's `fields`. For a Sigma `EventID: 4625` rule, you get: {{ added "unreleased" }}
 
 ```sql
 CREATE MATERIALIZED VIEW sigma_9d2e7c48_4a3b_4f99_93c9_1c5f7c8b1a2b
     WITH (timescaledb.continuous) AS
-    SELECT time_bucket('1 hour', time) AS bucket, *
+    SELECT time_bucket('1 hour', time) AS bucket, count(*) AS event_count
     FROM security_events WHERE "EventID" = 4625
+    GROUP BY time_bucket('1 hour', time)
     WITH NO DATA
 ```
+
+TimescaleDB refuses subqueries in a continuous aggregate, so predicates that need one, such as array-aware JSONB matches and field references, move into `IMMUTABLE` helper functions emitted before the view. See [`continuous_aggregate`](../reference/backends/postgres.md#continuousaggregate). {{ added "unreleased" }}
 
 TimescaleDB then refreshes the aggregate in the background and your dashboards query the materialized result instead of the raw hypertable. Convert the base detection rules separately (or pass `--skip-unsupported`) and skip the `event_count`/`value_count` correlation rules; the materialized view above is the queryable surface you want.
 
@@ -377,7 +396,8 @@ The Fibratus backend produces Fibratus rule YAML, the format consumed by [Fibrat
 | CIDR (`cidr` modifier) | `cidr_contains(field, '10.0.0.0/8')` (multi-value: one variadic call) |
 | Numeric compare | `field > N`, `field >= N`, ... |
 | `exists` / `null` | `field != ''` / `field = ''`; a `null` value compares `field = ''`, since an absent field reads as an empty string |
-| Fieldref | `field1 = field2` (native) |
+| Fieldref | By field type: `(field2 != '' and field1 ~= field2)` for two strings, list operators for list fields, and a rejection for pairings Fibratus cannot compare as text (see [Field references](../reference/backends/fibratus.md#field-references)) {{ added "unreleased" }} |
+| List fields (`ps.args`, `dns.answers`, ...) | `field iin ('x')`, `field icontains ('x')`, ...: any element matches; `re`, `cidr`, and numeric matchers are rejected {{ added "unreleased" }} |
 | Boolean AND/OR/NOT | Lowercase tokens, with OR groups inside AND explicitly parenthesized |
 
 Always pair the backend with the bundled `fibratus_windows` pipeline so Sigma's PascalCase fields (`Image`, `CommandLine`, `TargetFilename`, `TargetObject`, `DestinationIp`, ...) map to Fibratus's lowercase-dotted vocabulary (`ps.exe`, `ps.cmdline`, `file.path`, `registry.path`, `net.dip`) and so each logsource category is rewritten with the matching `evt.name` discriminator (`process_creation` -> `CreateProcess`, `network_connection` -> `Connect`, `dns_query` -> `QueryDns`, ...):

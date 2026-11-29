@@ -68,7 +68,7 @@ The lint rules are grouped by what part of a rule they inspect (counts match the
 | Detection rules | 20 | `missing_detection`, `missing_condition`, `invalid_tag`, `duplicate_fields`, `flattened_array_correlation` |
 | Correlation rules | 17 | `missing_correlation_type`, `missing_correlation_timespan`, `invalid_correlation_type`, `missing_condition_field` |
 | Filter rules | 8 emitted (9 IDs) | `missing_filter_rules`, `missing_filter_selection`, `filter_has_level`, `filter_reference_by_title` |
-| Modifier and `related:` hygiene | 8 | `single_value_all_modifier`, `incompatible_modifiers`, `windash_expansion_too_large`, `deprecated_without_related` |
+| Modifier and `related:` hygiene | 10 | `single_value_all_modifier`, `incompatible_modifiers`, `windash_expansion_too_large`, `unresolved_placeholder`, `deprecated_without_related` |
 | Spec version and rule references | 4 | `unsupported_sigma_version`, `array_matching_without_version`, `unknown_rule_reference` |
 | ADS detection-strategy metadata | 11 | `ads_missing_goal`, `ads_unknown_section` (opt-in via `.rsigma-lint.yml`) |
 
@@ -138,6 +138,14 @@ tag_namespaces:
 `severity_overrides` lets you keep a rule active but change how loud it is. Setting `title_too_long: info` keeps the check but stops it from failing `--fail-level warning` builds.
 
 The same `.rsigma-lint.yml` carries the opt-in `ads:` block that turns on the [detection-strategy checks](detection-strategy.md) (`enforce_status`, `required`, `severity`); without it, the `ads_missing_*` rules never fire. See [Lint Rules: ADS detection-strategy metadata](../reference/lint-rules.md#ads-detection-strategy-metadata-11).
+
+A `pipelines:` list turns on the [`unresolved_placeholder`](../reference/lint-rules.md#unresolved_placeholder) check, which reports each `|expand` item whose placeholders those pipelines leave for match time. Entries are builtin pipeline names or paths; a relative path resolves against the directory of the config file. `rule lint -p` replaces the list for one run. Without pipelines the check does not run. {{ added "unreleased" }}
+
+```yaml
+pipelines:
+  - pipelines/known-dcs.yml
+  - ecs_windows
+```
 
 The `--config` flag overrides discovery and points at an explicit file:
 

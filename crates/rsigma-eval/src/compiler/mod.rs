@@ -80,6 +80,9 @@ pub struct CompiledRule {
     /// and pipeline `SetCustomAttribute` additions). Propagated to match
     /// results. Wrapped in `Arc` so per-match cloning is a pointer bump.
     pub custom_attributes: Arc<HashMap<String, serde_json::Value>>,
+    /// Whether a detection holds a runtime placeholder, which the engine
+    /// then evaluates under its placeholder budget.
+    pub(crate) reads_runtime_placeholders: bool,
 }
 
 /// A compiled detection definition.
@@ -126,6 +129,141 @@ pub struct CompiledDetectionItem {
     /// recursive `is_positive_substring_matcher` walk for every event would
     /// dominate the eval cost on rule sets where most items don't qualify.
     pub bloom_eligible: bool,
+}
+
+/// A loaded rule that fills `expand` placeholders from event fields at match
+/// time, as listed by [`Engine::rules_with_runtime_placeholders`](crate::Engine::rules_with_runtime_placeholders).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RuntimePlaceholderRule {
+    /// The rule title.
+    pub title: String,
+    /// The rule id, when it has one.
+    pub id: Option<String>,
+    /// The placeholder names, sorted.
+    pub placeholders: Vec<String>,
+}
+
+impl RuntimePlaceholderRule {
+    /// The [`EvalError::RuntimePlaceholder`](crate::EvalError::RuntimePlaceholder)
+    /// that refuses this rule.
+    pub fn to_error(&self) -> crate::EvalError {
+        crate::EvalError::RuntimePlaceholder {
+            rule: self.title.clone(),
+            placeholders: self.placeholders.clone(),
+        }
+    }
+
+    /// Merge lists from several engines: one entry per rule, with the union
+    /// of its placeholders, in first-seen order.
+    pub fn merge(lists: impl IntoIterator<Item = Vec<RuntimePlaceholderRule>>) -> Vec<Self> {
+        let mut merged: Vec<RuntimePlaceholderRule> = Vec::new();
+        for entry in lists.into_iter().flatten() {
+            match merged
+                .iter_mut()
+                .find(|m| m.title == entry.title && m.id == entry.id)
+            {
+                Some(existing) => {
+                    existing.placeholders.extend(entry.placeholders);
+                    existing.placeholders.sort();
+                    existing.placeholders.dedup();
+                }
+                None => merged.push(entry),
+            }
+        }
+        merged
+    }
+}
+
+/// A rule whose runtime placeholder matches ran out of their step budget,
+/// as listed by [`Engine::runtime_placeholder_budget_exceeded_rules`](crate::Engine::runtime_placeholder_budget_exceeded_rules).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BudgetRunOut {
+    /// The rule title.
+    pub title: String,
+    /// The rule id, when it has one.
+    pub id: Option<String>,
+    /// The evaluations of the rule, one per event, in which a runtime
+    /// placeholder match ran out.
+    pub evaluations: u64,
+}
+
+impl BudgetRunOut {
+    /// Merge lists from several engines: one entry per rule, with the sum of
+    /// its evaluations, in first-seen order.
+    pub fn merge(lists: impl IntoIterator<Item = Vec<BudgetRunOut>>) -> Vec<Self> {
+        let mut merged: Vec<BudgetRunOut> = Vec::new();
+        for entry in lists.into_iter().flatten() {
+            match merged
+                .iter_mut()
+                .find(|m| m.title == entry.title && m.id == entry.id)
+            {
+                Some(existing) => existing.evaluations += entry.evaluations,
+                None => merged.push(entry),
+            }
+        }
+        merged
+    }
+}
+
+impl CompiledRule {
+    /// This rule's [`RuntimePlaceholderRule`] entry, or `None` when every
+    /// placeholder was resolved.
+    pub fn runtime_placeholder_rule(&self) -> Option<RuntimePlaceholderRule> {
+        let placeholders = self.runtime_placeholders();
+        (!placeholders.is_empty()).then(|| RuntimePlaceholderRule {
+            title: self.title.clone(),
+            id: self.id.clone(),
+            placeholders: placeholders.into_iter().map(str::to_string).collect(),
+        })
+    }
+
+    /// The placeholder names left in this rule's `expand` values, which are
+    /// filled from event fields at match time, sorted and deduplicated.
+    ///
+    /// Covers every detection, including keyword items, array blocks, and
+    /// detections injected by filter rules. Empty when the pipelines resolved
+    /// every placeholder.
+    pub fn runtime_placeholders(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for detection in self.detections.values() {
+            detection.collect_placeholders(&mut names);
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
+impl CompiledDetection {
+    /// Whether this detection fills a placeholder from the event.
+    pub(crate) fn reads_runtime_placeholders(&self) -> bool {
+        let mut names = Vec::new();
+        self.collect_placeholders(&mut names);
+        !names.is_empty()
+    }
+
+    /// Append the runtime placeholder names this detection uses to `out`.
+    pub(crate) fn collect_placeholders<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            CompiledDetection::AllOf(items) => {
+                for item in items {
+                    item.matcher.collect_placeholders(out);
+                }
+            }
+            CompiledDetection::AnyOf(dets) | CompiledDetection::And(dets) => {
+                for det in dets {
+                    det.collect_placeholders(out);
+                }
+            }
+            CompiledDetection::Keywords(matcher) => matcher.collect_placeholders(out),
+            CompiledDetection::ArrayMatch { body, .. } => body.collect_placeholders(out),
+            CompiledDetection::Conditional { named, .. } => {
+                for det in named.values() {
+                    det.collect_placeholders(out);
+                }
+            }
+        }
+    }
 }
 
 // =============================================================================

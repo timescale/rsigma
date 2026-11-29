@@ -189,18 +189,23 @@ fn fibratus_evaluates_cases() {
 
     let mut failures = Vec::new();
     for (label, use_macros) in [("fibratus", "true"), ("fibratus-nomacros", "false")] {
+        let held: Vec<(&Case, &Result<Vec<Value>, String>)> = cases
+            .iter()
+            .zip(&events)
+            .filter(|(c, _)| !c.is_unrepresentable(label))
+            .collect();
         let backend = FibratusBackend::from_options(&HashMap::from([(
             "use_macros".to_string(),
             use_macros.to_string(),
         )]));
-        let converted: Vec<Result<Vec<String>, String>> = cases
+        let converted: Vec<Result<Vec<String>, String>> = held
             .iter()
-            .map(|c| engines::convert(&backend, c, std::slice::from_ref(&pipeline), "expr"))
+            .map(|(c, _)| engines::convert(&backend, c, std::slice::from_ref(&pipeline), "expr"))
             .collect();
-        let request_cases: Vec<Value> = cases
+        let request_cases: Vec<Value> = held
             .iter()
-            .zip(converted.iter().zip(&events))
-            .filter_map(|(c, (conv, events))| {
+            .zip(&converted)
+            .filter_map(|((c, events), conv)| {
                 let queries = conv.as_ref().ok()?;
                 assert_eq!(queries.len(), 1, "{}: expected one filter", c.name);
                 Some(json!({
@@ -220,11 +225,11 @@ fn fibratus_evaluates_cases() {
             .iter()
             .map(|r| (r["name"].as_str().unwrap(), r))
             .collect();
-        let results: Vec<(Case, Result<Outcome, String>)> = cases
+        let results: Vec<(Case, Result<Outcome, String>)> = held
             .iter()
-            .zip(converted.into_iter().zip(&events))
-            .map(|(c, (conv, events))| {
-                let outcome = match (conv, events) {
+            .zip(converted)
+            .map(|((c, events), conv)| {
+                let outcome = match (conv, *events) {
                     (Err(e), _) => Ok(Outcome::ConversionRejected(e)),
                     (Ok(_), Err(e)) => Err(e.clone()),
                     (Ok(q), Ok(_)) => {
@@ -237,7 +242,7 @@ fn fibratus_evaluates_cases() {
                         }
                     }
                 };
-                (c.clone(), outcome)
+                ((*c).clone(), outcome)
             })
             .collect();
         failures.extend(engines::check_outcomes(label, &results));
@@ -265,5 +270,24 @@ fn fibratus_pipeline_fields_exist() {
             .map(|f| format!("{}: {}", f["field"], f["error"]))
             .collect::<Vec<_>>()
             .join("\n  ")
+    );
+}
+
+#[test]
+#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine workflow"]
+fn fibratus_field_types_match_the_generated_table() {
+    let (exe, macros) = build_harness("field-types");
+    let response = run_harness(&exe, &json!({"cases": [], "fields": [], "macros": macros}));
+    let _ = std::fs::remove_file(&exe);
+    let reported: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(response["field_types"].clone()).unwrap();
+    let generated: std::collections::BTreeMap<String, String> =
+        rsigma_convert::backends::fibratus::field_types::FIELD_TYPES
+            .iter()
+            .map(|(name, kind)| (name.to_string(), kind.to_string()))
+            .collect();
+    assert_eq!(
+        generated, reported,
+        "field_types.rs is stale; regenerate it with scripts/fibratus-field-types.py"
     );
 }

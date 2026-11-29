@@ -116,7 +116,7 @@ pub(crate) fn try_native_backend(
             rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
         )),
         "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
+            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
         )),
         "fibratus" => Some(Box::new(
             rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
@@ -351,7 +351,7 @@ impl RsigmaMcp {
                     if line.is_empty() {
                         continue;
                     }
-                    let value: Value = serde_json::from_str(line)
+                    let value: Value = rsigma_eval::event::parse_json(line)
                         .map_err(|e| invalid(format!("invalid JSON on line {}: {e}", i + 1)))?;
                     out.push(value);
                 }

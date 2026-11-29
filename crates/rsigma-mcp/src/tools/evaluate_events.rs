@@ -129,6 +129,7 @@ impl RsigmaMcp {
         let mut ruleset_matches: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
         let mut ruleset_summary: Option<Vec<Value>> = None;
+        let mut placeholder_rules: Vec<rsigma_eval::RuntimePlaceholderRule> = Vec::new();
 
         let json_events: Vec<JsonEvent> = events.iter().map(JsonEvent::borrow).collect();
         let refs: Vec<&JsonEvent> = json_events.iter().collect();
@@ -180,6 +181,7 @@ impl RsigmaMcp {
                             .map_err(|e| invalid(format!("rule compile error: {e}")))?;
                         UnitEngine::Correlation(Box::new(engine))
                     };
+                    placeholder_rules.extend(engine.rules_with_runtime_placeholders());
                     stats.push((name.clone(), detection_rules, correlation_rules));
                     units.push(RulesetUnit {
                         name: std::sync::Arc::from(name.as_str()),
@@ -237,6 +239,7 @@ impl RsigmaMcp {
                     engine
                         .add_collection(&collection)
                         .map_err(|e| invalid(format!("rule compile error: {e}")))?;
+                    placeholder_rules = engine.rules_with_runtime_placeholders();
                     engine
                         .evaluate_batch(&refs)
                         .into_iter()
@@ -262,6 +265,7 @@ impl RsigmaMcp {
                     engine
                         .add_collection(&collection)
                         .map_err(|e| invalid(format!("rule compile error: {e}")))?;
+                    placeholder_rules = engine.rules_with_runtime_placeholders();
                     let per_event: Vec<Vec<EvaluationResult>> = engine
                         .process_batch(&refs)
                         .into_iter()
@@ -302,6 +306,19 @@ impl RsigmaMcp {
             }
         }
 
+        let warnings: Vec<Value> = rsigma_eval::RuntimePlaceholderRule::merge([placeholder_rules])
+            .iter()
+            .map(|rule| {
+                json!({
+                    "rule_title": rule.title,
+                    "rule_id": rule.id,
+                    "warning": format!(
+                        "fills {} from event fields at match time; an event without those fields does not match the item. Define them with a value_placeholders pipeline to use fixed values.",
+                        rsigma_eval::error::format_placeholders(&rule.placeholders)
+                    ),
+                })
+            })
+            .collect();
         let mut envelope = json!({
             "ok": true,
             "summary": {
@@ -311,6 +328,7 @@ impl RsigmaMcp {
                 "enriched": enrichment.is_some(),
             },
             "results": results,
+            "warnings": warnings,
         });
         if let Some(mut summary) = ruleset_summary {
             for entry in &mut summary {
@@ -428,6 +446,59 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["summary"]["detection_matches"], 1);
         assert_eq!(v["results"][0]["event_index"], 0);
+    }
+
+    #[tokio::test]
+    async fn evaluate_events_warns_about_runtime_placeholders() {
+        let rule = "title: Known\nid: k-1\nlogsource: {category: test}\ndetection:\n  selection:\n    EventID: 1\n  filter:\n    Host|contains|expand: '%known%'\n  condition: selection and not filter\n";
+        let v = handler()
+            .run_evaluate_events(EvaluateInput {
+                yaml: Some(rule.to_string()),
+                path: None,
+                ruleset: None,
+                rulesets: None,
+                events: Some(vec![
+                    json!({ "EventID": 1, "Host": "dc1" }),
+                    json!({ "EventID": 1, "Host": "dc1", "known": "dc1" }),
+                ]),
+                events_path: None,
+                pipelines: vec![],
+                match_detail: None,
+                timestamp_fields: vec![],
+                emit_detections: false,
+                enrichers: None,
+                enrichers_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(v["summary"]["detection_matches"], 1, "{v}");
+        assert_eq!(v["warnings"][0]["rule_title"], "Known");
+        assert_eq!(v["warnings"][0]["rule_id"], "k-1");
+        assert!(
+            v["warnings"][0]["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with("fills %known% from event fields at match time"),
+            "{v}"
+        );
+        let plain = handler()
+            .run_evaluate_events(EvaluateInput {
+                yaml: Some(VALID_RULE.to_string()),
+                path: None,
+                ruleset: None,
+                rulesets: None,
+                events: Some(vec![json!({ "CommandLine": "x" })]),
+                events_path: None,
+                pipelines: vec![],
+                match_detail: None,
+                timestamp_fields: vec![],
+                emit_detections: false,
+                enrichers: None,
+                enrichers_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plain["warnings"], json!([]));
     }
 
     #[tokio::test]

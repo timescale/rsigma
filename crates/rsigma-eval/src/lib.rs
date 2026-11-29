@@ -103,6 +103,7 @@ pub mod explain;
 pub mod field_observer;
 pub mod fields;
 mod key_shape;
+pub mod lint;
 pub mod logsource;
 pub mod matcher;
 mod parallel;
@@ -121,8 +122,8 @@ mod witness;
 
 // Re-export the most commonly used types and functions at crate root
 pub use compiler::{
-    CompiledDetection, CompiledDetectionItem, CompiledRule, compile_rule, compile_to_compiled,
-    evaluate_rule,
+    BudgetRunOut, CompiledDetection, CompiledDetectionItem, CompiledRule, RuntimePlaceholderRule,
+    compile_rule, compile_to_compiled, evaluate_rule,
 };
 pub use correlation::{
     CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,

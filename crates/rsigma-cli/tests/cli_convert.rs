@@ -624,3 +624,157 @@ correlation:
         .stderr(predicate::str::contains("negated rules"))
         .stderr(predicate::str::contains("deadline"));
 }
+
+const RUNTIME_PLACEHOLDER_RULE: &str = r#"
+title: Known DCs
+id: 00000000-0000-0000-0000-000000000300
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4886
+    filter_main:
+        Attributes|contains|expand: '%known_cdcs%'
+    condition: selection and not 1 of filter_main*
+"#;
+
+#[cfg(unix)]
+#[cfg(unix)]
+const FIELDREF_RULE: &str = r#"
+title: Same User
+id: 00000000-0000-0000-0000-000000000301
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        User|fieldref: TargetUser
+    condition: selection
+"#;
+
+#[test]
+fn convert_reports_unresolved_placeholders() {
+    let rule = temp_file(".yml", RUNTIME_PLACEHOLDER_RULE);
+    rsigma()
+        .args(["backend", "convert", rule.path().to_str().unwrap(), "-t", "postgres"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "Error: rule 'Known DCs' failed: unresolved placeholder(s) %known_cdcs% in field 'Attributes' in selection 'filter_main'; define them with a value_placeholders or wildcard_placeholders pipeline",
+        ));
+    rsigma()
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--skip-unsupported",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Warning: rule 'Known DCs' skipped: unresolved placeholder(s) %known_cdcs%",
+        ));
+}
+
+/// A stand-in sigma-cli that records that it ran and prints one query.
+#[cfg(unix)]
+fn recording_sigma_cli(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-sigma");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ncat \"$last\" > \"{}\"\necho 'fake query'\n",
+            dir.join("ran").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_rejects_unresolved_placeholders_before_sigma_cli() {
+    let dir = TempDir::new().unwrap();
+    let script = recording_sigma_cli(dir.path());
+    let rule = temp_file(".yml", RUNTIME_PLACEHOLDER_RULE);
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "loki",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "Error: rule 'Known DCs' failed: unresolved placeholder(s) %known_cdcs%",
+        ));
+    assert!(!dir.path().join("ran").exists(), "sigma-cli must not run");
+
+    let both = temp_file(
+        ".yml",
+        &format!("{RUNTIME_PLACEHOLDER_RULE}\n---\n{SIMPLE_DETECTION}"),
+    );
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            both.path().to_str().unwrap(),
+            "-t",
+            "loki",
+            "--skip-unsupported",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fake query"))
+        .stderr(predicate::str::contains(
+            "Warning: rule 'Known DCs' skipped",
+        ));
+    let staged = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+    assert!(staged.contains("Detect Whoami"), "{staged}");
+    assert!(!staged.contains("Known DCs"), "{staged}");
+
+    let pipeline = temp_file(".yml", "name: p\ntransformations: []\n");
+    std::fs::remove_file(dir.path().join("ran")).unwrap();
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "loki",
+            "-p",
+            pipeline.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert!(
+        dir.path().join("ran").exists(),
+        "with a pipeline, sigma-cli decides"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_warns_about_fieldref() {
+    let dir = TempDir::new().unwrap();
+    let script = recording_sigma_cli(dir.path());
+    let rule = temp_file(".yml", FIELDREF_RULE);
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args(["backend", "convert", rule.path().to_str().unwrap(), "-t", "loki"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: rule 'Same User' uses fieldref; the loki backend's own field comparison applies, which may not match array elements as rsigma does",
+        ));
+}

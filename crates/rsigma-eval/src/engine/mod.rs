@@ -15,13 +15,14 @@ mod tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rsigma_parser::{FilterRule, FilterRuleTarget, LogSource, SigmaCollection, SigmaRule};
+use rsigma_parser::{FilterRule, LogSource, SigmaCollection, SigmaRule};
 
 use rsigma_ir::{IrRule, LowerOptions, lower_rule};
 
 use crate::candidate_index::CandidateIndex;
 use crate::compiler::{
-    CompiledRule, compile_detection, compile_to_compiled, evaluate_rule_with_bloom,
+    CompiledRule, RuntimePlaceholderRule, compile_detection, compile_to_compiled,
+    evaluate_rule_with_bloom,
 };
 use crate::error::{EvalError, Result};
 use crate::event::Event;
@@ -33,6 +34,7 @@ use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 use bloom_index::{BloomCache, BloomLookup, FieldBloomIndex};
 
 pub use filters::apply_filters;
+pub(crate) use filters::apply_filters_from;
 use filters::{
     FilterTarget, filter_detection_key, filter_targets, logsource_compatible, logsource_matches,
     namespaced_filter_condition, stable_references,
@@ -109,6 +111,19 @@ pub struct Engine<L = LogSourceExtractor> {
     /// Monotonic counter used to namespace injected filter detections,
     /// preventing key collisions when multiple filters share detection names.
     filter_counter: usize,
+    /// Refuse rules and filters that fill `expand` placeholders from event
+    /// fields. See [`Engine::set_reject_runtime_placeholders`].
+    reject_runtime_placeholders: bool,
+    /// Steps one runtime placeholder match may take. See
+    /// [`Engine::set_runtime_placeholder_budget`].
+    runtime_placeholder_budget: u64,
+    /// Runtime placeholder matches that ran out of budget, surfaced via
+    /// [`Engine::runtime_placeholder_budget_exceeded_total`].
+    runtime_placeholder_budget_exceeded: AtomicU64,
+    /// The rules behind `runtime_placeholder_budget_exceeded`, keyed by title
+    /// and id, with their counts.
+    budget_exceeded_rules:
+        std::sync::Mutex<std::collections::BTreeMap<(String, Option<String>), u64>>,
     /// Witness-based inverted index from event shape to candidate rule
     /// indices. Rebuilt after every rule mutation (add, filter).
     rule_index: CandidateIndex,
@@ -189,6 +204,10 @@ impl<L> Engine<L> {
             include_event: false,
             match_detail: MatchDetailLevel::Off,
             filter_counter: 0,
+            reject_runtime_placeholders: false,
+            runtime_placeholder_budget: crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+            runtime_placeholder_budget_exceeded: AtomicU64::new(0),
+            budget_exceeded_rules: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rule_index: CandidateIndex::empty(),
             bloom_index: FieldBloomIndex::empty(),
             bloom_prefilter: false,
@@ -393,6 +412,112 @@ impl<L> Engine<L> {
         self.match_detail
     }
 
+    /// Refuse rules that fill `expand` placeholders from event fields at match
+    /// time.
+    ///
+    /// When on, a rule whose compiled form still holds a placeholder after
+    /// the pipelines ran fails to load with [`EvalError::RuntimePlaceholder`]
+    /// naming the rule and its placeholders: [`Engine::add_rule`] and
+    /// [`Engine::add_collection`] return the error, and [`Engine::add_rules`]
+    /// reports it for that rule and loads the others. The check also covers
+    /// rules loaded from a HIR cache ([`Engine::load_hir`]) and placeholders
+    /// a filter rule injects ([`Engine::apply_filter`]), naming the filter.
+    /// Rules handed over already compiled ([`Engine::add_compiled_rule`])
+    /// are not checked; [`CompiledRule::runtime_placeholders`] lists theirs.
+    ///
+    /// Off by default. Only affects rules and filters added after the call.
+    pub fn set_reject_runtime_placeholders(&mut self, reject: bool) {
+        self.reject_runtime_placeholders = reject;
+    }
+
+    /// Returns whether rules with runtime placeholders are refused.
+    pub fn reject_runtime_placeholders(&self) -> bool {
+        self.reject_runtime_placeholders
+    }
+
+    /// Set the steps one runtime placeholder match may take (default
+    /// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`](crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET)).
+    ///
+    /// A runtime placeholder match counts the candidates it reads, the
+    /// comparisons it makes, and the bytes and matches its automata scan.
+    /// A match that runs out stops and does not match, and neither does its
+    /// `neq` form, so under a condition's `not` the negated detection
+    /// matches: an event cannot exhaust the budget to make a filter
+    /// suppress a detection. Each run-out is counted in
+    /// [`runtime_placeholder_budget_exceeded_total`](Self::runtime_placeholder_budget_exceeded_total)
+    /// and logged, naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.runtime_placeholder_budget = steps;
+    }
+
+    /// The steps one runtime placeholder match may take.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.runtime_placeholder_budget
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget, with
+    /// the evaluations in which they did, ordered by title.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        let rules = self
+            .budget_exceeded_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rules
+            .iter()
+            .map(|((title, id), evaluations)| crate::BudgetRunOut {
+                title: title.clone(),
+                id: id.clone(),
+                evaluations: *evaluations,
+            })
+            .collect()
+    }
+
+    /// Rule evaluations, one per rule and event, in which a runtime
+    /// placeholder match ran out of budget, since the engine was created.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.runtime_placeholder_budget_exceeded
+            .load(Ordering::Relaxed)
+    }
+
+    /// Fail with [`EvalError::RuntimePlaceholder`] when runtime placeholders
+    /// are rejected and `rule` has some.
+    pub(crate) fn check_runtime_placeholders(&self, rule: &CompiledRule) -> Result<()> {
+        self.check_runtime_placeholders_with_filters(rule, &[], 0)
+    }
+
+    /// [`Self::check_runtime_placeholders`] for a rule that `filters`,
+    /// numbered from `first_counter`, were merged into: when every
+    /// placeholder comes from one filter, the error names that filter.
+    pub(crate) fn check_runtime_placeholders_with_filters(
+        &self,
+        rule: &CompiledRule,
+        filters: &[FilterRule],
+        first_counter: usize,
+    ) -> Result<()> {
+        if !self.reject_runtime_placeholders {
+            return Ok(());
+        }
+        let placeholders = rule.runtime_placeholders();
+        if placeholders.is_empty() {
+            return Ok(());
+        }
+        let mut sources = rule.detections.iter().filter_map(|(key, detection)| {
+            let mut names = Vec::new();
+            detection.collect_placeholders(&mut names);
+            (!names.is_empty())
+                .then(|| filters::injecting_filter(key, filters, first_counter).map(|f| &f.title))
+        });
+        let first = sources.next().flatten();
+        let named = match first {
+            Some(title) if sources.all(|other| other == Some(title)) => title.clone(),
+            _ => rule.title.clone(),
+        };
+        Err(EvalError::RuntimePlaceholder {
+            rule: named,
+            placeholders: placeholders.into_iter().map(str::to_string).collect(),
+        })
+    }
+
     /// Add a pipeline to the engine.
     ///
     /// Pipelines are applied to rules during `add_rule` / `add_collection`.
@@ -443,20 +568,41 @@ impl<L> Engine<L> {
         errors
     }
 
-    /// Add all detection rules from a parsed collection, then apply filters.
+    /// Add all detection rules from a parsed collection, with its filters.
     ///
-    /// Filter rules modify referenced detection rules by appending exclusion
-    /// conditions. Correlation rules are handled by `CorrelationEngine`.
-    /// The inverted index is rebuilt once after all rules and filters are loaded.
+    /// Filter rules are merged into the detection rules they target before
+    /// the pipelines run (see [`apply_filters`]), as conversion and pySigma
+    /// do, so field mappings and placeholder pipelines reach the filters'
+    /// fields too. Correlation rules are handled by `CorrelationEngine`.
+    /// The inverted index is rebuilt once after all rules are loaded.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
-        for rule in &collection.rules {
-            self.compile_and_store(rule)?;
-        }
-        for filter in &collection.filters {
-            self.apply_filter_no_rebuild(filter)?;
+        let first_counter = self.filter_counter;
+        for rule in self.merge_filters(collection) {
+            self.compile_and_store_with_filters(&rule, &collection.filters, first_counter)?;
         }
         self.rebuild_index();
         Ok(())
+    }
+
+    /// The number the next applied filter's injected detections get.
+    pub(crate) fn filter_counter(&self) -> usize {
+        self.filter_counter
+    }
+
+    /// The collection's detection rules with its filters merged in, numbering
+    /// the injected detections after any filters this engine applied before.
+    pub(crate) fn merge_filters(&mut self, collection: &SigmaCollection) -> Vec<SigmaRule> {
+        if collection.filters.is_empty() {
+            return collection.rules.clone();
+        }
+        let (rules, applied) = apply_filters_from(collection, self.filter_counter);
+        self.filter_counter += collection.filters.len();
+        for (filter, applied) in collection.filters.iter().zip(applied) {
+            if !applied {
+                filters::warn_unapplied_filter(filter);
+            }
+        }
+        rules
     }
 
     /// Lower a rule to HIR (applying any configured pipelines first), compile
@@ -468,8 +614,18 @@ impl<L> Engine<L> {
     /// Both pushes happen only after lowering and compilation succeed, so a
     /// failing rule leaves neither vector mutated.
     fn compile_and_store(&mut self, rule: &SigmaRule) -> Result<()> {
+        self.compile_and_store_with_filters(rule, &[], 0)
+    }
+
+    fn compile_and_store_with_filters(
+        &mut self,
+        rule: &SigmaRule,
+        filters: &[FilterRule],
+        first_counter: usize,
+    ) -> Result<()> {
         let ir = self.lower_with_pipelines(rule)?;
         let compiled = compile_to_compiled(&ir)?;
+        self.check_runtime_placeholders_with_filters(&compiled, filters, first_counter)?;
         self.store(ir, compiled);
         Ok(())
     }
@@ -534,6 +690,7 @@ impl<L> Engine<L> {
         let rules = rsigma_ir::decode_rules(bytes)?;
         for ir in rules {
             let compiled = compile_to_compiled(&ir)?;
+            self.check_runtime_placeholders(&compiled)?;
             self.store(ir, compiled);
         }
         self.rebuild_index();
@@ -586,6 +743,11 @@ impl<L> Engine<L> {
     }
 
     /// Apply a filter rule to all referenced detection rules and rebuild the index.
+    ///
+    /// The filter's detections are compiled as written: the engine's pipelines
+    /// transform rules when they load, and a filter applied to loaded rules
+    /// comes after that. Load filters with [`Engine::add_collection`] to have
+    /// the pipelines reach them.
     pub fn apply_filter(&mut self, filter: &FilterRule) -> Result<()> {
         self.apply_filter_no_rebuild(filter)?;
         self.rebuild_index();
@@ -604,6 +766,20 @@ impl<L> Engine<L> {
 
         if filter_detections.is_empty() {
             return Ok(());
+        }
+        if self.reject_runtime_placeholders {
+            let mut names = Vec::new();
+            for (_, detection) in &filter_detections {
+                detection.collect_placeholders(&mut names);
+            }
+            if !names.is_empty() {
+                names.sort_unstable();
+                names.dedup();
+                return Err(EvalError::RuntimePlaceholder {
+                    rule: filter.title.clone(),
+                    placeholders: names.into_iter().map(str::to_string).collect(),
+                });
+            }
         }
 
         let fc = self.filter_counter;
@@ -629,6 +805,7 @@ impl<L> Engine<L> {
                 continue;
             }
             for (name, compiled) in &filter_detections {
+                rule.reads_runtime_placeholders |= compiled.reads_runtime_placeholders();
                 rule.detections
                     .insert(filter_detection_key(fc, name), compiled.clone());
             }
@@ -638,14 +815,8 @@ impl<L> Engine<L> {
             matched_any = true;
         }
 
-        if let FilterRuleTarget::Specific(_) = &filter.rules
-            && !matched_any
-        {
-            log::warn!(
-                "filter '{}' references rules {:?} but none matched any loaded rule",
-                filter.title,
-                filter.rules
-            );
+        if !matched_any {
+            filters::warn_unapplied_filter(filter);
         }
 
         Ok(())
@@ -906,7 +1077,18 @@ impl<L> Engine<L> {
         event: &E,
         bloom: &B,
     ) -> Option<EvaluationResult> {
-        let mut m = evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)?;
+        let mut m = if rule.reads_runtime_placeholders {
+            let (m, exceeded) =
+                crate::matcher::budget::scoped(self.runtime_placeholder_budget, || {
+                    evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)
+                });
+            if exceeded > 0 {
+                self.record_budget_exceeded(rule);
+            }
+            m?
+        } else {
+            evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)?
+        };
         if self.include_event
             && let Some(d) = m.as_detection_mut()
             && d.event.is_none()
@@ -914,6 +1096,35 @@ impl<L> Engine<L> {
             d.event = Some(event.to_json());
         }
         Some(m)
+    }
+
+    /// Count one evaluation of `rule` in which a runtime placeholder match
+    /// ran out of budget, logging when the total reaches a power of two.
+    fn record_budget_exceeded(&self, rule: &CompiledRule) {
+        let after = self
+            .runtime_placeholder_budget_exceeded
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        *self
+            .budget_exceeded_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((rule.title.clone(), rule.id.clone()))
+            .or_insert(0) += 1;
+        if after.is_power_of_two() {
+            let id = rule
+                .id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            log::warn!(
+                "rule '{}'{id} ran out of its runtime placeholder budget of {} steps; the runtime \
+                 placeholder items that ran out do not match ({} run-outs so far)",
+                rule.title,
+                self.runtime_placeholder_budget,
+                after
+            );
+        }
     }
 
     /// Fold one event's residual logsource-conflict tally into the counter.
@@ -1061,6 +1272,15 @@ impl<L> Engine<L> {
     /// Access the compiled rules.
     pub fn rules(&self) -> &[CompiledRule] {
         &self.rules
+    }
+
+    /// The loaded rules that fill `expand` placeholders from event fields at
+    /// match time, in load order. See [`CompiledRule::runtime_placeholders`].
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<RuntimePlaceholderRule> {
+        self.rules
+            .iter()
+            .filter_map(CompiledRule::runtime_placeholder_rule)
+            .collect()
     }
 
     /// Resolve a rule key (an id, or a title for a rule without one) to the

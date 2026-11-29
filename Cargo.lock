@@ -4640,7 +4640,9 @@ version = "0.28.0"
 dependencies = [
  "insta",
  "log",
+ "proptest",
  "regex",
+ "regex-syntax",
  "rsigma-eval",
  "rsigma-ir",
  "rsigma-parser",

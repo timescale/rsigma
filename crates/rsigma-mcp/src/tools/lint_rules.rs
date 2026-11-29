@@ -57,6 +57,22 @@ impl RsigmaMcp {
                 }
             };
 
+        let mut findings = findings;
+        if !cfg.pipelines.is_empty() {
+            let pipelines = self.lint_pipelines()?;
+            for (path, ws) in &mut findings {
+                let text = match input.yaml.as_deref() {
+                    Some(text) => text.to_string(),
+                    None => match std::fs::read_to_string(path.as_str()) {
+                        Ok(text) => text,
+                        Err(_) => continue,
+                    },
+                };
+                let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
+                ws.extend(rsigma_parser::finalize_external_warnings(&text, found, cfg));
+            }
+        }
+
         let (mut errors, mut warnings, mut infos, mut hints) = (0usize, 0usize, 0usize, 0usize);
         let mut files = Vec::new();
         for (path, ws) in &findings {
@@ -86,6 +102,25 @@ impl RsigmaMcp {
             "files": files,
         }))
     }
+
+    /// The pipelines named by the server's lint config `pipelines:` list. The
+    /// config is the operator's, so its paths are not confined to the rules
+    /// root.
+    fn lint_pipelines(&self) -> Result<Vec<rsigma_eval::Pipeline>, McpError> {
+        let mut pipelines = Vec::new();
+        for spec in &self.lint_config().pipelines {
+            let pipeline = match rsigma_eval::resolve_builtin_pipeline(spec) {
+                Some(result) => {
+                    result.map_err(|e| invalid(format!("builtin pipeline '{spec}': {e}")))?
+                }
+                None => rsigma_eval::parse_pipeline_file(std::path::Path::new(spec))
+                    .map_err(|e| invalid(format!("lint config pipeline '{spec}': {e}")))?,
+            };
+            pipelines.push(pipeline);
+        }
+        pipelines.sort_by_key(|p| p.priority);
+        Ok(pipelines)
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +147,35 @@ mod tests {
         let v = handler().run_lint_rules(src(VALID_RULE)).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["summary"]["errors"], 0);
+    }
+
+    #[test]
+    fn lint_rules_runs_the_placeholder_check_with_configured_pipelines() {
+        let rule = "title: T\nlogsource:\n  category: test\ndetection:\n  sel:\n    a: b\n  filter:\n    F|contains|expand: '%known%'\n  condition: sel and not filter\n";
+        let plain = handler().run_lint_rules(src(rule)).unwrap();
+        let rules: Vec<&str> = plain["files"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["rule"].as_str())
+            .collect();
+        assert!(!rules.contains(&"unresolved_placeholder"), "{rules:?}");
+
+        let config = rsigma_parser::LintConfig {
+            pipelines: vec!["ecs_windows".to_string()],
+            ..Default::default()
+        };
+        let with = crate::RsigmaMcp::new(None, config, false)
+            .run_lint_rules(src(rule))
+            .unwrap();
+        let finding = with["files"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule"] == "unresolved_placeholder")
+            .cloned()
+            .expect("unresolved_placeholder finding");
+        assert_eq!(finding["line"], 8, "{finding}");
     }
 
     #[test]

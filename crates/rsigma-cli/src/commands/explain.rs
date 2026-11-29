@@ -144,7 +144,7 @@ fn load_event(arg: Option<&str>) -> Result<serde_json::Value, String> {
     if trimmed.is_empty() {
         return Err("no event provided (pass --event or pipe a JSON object)".to_string());
     }
-    serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON event: {e}"))
+    rsigma_eval::event::parse_json(trimmed).map_err(|e| format!("invalid JSON event: {e}"))
 }
 
 // ---------------------------------------------------------------------------

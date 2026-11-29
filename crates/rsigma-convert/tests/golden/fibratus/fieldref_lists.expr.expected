@@ -1,0 +1,1 @@
+((dns.rr.name != '' and dns.rr.name icontains dns.answers) or ps.args istartswith ps.parent.args or (ps.exe != '' and ps.args contains ps.exe) or not (ps.cmdline != '' and ps.cmdline iendswith ps.args))

@@ -9,7 +9,7 @@ use super::EventInputDecoded;
 
 /// Parse a line as JSON. Returns `None` on parse failure.
 pub fn parse_json(line: &str) -> Option<EventInputDecoded> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let value = rsigma_eval::event::parse_json(line).ok()?;
     Some(EventInputDecoded::Json(JsonEvent::owned(value)))
 }
 

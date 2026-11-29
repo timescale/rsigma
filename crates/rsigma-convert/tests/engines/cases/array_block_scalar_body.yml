@@ -1,0 +1,32 @@
+description: A field-less body matches each member through any scalar it holds at any depth, with numbers compared as numbers and as their text.
+rule:
+  title: array block scalar body
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    exact:
+      ports[any]: 443
+    text:
+      names[any]|endswith: '.exe'
+    range:
+      codes[any]:
+        condition: server and not gateway
+        server:
+          .|gte: 500
+          .|lte: 599
+        gateway:
+          .: 504
+    condition: exact or text or range
+unsupported: [lynxdb, fibratus, fibratus-nomacros, test-pysigma]
+events:
+  - {ports: [80, [443]]}
+  - {ports: ['443']}
+  - {ports: [443.0]}
+  - {ports: 443}
+  - {ports: ['4430']}
+  - {names: [['a.EXE']]}
+  - {names: [{n: 'a.exe'}]}
+  - {codes: [504, '503']}
+  - {codes: [504]}
+  - {codes: ['5e2']}
+matches: [0, 1, 2, 3, 5, 7, 9]

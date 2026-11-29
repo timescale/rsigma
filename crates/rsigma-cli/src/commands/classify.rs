@@ -267,7 +267,7 @@ impl<'a> Accumulator<'a> {
         if line.trim().is_empty() {
             return;
         }
-        match serde_json::from_str::<serde_json::Value>(line) {
+        match rsigma_eval::event::parse_json(line) {
             Ok(value) => self.classify_value(classifier, &value),
             Err(_) => self.parse_errors += 1,
         }
@@ -318,8 +318,8 @@ fn build_report(
         }
         Some(s) => {
             // Inline `-e` is a single JSON event.
-            let value: serde_json::Value =
-                serde_json::from_str(&s).map_err(|e| format!("Invalid JSON event: {e}"))?;
+            let value: serde_json::Value = rsigma_eval::event::parse_json(&s)
+                .map_err(|e| format!("Invalid JSON event: {e}"))?;
             acc.classify_value(classifier, &value);
         }
         None => {

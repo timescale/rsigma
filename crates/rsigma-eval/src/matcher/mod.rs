@@ -5,9 +5,12 @@
 //! [`EventValue`](crate::event::EventValue) from the event with no
 //! dynamic dispatch or allocation.
 
+pub(crate) mod budget;
+mod candidates;
 mod helpers;
 mod matching;
 
+pub use budget::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET;
 pub use helpers::{ascii_lowercase_cow, parse_expand_template, sigma_string_to_regex};
 
 use aho_corasick::AhoCorasick;
@@ -180,6 +183,11 @@ pub enum CompiledMatcher {
     ///
     /// `op` is equality, or a substring, prefix, or suffix check
     /// (`fieldref` followed by `contains`, `startswith`, or `endswith`).
+    /// Each side's candidates are its scalar values at any array depth, as
+    /// text; the item matches when any candidate of the value satisfies `op`
+    /// against any candidate of the referenced field. A referenced field that
+    /// is missing or has no candidates (null, an object, an empty array)
+    /// never matches.
     FieldRef {
         field: String,
         op: IrStrOp,
@@ -193,6 +201,12 @@ pub enum CompiledMatcher {
     // -- Expand --
     /// Placeholder expansion: `%fieldname%` is resolved from the event at
     /// match time and the result is compared with `op`.
+    ///
+    /// A placeholder field resolves to its candidates, as for
+    /// [`CompiledMatcher::FieldRef`]; with several placeholders, every
+    /// combination of their candidates in template order is a candidate
+    /// text. A placeholder field that is missing or has no candidates leaves
+    /// the template unresolved, and an unresolved template never matches.
     Expand {
         template: Vec<ExpandPart>,
         op: IrStrOp,
@@ -280,8 +294,9 @@ impl CompiledMatcher {
     ///
     /// `AllOf` requires every child to match somewhere in the event, not all
     /// in the same value, and `Not` holds when the inner matcher matches no
-    /// value. Other matchers test each value with `matches_str` through a
-    /// short-circuiting traversal, avoiding a `Vec` of all strings.
+    /// value. `Expand` resolves its placeholders from the event once and then
+    /// tests every value. Other matchers test each value with `matches_str`
+    /// through a short-circuiting traversal, avoiding a `Vec` of all strings.
     pub fn matches_keyword(&self, event: &impl Event) -> bool {
         match self {
             CompiledMatcher::AllOf(children)
@@ -289,8 +304,67 @@ impl CompiledMatcher {
                 children,
                 mode: GroupMode::All,
             } => children.iter().all(|m| m.matches_keyword(event)),
-            CompiledMatcher::Not(inner) => !inner.matches_keyword(event),
+            CompiledMatcher::Not(inner) => {
+                let exceeded = budget::exceeded_count();
+                let matched = inner.matches_keyword(event);
+                !matched && budget::exceeded_count() == exceeded
+            }
+            CompiledMatcher::AnyOf(children) if children.iter().any(Self::reads_event) => {
+                children.iter().any(|m| m.matches_keyword(event))
+            }
+            CompiledMatcher::Expand {
+                template,
+                op,
+                case_insensitive,
+            } => candidates::with_resolved_template(
+                template,
+                event,
+                *case_insensitive,
+                |resolved, steps| {
+                    event.any_string_value(&|s| resolved.matches(*op, s, *case_insensitive, steps))
+                },
+            ),
             _ => event.any_string_value(&|s| self.matches_str(s)),
+        }
+    }
+
+    /// Append the placeholder names of every `Expand` in this matcher to
+    /// `out`.
+    pub(crate) fn collect_placeholders<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            CompiledMatcher::Expand { template, .. } => {
+                out.extend(template.iter().filter_map(|part| match part {
+                    ExpandPart::Placeholder(name) => Some(name.as_str()),
+                    ExpandPart::Literal(_) => None,
+                }));
+            }
+            CompiledMatcher::Not(inner) | CompiledMatcher::TimestampPart { inner, .. } => {
+                inner.collect_placeholders(out)
+            }
+            CompiledMatcher::AnyOf(children)
+            | CompiledMatcher::AllOf(children)
+            | CompiledMatcher::CaseInsensitiveGroup { children, .. } => {
+                for child in children {
+                    child.collect_placeholders(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether matching needs event fields beyond the value being tested.
+    fn reads_event(&self) -> bool {
+        match self {
+            CompiledMatcher::Expand { .. } | CompiledMatcher::FieldRef { .. } => true,
+            CompiledMatcher::Not(inner) | CompiledMatcher::TimestampPart { inner, .. } => {
+                inner.reads_event()
+            }
+            CompiledMatcher::AnyOf(children)
+            | CompiledMatcher::AllOf(children)
+            | CompiledMatcher::CaseInsensitiveGroup { children, .. } => {
+                children.iter().any(Self::reads_event)
+            }
+            _ => false,
         }
     }
 

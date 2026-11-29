@@ -2908,6 +2908,7 @@ version = "0.28.0"
 dependencies = [
  "log",
  "regex",
+ "regex-syntax",
  "rsigma-eval",
  "rsigma-ir",
  "rsigma-parser",

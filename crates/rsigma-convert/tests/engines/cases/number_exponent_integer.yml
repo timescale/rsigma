@@ -1,0 +1,24 @@
+description: An exponent-form JSON integer above 2^53 reads as that exact integer, as PostgreSQL jsonb stores it, in numeric and string equality.
+rule:
+  title: number exponent integer
+  logsource: {category: test}
+  detection:
+    numeric:
+      N: 9007199254740993
+    text:
+      T: '9007199254740993'
+    condition: numeric or text
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+  lynxdb: "LynxDB reads numbers and numeric strings as 64-bit floats, so it cannot keep an exponent-form integer exact, negative zero apart from zero, or the text the evaluator prints for a number"
+  test-pysigma: "pySigma holds an integer above 2^53 as a float, so the rule's literal 9007199254740993 cannot reach its test backend"
+events_json: |
+  {"N": 9.007199254740993e15}
+  {"N": 9007199254740993e0}
+  {"N": 9007199254740992}
+  {"N": 90071992547409930e-1}
+  {"T": 9.007199254740993e15}
+  {"T": 9007199254740992.0}
+  {"T": "9007199254740993"}
+matches: [0, 1, 4, 6]

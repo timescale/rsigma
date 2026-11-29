@@ -271,7 +271,7 @@ fn process_line_json<P: EventProcessor>(
     observe: Option<&FieldObserver>,
     on_result: &mut dyn FnMut(&EvaluationResult),
 ) {
-    let value: serde_json::Value = match serde_json::from_str(line) {
+    let value: serde_json::Value = match rsigma_eval::event::parse_json(line) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Invalid JSON: {e}");

@@ -1,0 +1,24 @@
+description: Inside an array block a dotted field takes the first value it reaches in the member, while a positional index selects one element.
+rule:
+  title: array block element path
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    nested:
+      rules[any]:
+        a.b: 'x'
+    indexed:
+      items[any]:
+        ip[0]: '10.0.0.1'
+    condition: nested or indexed
+unsupported: [lynxdb, fibratus, fibratus-nomacros, test-pysigma]
+events:
+  - {rules: [{a: {b: 'x'}}]}
+  - {rules: [{a: [{b: 'x'}, {b: 'y'}]}]}
+  - {rules: [{a: [{b: 'y'}, {b: 'x'}]}]}
+  - {rules: [{a: [{c: 1}, {b: 'x'}]}]}
+  - {rules: [{a.b: 'x'}]}
+  - {items: [{ip: ['10.0.0.1', '10.0.0.2']}]}
+  - {items: [{ip: '10.0.0.1'}]}
+  - {items: [{ip: ['10.0.0.2', '10.0.0.1']}]}
+matches: [0, 1, 3, 4, 5]

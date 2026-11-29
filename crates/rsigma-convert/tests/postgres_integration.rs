@@ -13,9 +13,14 @@ use std::collections::HashMap;
 use rsigma_convert::backends::postgres::PostgresBackend;
 use rsigma_convert::convert_collection;
 use rsigma_parser::parse_sigma_yaml;
+use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::postgres::Postgres;
 use tokio_postgres::NoTls;
+
+/// JSONB mode needs PostgreSQL 12 or later for SQL/JSON path predicates.
+const POSTGRES_TAG: &str =
+    "18-alpine@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873";
 
 const SCHEMA: &str = r#"
 CREATE TABLE okta_events (
@@ -144,6 +149,7 @@ async fn setup_db() -> (
 ) {
     let container = Postgres::default()
         .with_init_sql(SCHEMA.to_string().into_bytes())
+        .with_tag(POSTGRES_TAG)
         .start()
         .await
         .expect("Failed to start Postgres container");
@@ -330,6 +336,229 @@ async fn correlation_generate_true_keeps_a_standalone_detection_query() {
         results[1].1 >= 1,
         "correlation should find at least 1 group meeting threshold (gte: 1)"
     );
+}
+
+const TIMESCALEDB_TAG: &str =
+    "2.24.0-pg18@sha256:5ab97a9fd9d7708f4c7472efcc771c34d6dfb0cf40ca278cae1c397c606ff5b6";
+
+/// Events with arrays, nested objects, numbers, and fields to compare, for
+/// rules that need the array-aware SQL.
+const ARRAY_EVENTS: &[&str] = &[
+    r#"{"User":"alice","Tags":["ops","MALWARE.x"],"actor":[{"role":"user"},{"role":"admin"}],"Image":"a.exe","ParentImage":["b.exe","A.EXE"],"Count":"12","conns":[{"proto":"tcp","port":443}]}"#,
+    r#"{"User":"bob","Tags":"clean","actor":{"role":"user"},"Image":"a.exe","ParentImage":"b.exe","Count":3,"conns":{"proto":"tcp","port":22}}"#,
+    r#"{"User":"alice","Tags":[["malware.y"]],"actor":{"role":"ADMIN"},"Image":["x","y"],"ParentImage":"y","Count":[1,20.5],"conns":[]}"#,
+    r#"{"User":"carol","Tags":[{"name":"malware"}],"Count":null,"conns":[{"proto":"udp","port":53},{"proto":"tcp","port":8080}]}"#,
+];
+
+const ARRAY_RULES: &str = r#"
+title: Tagged
+id: 00000000-0000-4000-8000-000000000001
+logsource: {category: test}
+detection:
+    sel:
+        Tags|contains: malware
+    condition: sel
+fields: [User]
+---
+title: Admin actor
+id: 00000000-0000-4000-8000-000000000002
+logsource: {category: test}
+detection:
+    sel:
+        actor.role: admin
+    condition: sel
+---
+title: Parent image
+id: 00000000-0000-4000-8000-000000000003
+logsource: {category: test}
+detection:
+    sel:
+        Image|fieldref: ParentImage
+    condition: sel
+fields: [User]
+---
+title: Big count
+id: 00000000-0000-4000-8000-000000000004
+logsource: {category: test}
+detection:
+    sel:
+        Count|gt: 10
+    filter:
+        User: carol
+    condition: sel and not filter
+---
+title: TCP web
+id: 00000000-0000-4000-8000-000000000005
+sigma-version: 3
+logsource: {category: test}
+detection:
+    sel:
+        conns[any]:
+            proto: tcp
+            port|gte: 443
+    condition: sel
+---
+title: No role
+id: 00000000-0000-4000-8000-000000000006
+logsource: {category: test}
+detection:
+    sel:
+        actor.role|exists: false
+    condition: sel
+"#;
+
+/// Rule title to the number of [`ARRAY_EVENTS`] rsigma's evaluator matches.
+fn eval_counts(rules: &rsigma_parser::SigmaCollection) -> HashMap<String, i64> {
+    let mut counts = HashMap::new();
+    for rule in &rules.rules {
+        let mut engine = rsigma_eval::Engine::new();
+        engine.add_rule(rule).expect("rule compiles");
+        let n = ARRAY_EVENTS
+            .iter()
+            .map(|e| rsigma_eval::event::parse_json(e).unwrap())
+            .filter(|e| {
+                !engine
+                    .evaluate(&rsigma_eval::JsonEvent::borrow(e))
+                    .is_empty()
+            })
+            .count();
+        counts.insert(rule.title.clone(), n as i64);
+    }
+    counts
+}
+
+/// Run every rule of [`ARRAY_RULES`] in every output format against
+/// `table` and check each result against eval: queries and views return
+/// one row per matched event, and continuous aggregates, once refreshed,
+/// count them.
+async fn check_formats(client: &tokio_postgres::Client, backend: &PostgresBackend, label: &str) {
+    let collection = parse_sigma_yaml(ARRAY_RULES).expect("parse rules");
+    let expected = eval_counts(&collection);
+    for (n, format) in ["default", "view", "timescaledb", "continuous_aggregate"]
+        .into_iter()
+        .enumerate()
+    {
+        let output = convert_collection(backend, &collection, &[], format).expect("convert");
+        assert!(
+            output.errors.is_empty(),
+            "{label} {format}: {:?}",
+            output.errors
+        );
+        for result in &output.queries {
+            let prefix = format!(" sigma_{}{n}_", &label[..1]);
+            let sql = result.queries[0].replace(" sigma_", &prefix);
+            let context = format!("{label} {format} {}", result.rule_title);
+            let fail = |e: tokio_postgres::Error| -> ! { panic!("{context}: {e:?}\n{sql}") };
+            let count: i64 = match format {
+                "default" | "timescaledb" => {
+                    let query = format!("SELECT count(*) FROM ({sql}) AS q");
+                    client
+                        .query_one(&query, &[])
+                        .await
+                        .unwrap_or_else(|e| fail(e))
+                        .get(0)
+                }
+                _ => {
+                    client.batch_execute(&sql).await.unwrap_or_else(|e| fail(e));
+                    let view = sql
+                        .split_once(" VIEW ")
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .expect("view name");
+                    let query = if format == "view" {
+                        format!("SELECT count(*) FROM {view}")
+                    } else {
+                        client
+                            .batch_execute(&format!(
+                                "CALL refresh_continuous_aggregate('{view}', NULL, NULL)"
+                            ))
+                            .await
+                            .unwrap_or_else(|e| fail(e));
+                        format!("SELECT COALESCE(sum(event_count), 0)::bigint FROM {view}")
+                    };
+                    client
+                        .query_one(&query, &[])
+                        .await
+                        .unwrap_or_else(|e| fail(e))
+                        .get(0)
+                }
+            };
+            assert_eq!(count, expected[&result.rule_title], "{context}\n{sql}");
+        }
+    }
+}
+
+/// Every output format creates and runs on TimescaleDB for rules that match
+/// arrays, nested paths, field references, and array blocks: in JSONB mode,
+/// and in column mode with the array columns declared in `array_fields`.
+/// Each continuous aggregate is created with its helper functions and
+/// refreshed.
+#[tokio::test]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+async fn every_format_runs_on_timescaledb() {
+    engines::require_docker();
+    let container = Postgres::default()
+        .with_name("timescale/timescaledb")
+        .with_tag(TIMESCALEDB_TAG)
+        .start()
+        .await
+        .expect("failed to start TimescaleDB");
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=postgres password=postgres dbname=postgres"),
+        NoTls,
+    )
+    .await
+    .expect("failed to connect to TimescaleDB");
+    tokio::spawn(connection);
+
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE jsonb_events (time TIMESTAMPTZ NOT NULL, data JSONB NOT NULL);
+            SELECT create_hypertable('jsonb_events', 'time');
+            CREATE TABLE column_events (
+                time TIMESTAMPTZ NOT NULL, "User" text, "Tags" jsonb, actor jsonb, "Image" jsonb,
+                "ParentImage" jsonb, "Count" jsonb, conns jsonb
+            );
+            SELECT create_hypertable('column_events', 'time');
+            "#,
+        )
+        .await
+        .unwrap();
+    for (i, event) in ARRAY_EVENTS.iter().enumerate() {
+        let at = "date_bin('3600 seconds', now(), TIMESTAMPTZ 'epoch') + make_interval(secs => $1)";
+        client
+            .execute(
+                &format!("INSERT INTO jsonb_events VALUES ({at}, $2::text::jsonb)"),
+                &[&(i as f64), event],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO column_events SELECT * FROM jsonb_populate_record(NULL::column_events, \
+                     $2::text::jsonb || jsonb_build_object('time', {at}))"
+                ),
+                &[&(i as f64), event],
+            )
+            .await
+            .unwrap();
+    }
+
+    let jsonb = PostgresBackend::from_options(&HashMap::from([
+        ("table".to_string(), "jsonb_events".to_string()),
+        ("json_field".to_string(), "data".to_string()),
+    ]));
+    check_formats(&client, &jsonb, "jsonb").await;
+    let columns = PostgresBackend::from_options(&HashMap::from([
+        ("table".to_string(), "column_events".to_string()),
+        (
+            "array_fields".to_string(),
+            "Tags,actor,Image,ParentImage,Count,conns".to_string(),
+        ),
+    ]));
+    check_formats(&client, &columns, "columns").await;
 }
 
 #[tokio::test]

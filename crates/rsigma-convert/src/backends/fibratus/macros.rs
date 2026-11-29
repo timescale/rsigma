@@ -366,6 +366,13 @@ fn accepted_clause_forms(clause: &str) -> Vec<String> {
         if rhs.starts_with('\'') || is_field_operand(rhs) {
             forms.push(format!("not ({lhs} ~= {rhs})"));
         }
+        // A negated `fieldref` carries the guard against an absent
+        // referenced field, which reads as zero or an empty string.
+        if is_field_operand(rhs) {
+            forms.push(format!("not ({rhs} != 0 and {lhs} = {rhs})"));
+            forms.push(format!("not ({rhs} != '' and {lhs} = {rhs})"));
+            forms.push(format!("not ({rhs} != '' and {lhs} ~= {rhs})"));
+        }
     }
     forms
 }

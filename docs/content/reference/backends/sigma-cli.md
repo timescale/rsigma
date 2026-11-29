@@ -58,6 +58,17 @@ rsigma backend targets           # lists native targets plus sigma-cli's
 
 `-O correlation_method=<m>` is the only transform: rsigma's option style becomes sigma-cli's dedicated `-c/--correlation-method` flag.
 
+## Checks before delegating
+
+{{ added "unreleased" }}
+
+rsigma reads the rules before it runs sigma-cli:
+
+- **Unresolved placeholders.** pySigma cannot fill an [`expand` placeholder](../modifiers.md#placeholders-and-expand) from an event field, and some pySigma versions emit the placeholder as literal text. Without `-p`, a rule whose `expand` values still have a placeholder fails with the same `unresolved placeholder(s)` error as a native backend, naming the placeholders, the field and selection, and the filter rule that added them, and sigma-cli does not run. With `--skip-unsupported`, those rules are skipped with a warning and the rest are delegated. With `-p`, rules are delegated as they are, and pySigma resolves the placeholders or rejects the rule.
+- **`fieldref`.** A rule that uses `fieldref` is delegated with a warning, `warning: rule '<title>' uses fieldref; the <target> backend's own field comparison applies, which may not match array elements as rsigma does`, because rsigma matches any value of either field (see [`fieldref`](../modifiers.md#fieldref)) and the target's query language decides what its comparison does.
+
+`backend build` groups and the MCP `convert_rules` tool apply the same checks; MCP reports the warnings under `rule_warnings`.
+
 ## Output
 
 sigma-cli's stdout is captured and routed through rsigma's normal output handling, so `-o <file>` and `--output-format json`/`ndjson` behave as they do for native backends. With an explicit `--output-format json`, delegated queries are wrapped as a single object `{ "target", "format", "engine": "sigma-cli", "queries": [ { "query": ... }, ... ] }`. With `--output-format ndjson`, each query is one line `{ "target", "format", "engine": "sigma-cli", "query": ... }`.
@@ -73,7 +84,7 @@ sigma-cli's stdout is captured and routed through rsigma's normal output handlin
 | Code | Meaning |
 |------|---------|
 | `0` | Conversion succeeded. |
-| `2` | sigma-cli ran but exited non-zero (an unknown target, an unconvertible rule, and so on). Its stderr is relayed verbatim. |
+| `2` | sigma-cli ran but exited non-zero (an unknown target, an unconvertible rule, and so on). Its stderr is relayed verbatim. Also a rule with unresolved `expand` placeholders and no `-p`, before sigma-cli runs. {{ added "unreleased" }} |
 | `3` | No native backend and sigma-cli was not found, a directory `--output` in delegated mode, or another CLI configuration error. |
 
 ## See also

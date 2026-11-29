@@ -1,5 +1,5 @@
 ---
-source: crates/rsigma-mcp/src/tools.rs
+source: crates/rsigma-mcp/src/tools/evaluate_events.rs
 expression: v
 ---
 {
@@ -34,5 +34,6 @@ expression: v
     "detection_matches": 1,
     "enriched": false,
     "events_evaluated": 2
-  }
+  },
+  "warnings": []
 }

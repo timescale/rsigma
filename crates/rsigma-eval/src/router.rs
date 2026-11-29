@@ -244,6 +244,7 @@ struct EngineSettings {
     match_detail: MatchDetailLevel,
     bloom_prefilter: bool,
     bloom_max_bytes: Option<usize>,
+    runtime_placeholder_budget: u64,
     #[cfg(feature = "daachorse-index")]
     cross_rule_ac: bool,
 }
@@ -256,6 +257,7 @@ impl EngineSettings {
             engine.set_bloom_max_bytes(budget);
         }
         engine.set_bloom_prefilter(self.bloom_prefilter);
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(self.cross_rule_ac);
     }
@@ -269,15 +271,27 @@ impl PartitionFallback {
     }
 
     fn engine(&self) -> &Engine {
-        self.engine.get_or_init(|| {
+        self.engine.get_or_init(|| self.build_engine())
+    }
+
+    /// Runtime placeholder rules among the rules this fallback compiles,
+    /// without caching an engine that was not needed yet.
+    fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        match self.engine.get() {
+            Some(engine) => engine.rules_with_runtime_placeholders(),
+            None => self.build_engine().rules_with_runtime_placeholders(),
+        }
+    }
+
+    fn build_engine(&self) -> Engine {
+        {
             let mut engine = Engine::new();
             self.settings.apply(&mut engine);
             for pipeline in &self.pipelines {
                 engine.add_pipeline(pipeline.clone());
             }
-            let removed: Vec<&SigmaRule> = self
-                .collection
-                .rules
+            let merged = crate::apply_filters(&self.collection);
+            let removed: Vec<&SigmaRule> = merged
                 .iter()
                 .filter(|r| !rule_product_kept(r, &self.kept_products))
                 .collect();
@@ -287,16 +301,8 @@ impl PartitionFallback {
                     removed[idx].title
                 );
             }
-            for filter in &self.collection.filters {
-                if let Err(error) = engine.apply_filter(filter) {
-                    log::warn!(
-                        "schema routing: filter '{}' failed to apply to the rules left out by partitioning: {error}",
-                        filter.title
-                    );
-                }
-            }
             engine
-        })
+        }
     }
 }
 
@@ -539,6 +545,8 @@ impl<L> SchemaRouter<L> {
                                 match_detail,
                                 bloom_prefilter: false,
                                 bloom_max_bytes: None,
+                                runtime_placeholder_budget:
+                                    crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
                                 #[cfg(feature = "daachorse-index")]
                                 cross_rule_ac: false,
                             },
@@ -612,6 +620,15 @@ impl<L> SchemaRouter<L> {
         self.update_fallbacks(|settings| settings.bloom_prefilter = enabled);
     }
 
+    /// Set the runtime placeholder budget of every per-schema engine (see
+    /// [`Engine::set_runtime_placeholder_budget`]).
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        for engine in &mut self.engines {
+            engine.set_runtime_placeholder_budget(steps);
+        }
+        self.update_fallbacks(|settings| settings.runtime_placeholder_budget = steps);
+    }
+
     /// Set the bloom memory budget of every per-schema engine (see
     /// [`Engine::set_bloom_max_bytes`]).
     pub fn set_bloom_max_bytes(&mut self, max_bytes: usize) {
@@ -670,6 +687,24 @@ impl<L> SchemaRouter<L> {
         self.correlation.is_some()
     }
 
+    /// The rules that fill `expand` placeholders from event fields at match
+    /// time in any per-schema engine, merged across pipeline sets. A rule
+    /// whose placeholders one set resolves and another does not is listed
+    /// with the placeholders some set leaves.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        crate::RuntimePlaceholderRule::merge(
+            self.engines
+                .iter()
+                .map(|engine| engine.rules_with_runtime_placeholders())
+                .chain(
+                    self.fallbacks
+                        .iter()
+                        .flatten()
+                        .map(|fallback| fallback.rules_with_runtime_placeholders()),
+                ),
+        )
+    }
+
     /// Number of detection rules (same across every per-schema engine, unless
     /// per-schema rule partitioning is enabled; see [`engine_rule_counts`]).
     ///
@@ -698,6 +733,37 @@ impl<L> SchemaRouter<L> {
             .chain(fallbacks)
             .map(Engine::logsource_pruned_total)
             .sum()
+    }
+
+    /// Runtime placeholder matches that ran out of budget across every
+    /// per-schema engine.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        self.engines
+            .iter()
+            .chain(fallbacks)
+            .map(Engine::runtime_placeholder_budget_exceeded_total)
+            .sum()
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget, across
+    /// every per-schema engine.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        crate::BudgetRunOut::merge(
+            self.engines
+                .iter()
+                .chain(fallbacks)
+                .map(Engine::runtime_placeholder_budget_exceeded_rules),
+        )
     }
 
     /// Total evaluate calls with no extractable event logsource (fail-open)

@@ -39,6 +39,7 @@ For narrative coverage see [Linting Rules](../../guide/linting-rules.md) and [CI
 | `--resolve-sources` | Resolve and fetch every loaded dynamic source during validation. Sources must be reachable for validation to pass. |
 | `--nats-creds`, `--nats-token`, `--nats-user`, `--nats-password`, `--nats-nkey`, `--nats-tls-cert`, `--nats-tls-key`, `--nats-require-tls` | NATS authentication and TLS for `type: nats` sources resolved by `--resolve-sources`, with the same meaning and environment variables (`NATS_CREDS`, `NATS_TOKEN`, `NATS_USER`, `NATS_PASSWORD`, `NATS_NKEY`) as on [`engine daemon`](../engine/daemon.md). With `--nats-require-tls`, a server that does not offer TLS fails validation before any credential or subscription is sent. Requires the `daemon-nats` feature. {{ added "unreleased" }} |
 | `--fail-level <FAIL_LEVEL>` | Lowest parse diagnostic severity that exits `2`: `error` (default) fails on parse errors and compile errors, and `warning` also fails on parse warnings. Same flag name and default as [`rule lint --fail-level`](lint.md). {{ added "0.25.0" }} |
+| `--runtime-placeholders <POLICY>` | Rules that fill [`expand` placeholders](../../reference/modifiers.md#placeholders-and-expand) from event fields at match time are counted on the `Runtime placeholders:` line and listed with `-v` under every policy. `reject` also counts each of them as a compile error, so validation exits `2`. `allow` and `warn` (the default) report them without failing. Flag only; the config file does not set it. {{ added "unreleased" }} |
 
 ## Examples
 
@@ -60,7 +61,10 @@ Parsed 24 documents from rules/
   Pipeline applied:  0 pipeline(s)
   Compiled OK:       24
   Compile errors:    0
+  Runtime placeholders: 0
 ```
+
+`Runtime placeholders` counts the rules that still fill `expand` placeholders from event fields after the pipelines ran; with a pipeline that defines them, it drops to `0`. Filter rules are merged into the rules they target before the pipelines run, as `engine eval` and `backend convert` do, so their compile errors and placeholders are reported too. The JSON envelope carries the count in `summary.runtime_placeholders` and the rules in `runtime_placeholders`. {{ added "unreleased" }}
 
 ### Validate a single file
 
@@ -117,7 +121,7 @@ Lists each parse error, parse warning, and compile error under its own heading a
 | Code | Meaning |
 |------|---------|
 | `0` | Every rule parsed and compiled. Parse warnings do not change the exit code unless `--fail-level warning` is set. |
-| `2` | At least one parse or compile error, or at least one parse warning with `--fail-level warning`. |
+| `2` | At least one parse or compile error, or at least one parse warning with `--fail-level warning`. Under `--runtime-placeholders reject`, a rule with runtime placeholders is a compile error. {{ added "unreleased" }} |
 | `3` | Pipeline file could not be loaded, `--source` load failure, `--resolve-sources` failed on a dynamic source, or the binary lacks the `daemon` feature needed for source resolution. |
 
 ## See also

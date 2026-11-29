@@ -9,7 +9,7 @@ use engines::Outcome;
 
 #[test]
 fn eval_agrees_with_case_expectations() {
-    let results: Vec<_> = engines::load_cases()
+    let results: Vec<_> = engines::representable(engines::load_cases(), "eval")
         .into_iter()
         .map(|case| {
             let got = engines::eval_matches(&case);

@@ -1,0 +1,18 @@
+description: A placeholder no pipeline resolves is filled from the event at match time, which no query can do, so every backend rejects the rule and pySigma does too. An event without the field does not match the filter, so the rule still fires on it.
+rule:
+  title: expand unresolved
+  logsource: {category: process_creation, product: windows}
+  detection:
+    selection:
+      CommandLine|contains: 'cdc:'
+    filter:
+      CommandLine|contains|expand: '%known_cdcs%'
+    condition: selection and not filter
+unsupported: [postgres-jsonb, postgres-columns, lynxdb, fibratus, fibratus-nomacros]
+events:
+  - {CommandLine: 'cdc:dc1.lab'}
+  - {CommandLine: 'cdc:dc1.lab', known_cdcs: 'dc1'}
+  - {CommandLine: 'cdc:dc1.lab', known_cdcs: 'dc2'}
+  - {CommandLine: 'cdc:dc1.lab', known_cdcs: ['dc2', 'dc1']}
+  - {CommandLine: 'whoami', known_cdcs: 'dc1'}
+matches: [0, 2]

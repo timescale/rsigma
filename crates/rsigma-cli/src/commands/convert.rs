@@ -67,7 +67,7 @@ pub(crate) fn try_native_backend(
             rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
         )),
         "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
+            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
         )),
         "fibratus" => Some(Box::new(
             rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
@@ -134,6 +134,8 @@ pub(crate) struct DelegatedOutput {
     pub raw: String,
     pub queries: Vec<String>,
     pub stderr: String,
+    /// rsigma's own per-rule warnings, already formatted as stderr lines.
+    pub warnings: Vec<String>,
 }
 
 /// Convert a collection with a native backend.
@@ -263,6 +265,54 @@ pub(crate) fn convert_delegated(
 ) -> Result<DelegatedOutput, ConvertFailure> {
     use rsigma_convert::sigma_cli::{self, DelegateError, SigmaCli};
 
+    // sigma-cli reads the files itself and reports their errors, so rules
+    // that do not load here are left to it.
+    let mut collection = rsigma_parser::SigmaCollection::new();
+    for path in paths {
+        let loaded = if path.is_dir() {
+            rsigma_parser::parse_sigma_directory_with(path, &crate::walk_options())
+        } else {
+            rsigma_parser::parse_sigma_file(path)
+        };
+        if let Ok(loaded) = loaded {
+            collection.rules.extend(loaded.rules);
+            collection.correlations.extend(loaded.correlations);
+            collection.filters.extend(loaded.filters);
+        }
+    }
+    let review = sigma_cli::review_delegated_rules(&collection, target, !pipelines.is_empty());
+    let mut warnings: Vec<String> = review
+        .warnings
+        .iter()
+        .map(|(title, warning)| format!("warning: rule '{title}' {warning}"))
+        .collect();
+    let mut staged: Option<tempfile::TempDir> = None;
+    let mut rule_paths = paths.to_vec();
+    if !review.unresolved.is_empty() {
+        if !skip_unsupported {
+            return Err(ConvertFailure::Rule(
+                review
+                    .unresolved
+                    .iter()
+                    .map(|(title, error)| format!("Error: rule '{title}' failed: {error}\n"))
+                    .collect(),
+            ));
+        }
+        let titles: Vec<&str> = review.unresolved.iter().map(|(t, _)| t.as_str()).collect();
+        for (title, error) in &review.unresolved {
+            warnings.push(format!("Warning: rule '{title}' skipped: {error}"));
+        }
+        let dir = tempfile::TempDir::new().map_err(|e| {
+            ConvertFailure::Config(format!("cannot create a temporary directory: {e}"))
+        })?;
+        let path = dir.path().join("rules.yml");
+        let kept = sigma_cli::without_rules(&collection, &titles);
+        std::fs::write(&path, sigma_cli::emit_collection(&kept))
+            .map_err(|e| ConvertFailure::Config(format!("cannot stage rules: {e}")))?;
+        rule_paths = vec![path];
+        staged = Some(dir);
+    }
+
     let cli = SigmaCli::configured();
     let argv = sigma_cli::build_convert_args(
         target,
@@ -271,10 +321,12 @@ pub(crate) fn convert_delegated(
         without_pipeline,
         skip_unsupported,
         options,
-        paths,
+        &rule_paths,
     );
 
-    let result = match cli.run(&argv) {
+    let result = cli.run(&argv);
+    drop(staged);
+    let result = match result {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ConvertFailure::Config(sigma_cli::install_hint(
@@ -311,6 +363,7 @@ pub(crate) fn convert_delegated(
         raw: conversion.raw.trim_end_matches('\n').to_string(),
         queries: conversion.queries,
         stderr: conversion.stderr,
+        warnings,
     })
 }
 
@@ -524,6 +577,9 @@ fn run_delegated(
         }
     };
 
+    for warning in &converted.warnings {
+        eprintln!("{warning}");
+    }
     // Relay sigma-cli diagnostics verbatim (warnings, skipped-rule notes).
     if !converted.stderr.is_empty() {
         eprint!("{}", converted.stderr);

@@ -1,0 +1,20 @@
+description: fieldref with cased compares text exactly, so a number matches its decimal text and a boolean its lowercase name.
+rule:
+  title: fieldref cased number
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref|cased: QueryName
+    condition: selection
+unsupported: [lynxdb, test-pysigma]
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+events:
+  - {QueryResults: 5, QueryName: '5'}
+  - {QueryResults: 'X', QueryName: 'x'}
+  - {QueryResults: true, QueryName: 'true'}
+  - {QueryResults: true, QueryName: 'TRUE'}
+  - {QueryResults: 1.0, QueryName: '1'}
+  - {QueryResults: ['a', 'B'], QueryName: ['b', 'a']}
+matches: [0, 2, 4, 5]

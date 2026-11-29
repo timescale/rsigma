@@ -1,9 +1,10 @@
 use regex::RegexSet;
-use rsigma_ir::IrStrOp;
 
+use super::budget;
+use super::candidates::{field_ref_matches, with_resolved_template};
 use super::helpers::{
-    NumericOp, ascii_lowercase_cow, expand_template, extract_timestamp_part, match_cidr,
-    match_numeric_value, match_str_value,
+    NumericOp, ascii_lowercase_cow, extract_timestamp_part, match_cidr, match_numeric_value,
+    match_str_value,
 };
 use super::{CompiledMatcher, GroupMode};
 use crate::event::{Event, EventValue};
@@ -21,26 +22,6 @@ fn regex_set_matches(set: &RegexSet, mode: GroupMode, s: &str) -> bool {
             let hits = set.matches(s);
             hits.iter().count() == set.len()
         }
-    }
-}
-
-/// Compare two runtime strings with `op`.
-fn runtime_str_match(op: IrStrOp, haystack: &str, needle: &str, case_insensitive: bool) -> bool {
-    if case_insensitive {
-        let haystack = haystack.to_lowercase();
-        let needle = needle.to_lowercase();
-        runtime_str_cmp(op, &haystack, &needle)
-    } else {
-        runtime_str_cmp(op, haystack, needle)
-    }
-}
-
-fn runtime_str_cmp(op: IrStrOp, haystack: &str, needle: &str) -> bool {
-    match op {
-        IrStrOp::Contains => haystack.contains(needle),
-        IrStrOp::StartsWith => haystack.starts_with(needle),
-        IrStrOp::EndsWith => haystack.ends_with(needle),
-        IrStrOp::Exact => haystack == needle,
     }
 }
 
@@ -147,31 +128,9 @@ impl CompiledMatcher {
                 field: ref_field,
                 op,
                 case_insensitive,
-            } => {
-                let Some(ref_value) = event.get_field(ref_field) else {
-                    return false;
-                };
-                match op {
-                    IrStrOp::Exact => {
-                        if *case_insensitive {
-                            match (value.as_str(), ref_value.as_str()) {
-                                (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
-                                _ => value == &ref_value,
-                            }
-                        } else {
-                            value == &ref_value
-                        }
-                    }
-                    IrStrOp::Contains | IrStrOp::StartsWith | IrStrOp::EndsWith => {
-                        let Some(needle) = ref_value.as_str() else {
-                            return false;
-                        };
-                        match_str_value(value, |s| {
-                            runtime_str_match(*op, s, needle.as_ref(), *case_insensitive)
-                        })
-                    }
-                }
-            }
+            } => event.get_field(ref_field).is_some_and(|ref_value| {
+                field_ref_matches(value, &ref_value, *op, *case_insensitive)
+            }),
 
             CompiledMatcher::Null => value.is_null(),
 
@@ -195,12 +154,11 @@ impl CompiledMatcher {
                 template,
                 op,
                 case_insensitive,
-            } => {
-                let expanded = expand_template(template, event);
+            } => with_resolved_template(template, event, *case_insensitive, |resolved, steps| {
                 match_str_value(value, |s| {
-                    runtime_str_match(*op, s, &expanded, *case_insensitive)
+                    resolved.matches(*op, s, *case_insensitive, steps)
                 })
-            }
+            }),
 
             // -- Timestamp --
             CompiledMatcher::TimestampPart { part, inner } => {
@@ -217,7 +175,11 @@ impl CompiledMatcher {
             }
 
             // -- Negation --
-            CompiledMatcher::Not(inner) => !inner.matches(value, event),
+            CompiledMatcher::Not(inner) => {
+                let exceeded = budget::exceeded_count();
+                let matched = inner.matches(value, event);
+                !matched && budget::exceeded_count() == exceeded
+            }
 
             // -- Composite --
             CompiledMatcher::AnyOf(matchers) => matchers.iter().any(|m| m.matches(value, event)),
@@ -383,10 +345,12 @@ impl CompiledMatcher {
 mod tests {
     use super::*;
     use crate::event::JsonEvent;
+    use crate::matcher::budget;
     use crate::matcher::helpers::parse_expand_template;
     use crate::matcher::{ExpandPart, TimePart};
     use ipnet::IpNet;
     use regex::Regex;
+    use rsigma_ir::IrStrOp;
     use serde_json::json;
 
     fn empty_event() -> serde_json::Value {
@@ -799,7 +763,300 @@ mod tests {
         };
         let e = json!({"user": "admin"});
         let event = JsonEvent::borrow(&e);
-        assert!(m.matches(&EventValue::Str("admin@".into()), &event));
+        assert!(!m.matches(&EventValue::Str("admin@".into()), &event));
+        assert!(!m.matches(&EventValue::Str("admin@corp".into()), &event));
+    }
+
+    fn expand(template: &str, op: IrStrOp, case_insensitive: bool) -> CompiledMatcher {
+        CompiledMatcher::Expand {
+            template: parse_expand_template(template),
+            op,
+            case_insensitive,
+        }
+    }
+
+    fn s(v: &str) -> EventValue<'_> {
+        EventValue::Str(v.into())
+    }
+
+    #[test]
+    fn expand_unresolved_never_matches() {
+        let missing = json!({"other": "x"});
+        let null = json!({"x": null});
+        let object = json!({"x": {"a": "b"}});
+        let no_scalars = json!({"x": [null, {"a": 1}]});
+        let empty = json!({"x": []});
+        for e in [&missing, &null, &object, &no_scalars, &empty] {
+            let event = JsonEvent::borrow(e);
+            for op in [
+                IrStrOp::Exact,
+                IrStrOp::Contains,
+                IrStrOp::StartsWith,
+                IrStrOp::EndsWith,
+            ] {
+                for ci in [true, false] {
+                    let m = expand("%x%", op, ci);
+                    for haystack in ["", "anything", "DC01.lab.local"] {
+                        assert!(!m.matches(&s(haystack), &event), "{e} {op:?} {haystack}");
+                    }
+                }
+            }
+            let neq = CompiledMatcher::Not(Box::new(expand("%x%", IrStrOp::Exact, true)));
+            assert!(neq.matches(&s("anything"), &event), "{e}");
+        }
+    }
+
+    #[test]
+    fn expand_scalars_resolve_to_text() {
+        let e = json!({"n": 42, "f": 1.5, "b": true, "empty": ""});
+        let event = JsonEvent::borrow(&e);
+        assert!(expand("%n%", IrStrOp::Exact, false).matches(&s("42"), &event));
+        assert!(expand("v%f%", IrStrOp::Exact, false).matches(&s("v1.5"), &event));
+        assert!(expand("%b%", IrStrOp::Exact, true).matches(&s("TRUE"), &event));
+        assert!(expand("%empty%", IrStrOp::Contains, true).matches(&s("abc"), &event));
+        assert!(expand("%empty%", IrStrOp::Exact, true).matches(&s(""), &event));
+        assert!(!expand("%empty%", IrStrOp::Exact, true).matches(&s("abc"), &event));
+    }
+
+    #[test]
+    fn expand_array_placeholders_match_any_element() {
+        let e = json!({
+            "dcs": ["dc1", "dc2"],
+            "nested": [["dc1"], ["dc2"]],
+            "mixed": ["dc1", 2, true, null, {"k": "v"}],
+            "u": ["a", "b"],
+            "d": ["x", "y"],
+        });
+        let event = JsonEvent::borrow(&e);
+        let exact = expand("%dcs%", IrStrOp::Exact, false);
+        assert!(exact.matches(&s("dc2"), &event));
+        assert!(!exact.matches(&s("dc3"), &event));
+        assert!(expand("%nested%", IrStrOp::Exact, false).matches(&s("dc2"), &event));
+        let mixed = expand("%mixed%", IrStrOp::Exact, true);
+        assert!(mixed.matches(&s("2"), &event));
+        assert!(mixed.matches(&s("TRUE"), &event));
+        assert!(!mixed.matches(&s("v"), &event));
+        assert!(!mixed.matches(&s("null"), &event));
+        let pair = expand("%u%@%d%", IrStrOp::Exact, false);
+        assert!(pair.matches(&s("b@y"), &event));
+        assert!(pair.matches(&s("a@x"), &event));
+        assert!(!pair.matches(&s("b@z"), &event));
+        assert!(!pair.matches(&s("ab@y"), &event));
+        let contains = expand("%u%@%d%", IrStrOp::Contains, true);
+        assert!(contains.matches(&s("mail B@Y.org"), &event));
+        assert!(!contains.matches(&s("mail b@ z"), &event));
+        assert!(expand("%u%@%d%", IrStrOp::StartsWith, false).matches(&s("a@yz"), &event));
+        assert!(!expand("%u%@%d%", IrStrOp::StartsWith, false).matches(&s("za@y"), &event));
+        assert!(expand("%u%@%d%", IrStrOp::EndsWith, false).matches(&s("za@y"), &event));
+        assert!(!expand("%u%@%d%", IrStrOp::EndsWith, false).matches(&s("a@yz"), &event));
+        let events = EventValue::Array(vec![s("dc9"), s("dc1")]);
+        assert!(exact.matches(&events, &event));
+        let neq = CompiledMatcher::Not(Box::new(expand("%dcs%", IrStrOp::Exact, false)));
+        assert!(!neq.matches(&s("dc1"), &event));
+        assert!(neq.matches(&s("dc3"), &event));
+    }
+
+    /// Every combination of `parts`, joined in order.
+    fn brute_force(parts: &[Vec<String>]) -> Vec<String> {
+        parts.iter().fold(vec![String::new()], |acc, options| {
+            acc.iter()
+                .flat_map(|prefix| options.iter().map(move |o| format!("{prefix}{o}")))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn expand_large_products_are_exact() {
+        // 65 x 65 = 4225 combinations, more than any enumeration budget.
+        let u: Vec<String> = (0..65).map(|i| format!("u{i}")).collect();
+        let d: Vec<String> = (0..65).map(|i| format!("d{i}")).collect();
+        let e = json!({"u": u, "d": d});
+        let event = JsonEvent::borrow(&e);
+        let combos = brute_force(&[u.clone(), vec!["@".into()], d.clone()]);
+        // The long haystack gives the contains and endswith forms enough start
+        // offsets to take the automaton path.
+        let long = format!("{}u7@d13{}", "x".repeat(120), "y".repeat(120));
+        for haystack in [
+            "u64@d64",
+            "u7@d13",
+            "xu7@d13y",
+            "u65@d1",
+            "u1@",
+            "@d1",
+            "u1d1",
+            long.as_str(),
+        ] {
+            for op in [
+                IrStrOp::Exact,
+                IrStrOp::Contains,
+                IrStrOp::StartsWith,
+                IrStrOp::EndsWith,
+            ] {
+                let expected = combos.iter().any(|c| match op {
+                    IrStrOp::Exact => haystack == c,
+                    IrStrOp::Contains => haystack.contains(c.as_str()),
+                    IrStrOp::StartsWith => haystack.starts_with(c.as_str()),
+                    IrStrOp::EndsWith => haystack.ends_with(c.as_str()),
+                });
+                assert_eq!(
+                    expand("%u%@%d%", op, false).matches(&s(haystack), &event),
+                    expected,
+                    "{op:?} {haystack}"
+                );
+            }
+        }
+    }
+
+    fn field_ref(field: &str, op: IrStrOp, case_insensitive: bool) -> CompiledMatcher {
+        CompiledMatcher::FieldRef {
+            field: field.into(),
+            op,
+            case_insensitive,
+        }
+    }
+
+    /// Match `a|fieldref: b` (with `op` and case) in `event`.
+    fn fieldref_holds(event: &serde_json::Value, op: IrStrOp, case_insensitive: bool) -> bool {
+        let ev = JsonEvent::borrow(event);
+        let Some(value) = ev.get_field("a") else {
+            return false;
+        };
+        field_ref("b", op, case_insensitive).matches(&value, &ev)
+    }
+
+    #[test]
+    fn fieldref_matches_any_element_on_either_side() {
+        let cases = [
+            (json!({"a": "x", "b": ["y", "x"]}), true),
+            (json!({"a": ["y", "x"], "b": "x"}), true),
+            (json!({"a": ["a", "b"], "b": ["b", "c"]}), true),
+            (json!({"a": ["a"], "b": ["a", "b"]}), true),
+            (json!({"a": ["a"], "b": ["c"]}), false),
+            (json!({"a": [], "b": []}), false),
+            (json!({"a": null, "b": null}), false),
+            (json!({"a": {"k": "x"}, "b": {"k": "x"}}), false),
+            (json!({"a": [{"k": "x"}], "b": "x"}), false),
+            (json!({"a": [["x"]], "b": [[["x"]]]}), true),
+            (json!({"a": ["x", 5, true], "b": "5"}), true),
+            (json!({"a": ["x", 5, true], "b": "TRUE"}), true),
+            (json!({"a": 1.0, "b": "1"}), true),
+            (
+                json!({"a": 1e300, "b": format!("1{}", "0".repeat(300))}),
+                true,
+            ),
+            (json!({"a": 1.5e-7, "b": "0.00000015"}), true),
+            (json!({"a": i64::MAX, "b": "9223372036854775807"}), true),
+            (
+                json!({"a": 9223372036854775808_u64, "b": "9223372036854776000"}),
+                true,
+            ),
+            (json!({"a": "x"}), false),
+        ];
+        for (event, expected) in &cases {
+            assert_eq!(
+                fieldref_holds(event, IrStrOp::Exact, true),
+                *expected,
+                "{event}"
+            );
+            let ev = JsonEvent::borrow(event);
+            if let Some(value) = ev.get_field("a") {
+                let neq = CompiledMatcher::Not(Box::new(field_ref("b", IrStrOp::Exact, true)));
+                assert_eq!(neq.matches(&value, &ev), !*expected, "neq {event}");
+            }
+        }
+        assert!(fieldref_holds(
+            &json!({"a": ["x", 5, true], "b": "true"}),
+            IrStrOp::Exact,
+            false
+        ));
+        assert!(!fieldref_holds(
+            &json!({"a": ["x", 5, true], "b": "TRUE"}),
+            IrStrOp::Exact,
+            false
+        ));
+        assert!(fieldref_holds(
+            &json!({"a": 5, "b": "5"}),
+            IrStrOp::Exact,
+            false
+        ));
+    }
+
+    #[test]
+    fn fieldref_substring_ops_accept_arrays() {
+        let e = json!({"a": ["C:\\Tools\\run.exe", "other"], "b": ["\\TOOLS\\", "zzz"]});
+        assert!(fieldref_holds(&e, IrStrOp::Contains, true));
+        assert!(!fieldref_holds(&e, IrStrOp::Contains, false));
+        let e = json!({"a": "C:\\Tools\\run.exe", "b": ["D:", "c:\\"]});
+        assert!(fieldref_holds(&e, IrStrOp::StartsWith, true));
+        assert!(!fieldref_holds(&e, IrStrOp::StartsWith, false));
+        let e = json!({"a": ["x.dll", "run.EXE"], "b": [".exe"]});
+        assert!(fieldref_holds(&e, IrStrOp::EndsWith, true));
+        assert!(!fieldref_holds(&e, IrStrOp::EndsWith, false));
+        let e = json!({"a": "50%_off", "b": "%_"});
+        assert!(fieldref_holds(&e, IrStrOp::Contains, true));
+        let e = json!({"a": "50 off", "b": "%_"});
+        assert!(!fieldref_holds(&e, IrStrOp::Contains, true));
+        let e = json!({"a": "abc", "b": null});
+        assert!(!fieldref_holds(&e, IrStrOp::Contains, true));
+    }
+
+    #[test]
+    fn fieldref_large_candidate_sets_agree_with_brute_force() {
+        // 65 x 65 pairs exceed the pairwise limit, so this runs the automaton
+        // and hash paths against a brute-force reference.
+        for size in [65_usize] {
+            let a: Vec<String> = (0..size).map(|i| format!("Value-{i}-tail")).collect();
+            let hits: Vec<String> = (0..size).map(|i| format!("{}", i * 7 + 3)).collect();
+            let misses: Vec<String> = (0..size).map(|i| format!("q{i}q")).collect();
+            for (b, label) in [(&hits, "hits"), (&misses, "misses")] {
+                let e = json!({"a": a, "b": b});
+                for op in [
+                    IrStrOp::Exact,
+                    IrStrOp::Contains,
+                    IrStrOp::StartsWith,
+                    IrStrOp::EndsWith,
+                ] {
+                    for ci in [true, false] {
+                        let fold = |t: &String| if ci { t.to_lowercase() } else { t.clone() };
+                        let expected = a.iter().any(|x| {
+                            b.iter().any(|y| {
+                                let (x, y) = (fold(x), fold(y));
+                                match op {
+                                    IrStrOp::Exact => x == y,
+                                    IrStrOp::Contains => x.contains(&y),
+                                    IrStrOp::StartsWith => x.starts_with(&y),
+                                    IrStrOp::EndsWith => x.ends_with(&y),
+                                }
+                            })
+                        });
+                        assert_eq!(
+                            fieldref_holds(&e, op, ci),
+                            expected,
+                            "{size} {label} {op:?} {ci}"
+                        );
+                    }
+                }
+            }
+        }
+        let a: Vec<String> = (0..5000).map(|i| format!("Value-{i}-tail")).collect();
+        let hits: Vec<String> = (0..5000).map(|i| format!("{}", i * 7 + 3)).collect();
+        let e = json!({"a": a, "b": hits});
+        assert!(fieldref_holds(&e, IrStrOp::Contains, false));
+        assert!(!fieldref_holds(&e, IrStrOp::StartsWith, true));
+        assert!(!fieldref_holds(&e, IrStrOp::EndsWith, true));
+        assert!(!fieldref_holds(&e, IrStrOp::Exact, true));
+        let e = json!({"a": a, "b": (0..5000).map(|i| format!("{i}-TAIL")).collect::<Vec<_>>()});
+        assert!(fieldref_holds(&e, IrStrOp::EndsWith, true));
+        assert!(!fieldref_holds(&e, IrStrOp::EndsWith, false));
+        let e = json!({"a": ["x-tail", "value-1-TAIL"], "b": (0..5000).map(|i| format!("value-{i}-tail")).collect::<Vec<_>>()});
+        assert!(fieldref_holds(&e, IrStrOp::Exact, true));
+        assert!(!fieldref_holds(&e, IrStrOp::Exact, false));
+        let e = json!({"a": (0..5000).map(|i| format!("pre{i}")).collect::<Vec<_>>(), "b": (0..5000).map(|i| format!("PRE{i}x")).collect::<Vec<_>>()});
+        assert!(!fieldref_holds(&e, IrStrOp::StartsWith, true));
+        let e = json!({"a": (0..5000).map(|i| format!("pre{i}x")).collect::<Vec<_>>(), "b": (0..5000).map(|i| format!("PRE{i}")).collect::<Vec<_>>()});
+        assert!(fieldref_holds(&e, IrStrOp::StartsWith, true));
+        assert!(fieldref_holds(&e, IrStrOp::Contains, true));
+        assert!(!fieldref_holds(&e, IrStrOp::EndsWith, true));
     }
 
     // =========================================================================
@@ -864,5 +1121,170 @@ mod tests {
         let event = JsonEvent::borrow(&e);
         // 2024-07-10T12:30:00Z = 1720614600
         assert!(m.matches(&EventValue::Int(1720614600), &event));
+    }
+
+    // =========================================================================
+    // Runtime placeholder budget
+    // =========================================================================
+
+    /// An event whose placeholders `a`, `b`, ... each hold `len` values
+    /// `a0`, `a1`, ...
+    fn arrays(names: &[&str], len: usize) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for name in names {
+            let values: Vec<String> = (0..len).map(|i| format!("{name}{i}")).collect();
+            map.insert((*name).to_string(), json!(values));
+        }
+        serde_json::Value::Object(map)
+    }
+
+    #[test]
+    fn four_array_placeholders_of_128_values_take_bounded_steps() {
+        let e = arrays(&["a", "b", "c", "d"], 128);
+        let event = JsonEvent::borrow(&e);
+        let near = "a127-b127-c127-x";
+        let padding = "C:\\Windows\\System32\\cmd.exe /c ";
+        let hit = "a5-b127-c64-d127";
+        for (op, miss, matched) in [
+            (IrStrOp::Exact, near.to_string(), hit.to_string()),
+            (
+                IrStrOp::Contains,
+                format!("{padding}{near} {padding}"),
+                format!("{padding}{hit} {padding}"),
+            ),
+            (
+                IrStrOp::StartsWith,
+                format!("{near} {padding}"),
+                format!("{hit} {padding}"),
+            ),
+            (
+                IrStrOp::EndsWith,
+                format!("{padding}{near}"),
+                format!("{padding}{hit}"),
+            ),
+        ] {
+            for case_insensitive in [true, false] {
+                let m = expand("%a%-%b%-%c%-%d%", op, case_insensitive);
+                assert!(!m.matches(&s(&miss), &event), "{op:?}");
+                let steps = budget::last_used();
+                // 128^4 combinations would be 268 million; the walk stays in
+                // the thousands.
+                assert!(steps < 20_000, "{op:?} {case_insensitive}: {steps} steps");
+                assert!(m.matches(&s(&matched), &event), "{op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_that_runs_out_of_budget_does_not_match_in_either_polarity() {
+        let e = arrays(&["a", "b"], 64);
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Exact, true);
+        let value = s("a3-b4");
+        let (matched, exceeded) = budget::scoped(10, || m.matches(&value, &event));
+        assert!(!matched);
+        assert_eq!(exceeded, 1);
+        let neq = CompiledMatcher::Not(Box::new(expand("%a%-%b%", IrStrOp::Exact, true)));
+        let (matched, exceeded) = budget::scoped(10, || neq.matches(&s("zz"), &event));
+        assert!(!matched, "neq of a run-out must not match");
+        assert_eq!(exceeded, 1);
+        let (matched, exceeded) = budget::scoped(1_000_000, || m.matches(&value, &event));
+        assert!(matched);
+        assert_eq!(exceeded, 0);
+        let (matched, _) = budget::scoped(1_000_000, || neq.matches(&s("zz"), &event));
+        assert!(matched);
+    }
+
+    #[test]
+    fn field_less_expand_shares_one_budget_across_event_values() {
+        let mut e = arrays(&["a", "b"], 64);
+        for i in 0..50 {
+            e[format!("f{i}")] = json!(format!("value {i}"));
+        }
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Contains, true);
+        let (matched, exceeded) = budget::scoped(500, || m.matches_keyword(&event));
+        assert!(!matched);
+        assert_eq!(exceeded, 1);
+        let negated = CompiledMatcher::Not(Box::new(expand("%a%-%b%", IrStrOp::Contains, true)));
+        let (matched, _) = budget::scoped(500, || negated.matches_keyword(&event));
+        assert!(!matched);
+    }
+
+    mod brute_force {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn fold(t: &str, case_insensitive: bool) -> String {
+            if case_insensitive {
+                t.to_lowercase()
+            } else {
+                t.to_string()
+            }
+        }
+
+        /// Every combination of the candidates, in template order.
+        fn combinations(slots: &[Vec<String>]) -> Vec<String> {
+            let mut out = vec![String::new()];
+            for (i, slot) in slots.iter().enumerate() {
+                let mut next = Vec::new();
+                for prefix in &out {
+                    for value in slot {
+                        let sep = if i == 0 { "" } else { "-" };
+                        next.push(format!("{prefix}{sep}{value}"));
+                    }
+                }
+                out = next;
+            }
+            out
+        }
+
+        fn op_strategy() -> impl Strategy<Value = IrStrOp> {
+            prop_oneof![
+                Just(IrStrOp::Exact),
+                Just(IrStrOp::Contains),
+                Just(IrStrOp::StartsWith),
+                Just(IrStrOp::EndsWith),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+            #[test]
+            fn expand_matches_the_brute_force_product(
+                slots in prop::collection::vec(
+                    prop::collection::vec("[aAb-]{0,3}", 1..4),
+                    2..5,
+                ),
+                haystack in "[aAbx-]{0,14}",
+                op in op_strategy(),
+                case_insensitive in any::<bool>(),
+            ) {
+                let names = ["a", "b", "c", "d"];
+                let mut map = serde_json::Map::new();
+                for (name, slot) in names.iter().zip(&slots) {
+                    map.insert((*name).to_string(), json!(slot));
+                }
+                let e = serde_json::Value::Object(map);
+                let event = JsonEvent::borrow(&e);
+                let template = names[..slots.len()]
+                    .iter()
+                    .map(|n| format!("%{n}%"))
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let h = fold(&haystack, case_insensitive);
+                let expected = combinations(&slots).iter().any(|c| {
+                    let c = fold(c, case_insensitive);
+                    match op {
+                        IrStrOp::Exact => h == c,
+                        IrStrOp::Contains => h.contains(&c),
+                        IrStrOp::StartsWith => h.starts_with(&c),
+                        IrStrOp::EndsWith => h.ends_with(&c),
+                    }
+                });
+                let m = expand(&template, op, case_insensitive);
+                prop_assert_eq!(m.matches(&s(&haystack), &event), expected);
+            }
+        }
     }
 }

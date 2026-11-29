@@ -210,7 +210,10 @@ fn allowed_entries_jsonb() {
             "userIdentity.arn",
             "data->'userIdentity'->>'arn' AS \"userIdentity.arn\"".into(),
         ),
-        ("args[0]", "data->'args'->>0 AS \"args[0]\"".into()),
+        (
+            "args[0]",
+            "(CASE WHEN jsonb_typeof(data->'args') = 'array' THEN data->'args'->>0 END) AS \"args[0]\"".into(),
+        ),
         ("c-uri", "data->>'c-uri' AS \"c-uri\"".into()),
         ("@timestamp", "data->>'@timestamp' AS \"@timestamp\"".into()),
         ("CommandLine as cmd", "data->>'CommandLine' AS cmd".into()),
@@ -225,7 +228,15 @@ fn allowed_entries_jsonb() {
     for (entry, expected) in cases {
         assert_eq!(
             select(&backend, &[entry]),
-            format!("SELECT {expected} FROM security_events WHERE data->>'action' ILIKE 'login'"),
+            format!(
+                "SELECT {expected} FROM security_events WHERE {}",
+                super::super::tests::jsonb_key_re(
+                    "data",
+                    "action",
+                    "ILIKE 'login'",
+                    &format!("^{}$", super::super::tests::ci("login"))
+                )
+            ),
             "{entry:?}"
         );
     }

@@ -1,0 +1,24 @@
+description: fieldref with contains, startswith, and endswith and cased compares array values case-sensitively.
+rule:
+  title: fieldref substr arrays cased
+  logsource: {category: test}
+  detection:
+    has:
+      A|fieldref|contains|cased: B
+    starts:
+      C|fieldref|startswith|cased: D
+    ends:
+      E|fieldref|endswith|cased: F
+    condition: has or starts or ends
+unsupported: [lynxdb, test-pysigma]
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+events:
+  - {A: ['nope', 'Hello World'], B: ['World']}
+  - {A: ['Hello World'], B: ['WORLD']}
+  - {C: ['Cmd.exe'], D: ['x', 'Cmd']}
+  - {C: ['Cmd.exe'], D: ['cmd']}
+  - {E: [['a.EXE']], F: ['.EXE']}
+  - {E: ['a.EXE'], F: ['.exe']}
+matches: [0, 2, 4]

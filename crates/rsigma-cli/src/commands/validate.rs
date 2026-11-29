@@ -54,6 +54,12 @@ pub(crate) struct ValidateArgs {
     #[arg(long = "fail-level", default_value = "error",
            value_parser = ["error", "warning"])]
     pub fail_level: String,
+
+    /// What to do with rules that fill `expand` placeholders from event
+    /// fields at match time: `allow` and `warn` (the default) count and list
+    /// them, and `reject` also counts each as a compile error (exit 2).
+    #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = crate::runtime_placeholders::POLICIES, default_value = "warn")]
+    pub runtime_placeholders: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +73,7 @@ struct ValidateSummary {
     parse_warnings: usize,
     compile_ok: usize,
     compile_errors: usize,
+    runtime_placeholders: usize,
     pipelines: usize,
 }
 
@@ -96,9 +103,12 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
         resolve_sources,
         source_files,
         fail_level,
+        runtime_placeholders,
         #[cfg(feature = "daemon-nats")]
         nats,
     } = args;
+    let placeholder_policy =
+        crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(&runtime_placeholders);
     let rules: Vec<PathBuf> = path.iter().cloned().collect();
     let input = crate::ruleset::RuleInput {
         rules: &rules,
@@ -173,8 +183,10 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
             // bloom filter rebuild exactly once for the whole corpus instead
             // of once per rule (the latter is O(N²) and turns 3K-rule loads
             // into a multi-minute stall).
+            // Placeholders are listed under every policy, so the engine never
+            // refuses them; `reject` counts them as compile errors below.
             let batch_errors = engine.add_rules(&collection.rules);
-            let compile_ok = collection.rules.len() - batch_errors.len();
+            let mut compile_ok = collection.rules.len() - batch_errors.len();
             let mut compile_errors: Vec<String> = batch_errors
                 .into_iter()
                 .map(|(idx, e)| {
@@ -183,6 +195,19 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     format!("{id}: {e}")
                 })
                 .collect();
+            for filter in &collection.filters {
+                if let Err(e) = engine.apply_filter(filter) {
+                    compile_errors.push(format!("{}: {e}", filter.title));
+                }
+            }
+            let placeholder_rules = engine.rules_with_runtime_placeholders();
+            if placeholder_policy.rejects() {
+                compile_ok -= placeholder_rules.len();
+                compile_errors.extend(placeholder_rules.iter().map(|rule| {
+                    let id = rule.id.as_deref().unwrap_or(&rule.title);
+                    format!("{id}: {}", rule.to_error())
+                }));
+            }
             compile_errors.extend(validate_correlation_references(&collection));
 
             let parse_error_msgs: Vec<String> =
@@ -200,6 +225,7 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                 parse_warnings,
                 compile_ok,
                 compile_errors: compile_errors.len(),
+                runtime_placeholders: placeholder_rules.len(),
                 pipelines: pipelines.len(),
             };
 
@@ -238,6 +264,7 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     "parse_errors": parse_error_msgs,
                     "parse_warnings": parse_warning_msgs,
                     "compile_errors": compile_errors,
+                    "runtime_placeholders": placeholder_rules,
                 });
                 // NDJSON: one row per finding (or a single ok row). JSON: envelope.
                 let format = ctx.format;
@@ -273,6 +300,7 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                 }
                 println!("  Compiled OK:       {compile_ok}");
                 println!("  Compile errors:    {}", compile_errors.len());
+                println!("  Runtime placeholders: {}", placeholder_rules.len());
 
                 if verbose {
                     if !parse_error_msgs.is_empty() {
@@ -291,6 +319,23 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                         println!("\nCompile errors:");
                         for err in &compile_errors {
                             println!("  - {err}");
+                        }
+                    }
+                    if !placeholder_rules.is_empty() {
+                        println!(
+                            "\nRuntime placeholders (filled from event fields at match time):"
+                        );
+                        for rule in &placeholder_rules {
+                            let id = rule
+                                .id
+                                .as_deref()
+                                .map(|id| format!(" ({id})"))
+                                .unwrap_or_default();
+                            println!(
+                                "  - {}{id}: {}",
+                                rule.title,
+                                rsigma_eval::error::format_placeholders(&rule.placeholders)
+                            );
                         }
                     }
                     if let Some(entries) = &origins {

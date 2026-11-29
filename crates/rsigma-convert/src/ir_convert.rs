@@ -451,23 +451,15 @@ fn convert_leaf<B: Backend + ?Sized>(
             "encoding modifiers must be expanded before conversion".into(),
         )),
         IrMatcher::Not(inner) => convert_not(backend, field, inner, state),
-        IrMatcher::Expand { template, .. } => {
-            let unresolved: Vec<&str> = template
-                .iter()
-                .filter_map(|part| match part {
-                    rsigma_ir::IrExpandPart::Placeholder(name) => Some(name.as_str()),
-                    rsigma_ir::IrExpandPart::Literal(_) => None,
-                })
-                .collect();
-            Err(ConvertError::UnsupportedModifier(format!(
-                "expand placeholder(s) {} not resolved by a pipeline; conversion \
-                 cannot substitute event fields at match time",
-                unresolved
-                    .iter()
-                    .map(|name| format!("%{name}%"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )))
+        IrMatcher::Expand { .. } => {
+            let mut names = Vec::new();
+            crate::placeholders::collect_matcher(matcher, &mut names);
+            names.sort_unstable();
+            names.dedup();
+            Err(ConvertError::UnresolvedPlaceholder {
+                placeholders: names.into_iter().map(str::to_string).collect(),
+                locations: vec![format!("field '{field}'")],
+            })
         }
         IrMatcher::TimestampPart { .. } => {
             Err(ConvertError::UnsupportedModifier("timestamp part".into()))

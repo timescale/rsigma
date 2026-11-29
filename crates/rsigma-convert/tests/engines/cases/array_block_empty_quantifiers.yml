@@ -1,0 +1,24 @@
+description: all_or_empty and none match a missing, null, or empty array, and every quantifier treats a scalar as one member.
+rule:
+  title: array block empty quantifiers
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    every:
+      tags[all_or_empty]|startswith: 'ok'
+    none_bad:
+      tags[none]: 'bad'
+    condition: every and none_bad
+unsupported: [lynxdb, fibratus, fibratus-nomacros]
+unrepresentable:
+  test-pysigma: "pySigma does not implement array quantifiers and reads tags[all_or_empty] as a field name, so the rule has no meaning there"
+events:
+  - {tags: []}
+  - {tags: null}
+  - {x: 1}
+  - {tags: 'ok-1'}
+  - {tags: 'bad'}
+  - {tags: ['ok-1', 'ok-2']}
+  - {tags: ['ok-1', 'bad']}
+  - {tags: ['ok-1', 'other']}
+matches: [0, 1, 2, 3, 5]

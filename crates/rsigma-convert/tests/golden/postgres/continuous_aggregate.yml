@@ -1,0 +1,12 @@
+title: Hourly logons
+id: 0b6f9d43-6e1b-4b8f-9a62-2a9f4c3f7d10
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 4624
+        LogonType|contains: '3'
+        Image|fieldref: ParentImage
+    condition: selection
+fields:
+    - User

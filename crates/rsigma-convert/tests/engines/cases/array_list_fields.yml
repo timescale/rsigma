@@ -1,0 +1,27 @@
+description: Fibratus list fields such as dns.answers match a value when any element does, as an array field does in rsigma, through the list forms of each operator.
+rule:
+  title: array list fields
+  logsource: {category: dns_query, product: windows}
+  detection:
+    exact:
+      QueryResults: 'evil.example'
+    has:
+      QueryResults|contains: 'mal'
+    starts:
+      QueryResults|startswith: 'www.'
+    ends:
+      QueryResults|endswith: '.ru'
+    wild:
+      QueryResults: 'h*o'
+    condition: exact or has or starts or ends or wild
+unrepresentable:
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryName: 'a.example', QueryResults: ['good.example', 'EVIL.example']}
+  - {QueryName: 'a.example', QueryResults: ['x.example', 'MALWARE.net']}
+  - {QueryName: 'a.example', QueryResults: ['host.example', 'WWW.site.org']}
+  - {QueryName: 'a.example', QueryResults: ['host.RU']}
+  - {QueryName: 'a.example', QueryResults: ['good.example', 'Hello']}
+  - {QueryName: 'a.example', QueryResults: ['good.example', 'hostru', 'swww.x']}
+  - {QueryName: 'a.example', QueryResults: []}
+matches: [0, 1, 2, 3, 4]

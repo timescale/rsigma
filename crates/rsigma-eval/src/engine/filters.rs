@@ -172,9 +172,20 @@ pub(super) fn namespaced_filter_condition(filter: &FilterRule, counter: usize) -
 /// filter's fields too. Filters target rules the same way
 /// [`Engine::apply_filter`](crate::Engine::apply_filter) does.
 pub fn apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule> {
+    apply_filters_from(collection, 0).0
+}
+
+/// [`apply_filters`] with the injected keys numbered from `first_counter`,
+/// also returning, per filter, whether it applied to any rule.
+pub(crate) fn apply_filters_from(
+    collection: &SigmaCollection,
+    first_counter: usize,
+) -> (Vec<SigmaRule>, Vec<bool>) {
     let mut rules = collection.rules.clone();
     let mut filtered = vec![false; rules.len()];
-    for (counter, filter) in collection.filters.iter().enumerate() {
+    let mut applied = vec![false; collection.filters.len()];
+    for (index, filter) in collection.filters.iter().enumerate() {
+        let counter = first_counter + index;
         if filter.detection.named.is_empty() {
             continue;
         }
@@ -204,6 +215,7 @@ pub fn apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule> {
                 crate::condition::add_and_operand(cond, &condition, false);
             }
             *filtered = true;
+            applied[index] = true;
         }
     }
     for (rule, _) in rules.iter_mut().zip(filtered).filter(|(_, f)| *f) {
@@ -214,7 +226,31 @@ pub fn apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule> {
             .map(ToString::to_string)
             .collect();
     }
-    rules
+    (rules, applied)
+}
+
+/// Log a filter that names specific rules but applied to none of them.
+pub(super) fn warn_unapplied_filter(filter: &FilterRule) {
+    if let FilterRuleTarget::Specific(_) = &filter.rules {
+        log::warn!(
+            "filter '{}' references rules {:?} but none matched any loaded rule",
+            filter.title,
+            filter.rules
+        );
+    }
+}
+
+/// The filter rule, among `filters` numbered from `first_counter`, that
+/// injected the detection stored under `key`.
+pub(crate) fn injecting_filter<'a>(
+    key: &str,
+    filters: &'a [FilterRule],
+    first_counter: usize,
+) -> Option<&'a FilterRule> {
+    let rest = key.strip_prefix("__filter_")?;
+    let (counter, _) = rest.split_once('_')?;
+    let counter: usize = counter.parse().ok()?;
+    filters.get(counter.checked_sub(first_counter)?)
 }
 
 /// Conflict-based compatibility check for hot-path logsource pruning.

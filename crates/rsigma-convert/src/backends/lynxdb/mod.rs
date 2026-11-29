@@ -294,6 +294,57 @@ fn index_name(state: &ConversionState) -> Result<&str> {
     }
 }
 
+fn split_field_list(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The fields a detection matches on, including array blocks and the
+/// referenced side of `fieldref`.
+fn collect_fields<'a>(detection: &'a rsigma_ir::IrDetection, out: &mut Vec<&'a str>) {
+    use rsigma_ir::{IrDetection, IrMatcher};
+    fn referenced<'a>(matcher: &'a IrMatcher, out: &mut Vec<&'a str>) {
+        match matcher {
+            IrMatcher::FieldRef { field, .. } => out.push(field),
+            IrMatcher::Not(inner) | IrMatcher::TimestampPart { inner, .. } => {
+                referenced(inner, out)
+            }
+            IrMatcher::AnyOf(ms) | IrMatcher::AllOf(ms) => {
+                for m in ms {
+                    referenced(m, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    match detection {
+        IrDetection::AllOf(items) => {
+            for item in items {
+                out.extend(item.field.as_deref());
+                referenced(&item.matcher, out);
+            }
+        }
+        IrDetection::AnyOf(dets) | IrDetection::And(dets) => {
+            for det in dets {
+                collect_fields(det, out);
+            }
+        }
+        IrDetection::Keywords(_) => {}
+        IrDetection::ArrayMatch { field, body, .. } => {
+            out.push(field);
+            collect_fields(body, out);
+        }
+        IrDetection::Conditional { named, .. } => {
+            for det in named.values() {
+                collect_fields(det, out);
+            }
+        }
+    }
+}
+
 /// The field as read from the event's raw JSON. Columns store an empty string
 /// as null, while the raw JSON keeps the two apart.
 fn raw_field(field: &str) -> String {
@@ -307,6 +358,8 @@ fn raw_field(field: &str) -> String {
 pub struct LynxDbBackend {
     config: &'static TextQueryConfig,
     where_mode: bool,
+    /// Fields that hold JSON arrays, from the `array_fields` option.
+    array_fields: Vec<String>,
 }
 
 impl LynxDbBackend {
@@ -314,13 +367,62 @@ impl LynxDbBackend {
         Self {
             config: &LYNXDB_CONFIG,
             where_mode: false,
+            array_fields: Vec::new(),
         }
     }
 
-    fn where_backend() -> Self {
+    /// Construct a backend from CLI-style `-O key=value` options.
+    ///
+    /// `array_fields` is a comma-separated list of fields whose values are
+    /// JSON arrays. LynxDB reads such a field as null, so a rule that
+    /// matches on one is rejected instead of converted into a query that
+    /// never matches its elements.
+    pub fn from_options(options: &std::collections::HashMap<String, String>) -> Self {
+        Self {
+            array_fields: options
+                .get("array_fields")
+                .map(|list| split_field_list(list))
+                .unwrap_or_default(),
+            ..Self::new()
+        }
+    }
+
+    fn where_backend(&self) -> Self {
         Self {
             config: &LYNXDB_WHERE_CONFIG,
             where_mode: true,
+            array_fields: self.array_fields.clone(),
+        }
+    }
+
+    /// Reject a rule that matches on a field declared to hold arrays, through
+    /// the `array_fields` option or pipeline state key.
+    fn check_array_fields(
+        &self,
+        detections: &std::collections::HashMap<String, rsigma_ir::IrDetection>,
+        pipeline_state: &PipelineState,
+    ) -> Result<()> {
+        let mut declared = self.array_fields.clone();
+        match pipeline_state.state.get("array_fields") {
+            Some(serde_json::Value::String(list)) => declared.extend(split_field_list(list)),
+            Some(serde_json::Value::Array(items)) => {
+                declared.extend(items.iter().filter_map(|v| v.as_str()).map(str::to_string))
+            }
+            _ => {}
+        }
+        if declared.is_empty() {
+            return Ok(());
+        }
+        let mut fields = Vec::new();
+        for detection in detections.values() {
+            collect_fields(detection, &mut fields);
+        }
+        fields.sort_unstable();
+        match fields.into_iter().find(|f| declared.iter().any(|d| d == f)) {
+            Some(field) => Err(ConvertError::UnsupportedConstruct(format!(
+                "field '{field}' holds arrays, which LynxDB reads as null, so it cannot be matched"
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -374,7 +476,8 @@ impl Backend for LynxDbBackend {
         pipeline_state: &PipelineState,
     ) -> Result<Vec<String>> {
         let ir = lower_rule_for_conversion(rule)?;
-        let where_backend = Self::where_backend();
+        self.check_array_fields(&ir.detections, pipeline_state)?;
+        let where_backend = self.where_backend();
         let mut queries = Vec::with_capacity(ir.conditions.len());
         for (idx, cond) in ir.conditions.iter().enumerate() {
             let mut backend = self;
@@ -515,7 +618,14 @@ impl Backend for LynxDbBackend {
             return Ok(ConvertResult::Query(placeholder));
         }
         let f = field_ident(field)?;
-        let re = format!("{}{pattern}", flags.inline_prefix());
+        let re = format!(
+            "{}{}",
+            flags.inline_prefix(),
+            super::regex_bounds::rewrite(
+                pattern,
+                super::regex_bounds::Limit::Product(super::regex_bounds::RE2_MAX_REPEAT),
+            )
+        );
         Ok(ConvertResult::Query(format!(
             "match({f}, {})",
             quote_str(&re)
@@ -610,7 +720,7 @@ impl Backend for LynxDbBackend {
         _state: &mut ConversionState,
     ) -> Result<ConvertResult> {
         Err(ConvertError::UnsupportedModifier(
-            "field-to-field comparison not supported by LynxDB backend".into(),
+            "field-to-field comparison is not supported by the LynxDB backend: LynxDB reads JSON array fields as null and has no function to compare two fields element by element".into(),
         ))
     }
 
@@ -1899,6 +2009,81 @@ detection:
             vec![
                 r#"FROM main | where match(CommandLine, "{rule.title}") AND match(Image, "{rule.id}|{index}")"#
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod array_field_tests {
+    use super::*;
+
+    fn rule(detection: &str) -> SigmaRule {
+        parse_sigma_yaml(&format!(
+            "title: T\nlogsource: {{category: test}}\ndetection:\n{detection}\n"
+        ))
+        .unwrap()
+        .rules
+        .remove(0)
+    }
+
+    #[test]
+    fn fieldref_rejection_explains_why() {
+        let err = LynxDbBackend::new()
+            .convert_rule(
+                &rule("  sel:\n    A|fieldref: B\n  condition: sel"),
+                "default",
+                &PipelineState::default(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "field-to-field comparison is not supported by the LynxDB backend: LynxDB reads JSON array fields as null"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn declared_array_fields_are_rejected() {
+        let options = std::collections::HashMap::from([(
+            "array_fields".to_string(),
+            "QueryResults, tags".to_string(),
+        )]);
+        let backend = LynxDbBackend::from_options(&options);
+        let err = backend
+            .convert_rule(
+                &rule("  sel:\n    QueryResults|contains: evil\n  condition: sel"),
+                "default",
+                &PipelineState::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported query construct: field 'QueryResults' holds arrays, which LynxDB reads as null, so it cannot be matched"
+        );
+        assert!(
+            backend
+                .convert_rule(
+                    &rule("  sel:\n    Image: x\n  condition: sel"),
+                    "default",
+                    &PipelineState::default()
+                )
+                .is_ok()
+        );
+        let mut state = PipelineState::default();
+        state
+            .state
+            .insert("array_fields".to_string(), serde_json::json!(["Image"]));
+        assert!(
+            LynxDbBackend::new()
+                .convert_rule(
+                    &rule("  sel:\n    Image|neq: x\n  condition: sel"),
+                    "minimal",
+                    &state
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("field 'Image' holds arrays")
         );
     }
 }

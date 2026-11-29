@@ -186,6 +186,11 @@ path = "fuzz_targets/fuzz_eval_matcher_diff.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_parse_json_event"
+path = "fuzz_targets/fuzz_parse_json_event.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_lint_fix"
 path = "fuzz_targets/fuzz_lint_fix.rs"
 doc = false

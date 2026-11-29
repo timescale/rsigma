@@ -16,7 +16,7 @@
 //! use rsigma_parser::lint::catalogue::catalogue;
 //!
 //! let entries = catalogue();
-//! assert_eq!(entries.len(), 101);
+//! assert_eq!(entries.len(), 103);
 //! let invalid_status = entries.iter().find(|e| e.name == "invalid_status").unwrap();
 //! assert!(invalid_status.fix.is_some()); // has a safe auto-fix
 //! ```
@@ -150,6 +150,8 @@ lint_catalogue! {
     // ── Detection logic (cross-cutting) ──────────────────────────────────
     NullInValueList => (Severity::Warning, NONE, "A value list contains a null entry."),
     SingleValueAllModifier => (Severity::Warning, SAFE, "|all is used with a single value."),
+    ExpandWithoutPlaceholder => (Severity::Warning, SAFE, "|expand is used on values that have no %placeholder%."),
+    UnresolvedPlaceholder => (Severity::Warning, NONE, "An |expand placeholder is left for match time by the supplied pipelines."),
     AllWithRe => (Severity::Warning, SAFE, "|all combined with |re is redundant."),
     IncompatibleModifiers => (Severity::Error, NONE, "A field uses an incompatible combination of modifiers."),
     WindashExpansionTooLarge => (Severity::Error, NONE, "The |windash variants of a detection item or a rule exceed the expansion budget, so loading and conversion reject the rule."),
@@ -343,6 +345,11 @@ const LINT_RULE_NAMES: &[(LintRule, &str)] = &[
         LintRule::SingleValueAllModifier,
         "single_value_all_modifier",
     ),
+    (
+        LintRule::ExpandWithoutPlaceholder,
+        "expand_without_placeholder",
+    ),
+    (LintRule::UnresolvedPlaceholder, "unresolved_placeholder"),
     (LintRule::AllWithRe, "all_with_re"),
     (LintRule::IncompatibleModifiers, "incompatible_modifiers"),
     (
@@ -397,13 +404,13 @@ mod tests {
 
     #[test]
     fn catalogue_covers_every_rule() {
-        // 101 LintRule variants. The exhaustive `describe` match guarantees a
+        // 103 LintRule variants. The exhaustive `describe` match guarantees a
         // metadata entry per variant at compile time; this asserts the count
         // and the `ALL_LINT_RULES`/`LINT_RULE_NAMES` lists stay in sync.
         let entries = catalogue();
-        assert_eq!(entries.len(), 101, "expected 101 catalogue entries");
-        assert_eq!(ALL_LINT_RULES.len(), 101);
-        assert_eq!(LINT_RULE_NAMES.len(), 101);
+        assert_eq!(entries.len(), 103, "expected 103 catalogue entries");
+        assert_eq!(ALL_LINT_RULES.len(), 103);
+        assert_eq!(LINT_RULE_NAMES.len(), 103);
     }
 
     #[test]

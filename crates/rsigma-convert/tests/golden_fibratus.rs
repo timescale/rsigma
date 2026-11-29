@@ -33,8 +33,17 @@ fn run_golden(name: &str, format: &str) {
     let collection = parse_sigma_yaml(&yaml)
         .unwrap_or_else(|e| panic!("failed to parse {}: {e}", yaml_path.display()));
     let backend = FibratusBackend::new();
+    let pipeline_path = base.join(format!("{name}.pipeline.yml"));
+    let pipelines: Vec<_> = pipeline_path
+        .exists()
+        .then(|| {
+            rsigma_eval::parse_pipeline_file(&pipeline_path)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", pipeline_path.display()))
+        })
+        .into_iter()
+        .collect();
 
-    let output = convert_collection(&backend, &collection, &[], format)
+    let output = convert_collection(&backend, &collection, &pipelines, format)
         .unwrap_or_else(|e| panic!("conversion failed for {name} ({format}): {e}"));
     assert!(
         output.errors.is_empty(),
@@ -168,4 +177,29 @@ fn golden_encodings() {
 #[test]
 fn golden_large_integers() {
     run_golden("large_integers", "expr");
+}
+
+#[test]
+fn golden_fieldref_lists() {
+    run_golden("fieldref_lists", "expr");
+}
+
+#[test]
+fn golden_list_fields() {
+    run_golden("list_fields", "expr");
+}
+
+#[test]
+fn golden_list_fields_foreach() {
+    run_golden("list_fields_foreach", "expr");
+}
+
+#[test]
+fn golden_expand_resolved() {
+    run_golden("expand_resolved", "expr");
+}
+
+#[test]
+fn golden_expand_wildcard() {
+    run_golden("expand_wildcard", "expr");
 }

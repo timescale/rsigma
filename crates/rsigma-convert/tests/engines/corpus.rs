@@ -87,9 +87,11 @@ pub fn grouping_cases(corpus: &Path, accept: impl Fn(&Case) -> bool) -> CorpusSa
             reference_pipeline_yaml: None,
             logsource_category: None,
             events: rule.events(&name, &fields),
+            event_texts: None,
             matches: Vec::new(),
             unsupported: Vec::new(),
             known_failures: BTreeMap::new(),
+            unrepresentable: BTreeMap::new(),
             name,
         };
         case.matches = eval_matches(&case);

@@ -1,0 +1,23 @@
+description: An array block treats a scalar or object value as an array of one member and a missing or null value as an empty array.
+rule:
+  title: array block scalar value
+  sigma-version: 3
+  logsource: {category: test}
+  detection:
+    any_tcp:
+      conn[any]:
+        protocol: 'TCP'
+    no_udp:
+      conn[none]:
+        protocol: 'UDP'
+    condition: any_tcp and no_udp
+unsupported: [lynxdb, fibratus, fibratus-nomacros, test-pysigma]
+events:
+  - {conn: {protocol: 'TCP'}}
+  - {conn: [{protocol: 'tcp'}, {protocol: 'udp'}]}
+  - {conn: [{protocol: 'TCP'}]}
+  - {conn: 'TCP'}
+  - {conn: null}
+  - {other: 1}
+  - {conn: [[{protocol: 'TCP'}]]}
+matches: [0, 2, 6]

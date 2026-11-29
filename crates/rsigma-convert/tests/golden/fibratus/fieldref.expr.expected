@@ -1,1 +1,1 @@
-ps.name ~= ps.exe
+(ps.exe != '' and ps.name ~= ps.exe)

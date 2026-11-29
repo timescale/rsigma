@@ -12,6 +12,13 @@
 //! that only contain detection rules and no pipelines flatten to the same
 //! output as the previous direct dispatch, so existing `.sql` files are
 //! unchanged.
+//!
+//! To regenerate expected files after an intentional change, run with
+//! `RSIGMA_UPDATE_GOLDEN=1`:
+//!
+//! ```sh
+//! RSIGMA_UPDATE_GOLDEN=1 cargo test -p rsigma-convert --test golden_postgres
+//! ```
 
 use rsigma_convert::backends::postgres::PostgresBackend;
 use rsigma_convert::convert_collection;
@@ -20,25 +27,34 @@ use std::fs;
 use std::path::Path;
 
 fn run_golden(name: &str) {
-    run_golden_with(name, &PostgresBackend::new());
+    run_golden_format(name, &[], "default");
 }
 
-fn run_golden_with(name: &str, backend: &PostgresBackend) {
+/// A golden converted with backend options, as `-O key=value` passes them.
+fn run_golden_with_options(name: &str, options: &[(&str, &str)]) {
+    run_golden_format(name, options, "default");
+}
+
+/// A golden converted with backend options to an output format.
+fn run_golden_format(name: &str, options: &[(&str, &str)], format: &str) {
+    let options = options
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    run_golden_backend(name, &PostgresBackend::from_options(&options), format);
+}
+
+fn run_golden_backend(name: &str, backend: &PostgresBackend, format: &str) {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/postgres");
     let yaml_path = base.join(format!("{name}.yml"));
     let sql_path = base.join(format!("{name}.sql"));
 
     let yaml = fs::read_to_string(&yaml_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", yaml_path.display()));
-    let expected = fs::read_to_string(&sql_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", sql_path.display()));
-    let expected = expected.replace("\r\n", "\n");
-    let expected = expected.trim_end();
-
     let collection = parse_sigma_yaml(&yaml)
         .unwrap_or_else(|e| panic!("failed to parse {}: {e}", yaml_path.display()));
 
-    let output = convert_collection(backend, &collection, &[], "default")
+    let output = convert_collection(backend, &collection, &[], format)
         .unwrap_or_else(|e| panic!("conversion failed for {name}: {e}"));
     assert!(
         output.errors.is_empty(),
@@ -52,7 +68,19 @@ fn run_golden_with(name: &str, backend: &PostgresBackend) {
         .flat_map(|r| r.queries.iter())
         .cloned()
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+        .replace("\r\n", "\n");
+    if std::env::var_os("RSIGMA_UPDATE_GOLDEN").is_some() {
+        let newline = fs::read_to_string(&sql_path).map_or(true, |old| old.ends_with('\n'));
+        let end = if newline { "\n" } else { "" };
+        fs::write(&sql_path, format!("{}{end}", actual.trim_end()))
+            .unwrap_or_else(|e| panic!("failed to write {}: {e}", sql_path.display()));
+        return;
+    }
+    let expected = fs::read_to_string(&sql_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", sql_path.display()));
+    let expected = expected.replace("\r\n", "\n");
+    let expected = expected.trim_end();
     assert_eq!(
         actual, expected,
         "\n\nGolden test mismatch for '{name}':\n  actual:   {actual}\n  expected: {expected}\n"
@@ -191,9 +219,43 @@ fn golden_reserved_words() {
 
 #[test]
 fn golden_jsonb_select_correlation() {
-    let options = [("json_field".to_string(), "data".to_string())].into();
-    run_golden_with(
-        "jsonb_select_correlation",
-        &PostgresBackend::from_options(&options),
+    run_golden_with_options("jsonb_select_correlation", &[("json_field", "data")]);
+}
+
+#[test]
+fn golden_fieldref_jsonb() {
+    run_golden_with_options("fieldref_jsonb", &[("json_field", "data")]);
+}
+
+#[test]
+fn golden_values_jsonb() {
+    run_golden_with_options("values_jsonb", &[("json_field", "data")]);
+}
+
+#[test]
+fn golden_array_fields_columns() {
+    run_golden_with_options("array_fields_columns", &[("array_fields", "Tags, Hosts")]);
+}
+
+#[test]
+fn golden_continuous_aggregate() {
+    run_golden_format("continuous_aggregate", &[], "continuous_aggregate");
+}
+
+#[test]
+fn golden_continuous_aggregate_jsonb() {
+    run_golden_format(
+        "continuous_aggregate_jsonb",
+        &[("json_field", "data")],
+        "continuous_aggregate",
+    );
+}
+
+#[test]
+fn golden_continuous_aggregate_array_fields() {
+    run_golden_format(
+        "continuous_aggregate_array_fields",
+        &[("array_fields", "Tags")],
+        "continuous_aggregate",
     );
 }

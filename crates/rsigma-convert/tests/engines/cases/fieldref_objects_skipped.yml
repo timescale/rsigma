@@ -1,0 +1,18 @@
+description: fieldref skips objects at any depth, so equal objects do not match and an object never matches its JSON text.
+rule:
+  title: fieldref objects skipped
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref: QueryName
+    condition: selection
+unsupported: [lynxdb]
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+events:
+  - {QueryResults: [{k: 'x'}], QueryName: 'x'}
+  - {QueryResults: {k: 1}, QueryName: {k: 1}}
+  - {QueryResults: [{k: 'x'}, 'x'], QueryName: 'x'}
+  - {QueryResults: {k: 'x'}, QueryName: '{"k": "x"}'}
+matches: [2]

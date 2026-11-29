@@ -1,0 +1,22 @@
+description: Wildcards and LIKE metacharacters match each array element on its own, and % and _ in a value stay literal.
+rule:
+  title: array wildcards
+  logsource: {category: dns_query, product: windows}
+  detection:
+    wild:
+      QueryResults: 'h*o w?rld'
+    literal:
+      QueryName|cased: 'a%b_c'
+    condition: wild or literal
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  lynxdb: "LynxDB reads a JSON array field as null, so an array value cannot be stored"
+events:
+  - {QueryResults: ['nope', 'Hello World']}
+  - {QueryResults: ['hello', 'world']}
+  - {QueryResults: [['HO WXRLD']]}
+  - {QueryName: ['aXbYc', 'a%b_c']}
+  - {QueryName: ['aXbYc']}
+  - {QueryName: ['A%B_C']}
+matches: [0, 2, 3]

@@ -53,6 +53,11 @@ pub struct RuntimeEngine {
     allow_remote_include: bool,
     /// Refuse to load a rule set in which any document failed to parse.
     strict_rules: bool,
+    /// What a load does with rules that have runtime placeholders.
+    runtime_placeholders: RuntimePlaceholderPolicy,
+    runtime_placeholder_budget: u64,
+    /// Rules with runtime placeholders in the last successful load.
+    runtime_placeholder_rules: usize,
     /// Follow links in rule directories that resolve outside the directory.
     follow_external_links: bool,
     /// Parse errors in the rule set loaded by the last successful
@@ -117,6 +122,7 @@ enum EngineVariant {
 
 /// Summary statistics about the loaded engine state.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct EngineStats {
     pub detection_rules: usize,
     pub correlation_rules: usize,
@@ -124,6 +130,47 @@ pub struct EngineStats {
     /// Rule documents that failed to parse and were left out of the
     /// loaded rule set.
     pub parse_errors: usize,
+    /// Loaded rules that fill `expand` placeholders from event fields at
+    /// match time.
+    pub runtime_placeholder_rules: usize,
+}
+
+/// What a rule load does with rules that fill `expand` placeholders from
+/// event fields at match time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuntimePlaceholderPolicy {
+    /// Load them silently.
+    Allow,
+    /// Load them and log one warning per rule on every load.
+    #[default]
+    Warn,
+    /// Refuse the load, as for a rule that fails to compile.
+    Reject,
+}
+
+impl std::str::FromStr for RuntimePlaceholderPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            "reject" => Ok(Self::Reject),
+            other => Err(format!(
+                "invalid runtime placeholder policy '{other}' (expected allow, warn, or reject)"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimePlaceholderPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Allow => "allow",
+            Self::Warn => "warn",
+            Self::Reject => "reject",
+        })
+    }
 }
 
 impl RuntimeEngine {
@@ -145,6 +192,9 @@ impl RuntimeEngine {
             external_sources: Vec::new(),
             allow_remote_include: false,
             strict_rules: false,
+            runtime_placeholders: RuntimePlaceholderPolicy::default(),
+            runtime_placeholder_budget: rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+            runtime_placeholder_rules: 0,
             follow_external_links: false,
             parse_errors: 0,
             bloom_prefilter: false,
@@ -584,6 +634,54 @@ impl RuntimeEngine {
         self.strict_rules
     }
 
+    /// Set what `load_rules()` does with rules that fill `expand`
+    /// placeholders from event fields at match time: load them silently,
+    /// load them with one warning per rule, or refuse the load. `Warn` by
+    /// default. Applies on the next `load_rules()`; hot-reload carries it
+    /// forward.
+    pub fn set_runtime_placeholder_policy(&mut self, policy: RuntimePlaceholderPolicy) {
+        self.runtime_placeholders = policy;
+    }
+
+    /// The runtime placeholder policy.
+    pub fn runtime_placeholder_policy(&self) -> RuntimePlaceholderPolicy {
+        self.runtime_placeholders
+    }
+
+    /// Set the steps one runtime placeholder match may take (see
+    /// `rsigma_eval::Engine::set_runtime_placeholder_budget`). Applies to the
+    /// loaded engine at once and to every later load.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.runtime_placeholder_budget = steps;
+        set_variant_runtime_placeholder_budget(&mut self.engine, steps);
+    }
+
+    /// The steps one runtime placeholder match may take.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.runtime_placeholder_budget
+    }
+
+    /// Runtime placeholder matches that ran out of budget on the loaded
+    /// engine. A reload starts a new engine, and with it a new count.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        match &self.engine {
+            EngineVariant::DetectionOnly(engine) => {
+                engine.runtime_placeholder_budget_exceeded_total()
+            }
+            EngineVariant::WithCorrelations(engine) => {
+                engine.runtime_placeholder_budget_exceeded_total()
+            }
+            EngineVariant::Routed(router) => router.runtime_placeholder_budget_exceeded_total(),
+            EngineVariant::Rulesets(engines) => engines.runtime_placeholder_budget_exceeded_total(),
+        }
+    }
+
+    /// The loaded rules that fill `expand` placeholders from event fields at
+    /// match time.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<rsigma_eval::RuntimePlaceholderRule> {
+        variant_runtime_placeholder_rules(&self.engine)
+    }
+
     /// Follow links in the rules directory (and in ruleset source and
     /// overlay directories) that resolve outside it, instead of skipping them
     /// with a warning. Off by default. Cycles are still detected and each
@@ -691,9 +789,14 @@ impl RuntimeEngine {
             self.routing.clone(),
             previous_state.as_ref(),
         )?;
-        let stats = variant_stats(&variant, parse_errors);
+        let placeholder_rules = self.check_runtime_placeholders(&variant, None)?;
+        let mut stats = variant_stats(&variant, parse_errors);
+        stats.runtime_placeholder_rules = placeholder_rules;
+        let mut variant = variant;
+        set_variant_runtime_placeholder_budget(&mut variant, self.runtime_placeholder_budget);
         self.engine = variant;
         self.parse_errors = parse_errors;
+        self.runtime_placeholder_rules = placeholder_rules;
         self.refresh_rule_field_set(&collection);
         self.rule_identities = Arc::new(rule_identities([&collection]));
         tracing::debug!(
@@ -709,6 +812,7 @@ impl RuntimeEngine {
         let previous = self.export_state();
         let mut units = Vec::new();
         let mut parse_errors = 0usize;
+        let mut placeholder_rules = 0usize;
         let mut identities = std::collections::HashSet::new();
 
         for binding in bindings {
@@ -739,6 +843,7 @@ impl RuntimeEngine {
                 None
             };
             let variant = self.build_variant(&collection, &pipelines, routing, previous_state)?;
+            placeholder_rules += self.check_runtime_placeholders(&variant, Some(&binding.name))?;
             let field_set = RuleFieldSet::collect(&collection, &pipelines, true);
             units.push(RulesetUnit {
                 name: Arc::from(binding.name.as_str()),
@@ -749,7 +854,7 @@ impl RuntimeEngine {
             });
         }
 
-        let engines = RulesetEngines::new(units, self.ruleset_classifier.clone())
+        let mut engines = RulesetEngines::new(units, self.ruleset_classifier.clone())
             .map_err(|error| error.to_string())?;
         let field_set = engines.rule_field_set();
         let stats = EngineStats {
@@ -757,12 +862,52 @@ impl RuntimeEngine {
             correlation_rules: engines.correlation_rule_count(),
             state_entries: engines.state_entries(),
             parse_errors,
+            runtime_placeholder_rules: placeholder_rules,
         };
         self.rule_field_set.store(Arc::new(field_set));
         self.rule_identities = Arc::new(identities);
+        engines.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         self.engine = EngineVariant::Rulesets(Box::new(engines));
         self.parse_errors = parse_errors;
+        self.runtime_placeholder_rules = placeholder_rules;
         Ok(stats)
+    }
+
+    /// Apply the runtime placeholder policy to a freshly built engine and
+    /// return how many of its rules have runtime placeholders.
+    ///
+    /// Detection and correlation engines already refuse such rules while
+    /// compiling under `Reject`; this also covers a schema router.
+    fn check_runtime_placeholders(
+        &self,
+        variant: &EngineVariant,
+        ruleset: Option<&str>,
+    ) -> Result<usize, String> {
+        let rules = variant_runtime_placeholder_rules(variant);
+        match self.runtime_placeholders {
+            RuntimePlaceholderPolicy::Allow => {}
+            RuntimePlaceholderPolicy::Warn => {
+                for rule in &rules {
+                    tracing::warn!(
+                        rule_id = rule.id.as_deref().unwrap_or(""),
+                        rule_title = %rule.title,
+                        ruleset = ruleset.unwrap_or(""),
+                        placeholders = %rsigma_eval::error::format_placeholders(&rule.placeholders),
+                        "Rule fills placeholders from event fields at match time; an event without those fields does not match the item",
+                    );
+                }
+            }
+            RuntimePlaceholderPolicy::Reject => {
+                if let Some(rule) = rules.first() {
+                    let error = format!("Error compiling rules: {}", rule.to_error());
+                    return Err(match ruleset {
+                        Some(name) => format!("ruleset '{name}': {error}"),
+                        None => error,
+                    });
+                }
+            }
+        }
+        Ok(rules.len())
     }
 
     /// Resolve dynamic `${source.*}` sources in `pipelines`.
@@ -879,6 +1024,9 @@ impl RuntimeEngine {
             #[cfg(feature = "daachorse-index")]
             engine.set_cross_rule_ac(self.cross_rule_ac);
             engine.set_logsource_extractor(self.logsource_extractor.clone());
+            engine.set_reject_runtime_placeholders(
+                self.runtime_placeholders == RuntimePlaceholderPolicy::Reject,
+            );
             for p in pipelines {
                 engine.add_pipeline(p.clone());
             }
@@ -902,6 +1050,9 @@ impl RuntimeEngine {
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(self.cross_rule_ac);
         engine.set_logsource_extractor(self.logsource_extractor.clone());
+        engine.set_reject_runtime_placeholders(
+            self.runtime_placeholders == RuntimePlaceholderPolicy::Reject,
+        );
         for p in pipelines {
             engine.add_pipeline(p.clone());
         }
@@ -990,24 +1141,28 @@ impl RuntimeEngine {
                 correlation_rules: 0,
                 state_entries: 0,
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
             EngineVariant::WithCorrelations(engine) => EngineStats {
                 detection_rules: engine.detection_rule_count(),
                 correlation_rules: engine.correlation_rule_count(),
                 state_entries: engine.state_count(),
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
             EngineVariant::Routed(router) => EngineStats {
                 detection_rules: router.detection_rule_count(),
                 correlation_rules: router.correlation_rule_count(),
                 state_entries: router.state_count(),
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
             EngineVariant::Rulesets(engines) => EngineStats {
                 detection_rules: engines.detection_rule_count(),
                 correlation_rules: engines.correlation_rule_count(),
                 state_entries: engines.state_entries(),
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
         }
     }
@@ -1153,6 +1308,15 @@ fn into_unit(variant: EngineVariant) -> UnitEngine {
     }
 }
 
+fn set_variant_runtime_placeholder_budget(variant: &mut EngineVariant, steps: u64) {
+    match variant {
+        EngineVariant::DetectionOnly(engine) => engine.set_runtime_placeholder_budget(steps),
+        EngineVariant::WithCorrelations(engine) => engine.set_runtime_placeholder_budget(steps),
+        EngineVariant::Routed(router) => router.set_runtime_placeholder_budget(steps),
+        EngineVariant::Rulesets(engines) => engines.set_runtime_placeholder_budget(steps),
+    }
+}
+
 fn variant_stats(variant: &EngineVariant, parse_errors: usize) -> EngineStats {
     match variant {
         EngineVariant::DetectionOnly(engine) => EngineStats {
@@ -1160,25 +1324,45 @@ fn variant_stats(variant: &EngineVariant, parse_errors: usize) -> EngineStats {
             correlation_rules: 0,
             state_entries: 0,
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
         EngineVariant::WithCorrelations(engine) => EngineStats {
             detection_rules: engine.detection_rule_count(),
             correlation_rules: engine.correlation_rule_count(),
             state_entries: engine.state_count(),
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
         EngineVariant::Routed(router) => EngineStats {
             detection_rules: router.detection_rule_count(),
             correlation_rules: router.correlation_rule_count(),
             state_entries: router.state_count(),
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
         EngineVariant::Rulesets(engines) => EngineStats {
             detection_rules: engines.detection_rule_count(),
             correlation_rules: engines.correlation_rule_count(),
             state_entries: engines.state_entries(),
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
+    }
+}
+
+fn variant_runtime_placeholder_rules(
+    variant: &EngineVariant,
+) -> Vec<rsigma_eval::RuntimePlaceholderRule> {
+    match variant {
+        EngineVariant::DetectionOnly(engine) => engine.rules_with_runtime_placeholders(),
+        EngineVariant::WithCorrelations(engine) => engine.rules_with_runtime_placeholders(),
+        EngineVariant::Routed(router) => router.rules_with_runtime_placeholders(),
+        EngineVariant::Rulesets(engines) => rsigma_eval::RuntimePlaceholderRule::merge(
+            engines
+                .units()
+                .iter()
+                .map(|unit| unit.engine.rules_with_runtime_placeholders()),
+        ),
     }
 }
 
@@ -1587,6 +1771,73 @@ transformations:
         assert_eq!(results[0].len(), 2);
         assert_eq!(results[0][0].header.ruleset.as_deref(), Some("a"));
         assert_eq!(results[0][1].header.ruleset.as_deref(), Some("b"));
+    }
+
+    const PLACEHOLDER_RULE: &str = "title: Known Hosts\nid: 9d4c1c2e-0000-4000-8000-000000000001\nlogsource:\n  product: test\ndetection:\n  selection:\n    EventID: 1\n  filter:\n    Host|contains|expand: '%known_hosts%'\n  condition: selection and not filter\n";
+
+    #[test]
+    fn runtime_placeholder_policy_parses_and_defaults_to_warn() {
+        assert_eq!(
+            RuntimePlaceholderPolicy::default(),
+            RuntimePlaceholderPolicy::Warn
+        );
+        for policy in [
+            RuntimePlaceholderPolicy::Allow,
+            RuntimePlaceholderPolicy::Warn,
+            RuntimePlaceholderPolicy::Reject,
+        ] {
+            assert_eq!(policy.to_string().parse(), Ok(policy));
+        }
+        assert!("strict".parse::<RuntimePlaceholderPolicy>().is_err());
+    }
+
+    #[test]
+    fn runtime_placeholder_rules_are_counted_and_reject_refuses_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("rule.yml"), RULE_YAML).unwrap();
+        let mut engine = RuntimeEngine::new(
+            rules.clone(),
+            Vec::new(),
+            CorrelationConfig::default(),
+            false,
+        );
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Reject);
+        assert_eq!(engine.load_rules().unwrap().runtime_placeholder_rules, 0);
+
+        std::fs::write(rules.join("placeholder.yml"), PLACEHOLDER_RULE).unwrap();
+        let err = engine.load_rules().unwrap_err();
+        assert!(
+            err.contains("rule 'Known Hosts' fills %known_hosts%"),
+            "got: {err}"
+        );
+        // The refused reload keeps the old rules.
+        assert_eq!(engine.stats().detection_rules, 1);
+
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Warn);
+        let stats = engine.load_rules().unwrap();
+        assert_eq!(stats.detection_rules, 2);
+        assert_eq!(stats.runtime_placeholder_rules, 1);
+        assert_eq!(engine.stats().runtime_placeholder_rules, 1);
+        let listed = engine.rules_with_runtime_placeholders();
+        assert_eq!(listed[0].placeholders, ["known_hosts"]);
+
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Allow);
+        assert_eq!(engine.load_rules().unwrap().runtime_placeholder_rules, 1);
+    }
+
+    #[test]
+    fn rulesets_apply_the_runtime_placeholder_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a");
+        std::fs::create_dir_all(root.join("rules")).unwrap();
+        std::fs::write(root.join("rules/rule.yml"), PLACEHOLDER_RULE).unwrap();
+        let mut engine = single_ruleset_engine(&root);
+        assert_eq!(engine.load_rules().unwrap().runtime_placeholder_rules, 1);
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Reject);
+        let err = engine.load_rules().unwrap_err();
+        assert!(err.contains("%known_hosts%"), "got: {err}");
     }
 
     #[test]

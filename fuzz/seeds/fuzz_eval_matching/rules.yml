@@ -70,3 +70,59 @@ detection:
     selection:
         event.data.process.name|contains: 'svchost'
     condition: selection
+---
+title: Fuzz Expand Contains Filter
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        Attributes|contains: 'cdc:'
+    filter:
+        Attributes|contains|expand: '%known_cdcs%'
+    condition: selection and not filter
+---
+title: Fuzz Expand Two Placeholders
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        Account|startswith|expand: '%user%@%domain%'
+    condition: selection
+---
+title: Fuzz Expand Field-less
+status: test
+logsource:
+    category: test
+detection:
+    keywords:
+        '|contains|expand': 'run %user%'
+    condition: keywords
+---
+title: Fuzz Fieldref Arrays
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        Host|fieldref: dcs
+    condition: selection
+---
+title: Fuzz Fieldref Contains Cased
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|fieldref|contains|cased: user
+    condition: selection
+---
+title: Fuzz Fieldref Endswith Neq
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        Image|fieldref|endswith|neq: suffixes
+    condition: selection

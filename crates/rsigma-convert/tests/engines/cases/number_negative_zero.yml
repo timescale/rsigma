@@ -1,0 +1,30 @@
+description: JSON -0.0 reads as 0, so its text is 0 and it is neither below nor above 0, while the string -0 keeps its text and reads as the integer 0.
+rule:
+  title: number negative zero
+  logsource: {category: test}
+  detection:
+    zero_text:
+      Z: '0'
+    minus_text:
+      M: '-0'
+    below:
+      L|lt: 0
+    at_least:
+      G|gte: 0
+    condition: zero_text or minus_text or below or at_least
+unrepresentable:
+  fibratus: "the case's fields have no Fibratus counterpart"
+  fibratus-nomacros: "the case's fields have no Fibratus counterpart"
+  lynxdb: "LynxDB reads numbers and numeric strings as 64-bit floats, so it cannot keep an exponent-form integer exact, negative zero apart from zero, or the text the evaluator prints for a number"
+events_json: |
+  {"Z": -0.0}
+  {"Z": "-0"}
+  {"M": -0.0}
+  {"M": "-0"}
+  {"L": -0.0}
+  {"L": "-0"}
+  {"L": -1e-9}
+  {"G": -0.0}
+  {"G": "-0"}
+  {"G": -1e-9}
+matches: [0, 3, 6, 7, 8]

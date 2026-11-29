@@ -17,7 +17,8 @@ Prefer the MCP tool when `rsigma mcp serve` is connected. Otherwise use the CLI.
    Target filters by rule `id` or `name`, not title. Selector patterns in a filter condition refer only to that filter's own detection items.
 6. **Validate.** `validate_rules` or `rule validate` on the set, with pipelines when the rules depend on them. Parse warnings, such as an invalid `status` or `level`, are reported but do not fail validation; pass `fail_level: warning` (or the [`rule validate`](https://rsigma.io/cli/rule/validate/) `--fail-level` flag) to fail on them.
    Pipeline conditions use the pySigma `*_cond_op`, `*_cond_not`, and `*_cond_expr` keys. Placeholder transformations require `|expand` values; `value_placeholders` must resolve every variable unless runtime substitution is explicitly enabled.
-7. **Convert.** `convert_rules` or `backend convert` to the deployment target. Native targets run in-process. Other targets need sigma-cli, and on MCP they also need `--allow-sigma-cli`.
+   `rule validate` and `validate_rules` count the rules that still fill `%placeholder%` values from event fields at match time. Such a rule never matches an event that lacks the field, so a `not` filter built on one does not suppress anything for those events. Define the variables with a `value_placeholders` pipeline, or run `rule lint -p <pipeline>` to list the items left unresolved. `engine eval` and the daemon warn about these rules; `--runtime-placeholders reject` refuses them. Flags: [engine eval](https://rsigma.io/cli/engine/eval/), [rule lint](https://rsigma.io/cli/rule/lint/).
+7. **Convert.** `convert_rules` or `backend convert` to the deployment target. Native targets run in-process. Other targets need sigma-cli, and on MCP they also need `--allow-sigma-cli`. A rule with unresolved `%placeholder%` values fails to convert with an error that names them; pass the pipeline that defines them.
 
 Guide: [MCP server](https://rsigma.io/guide/mcp-server/).
 

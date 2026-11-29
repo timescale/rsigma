@@ -8,7 +8,7 @@ rule:
       connections[all]:
         protocol: 'TCP'
     condition: selection
-unsupported: [postgres-columns, lynxdb, fibratus, fibratus-nomacros, test-pysigma]
+unsupported: [lynxdb, fibratus, fibratus-nomacros, test-pysigma]
 events:
   - {connections: [{protocol: 'TCP'}, {protocol: 'tcp'}]}
   - {connections: [{protocol: 'TCP'}, {ip: '10.0.0.1'}]}

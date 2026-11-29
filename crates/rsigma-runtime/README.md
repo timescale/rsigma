@@ -46,7 +46,7 @@ let results = processor.process_batch_with_format(
 );
 ```
 
-`load_rules` skips rule documents that fail to parse and counts them in `EngineStats::parse_errors`. It returns an error, keeping the previous engine, when every rule fails to parse, or on any parse error after `set_strict_rules(true)`. Links in the rules directory that resolve outside it are skipped with a warning unless `set_follow_external_links(true)`; both settings survive hot-reload.
+`load_rules` skips rule documents that fail to parse and counts them in `EngineStats::parse_errors`. It returns an error, keeping the previous engine, when every rule fails to parse, or on any parse error after `set_strict_rules(true)`. `set_runtime_placeholder_policy` makes it log (`Warn`, the default), ignore (`Allow`), or refuse (`Reject`) rules that fill `expand` placeholders from event fields at match time; `EngineStats::runtime_placeholder_rules` counts them, and `EngineStats` is `#[non_exhaustive]`. Links in the rules directory that resolve outside it are skipped with a warning unless `set_follow_external_links(true)`; both settings survive hot-reload.
 
 See the [examples](examples/) directory for complete working programs.
 

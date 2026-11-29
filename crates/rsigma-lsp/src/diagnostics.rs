@@ -14,7 +14,14 @@ pub fn diagnose_with_config(text: &str, config: &LintConfig) -> Vec<Diagnostic> 
     let mut diagnostics = Vec::new();
 
     // ── Layer 1: Lint (includes YAML parse errors) ──────────────────────
-    let warnings = lint_yaml_str_with_config(text, config);
+    let mut warnings = lint_yaml_str_with_config(text, config);
+    if !config.pipelines.is_empty() {
+        let pipelines = lint_pipelines(&config.pipelines);
+        let found = rsigma_eval::lint::unresolved_placeholders(text, &pipelines);
+        warnings.extend(rsigma_parser::finalize_external_warnings(
+            text, found, config,
+        ));
+    }
     for w in &warnings {
         diagnostics.push(lint_warning_to_diagnostic(w, text, &index));
     }
@@ -35,6 +42,25 @@ pub fn diagnose_with_config(text: &str, config: &LintConfig) -> Vec<Diagnostic> 
     }
 
     diagnostics
+}
+
+/// The pipelines a lint config's `pipelines:` list names, skipping (and
+/// logging) any that fail to load.
+fn lint_pipelines(specs: &[String]) -> Vec<rsigma_eval::Pipeline> {
+    let mut pipelines = Vec::new();
+    for spec in specs {
+        let loaded = match rsigma_eval::resolve_builtin_pipeline(spec) {
+            Some(result) => result.map_err(|e| e.to_string()),
+            None => rsigma_eval::parse_pipeline_file(std::path::Path::new(spec))
+                .map_err(|e| e.to_string()),
+        };
+        match loaded {
+            Ok(pipeline) => pipelines.push(pipeline),
+            Err(error) => log::warn!("lint config pipeline '{spec}' failed to load: {error}"),
+        }
+    }
+    pipelines.sort_by_key(|p| p.priority);
+    pipelines
 }
 
 /// Convert a `LintWarning` to an LSP `Diagnostic`.
@@ -157,6 +183,27 @@ fn extract_range_from_error(message: &str, index: &LineIndex) -> Option<Range> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_pipelines_enable_the_placeholder_check() {
+        let text = "title: T\nlogsource:\n  category: test\ndetection:\n  sel:\n    F|contains|expand: '%x%'\n  condition: sel\n";
+        let code = |d: &Diagnostic| match &d.code {
+            Some(NumberOrString::String(code)) => code.clone(),
+            _ => String::new(),
+        };
+        let plain = diagnose_with_config(text, &LintConfig::default());
+        assert!(!plain.iter().any(|d| code(d) == "unresolved_placeholder"));
+        let config = LintConfig {
+            pipelines: vec!["ecs_windows".to_string()],
+            ..Default::default()
+        };
+        let diags = diagnose_with_config(text, &config);
+        let finding = diags
+            .iter()
+            .find(|d| code(d) == "unresolved_placeholder")
+            .expect("finding");
+        assert_eq!(finding.range.start.line, 5);
+    }
 
     #[test]
     fn extract_range_from_yaml_error() {

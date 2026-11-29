@@ -562,7 +562,7 @@ pub(super) fn read_events(event_arg: Option<&str>, label: &str) -> Result<Corpus
         if line.trim().is_empty() {
             return;
         }
-        match serde_json::from_str::<serde_json::Value>(line) {
+        match rsigma_eval::event::parse_json(line) {
             Ok(v) => events.push(v),
             Err(_) => *errs += 1,
         }
@@ -600,8 +600,8 @@ pub(super) fn read_events(event_arg: Option<&str>, label: &str) -> Result<Corpus
             }
         }
         Some(s) => {
-            let value: serde_json::Value =
-                serde_json::from_str(s).map_err(|e| format!("Invalid JSON {label} event: {e}"))?;
+            let value: serde_json::Value = rsigma_eval::event::parse_json(s)
+                .map_err(|e| format!("Invalid JSON {label} event: {e}"))?;
             events.push(value);
         }
         None => {

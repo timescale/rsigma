@@ -38,6 +38,16 @@ pub enum UnitEngine {
 }
 
 impl UnitEngine {
+    /// The rules that fill `expand` placeholders from event fields at match
+    /// time in this unit.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        match self {
+            UnitEngine::Detection(engine) => engine.rules_with_runtime_placeholders(),
+            UnitEngine::Correlation(engine) => engine.rules_with_runtime_placeholders(),
+            UnitEngine::Routed(router) => router.rules_with_runtime_placeholders(),
+        }
+    }
+
     /// Set global `include_event` on the engine. Takes effect for the next
     /// event evaluated.
     pub fn set_include_event(&mut self, include: bool) {
@@ -45,6 +55,25 @@ impl UnitEngine {
             UnitEngine::Detection(engine) => engine.set_include_event(include),
             UnitEngine::Correlation(engine) => engine.set_include_event(include),
             UnitEngine::Routed(router) => router.set_include_event(include),
+        }
+    }
+
+    /// Set the runtime placeholder budget of the unit's engines.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        match self {
+            UnitEngine::Detection(engine) => engine.set_runtime_placeholder_budget(steps),
+            UnitEngine::Correlation(engine) => engine.set_runtime_placeholder_budget(steps),
+            UnitEngine::Routed(router) => router.set_runtime_placeholder_budget(steps),
+        }
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget in the
+    /// unit's engines.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        match self {
+            UnitEngine::Detection(engine) => engine.runtime_placeholder_budget_exceeded_rules(),
+            UnitEngine::Correlation(engine) => engine.runtime_placeholder_budget_exceeded_rules(),
+            UnitEngine::Routed(router) => router.runtime_placeholder_budget_exceeded_rules(),
         }
     }
 }
@@ -225,6 +254,28 @@ impl RulesetEngines {
         for unit in &mut self.units {
             unit.engine.set_include_event(include);
         }
+    }
+
+    /// Set the runtime placeholder budget of every unit (see
+    /// [`crate::Engine::set_runtime_placeholder_budget`]).
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        for unit in &mut self.units {
+            unit.engine.set_runtime_placeholder_budget(steps);
+        }
+    }
+
+    /// Runtime placeholder matches that ran out of budget across units.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.units
+            .iter()
+            .map(|unit| match &unit.engine {
+                UnitEngine::Detection(engine) => engine.runtime_placeholder_budget_exceeded_total(),
+                UnitEngine::Correlation(engine) => {
+                    engine.runtime_placeholder_budget_exceeded_total()
+                }
+                UnitEngine::Routed(router) => router.runtime_placeholder_budget_exceeded_total(),
+            })
+            .sum()
     }
 
     /// Loaded rule counts and schema bindings for every unit.

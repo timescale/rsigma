@@ -86,6 +86,7 @@ mod cli_reverse;
 mod cli_rule_loading_limits;
 mod cli_ruleset;
 mod cli_ruleset_wiring;
+mod cli_runtime_placeholders;
 mod cli_schema_routing;
 mod cli_scorecard;
 mod cli_sources_deprecation;

@@ -1,0 +1,19 @@
+description: fieldref matches a scalar against an array that holds it, on either side.
+rule:
+  title: fieldref array scalar
+  logsource: {category: dns_query, product: windows}
+  detection:
+    selection:
+      QueryResults|fieldref: QueryName
+    condition: selection
+unsupported: [lynxdb]
+unrepresentable:
+  fibratus: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+  fibratus-nomacros: "Fibratus list fields hold a flat list of strings and its other fields one value, so the scalar, nested, object, and null values these events give them cannot be stored"
+events:
+  - {QueryResults: 'x', QueryName: ['x', 'y']}
+  - {QueryResults: ['x', 'y'], QueryName: 'y'}
+  - {QueryResults: 'z', QueryName: ['x']}
+  - {QueryResults: ['Q'], QueryName: 'q'}
+  - {QueryResults: ['x'], QueryName: 'x y'}
+matches: [0, 1, 3]

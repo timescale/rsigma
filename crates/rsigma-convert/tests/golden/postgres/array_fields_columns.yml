@@ -1,0 +1,15 @@
+title: Array fields
+sigma-version: 3
+logsource:
+    category: test
+detection:
+    selection:
+        Tags: malware
+        Hosts|endswith: '.corp'
+        Tags[0]: first
+        Hosts.addr|cidr: '10.0.0.0/8'
+        Name: plain
+        Count|gt: 3
+        Hosts[any]:
+            addr|cidr: '192.168.0.0/16'
+    condition: selection
