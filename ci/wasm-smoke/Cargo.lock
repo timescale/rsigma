@@ -547,6 +547,7 @@ dependencies = [
  "base64",
  "chrono",
  "flate2",
+ "hashbrown",
  "ipnet",
  "log",
  "regex",
