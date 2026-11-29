@@ -157,7 +157,9 @@ Requires the **`serde`** feature (default).
 | `bundle.get(&StixId)` | Untyped lookup by id. |
 | `bundle.get_typed::<T>(&StixId)` | Typed lookup (`Malware`, registered custom types, …). |
 | `bundle.objects_of_type::<T>()` | Iterator over all objects of type `T`. |
-| `bundle.extra_properties(&StixId)` | Top-level `x_*` and hoisted extension keys peeled at parse. |
+| `bundle.extra_properties(&StixId)` | Properties captured beside the typed fields at parse: top-level `x_*` keys, top-level extension properties, and other unknown top-level keys. |
+| `bundle.objects_with_extra_properties()` | Every object with its captured properties carried on the object itself, so each one serializes as it was read. Stores keep this form. |
+| `Bundle::from_objects(id, objects)` | Build a bundle without reference validation. A typed object's captured properties move to `extra_properties`; a custom object keeps all of its properties. |
 | `bundle.validate_refs()` | Re-run in-bundle ref existence and ref-kind checks (normally called during parse). |
 | `bundle.validate()` | Collect T1 SHOULD-level semantic warnings (see below). |
 
@@ -412,6 +414,7 @@ Acceptance tests: `tests/marking.rs` (`marking` feature).
 
 The optional **`store`** feature provides an object-safe [`StixStore`](store::StixStore) trait and [`MemoryStore`](store::MemoryStore):
 
+- **Every property kept:** stores keep each object with the properties a parse captured beside its typed fields (`x_*` properties, top-level extension properties, and other unknown top-level properties) on the object itself, as `Bundle::objects_with_extra_properties` gives them. `import_bundle` stores that form, `FsStore` writes and loads it, `get` returns it, and `export_bundle` hands the properties back to the bundle's `extra_properties`, so an exported bundle serializes, and resolves markings, as the bundle it came from. TAXII envelope objects carry the same form.
 - **Versioned SDO/SRO storage:** versions of an SDO, SRO, or custom object are kept in `modified` order. A version whose `modified` time is already stored deduplicates when identical and replaces the stored one otherwise; an older version joins the history without becoming the latest, so re-importing history cannot bring back a revoked object. Objects without a `modified` time append when their content changes.
 - **SCO asserted-id preservation:** store key is always the source `id`; UUIDv5 fingerprint is computed for dedup **reporting** only (`FingerprintConflict` in [`ImportReport`](store::ImportReport)). An import reports the conflicts of the SCOs it imports, so paginated ingest lists each conflict once.
 - **Typed queries:** [`StixQuery`](store::StixQuery) builder with type-indexed scans, id filter, `modified_after`, labels, **`text_search`**, pagination (`QueryCursor` / `next_cursor`), and `StoreError::InvalidQuery` for out-of-range cursors. [`StixQuery::text_match`](store::StixQuery::text_match) compares `text_search` as a substring (default), a [`TextMatch::Token`](store::TextMatch::Token) with a boundary on both sides, or a [`TextMatch::Exact`](store::TextMatch::Exact) indexed value. `MemoryStore::query` filters borrowed objects against their indexed text, sorts the matching ids, and clones only the returned page.
@@ -1113,7 +1116,7 @@ The **Data Model + Serialization** phase validates STIX invariants at deserializ
 | `Relationship.relationship_type` | ASCII `[a-z0-9-]` only; `stop_time` must be later than `start_time` when both set. Per-type source/target matrix is checked by `Bundle::validate()` (T1). | T0 + T1 |
 | `Sighting.summary` | Wire bool or string; stored as `Option<String>` (`true`/`false` normalized); serializes bool for `"true"`/`"false"`. | T0 |
 | SDO/SRO common props | `SdoSroCommonProps::validate`: id prefix matches `type`, `modified >= created`, marking refs not self, ref kind checks for `created_by_ref` / marking refs, `ExtensionMap::validate`. | T0 |
-| Bundle container | Rejects bundle `spec_version`; requires bundle id prefix; `validate_refs` checks existence + ref kinds; serialize merges `x_*` from `extra_properties`. | T0 |
+| Bundle container | Rejects bundle `spec_version`; requires bundle id prefix; `validate_refs` checks existence + ref kinds; serialize writes every captured property from `extra_properties` back at the object's top level, so a parsed bundle writes back the objects it read. | T0 |
 | Semantic validation (`Bundle::validate()`) | Returns `ValidationReport` with SHOULD-level warnings (STIX-W0031, SCO deterministic id, ISO 3166 country, CAPEC/CVE, relationship matrix). Granular selector semantics and language-content §7.1.1 rules are enforced at parse; `Bundle::validate()` still emits matching warnings for bundles assembled without wire re-parse. | T1 |
 | SDO type-specific MUST (partial list) | Observed-data XOR + ordering + count range; indicator time window; malware family name when `is_family: true`; malware-analysis `result` or `analysis_sco_refs` + SCO kind on `analysis_sco_refs` + time ordering; location geo rules; kill-chain phase empties; `OpinionValue` closed vocab; non-empty SDO `name`; non-empty grouping `context`; non-empty report/grouping `object_refs`. | T0 |
 | Report / Grouping / Note / Opinion `object_refs` | Each ref must exist in bundle; ref kind is any STIX Object (`validate_stix_object_ref`); all four types require non-empty lists. | T0 |
@@ -1128,13 +1131,13 @@ The **Data Model + Serialization** phase validates STIX invariants at deserializ
 | SCO ref/format checks | `file.contains_refs` SCO kind; domain-name/email-addr/url RFC MUST format validation at parse; ipv4/ipv6/mac address format at parse; hash map key syntax and known-algorithm value formats (§2.7 / §10.7); observed-data `object_refs` SCO or SRO kind; artifact `encryption_algorithm` closed vocab at parse. | T0 |
 | Standalone unknown top-level keys | `serde_json::from_str::<T>()` captures unmodeled keys in `common.extra` / meta `extra` via flatten; [`parse_object_with_extras`](crate::parse_object_with_extras) matches bundle peel/hoist/capture. Bundle parse drains into `Bundle::extra_properties()`. | T0 capture |
 | Observed-data deprecated `objects` | Embedded map accepts SCO and SRO members; refs between embedded members resolve at bundle parse (not required as top-level bundle objects). | T0 |
-| Extension map | Predefined extension keys (`*-ext`, TLP definition id) must not carry `extension_type`; toplevel-property-extension entries peeled before typed deserialize and hoisted keys stored in `extra_properties` (with unmodeled top-level keys captured on reparse via `common.extra` drain). | T0 |
+| Extension map | Predefined extension keys (`*-ext`, TLP definition id) must not carry `extension_type`; a toplevel-property-extension entry stays in `extensions`, its properties at the object's top level land in `extra_properties` with the other unmodeled top-level keys, and a property nested in the entry that the top level lacks is copied there. | T0 |
 | `Sighting.count` | `0..=999_999_999` when present. | T0 |
 | `Sighting` time window | `last_seen >= first_seen` when both set. | T0 |
 | `Sighting.where_sighted_refs` | Each entry must be `identity` or `location` (`WhereSightedRef`). | T0 |
 | `Relationship` / `Sighting` ref kind | `source_ref` / `target_ref` must be SDO or SCO kinds; `sighting_of_ref` must be SDO kind (checked via `StixObjectKind` on the id prefix). | T0 |
 | Bundle reference existence | After parse, every collected internal ref must resolve to an object id present in the same bundle (`BundleReferenceMissing`). | T0 |
-| `x_*` top-level properties | Keys prefixed `x_` are peeled before typed deserialize and stored in `Bundle::extra_properties()` keyed by object id; re-merged on bundle serialize. | T0 |
+| `x_*` top-level properties | Keys prefixed `x_` are peeled before typed deserialize and stored in `Bundle::extra_properties()` keyed by object id; written back at the top level on bundle serialize. | T0 |
 | SDO `type` field | Each SDO struct rejects wrong/missing `"type"` at deserialize. | T0 |
 | SDO typed refs | `Malware.operating_system_refs` and `MalwareAnalysis` VM/OS/software refs use `SoftwareId`; sample refs use typed unions. | T0 |
 | `Indicator.pattern` | Stored as `IndicatorPattern` enum (`Stix` vs `Other`); wire JSON remains flat `pattern` / `pattern_type` / `pattern_version`. | T0 |

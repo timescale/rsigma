@@ -249,7 +249,7 @@ Writing `default: null` injects `null` on a miss; omitting `default` leaves the 
 
 {{ added "0.23.0" }}
 
-Query a local [`FsStore`](../library/rstix.md#rstix-graph-marking-store) opened by the daemon via `--stix-store <dir>` (same on-disk layout as [`taxii sync`](../cli/taxii/sync.md) and [`taxii store`](../cli/taxii/store.md)). Requires the `stix-enrich` feature (included in prebuilt `--all-features` binaries). Zero-network-cost for anything already imported into the store.
+Query a local [`FsStore`](../library/rstix.md#rstix-graph-marking-store) opened by the daemon via `--stix-store <dir>` (same on-disk layout as [`taxii sync`](../cli/taxii/sync.md) and [`taxii store`](../cli/taxii/store.md)). Requires the `stix-enrich` feature (included in prebuilt `--all-features` binaries). Zero-network-cost for anything already imported into the store. Each matched object is injected as it was imported, with its custom (`x_*`) and extension properties. {{ added "unreleased" }}
 
 ```yaml
 - id: hash_intel

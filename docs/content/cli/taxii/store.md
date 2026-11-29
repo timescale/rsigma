@@ -24,6 +24,8 @@ Use `--bundle -` to read bundle JSON from stdin.
 
 Re-running against the same store is idempotent: unchanged objects increment `objects_deduplicated` rather than `objects_added`.
 
+Each object is stored as the bundle has it, with its custom (`x_*`) properties, top-level extension properties, and other unknown top-level properties. {{ added "unreleased" }}
+
 Use this for air-gapped feeds, local MITRE ATT&CK JSON releases, CI fixtures, and development without a TAXII server. For network ingest, use [`taxii sync`](sync.md).
 
 ## Flags
