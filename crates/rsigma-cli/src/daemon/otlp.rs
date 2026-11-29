@@ -3,7 +3,9 @@
 //! Both transports read and decode a request before it takes one of the
 //! [`MAX_CONCURRENT_REQUESTS`] shared slots, so a client that sends its body
 //! slowly holds none; a request that waits longer than [`SLOT_WAIT`] for a
-//! slot is refused as busy. They refuse a request with more log records than
+//! slot is refused as busy. While a body is received and decoded, its bytes
+//! count against a shared [`MAX_RECEIVING_BYTES`] budget, so the bodies in
+//! flight cannot hold more memory than that. They refuse a request with more log records than
 //! the configured limit before it is decoded (and again after, from the
 //! decoded request), and flatten records within [`OtlpLimits`], yielding to
 //! other tasks as they go and reporting the records they reject as an OTLP
@@ -42,6 +44,14 @@ pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 16;
 /// (HTTP 503 with `Retry-After`, gRPC `UNAVAILABLE`), both of which OTLP
 /// exporters retry.
 pub(crate) const SLOT_WAIT: Duration = Duration::from_secs(2);
+
+/// Bytes of OTLP request bodies held while they are received and decoded,
+/// over both transports together. A request whose next chunk would pass it
+/// waits up to [`SLOT_WAIT`] for room, then is refused as busy.
+pub(crate) const MAX_RECEIVING_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest OTLP/HTTP request body as sent, before decompression.
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Records converted, accepted or rejected, between two yields to other
 /// tasks.
@@ -185,6 +195,179 @@ pub(crate) async fn acquire_slot(permits: &Arc<Semaphore>) -> Option<OwnedSemaph
         .ok()
 }
 
+/// Why an OTLP/HTTP body was not read.
+#[derive(Debug)]
+pub(crate) enum BodyRefusal {
+    /// The body is over [`MAX_HTTP_BODY_BYTES`].
+    TooLarge,
+    /// The receive budget stayed full for [`SLOT_WAIT`].
+    Busy,
+    /// The client failed or stalled while sending it.
+    Read(String),
+}
+
+/// Take `bytes` of the receive budget, waiting at most [`SLOT_WAIT`].
+async fn take_budget(budget: &Arc<Semaphore>, bytes: usize) -> Option<OwnedSemaphorePermit> {
+    let bytes = u32::try_from(bytes).ok()?;
+    if let Ok(permit) = budget.clone().try_acquire_many_owned(bytes) {
+        return Some(permit);
+    }
+    tokio::time::timeout(SLOT_WAIT, budget.clone().acquire_many_owned(bytes))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Read an OTLP/HTTP body, charging every chunk to `budget` as it arrives.
+/// Returns the body with the budget it holds, which the caller releases once
+/// the body is decoded.
+pub(crate) async fn read_body(
+    body: axum::body::Body,
+    content_length: Option<u64>,
+    budget: &Arc<Semaphore>,
+) -> Result<(prost::bytes::Bytes, Option<OwnedSemaphorePermit>), BodyRefusal> {
+    use futures_util::StreamExt;
+
+    if content_length.is_some_and(|len| len > MAX_HTTP_BODY_BYTES as u64) {
+        return Err(BodyRefusal::TooLarge);
+    }
+    let mut held: Option<OwnedSemaphorePermit> = None;
+    let mut buf = prost::bytes::BytesMut::new();
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| BodyRefusal::Read(e.to_string()))?;
+        if buf.len() + chunk.len() > MAX_HTTP_BODY_BYTES {
+            return Err(BodyRefusal::TooLarge);
+        }
+        if !chunk.is_empty() {
+            let permit = take_budget(budget, chunk.len())
+                .await
+                .ok_or(BodyRefusal::Busy)?;
+            match held.as_mut() {
+                Some(held) => held.merge(permit),
+                None => held = Some(permit),
+            }
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf.freeze(), held))
+}
+
+/// A gRPC request body that charges every data frame to the shared receive
+/// budget as it arrives, and fails the request with `UNAVAILABLE` when the
+/// budget stays full for [`SLOT_WAIT`]. The budget is released when the body
+/// is dropped, once the message is decoded.
+struct BudgetedBody<B: hyper::body::Body> {
+    inner: B,
+    budget: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+    held: Option<OwnedSemaphorePermit>,
+    waiting: Option<(hyper::body::Frame<B::Data>, PendingBudget)>,
+}
+
+type PendingBudget = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
+                    tokio::time::error::Elapsed,
+                >,
+            > + Send,
+    >,
+>;
+
+impl<B: hyper::body::Body> BudgetedBody<B> {
+    fn new(inner: B, budget: Arc<Semaphore>, metrics: Arc<Metrics>) -> Self {
+        Self {
+            inner,
+            budget,
+            metrics,
+            held: None,
+            waiting: None,
+        }
+    }
+
+    fn keep(&mut self, permit: OwnedSemaphorePermit) {
+        match self.held.as_mut() {
+            Some(held) => held.merge(permit),
+            None => self.held = Some(permit),
+        }
+    }
+}
+
+impl<B> hyper::body::Body for BudgetedBody<B>
+where
+    B: hyper::body::Body + Unpin,
+    B::Data: Send + Unpin,
+    B::Error: Into<StdError>,
+{
+    type Data = B::Data;
+    type Error = StdError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use prost::bytes::Buf;
+
+        let this = &mut *self;
+        loop {
+            if let Some((_, pending)) = this.waiting.as_mut() {
+                let acquired = match pending.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(acquired) => acquired,
+                };
+                let (frame, _) = this.waiting.take().expect("waiting");
+                return match acquired {
+                    Ok(Ok(permit)) => {
+                        this.keep(permit);
+                        Poll::Ready(Some(Ok(frame)))
+                    }
+                    _ => {
+                        this.metrics
+                            .otlp_errors
+                            .with_label_values(&["grpc", "busy"])
+                            .inc();
+                        Poll::Ready(Some(Err(Box::new(Status::unavailable(busy_message())))))
+                    }
+                };
+            }
+            let frame = match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
+                Poll::Ready(Some(Ok(frame))) => frame,
+            };
+            let len = frame.data_ref().map_or(0, Buf::remaining);
+            if len == 0 {
+                return Poll::Ready(Some(Ok(frame)));
+            }
+            let Ok(bytes) = u32::try_from(len) else {
+                return Poll::Ready(Some(Err(Box::new(Status::resource_exhausted(
+                    "OTLP request frame is too large",
+                )))));
+            };
+            if let Ok(permit) = this.budget.clone().try_acquire_many_owned(bytes) {
+                this.keep(permit);
+                return Poll::Ready(Some(Ok(frame)));
+            }
+            let pending: PendingBudget = Box::pin(tokio::time::timeout(
+                SLOT_WAIT,
+                this.budget.clone().acquire_many_owned(bytes),
+            ));
+            this.waiting = Some((frame, pending));
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.waiting.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// The message of a request refused because every slot stayed busy.
 pub(crate) fn busy_message() -> String {
     format!(
@@ -285,6 +468,7 @@ pub(crate) struct OtlpGrpcServer {
     service: Arc<OtlpLogsGrpcService>,
     auth: Option<Arc<ApiAuth>>,
     permits: Arc<Semaphore>,
+    receiving: Arc<Semaphore>,
 }
 
 impl OtlpGrpcServer {
@@ -292,11 +476,13 @@ impl OtlpGrpcServer {
         service: OtlpLogsGrpcService,
         auth: Option<ApiAuth>,
         permits: Arc<Semaphore>,
+        receiving: Arc<Semaphore>,
     ) -> Self {
         Self {
             service: Arc::new(service),
             auth: auth.map(Arc::new),
             permits,
+            receiving,
         }
     }
 }
@@ -307,7 +493,8 @@ impl NamedService for OtlpGrpcServer {
 
 impl<B> Service<http::Request<B>> for OtlpGrpcServer
 where
-    B: tonic::codegen::Body + Send + 'static,
+    B: tonic::codegen::Body + Send + Unpin + 'static,
+    B::Data: Send + Unpin,
     B::Error: Into<StdError> + Send + 'static,
 {
     type Response = http::Response<tonic::body::Body>;
@@ -345,6 +532,9 @@ where
         }
         let service = self.service.clone();
         let permits = self.permits.clone();
+        let receiving = self.receiving.clone();
+        let metrics = self.service.metrics.clone();
+        let request = request.map(|body| BudgetedBody::new(body, receiving, metrics));
         Box::pin(async move {
             let codec = LogsCodec {
                 max_records: service.limits.max_records,
@@ -540,6 +730,7 @@ mod tests {
             },
             auth,
             Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            Arc::new(Semaphore::new(MAX_RECEIVING_BYTES)),
         );
         Harness {
             server,
@@ -832,6 +1023,13 @@ mod tests {
     fn server_with_permits(
         permits: Arc<Semaphore>,
     ) -> (OtlpGrpcServer, Arc<Metrics>, mpsc::Receiver<RawEvent>) {
+        server_with_budgets(permits, Arc::new(Semaphore::new(MAX_RECEIVING_BYTES)))
+    }
+
+    fn server_with_budgets(
+        permits: Arc<Semaphore>,
+        receiving: Arc<Semaphore>,
+    ) -> (OtlpGrpcServer, Arc<Metrics>, mpsc::Receiver<RawEvent>) {
         let (event_tx, events) = mpsc::channel(8);
         let metrics = Arc::new(Metrics::new());
         let server = OtlpGrpcServer::new(
@@ -843,8 +1041,90 @@ mod tests {
             },
             None,
             permits,
+            receiving,
         );
         (server, metrics, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_past_the_receive_budget_is_unavailable() {
+        let receiving = Arc::new(Semaphore::new(64));
+        let (server, metrics, _events) = server_with_budgets(
+            Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            receiving.clone(),
+        );
+        let (req, _) = request(None, frame(&records(20).encode_to_vec(), false), false);
+        let response = server.oneshot(req).await.unwrap();
+        assert_eq!(
+            grpc_status(&response),
+            Some(tonic::Code::Unavailable as i32)
+        );
+        assert_eq!(
+            metrics
+                .otlp_errors
+                .with_label_values(&["grpc", "busy"])
+                .get(),
+            1
+        );
+        assert_eq!(receiving.available_permits(), 64, "the budget is released");
+    }
+
+    #[tokio::test]
+    async fn a_body_within_the_receive_budget_is_released_after_decoding() {
+        let receiving = Arc::new(Semaphore::new(1024 * 1024));
+        let (server, _, mut events) = server_with_budgets(
+            Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            receiving.clone(),
+        );
+        let (req, _) = request(None, frame(&records(3).encode_to_vec(), false), false);
+        let response = server.oneshot(req).await.unwrap();
+        assert_eq!(grpc_status(&response), None);
+        assert!(events.recv().await.is_some());
+        assert_eq!(receiving.available_permits(), 1024 * 1024);
+    }
+
+    fn http_body(chunks: Vec<&[u8]>) -> axum::body::Body {
+        let chunks: Vec<bytes::Bytes> = chunks
+            .into_iter()
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let stream = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+        axum::body::Body::from_stream(stream)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_bodies_are_charged_to_the_receive_budget() {
+        let budget = Arc::new(Semaphore::new(8));
+        let (body, held) = read_body(http_body(vec![b"abc", b"def"]), None, &budget)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"abcdef");
+        assert_eq!(budget.available_permits(), 2);
+        let refused = read_body(http_body(vec![b"abc"]), None, &budget).await;
+        assert!(matches!(refused, Err(BodyRefusal::Busy)), "{refused:?}");
+        drop(held);
+        assert_eq!(budget.available_permits(), 8);
+        assert!(
+            read_body(http_body(vec![b"abc"]), None, &budget)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_body_over_the_size_limit_is_refused() {
+        let budget = Arc::new(Semaphore::new(MAX_RECEIVING_BYTES));
+        let refused = read_body(
+            http_body(vec![b"x"]),
+            Some(MAX_HTTP_BODY_BYTES as u64 + 1),
+            &budget,
+        )
+        .await;
+        assert!(matches!(refused, Err(BodyRefusal::TooLarge)));
+        let big = vec![0u8; MAX_HTTP_BODY_BYTES + 1];
+        let refused = read_body(http_body(vec![&big]), None, &budget).await;
+        assert!(matches!(refused, Err(BodyRefusal::TooLarge)));
+        assert_eq!(budget.available_permits(), MAX_RECEIVING_BYTES);
     }
 
     #[tokio::test]

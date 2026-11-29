@@ -239,6 +239,9 @@ struct AppState {
     /// Request slots shared by both OTLP transports.
     #[cfg(feature = "daemon-otlp")]
     otlp_permits: Arc<tokio::sync::Semaphore>,
+    /// Bytes of OTLP bodies being received, shared by both transports.
+    #[cfg(feature = "daemon-otlp")]
+    otlp_receiving: Arc<tokio::sync::Semaphore>,
     /// The daemon-wide source registry for API endpoints.
     source_registry: Arc<rsigma_runtime::sources::registry::DaemonSourceRegistry>,
     /// Opt-in field observer. `Some` when the daemon was started with
@@ -1590,6 +1593,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let otlp_permits = Arc::new(tokio::sync::Semaphore::new(
         super::otlp::MAX_CONCURRENT_REQUESTS,
     ));
+    #[cfg(feature = "daemon-otlp")]
+    let otlp_receiving = Arc::new(tokio::sync::Semaphore::new(
+        super::otlp::MAX_RECEIVING_BYTES,
+    ));
 
     let app_state = AppState {
         processor: processor.clone(),
@@ -1606,6 +1613,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         otlp_limits: config.otlp_limits,
         #[cfg(feature = "daemon-otlp")]
         otlp_permits: otlp_permits.clone(),
+        #[cfg(feature = "daemon-otlp")]
+        otlp_receiving: otlp_receiving.clone(),
         source_registry,
         field_observer: field_observer.clone(),
         schema_observer: schema_observer.clone(),
@@ -1781,6 +1790,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             },
             config.api_auth.clone(),
             otlp_permits,
+            otlp_receiving,
         );
         tonic::service::Routes::from(app).add_service(grpc_service)
     };
@@ -6123,7 +6133,7 @@ async fn otlp_http_logs(
     State(state): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let tenant = match ingest_tenant(state.tenancy_enabled, identity.as_ref().map(|e| &e.0)) {
         Ok(tenant) => tenant,
@@ -6163,6 +6173,15 @@ async fn otlp_http_logs(
                 .into_response();
         }
 
+        let content_length = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let (body, receiving) =
+            match super::otlp::read_body(body, content_length, &state.otlp_receiving).await {
+                Ok(read) => read,
+                Err(refusal) => return otlp_body_refusal(&state.metrics, refusal),
+            };
         let limits = state.otlp_limits;
         let gzip = headers
             .get(axum::http::header::CONTENT_ENCODING)
@@ -6174,6 +6193,7 @@ async fn otlp_http_logs(
             decode_otlp_http(&body, gzip, is_proto, limits, &decode_metrics)
         })
         .await;
+        drop(receiving);
         let request = match decoded {
             Ok(Ok(request)) => request,
             Ok(Err(response)) => return response,
@@ -6258,6 +6278,49 @@ async fn otlp_http_logs(
     }
     .instrument(span)
     .await
+}
+
+/// The response to an OTLP/HTTP body that was not read.
+#[cfg(feature = "daemon-otlp")]
+fn otlp_body_refusal(metrics: &Metrics, refusal: super::otlp::BodyRefusal) -> Response {
+    use super::otlp::BodyRefusal;
+    let (reason, response) = match refusal {
+        BodyRefusal::TooLarge => (
+            "body_too_large",
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "request body exceeds {} bytes",
+                        super::otlp::MAX_HTTP_BODY_BYTES
+                    )
+                })),
+            )
+                .into_response(),
+        ),
+        BodyRefusal::Busy => (
+            "busy",
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                Json(serde_json::json!({ "error": super::otlp::busy_message() })),
+            )
+                .into_response(),
+        ),
+        BodyRefusal::Read(error) => (
+            "body_read",
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("reading the request body: {error}") })),
+            )
+                .into_response(),
+        ),
+    };
+    metrics
+        .otlp_errors
+        .with_label_values(&["http", reason])
+        .inc();
+    response
 }
 
 /// Decompress, count, and decode an OTLP/HTTP body, or the error response
