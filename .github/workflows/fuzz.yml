@@ -50,7 +50,9 @@ jobs:
         # rust-toolchain.toml pins ambient `cargo` to the MSRV, which is too
         # old to compile recent cargo-fuzz dependencies, so select the fuzz
         # toolchain with `+${FUZZ_TOOLCHAIN}` to match the build below.
-        run: cargo "+${FUZZ_TOOLCHAIN}" install cargo-fuzz --locked
+        run: cargo "+${FUZZ_TOOLCHAIN}" install cargo-fuzz --version "=${CARGO_FUZZ_VERSION}" --locked
+        env:
+          CARGO_FUZZ_VERSION: 0.13.2
 
       - name: Build every target
         working-directory: fuzz

@@ -8,6 +8,9 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use tokio::time::timeout;
 
+const NATS_TAG: &str =
+    "2.10.14@sha256:1f3fcccbc2116701ae0d648bfbb3a0dc285edd4bac2ba8c99fff819588ffc204";
+
 fn can_run_linux_containers() -> bool {
     let output = std::process::Command::new("docker")
         .args(["info", "--format", "{{.OSType}}"])
@@ -30,6 +33,7 @@ macro_rules! skip_without_docker {
 async fn start_nats_jetstream() -> (testcontainers::ContainerAsync<Nats>, String) {
     let cmd = NatsServerCmd::default().with_jetstream();
     let container = Nats::default()
+        .with_tag(NATS_TAG)
         .with_cmd(&cmd)
         .start()
         .await
@@ -224,6 +228,7 @@ async fn auth_user_password() {
         .with_password("testpass")
         .with_jetstream();
     let container = Nats::default()
+        .with_tag(NATS_TAG)
         .with_cmd(&cmd)
         .start()
         .await
@@ -382,6 +387,7 @@ async fn blank_messages_are_acked_and_do_not_stall_the_consumer() {
 async fn over_long_messages_are_terminated_and_do_not_stall_the_consumer() {
     skip_without_docker!();
     let container = Nats::default()
+        .with_tag(NATS_TAG)
         .with_copy_to("/etc/nats/large.conf", b"max_payload: 4MB\n".to_vec())
         .with_cmd(["-c", "/etc/nats/large.conf", "-js"])
         .start()
@@ -438,6 +444,7 @@ async fn dynamic_source_authenticates_with_the_connect_config() {
         .with_user("testuser")
         .with_password("testpass");
     let container = Nats::default()
+        .with_tag(NATS_TAG)
         .with_cmd(&cmd)
         .start()
         .await

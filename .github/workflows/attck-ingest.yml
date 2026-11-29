@@ -28,9 +28,13 @@ jobs:
         with:
           save-if: false
       - name: Download MITRE ATT&CK STIX bundle (pinned release)
+        env:
+          ATTCK_COMMIT: 6cda5ad8462c79e14fbb872f4e09059b18e0cfc4
+          ATTCK_SHA256: dc1639caa5501d720e280cf1cbd8fbe009884a0c9b3e6e9ed9d0c25166c3d8f4
         run: |
           curl -fsSL -o /tmp/enterprise-attack-19.2.json \
-            https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack-19.2.json
+            "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/${ATTCK_COMMIT}/enterprise-attack/enterprise-attack-19.2.json"
+          echo "${ATTCK_SHA256}  /tmp/enterprise-attack-19.2.json" | sha256sum --check --strict
       - name: Paginated ingest test (real corpus)
         run: |
           cargo test -p rstix --features taxii-store,validate --test taxii_store \

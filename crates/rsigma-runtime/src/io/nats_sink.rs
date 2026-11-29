@@ -476,6 +476,9 @@ impl NatsSink {
 mod tests {
     use super::*;
 
+    const NATS_TAG: &str =
+        "2.10.14@sha256:1f3fcccbc2116701ae0d648bfbb3a0dc285edd4bac2ba8c99fff819588ffc204";
+
     #[test]
     fn a_literal_subject_is_static() {
         let template = SubjectTemplate::parse("rsigma.detections").unwrap();
@@ -563,7 +566,12 @@ mod tests {
             return;
         }
         let cmd = NatsServerCmd::default().with_jetstream();
-        let container = Nats::default().with_cmd(&cmd).start().await.unwrap();
+        let container = Nats::default()
+            .with_tag(NATS_TAG)
+            .with_cmd(&cmd)
+            .start()
+            .await
+            .unwrap();
         let port = container.get_host_port_ipv4(4222).await.unwrap();
         let cfg = NatsConnectConfig::new(format!("nats://127.0.0.1:{port}"));
         let subject = "rsigma.batch";
@@ -623,7 +631,12 @@ mod tests {
             return;
         }
         let cmd = NatsServerCmd::default().with_jetstream();
-        let container = Nats::default().with_cmd(&cmd).start().await.unwrap();
+        let container = Nats::default()
+            .with_tag(NATS_TAG)
+            .with_cmd(&cmd)
+            .start()
+            .await
+            .unwrap();
         let port = container.get_host_port_ipv4(4222).await.unwrap();
         let cfg = NatsConnectConfig::new(format!("nats://127.0.0.1:{port}"));
         let subject = "rsigma.abandon";
@@ -664,7 +677,12 @@ mod tests {
             return;
         }
         let cmd = NatsServerCmd::default().with_jetstream();
-        let container = Nats::default().with_cmd(&cmd).start().await.unwrap();
+        let container = Nats::default()
+            .with_tag(NATS_TAG)
+            .with_cmd(&cmd)
+            .start()
+            .await
+            .unwrap();
         let port = container.get_host_port_ipv4(4222).await.unwrap();
         let cfg = NatsConnectConfig::new(format!("nats://127.0.0.1:{port}"));
         let subject = "rsigma.large";

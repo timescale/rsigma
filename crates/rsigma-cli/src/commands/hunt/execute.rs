@@ -559,6 +559,9 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    const POSTGRES_TAG: &str =
+        "11-alpine@sha256:ea50b9fd617b66c9135816a4536cf6e0697d4eea7014a7194479c95f6edd5ef9";
+
     fn dec(s: &str) -> rust_decimal::Decimal {
         rust_decimal::Decimal::from_str(s).unwrap()
     }
@@ -614,8 +617,10 @@ mod tests {
         Client,
         Client,
     ) {
+        use testcontainers::ImageExt;
         use testcontainers::runners::AsyncRunner;
         let container = testcontainers_modules::postgres::Postgres::default()
+            .with_tag(POSTGRES_TAG)
             .start()
             .await
             .expect("failed to start postgres");

@@ -3,7 +3,7 @@
 
 services:
   wiremock:
-    image: wiremock/wiremock:3.13.2
+    image: wiremock/wiremock:3.13.2@sha256:0d4ecb3e4dc8213fd7a4d37d6a78f6e6b553a6d2e15bd51b0999781282ac61b3
     volumes:
       - ./mappings:/home/wiremock/mappings:ro
     healthcheck:
@@ -13,7 +13,7 @@ services:
       retries: 15
 
   caddy:
-    image: caddy:2.10.0-alpine
+    image: caddy:2.10.0-alpine@sha256:ae4458638da8e1a91aafffb231c5f8778e964bca650c8a8cb23a7e8ac557aa3c
     depends_on:
       wiremock:
         condition: service_healthy
@@ -26,7 +26,7 @@ services:
       - ./fixtures/certs:/certs:ro
 
   coredns:
-    image: coredns/coredns:1.12.0
+    image: coredns/coredns:1.12.0@sha256:40384aa1f5ea6bfdc77997d243aec73da05f27aed0c5e9d65bfa98933c519d97
     command: -conf /etc/coredns/Corefile
     restart: on-failure
     ports:

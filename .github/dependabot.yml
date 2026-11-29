@@ -59,6 +59,14 @@ updates:
     cooldown:
       default-days: 7
 
+  # Images of the local TAXII live harness, pinned by digest.
+  - package-ecosystem: docker-compose
+    directory: "/crates/rstix/tests/taxii-live"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: pip
     directory: "/crates/rsigma-convert/tests/engines/pysigma"
     schedule:
@@ -67,9 +75,24 @@ updates:
       default-days: 7
 
   - package-ecosystem: gomod
-    directory: "/crates/rsigma-convert/tests/engines/fibratus"
+    directories:
+      - "/crates/rsigma-convert/tests/engines/fibratus"
+      - "/crates/rsigma-runtime/tests/fixtures/mmdb/generate"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+
+  # The docmd site build that GitHub Pages publishes.
+  - package-ecosystem: npm
+    directory: "/docs"
+    schedule:
+      interval: weekly
+    groups:
+      docs-npm-updates:
+        update-types:
+          - "patch"
+          - "minor"
     cooldown:
       default-days: 7
 
