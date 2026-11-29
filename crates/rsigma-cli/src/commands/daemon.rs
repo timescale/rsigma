@@ -2408,10 +2408,17 @@ fn run_daemon(
         allow_plaintext,
         allow_unauthenticated,
     );
+    // Anonymous permissions leave routes open, so only a listener where
+    // every route but the probes needs credentials may skip Host checks.
+    let fully_authenticated = client_certs_required
+        || api_auth
+            .as_ref()
+            .is_some_and(daemon::auth::ApiAuth::requires_token_everywhere);
     let api_listener = resolve_api_listener(
         &addr,
         api_listener,
-        authenticated,
+        fully_authenticated,
+        api_auth.is_some(),
         #[cfg(feature = "daemon-tls")]
         &tls_args.handshake_timeout,
     )
@@ -2650,10 +2657,14 @@ fn enforce_listener_policy(
 
 /// Resolve the API listener protections: the `Host` guard for a TCP
 /// listener, the connection limits, and the TLS handshake timeout.
+/// `authenticated` holds when every route except `/healthz` and `/readyz`
+/// needs a token or a client certificate; `has_auth_block` when
+/// `daemon.api.auth` or `--api-token-env` configures tokens at all.
 fn resolve_api_listener(
     addr: &daemon::listen::ListenAddr,
     args: ApiListenerArgs,
     authenticated: bool,
+    has_auth_block: bool,
     #[cfg(feature = "daemon-tls")] tls_handshake_timeout: &str,
 ) -> Result<daemon::server::ApiListenerSettings, String> {
     let read_timeout = parse_positive_duration("daemon.api.read_timeout", &args.read_timeout)?;
@@ -2662,6 +2673,16 @@ fn resolve_api_listener(
     }
     let host_guard = match addr {
         daemon::listen::ListenAddr::Tcp(bind) => {
+            let any_host = args
+                .allowed_hosts
+                .iter()
+                .any(|h| h.trim() == rsigma_runtime::http_guard::ANY_HOST);
+            if any_host && has_auth_block && !authenticated {
+                return Err(format!(
+                    "Invalid daemon.api.allowed_hosts: allowed host '{}' turns off Host validation and needs every route except /healthz and /readyz to require a token or client certificate, but daemon.api.auth.anonymous_permissions leaves some open",
+                    rsigma_runtime::http_guard::ANY_HOST
+                ));
+            }
             let guard = rsigma_runtime::http_guard::guard_for_listener(
                 *bind,
                 &args.allowed_hosts,

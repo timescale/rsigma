@@ -316,8 +316,11 @@ pub fn default_hosts<S: AsRef<str>>(bind: IpAddr, extra: &[S]) -> Vec<String> {
     hosts
 }
 
-/// The default guard for `bind` when authentication is configured: a
-/// non-loopback bind accepts every host unless `extra` narrows it.
+/// The default guard for `bind`. When `authenticated`, a non-loopback bind
+/// accepts every host unless `extra` narrows it. Pass `authenticated` only
+/// when no route except health probes answers a request without
+/// credentials; a listener that grants anonymous access to anything else
+/// keeps the host list of an unauthenticated one.
 pub fn guard_for_listener<S: AsRef<str>>(
     bind: SocketAddr,
     extra: &[S],
