@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Output writes event data as inert text, URLs stay out of errors, tenants keep their own rule docs, correlations, and audit records, and MCP paths and routes are exact
+### Output writes event data as inert text, URLs stay out of errors, tenants keep their own rule docs, correlations, and audit records, and MCP paths and routes are exact (#829)
 
 `table` output wrote event and rule values as they were, so an ANSI escape sequence, a carriage return, a line feed, a C1 control, a Unicode line separator, or a bidirectional override in a matched value could rewrite the terminal or forge extra rows. Table cells from every command now write these characters as visible escapes (`\x1b`, `\n`, `\u{2028}`, ...), so each record takes one row. CSV and TSV keep values exact, quoted where needed, and escape the same way only when stdout is a terminal. JSON on a terminal also escapes the C1 controls, DEL, the separators, and the bidirectional controls as `\uXXXX`, which parse to the same value; piped JSON is unchanged. The human views of `rule lint` and `engine explain` escape rule and event text too.
 
