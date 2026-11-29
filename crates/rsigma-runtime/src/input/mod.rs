@@ -72,7 +72,6 @@ pub enum EventInputDecoded {
 }
 
 impl Event for EventInputDecoded {
-    #[inline]
     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
         match self {
             EventInputDecoded::Json(e) => e.get_field(path),

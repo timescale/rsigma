@@ -96,28 +96,34 @@ pub fn parse(input: &str) -> Vec<(String, String)> {
 /// Handles `\"` and `\\` escape sequences. Advances `pos` past the closing
 /// quote (or to end-of-input if the closing quote is missing).
 fn parse_quoted(input: &str, pos: &mut usize) -> String {
+    let rest = &input[*pos..];
+    let bytes = rest.as_bytes();
     let mut buf = String::new();
-    let mut chars = input[*pos..].char_indices().peekable();
+    // Start of the run of bytes not yet copied into `buf`.
+    let mut copied = 0;
+    let mut at = 0;
 
-    while let Some((offset, c)) = chars.next() {
-        match c {
-            // Unknown escapes and a trailing backslash are kept literally.
-            '\\' => match chars.peek() {
-                Some(&(_, next @ ('"' | '\\'))) => {
-                    buf.push(next);
-                    chars.next();
-                }
-                _ => buf.push('\\'),
-            },
-            '"' => {
-                *pos += offset + 1; // skip closing quote
-                return buf;
+    while let Some(found) = memchr::memchr2(b'"', b'\\', &bytes[at..]) {
+        let i = at + found;
+        if bytes[i] == b'"' {
+            buf.push_str(&rest[copied..i]);
+            *pos += i + 1; // skip closing quote
+            return buf;
+        }
+        // Unknown escapes and a trailing backslash are kept literally.
+        match bytes.get(i + 1) {
+            Some(&next @ (b'"' | b'\\')) => {
+                buf.push_str(&rest[copied..i]);
+                buf.push(char::from(next));
+                copied = i + 2;
+                at = i + 2;
             }
-            _ => buf.push(c),
+            _ => at = i + 1,
         }
     }
 
-    // Unterminated quote — return what we have.
+    // Unterminated quote: return what we have.
+    buf.push_str(&rest[copied..]);
     *pos = input.len();
     buf
 }
