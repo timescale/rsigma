@@ -618,7 +618,14 @@ impl Backend for LynxDbBackend {
             return Ok(ConvertResult::Query(placeholder));
         }
         let f = field_ident(field)?;
-        let re = format!("{}{pattern}", flags.inline_prefix());
+        let re = format!(
+            "{}{}",
+            flags.inline_prefix(),
+            super::regex_bounds::rewrite(
+                pattern,
+                super::regex_bounds::Limit::Product(super::regex_bounds::RE2_MAX_REPEAT),
+            )
+        );
         Ok(ConvertResult::Query(format!(
             "match({f}, {})",
             quote_str(&re)

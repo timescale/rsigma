@@ -295,6 +295,14 @@ fn has_literal_glob_char(pattern: &IrPattern) -> bool {
         .any(|p| matches!(p, IrPatternPart::Literal(s) if s.contains(['*', '?'])))
 }
 
+/// `pattern` with the counted repetitions RE2 refuses rewritten.
+fn re2_pattern(pattern: &str) -> String {
+    super::regex_bounds::rewrite(
+        pattern,
+        super::regex_bounds::Limit::Product(super::regex_bounds::RE2_MAX_REPEAT),
+    )
+}
+
 /// The RE2 regex a Sigma pattern matches, anchored for `op`. Wildcards match
 /// a line break, as in a Fibratus glob.
 fn glob_regex(pattern: &IrPattern, op: IrStrOp, case_insensitive: bool) -> String {
@@ -537,8 +545,9 @@ impl Backend for FibratusBackend {
                             cased: *cased,
                         };
                         quoted.push(shared::quote_plain_str(&format!(
-                            "{}{pattern}",
-                            flags.inline_prefix()
+                            "{}{}",
+                            flags.inline_prefix(),
+                            re2_pattern(pattern)
                         )));
                     }
                 }
@@ -761,7 +770,11 @@ impl Backend for FibratusBackend {
         if FieldKind::of(field) == FieldKind::List {
             return Err(list_field_unsupported(field, "re"));
         }
-        let quoted = shared::quote_plain_str(&format!("{}{pattern}", flags.inline_prefix()));
+        let quoted = shared::quote_plain_str(&format!(
+            "{}{}",
+            flags.inline_prefix(),
+            re2_pattern(pattern)
+        ));
         Ok(ConvertResult::Query(format!("regex({f}, {quoted}) = true")))
     }
 

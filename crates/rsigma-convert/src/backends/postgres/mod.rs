@@ -840,10 +840,14 @@ fn path_source(base: String, field: &str, first_only: bool) -> Result<Source> {
 /// option makes `^` and `$` match at line breaks for `|m` without changing
 /// what `.` matches.
 fn regex_pattern(pattern: &str, multiline: bool) -> String {
+    let pattern = super::regex_bounds::rewrite(
+        pattern,
+        super::regex_bounds::Limit::Bound(super::regex_bounds::POSTGRES_MAX_BOUND),
+    );
     if multiline {
-        with_newline_sensitive_option(pattern)
+        with_newline_sensitive_option(&pattern)
     } else {
-        pattern.to_string()
+        pattern
     }
 }
 
