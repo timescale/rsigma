@@ -151,6 +151,7 @@ impl ParseOptions {
 
     /// Fail with [`ParseError::DeadlineExceeded`](crate::ParseError::DeadlineExceeded)
     /// when the [`deadline`](Self::deadline) has passed.
+    #[cfg(feature = "serde")]
     pub(crate) fn check_deadline(&self) -> Result<(), crate::ParseError> {
         match self.deadline {
             Some(deadline) if Instant::now() >= deadline => {
