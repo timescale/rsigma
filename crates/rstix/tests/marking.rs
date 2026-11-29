@@ -314,6 +314,35 @@ fn a_marking_that_claims_tlp_without_a_known_level_never_permits_disclosure() {
         effective.statement_markings,
         vec!["Do not share".to_owned()]
     );
+
+    for (name, level) in [
+        ("TLP:AMBER (partners only)", Some(TlpV2Level::Amber)),
+        (
+            "TLP: amber+strict - incident 7",
+            Some(TlpV2Level::AmberStrict),
+        ),
+        ("tlp:green", Some(TlpV2Level::Green)),
+        ("TLP:REDACTED", None),
+        ("TLP:", None),
+    ] {
+        let bundle = bundle_from_objects(vec![
+            creator_identity(),
+            json!({
+                "type": "marking-definition",
+                "spec_version": "2.1",
+                "id": custom,
+                "created": "2022-03-11T19:45:00.000Z",
+                "name": name,
+                "definition_type": "statement",
+                "definition": { "statement": "Handle with care" }
+            }),
+            indicator(json!({ "object_marking_refs": [custom] })),
+        ]);
+        let resolver = MarkingResolver::new(&bundle);
+        let effective = resolver.effective_for_object(indicator_in(&bundle));
+        assert_eq!(effective.tlp_level, level, "{name}");
+        assert_eq!(effective.is_resolved(), level.is_some(), "{name}");
+    }
 }
 
 #[test]

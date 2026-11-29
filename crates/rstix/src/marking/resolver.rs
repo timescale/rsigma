@@ -317,7 +317,14 @@ fn read_tlp_claims(marking: &MarkingDefinition, claim: &mut TlpClaim) {
         && let Some(prefix) = name.get(..4)
         && prefix.eq_ignore_ascii_case("tlp:")
     {
-        claim.add(TlpV2Level::from_extension_value(name[4..].trim()));
+        // The level is the word after `TLP:`; text after it, as in
+        // `TLP:AMBER (partners only)`, does not change it.
+        let rest = name[4..].trim_start();
+        let word = rest
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '+'))
+            .next()
+            .unwrap_or_default();
+        claim.add(TlpV2Level::from_extension_value(word));
     }
 }
 
