@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub use super::audit_limit::AuditRateLimit;
 use super::audit_limit::{RejectedWindow, WriteLimiter};
 use super::auth::AuthIdentity;
+use super::json::Json;
 use super::metrics::Metrics;
 use super::store::SqliteStateStore;
 use rsigma_runtime::Sink;
@@ -353,7 +354,7 @@ fn declared_len(headers: &HeaderMap) -> Option<usize> {
 fn payload_too_large(max: usize) -> Response {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
-        axum::Json(serde_json::json!({
+        Json(serde_json::json!({
             "error": "request body exceeds audit max_body_bytes",
             "max_body_bytes": max
         })),
@@ -366,7 +367,7 @@ fn rate_limited(wait: Duration) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, retry_after.to_string())],
-        axum::Json(serde_json::json!({
+        Json(serde_json::json!({
             "error": "audited write rate limit exceeded",
             "hint": "this token made more audited writes than daemon.api.audit.rate_limit allows",
             "retry_after_secs": retry_after,

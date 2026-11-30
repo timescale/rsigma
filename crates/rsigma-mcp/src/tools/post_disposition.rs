@@ -113,12 +113,11 @@ fn validate_verdict(verdict: &str) -> Result<(), McpError> {
 mod tests {
     use super::*;
     use crate::daemon::spawn_stub;
+    use crate::test_json::Json;
     use crate::tools::{block_on, operate_handler};
-    use axum::Json;
-    use axum::extract::Json as AxumJson;
     use axum::routing::post;
 
-    async fn ingest(AxumJson(body): AxumJson<Value>) -> Json<Value> {
+    async fn ingest(Json(body): Json<Value>) -> Json<Value> {
         Json(json!({
             "accepted": 1,
             "duplicate": 0,

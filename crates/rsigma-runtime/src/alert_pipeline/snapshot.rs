@@ -5,10 +5,11 @@
 //! serializable struct. The entity index and cardinality counters are not
 //! persisted; the index is rebuilt from the restored incidents on boot.
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use serde_json::value::RawValue;
+use std::fmt;
+
+use serde::de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 use super::dedup::DedupSnap;
 use super::grouping::Incident;
@@ -71,16 +72,128 @@ impl SnapshotSkips {
 }
 
 #[derive(Deserialize)]
-struct RawSnapshot<'a> {
+struct RawSnapshot {
     version: u32,
-    #[serde(default, borrow)]
-    dedup: Vec<&'a RawValue>,
-    #[serde(default, borrow)]
-    incidents: Vec<&'a RawValue>,
-    #[serde(default, borrow)]
-    silences: Vec<&'a RawValue>,
-    #[serde(default, borrow)]
-    inhibit_sources: Vec<&'a RawValue>,
+    #[serde(default)]
+    dedup: Vec<Entry>,
+    #[serde(default)]
+    incidents: Vec<Entry>,
+    #[serde(default)]
+    silences: Vec<Entry>,
+    #[serde(default)]
+    inhibit_sources: Vec<Entry>,
+}
+
+/// One snapshot entry as a JSON value, or `None` when it nests deeper than
+/// [`MAX_ENTRY_DEPTH`].
+struct Entry(Option<Value>);
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut too_deep = false;
+        let value = Bounded {
+            remaining: MAX_ENTRY_DEPTH,
+            too_deep: &mut too_deep,
+        }
+        .deserialize(deserializer)?;
+        Ok(Entry((!too_deep).then_some(value)))
+    }
+}
+
+/// Reads a JSON value holding at most `remaining` levels of arrays and
+/// objects. A deeper collection is skipped without recursing and sets
+/// `too_deep`.
+struct Bounded<'a> {
+    remaining: usize,
+    too_deep: &'a mut bool,
+}
+
+impl Bounded<'_> {
+    fn child(&mut self) -> Bounded<'_> {
+        Bounded {
+            remaining: self.remaining - 1,
+            too_deep: self.too_deep,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Bounded<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for Bounded<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
+        if self.remaining == 0 {
+            *self.too_deep = true;
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(Value::Null);
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(self.child())? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
+        if self.remaining == 0 {
+            *self.too_deep = true;
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(Value::Null);
+        }
+        let mut object = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(self.child())?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
 }
 
 impl AlertPipelineSnapshot {
@@ -104,8 +217,16 @@ impl AlertPipelineSnapshot {
     /// read yields an empty snapshot carrying that version, which
     /// [`AlertPipeline::restore`](super::AlertPipeline::restore) refuses.
     pub fn from_json(json: &str) -> Result<(Self, SnapshotSkips), String> {
-        let raw: RawSnapshot<'_> = serde_json::from_str(json)
-            .map_err(|e| format!("deserialize alert-pipeline snapshot: {e}"))?;
+        let parse = || -> serde_json::Result<RawSnapshot> {
+            // Entries bound their own depth and skip deeper input without
+            // recursing, and may nest past the default limit of 128 levels.
+            let mut de = serde_json::Deserializer::from_str(json);
+            de.disable_recursion_limit();
+            let raw = RawSnapshot::deserialize(&mut de)?;
+            de.end()?;
+            Ok(raw)
+        };
+        let raw = parse().map_err(|e| format!("deserialize alert-pipeline snapshot: {e}"))?;
         let mut snapshot = AlertPipelineSnapshot {
             version: raw.version,
             ..AlertPipelineSnapshot::empty()
@@ -114,11 +235,11 @@ impl AlertPipelineSnapshot {
         if !matches!(raw.version, 1..=SNAPSHOT_VERSION) {
             return Ok((snapshot, skips));
         }
-        snapshot.dedup = parse_entries(&raw.dedup, "dedup", &mut skips.dedup);
-        snapshot.incidents = parse_entries(&raw.incidents, "incident", &mut skips.incidents);
-        snapshot.silences = parse_entries(&raw.silences, "silence", &mut skips.silences);
+        snapshot.dedup = parse_entries(raw.dedup, "dedup", &mut skips.dedup);
+        snapshot.incidents = parse_entries(raw.incidents, "incident", &mut skips.incidents);
+        snapshot.silences = parse_entries(raw.silences, "silence", &mut skips.silences);
         snapshot.inhibit_sources = parse_entries(
-            &raw.inhibit_sources,
+            raw.inhibit_sources,
             "inhibit_source",
             &mut skips.inhibit_sources,
         );
@@ -127,13 +248,17 @@ impl AlertPipelineSnapshot {
 }
 
 fn parse_entries<T: DeserializeOwned>(
-    raws: &[&RawValue],
+    entries: Vec<Entry>,
     kind: &'static str,
     skipped: &mut usize,
 ) -> Vec<T> {
-    let mut out = Vec::with_capacity(raws.len());
-    for (index, raw) in raws.iter().enumerate() {
-        match parse_entry(raw.get()) {
+    let mut out = Vec::with_capacity(entries.len());
+    for (index, Entry(value)) in entries.into_iter().enumerate() {
+        let parsed = match value {
+            Some(value) => serde_json::from_value(value).map_err(|e| e.to_string()),
+            None => Err(format!("nested deeper than {MAX_ENTRY_DEPTH} levels")),
+        };
+        match parsed {
             Ok(entry) => out.push(entry),
             Err(error) => {
                 tracing::warn!(
@@ -147,49 +272,6 @@ fn parse_entries<T: DeserializeOwned>(
         }
     }
     out
-}
-
-fn parse_entry<T: DeserializeOwned>(text: &str) -> Result<T, String> {
-    if nesting_depth(text) > MAX_ENTRY_DEPTH {
-        return Err(format!("nested deeper than {MAX_ENTRY_DEPTH} levels"));
-    }
-    // The depth check above bounds the recursion the limit would otherwise
-    // stop at 128 levels, below what a retained value may reach.
-    let mut de = serde_json::Deserializer::from_str(text);
-    de.disable_recursion_limit();
-    let entry = T::deserialize(&mut de).map_err(|e| e.to_string())?;
-    de.end().map_err(|e| e.to_string())?;
-    Ok(entry)
-}
-
-/// The deepest array or object nesting in `text`, which must be one JSON
-/// value. Brackets inside strings do not count.
-fn nesting_depth(text: &str) -> usize {
-    let mut depth = 0usize;
-    let mut deepest = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for byte in text.bytes() {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    deepest
 }
 
 /// Keep at most [`MAX_RETAINED_DEPTH`] levels of nesting in `value`, storing
@@ -228,11 +310,43 @@ mod tests {
         value
     }
 
+    fn entries(json: &str) -> Vec<Option<Value>> {
+        let mut de = serde_json::Deserializer::from_str(json);
+        de.disable_recursion_limit();
+        Vec::<Entry>::deserialize(&mut de)
+            .unwrap()
+            .into_iter()
+            .map(|Entry(value)| value)
+            .collect()
+    }
+
     #[test]
-    fn nesting_depth_ignores_brackets_in_strings() {
-        assert_eq!(nesting_depth(r#"{"a":"[[{{","b":[1,[2]]}"#), 3);
-        assert_eq!(nesting_depth(r#""\"[""#), 0);
-        assert_eq!(nesting_depth(r#"[{"a":"\\"},{}]"#), 2);
+    fn an_entry_reads_up_to_the_entry_depth() {
+        let at_limit = nested(MAX_ENTRY_DEPTH);
+        let over = nested(MAX_ENTRY_DEPTH + 1);
+        let mixed = format!(r#"[{at_limit},{over},{{"a":"[[{{{{","b":[1,[2]]}}]"#);
+        assert_eq!(
+            entries(&mixed),
+            vec![
+                Some(at_limit),
+                None,
+                Some(serde_json::json!({"a": "[[{{", "b": [1, [2]]})),
+            ]
+        );
+        let far_over = format!("[{}{}]", "[".repeat(100_000), "]".repeat(100_000));
+        assert_eq!(entries(&far_over), vec![None]);
+    }
+
+    #[test]
+    fn an_entry_keeps_serde_json_private_keys_as_written() {
+        let json = r#"[{"$serde_json::private::RawValue":"{\"a\":1}"},{"$serde_json::private::Number":"1"}]"#;
+        assert_eq!(
+            entries(json),
+            vec![
+                Some(serde_json::json!({"$serde_json::private::RawValue": "{\"a\":1}"})),
+                Some(serde_json::json!({"$serde_json::private::Number": "1"})),
+            ]
+        );
     }
 
     #[test]

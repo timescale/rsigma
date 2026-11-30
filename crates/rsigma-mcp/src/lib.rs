@@ -17,6 +17,8 @@ mod daemon;
 mod http;
 mod input;
 mod route;
+#[cfg(test)]
+mod test_json;
 mod tools;
 
 pub use daemon::{DaemonClient, DaemonConnect, DaemonError};

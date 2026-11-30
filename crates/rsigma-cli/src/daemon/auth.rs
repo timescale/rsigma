@@ -28,6 +28,7 @@ use axum::http::{Method, StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use super::json::Json;
 use super::metrics::Metrics;
 
 /// Shortest secret accepted for a token bound to a tenant; shorter secrets on
@@ -601,7 +602,7 @@ pub async fn api_auth_middleware(
                         return (
                             StatusCode::UNAUTHORIZED,
                             [("www-authenticate", "Bearer")],
-                            axum::Json(serde_json::json!({
+                            Json(serde_json::json!({
                                 "error": "missing or invalid bearer token"
                             })),
                         )
@@ -615,7 +616,7 @@ pub async fn api_auth_middleware(
                             .inc();
                         return (
                             StatusCode::FORBIDDEN,
-                            axum::Json(serde_json::json!({
+                            Json(serde_json::json!({
                                 "error": format!("token '{token}' is not permitted to capture:write")
                             })),
                         )
@@ -647,7 +648,7 @@ pub async fn api_auth_middleware(
                     );
                     let response = (
                         StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({
+                        Json(serde_json::json!({
                             "error": match class {
                                 TenancyClass::Ingest =>
                                     "ingest requires a token bound to exactly one tenant",
@@ -673,7 +674,7 @@ pub async fn api_auth_middleware(
             let response = (
                 StatusCode::UNAUTHORIZED,
                 [("www-authenticate", "Bearer")],
-                axum::Json(serde_json::json!({
+                Json(serde_json::json!({
                     "error": "missing or invalid bearer token"
                 })),
             )
@@ -694,7 +695,7 @@ pub async fn api_auth_middleware(
             );
             let response = (
                 StatusCode::FORBIDDEN,
-                axum::Json(serde_json::json!({
+                Json(serde_json::json!({
                     "error": format!("token lacks required permission '{required}'")
                 })),
             )

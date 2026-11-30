@@ -73,7 +73,8 @@ mod tests {
     async fn bundle(Path(id): Path<String>, Query(query): Query<BundleQuery>) -> Response {
         match query.format.as_deref() {
             None | Some("json") => {
-                axum::Json(json!({ "incident_id": id, "rules": [], "risk": [] })).into_response()
+                crate::test_json::Json(json!({ "incident_id": id, "rules": [], "risk": [] }))
+                    .into_response()
             }
             Some("markdown") => (
                 [(CONTENT_TYPE, "text/markdown")],
@@ -82,7 +83,7 @@ mod tests {
                 .into_response(),
             Some(other) => (
                 axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(json!({
+                crate::test_json::Json(json!({
                     "error": format!("unknown bundle format `{other}`"),
                     "hint": "supported formats are `json` and `markdown`"
                 })),

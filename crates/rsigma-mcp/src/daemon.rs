@@ -340,10 +340,11 @@ pub(crate) fn connect_for_test(url: &str) -> DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_json::Json;
     use axum::Router;
+    use axum::extract::Request;
     use axum::http::header::AUTHORIZATION;
     use axum::routing::{get, post};
-    use axum::{Json, extract::Request};
 
     async fn canned_incidents() -> Json<Value> {
         Json(json!({

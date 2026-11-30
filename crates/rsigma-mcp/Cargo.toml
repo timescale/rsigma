@@ -30,7 +30,10 @@ anyhow = "1"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt", "net", "process", "time", "sync"] }
 tempfile = "3"
-axum = { version = "0.8", optional = true }
+# Without axum's `json` feature, which turns on serde_json's `raw_value`: that
+# makes every `serde_json::Value` read an object whose first key is
+# `$serde_json::private::RawValue` as the JSON text in its value.
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 humantime = "2"
@@ -42,6 +45,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rmcp = { version = "3.9", features = ["client", "transport-streamable-http-client-reqwest"] }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 insta = { version = "1.46", features = ["json"] }
