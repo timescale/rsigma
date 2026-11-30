@@ -1107,13 +1107,23 @@ fn one_tenant_writing_past_max_entries_keeps_every_other_principals_rows() {
         http_post_bearer(&silences, A_OPERATOR, &bounded_silence_for("tenant-a"));
     }
 
-    // Wait for a prune to bring tenant A's principal down to its share.
-    let rows = poll_until(Duration::from_secs(10), || {
-        let (_, rows) = audit_rows(&daemon, "");
-        let a = rows.iter().filter(|r| r["tenant"] == "tenant-a").count();
-        (a <= 20).then_some(rows)
+    // Rows land after the responses, one transaction each, so wait until the
+    // reload and all 63 silence writes are recorded.
+    let audit_metric = |name: &str| -> u64 {
+        let (status, body) = http_get_bearer(&daemon.url("/metrics"), ADMIN);
+        assert_eq!(status, 200);
+        body.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_default()
+    };
+    poll_until(Duration::from_secs(60), || {
+        (audit_metric("rsigma_audit_records_total ") >= 64).then_some(())
     })
-    .expect("a prune trims tenant A's rows");
+    .expect("every audited write is recorded");
+    let (_, rows) = audit_rows(&daemon, "");
+    let a = rows.iter().filter(|r| r["tenant"] == "tenant-a").count();
+    assert_eq!(a, 16, "{rows:#?}");
     let b: Vec<_> = rows.iter().filter(|r| r["tenant"] == "tenant-b").collect();
     assert_eq!(b.len(), 3, "{rows:#?}");
     assert!(b.iter().all(|r| r["token"] == "admin"));
@@ -1123,15 +1133,10 @@ fn one_tenant_writing_past_max_entries_keeps_every_other_principals_rows() {
         .count();
     assert_eq!(untenanted, 1, "{rows:#?}");
     assert_eq!(rows.len(), 20, "{rows:#?}");
-
-    let (status, body) = http_get_bearer(&daemon.url("/metrics"), ADMIN);
-    assert_eq!(status, 200);
-    let evicted: u64 = body
-        .lines()
-        .find_map(|l| l.strip_prefix("rsigma_audit_evicted_total{reason=\"max_entries\"} "))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_default();
-    assert!(evicted >= 44, "{evicted}");
+    assert_eq!(
+        audit_metric("rsigma_audit_evicted_total{reason=\"max_entries\"} "),
+        44
+    );
 }
 
 #[test]
