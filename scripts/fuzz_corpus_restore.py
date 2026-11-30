@@ -23,10 +23,13 @@ GITHUB_WORKFLOW_REF, GITHUB_RUN_ID, and GH_TOKEN for the `gh` CLI.
 `--zip PATH` skips the artifact lookup and extracts a local archive, for
 testing the extraction on a downloaded artifact.
 
+A `gh api` call that fails with a server error, a rate limit, or no HTTP
+status at all (a dropped connection) is tried up to four times.
+
 Exits 0 when a corpus was restored, when no trusted corpus exists, or when the
 newest trusted corpus exceeds the size caps (the run then starts from the
-committed inputs). Exits 1 when the archive is malformed or unsafe, or its
-digest does not match the one GitHub recorded.
+committed inputs). Exits 1 when the archive is malformed or unsafe, its
+digest does not match the one GitHub recorded, or the API still fails.
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +56,9 @@ CHUNK = 1 << 16
 # Only the newest runs are worth a lookup; an older corpus has expired or been
 # superseded.
 MAX_RUNS = 20
+# Tries per `gh api` call, waiting 5, 10, then 20 seconds between them.
+ATTEMPTS = 4
+BACKOFF_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -199,29 +206,72 @@ def extract(zip_path: Path, dest: Path, limits: Limits, scratch: Path) -> int:
     return added
 
 
-def gh_json(endpoint: str) -> dict:
-    result = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"gh api {endpoint} exited {result.returncode}: {result.stderr.strip()}")
-    return json.loads(result.stdout)
+class GhError(RuntimeError):
+    """A `gh api` call failed; `transient` when a retry may succeed."""
+
+    def __init__(self, endpoint: str, returncode: int, stderr: str):
+        super().__init__(f"gh api {endpoint} exited {returncode}: {stderr.strip()}")
+        self.transient = is_transient(stderr)
 
 
-def download(endpoint: str, out_path: Path, max_bytes: int) -> str:
+def is_transient(stderr: str) -> bool:
+    """A server error, rate limit, or failure without an HTTP status (a dropped connection)."""
+    status = re.search(r"HTTP (\d{3})\b", stderr)
+    return status is None or status.group(1).startswith("5") or status.group(1) == "429"
+
+
+def with_retries(call: Callable[[], object], sleep: Callable[[float], None] = time.sleep):
+    """Return `call()`, calling it again after a transient `GhError`."""
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            return call()
+        except GhError as error:
+            if not error.transient or attempt == ATTEMPTS:
+                raise
+            delay = BACKOFF_SECONDS * 2 ** (attempt - 1)
+            print(f"{error}; retrying in {delay}s.")
+            sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def gh_json(endpoint: str, sleep: Callable[[float], None] = time.sleep) -> dict:
+    def call() -> dict:
+        result = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise GhError(endpoint, result.returncode, result.stderr)
+        return json.loads(result.stdout)
+
+    return with_retries(call, sleep)
+
+
+def download(endpoint: str, out_path: Path, max_bytes: int, sleep: Callable[[float], None] = time.sleep) -> str:
     """Stream an API download to `out_path` under a size cap; return its sha256."""
-    digest = hashlib.sha256()
-    written = 0
-    with subprocess.Popen(["gh", "api", endpoint], stdout=subprocess.PIPE) as proc, open(out_path, "xb") as out:
-        assert proc.stdout is not None
-        while chunk := proc.stdout.read(CHUNK):
-            written += len(chunk)
-            if written > max_bytes:
-                proc.kill()
-                raise ArchiveTooLarge(f"download exceeds {max_bytes} bytes")
-            digest.update(chunk)
-            out.write(chunk)
-    if proc.returncode != 0:
-        raise RuntimeError(f"gh api {endpoint} exited {proc.returncode}")
-    return digest.hexdigest()
+
+    def call() -> str:
+        out_path.unlink(missing_ok=True)
+        digest = hashlib.sha256()
+        written = 0
+        with (
+            tempfile.TemporaryFile() as err,
+            subprocess.Popen(["gh", "api", endpoint], stdout=subprocess.PIPE, stderr=err) as proc,
+            open(out_path, "xb") as out,
+        ):
+            assert proc.stdout is not None
+            while chunk := proc.stdout.read(CHUNK):
+                written += len(chunk)
+                if written > max_bytes:
+                    proc.kill()
+                    raise ArchiveTooLarge(f"download exceeds {max_bytes} bytes")
+                digest.update(chunk)
+                out.write(chunk)
+            proc.wait()
+            err.seek(0)
+            stderr = err.read().decode(errors="replace")
+        if proc.returncode != 0:
+            raise GhError(endpoint, proc.returncode, stderr)
+        return digest.hexdigest()
+
+    return with_retries(call, sleep)
 
 
 def find_artifact(name: str, repository: str, origin_env: dict[str, str]) -> dict | None:

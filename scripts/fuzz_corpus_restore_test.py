@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import stat
 import sys
 import tempfile
@@ -235,6 +237,92 @@ class ExtractionTest(unittest.TestCase):
         good = write_zip(self.tmp / "good.zip", [("a", b"1", REGULAR)])
         self.assertEqual(restore.main(args + ["--zip", str(good)]), 0)
         self.assertEqual((self.dest / "a").read_bytes(), b"1")
+
+
+FAKE_GH = """#!/bin/sh
+n=$(cat "$FAKE_GH_STATE/count" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$FAKE_GH_STATE/count"
+if [ "$n" -le "$FAKE_GH_FAILURES" ]; then
+    printf '{"message":"partial"}'
+    echo "$FAKE_GH_ERROR" >&2
+    exit 1
+fi
+printf '%s' "$FAKE_GH_BODY"
+"""
+
+
+class RetryTest(unittest.TestCase):
+    """`gh api` calls against a fake `gh` that fails a set number of times."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        gh = self.tmp / "gh"
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        self.env = {
+            "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_GH_STATE": str(self.tmp),
+            "FAKE_GH_FAILURES": "0",
+            "FAKE_GH_ERROR": "gh: HTTP 503",
+            "FAKE_GH_BODY": '{"ok": 1}',
+        }
+        self.saved = {key: os.environ.get(key) for key in self.env}
+        os.environ.update(self.env)
+        self.sleeps: list[float] = []
+
+    def tearDown(self):
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._tmp.cleanup()
+
+    def fail_first(self, failures: int, error: str = "gh: HTTP 503"):
+        os.environ["FAKE_GH_FAILURES"] = str(failures)
+        os.environ["FAKE_GH_ERROR"] = error
+
+    def calls(self) -> int:
+        return int((self.tmp / "count").read_text())
+
+    def test_server_errors_are_retried_with_backoff(self):
+        self.fail_first(2)
+        self.assertEqual(restore.gh_json("repos/x", sleep=self.sleeps.append), {"ok": 1})
+        self.assertEqual(self.sleeps, [5, 10])
+        self.assertEqual(self.calls(), 3)
+
+    def test_rate_limit_and_dropped_connection_are_retried(self):
+        for error in ("gh: HTTP 429", "error connecting to api.github.com"):
+            (self.tmp / "count").unlink(missing_ok=True)
+            self.fail_first(1, error)
+            self.assertEqual(restore.gh_json("repos/x", sleep=self.sleeps.append), {"ok": 1}, error)
+            self.assertEqual(self.calls(), 2, error)
+
+    def test_client_errors_are_not_retried(self):
+        self.fail_first(5, "gh: Not Found (HTTP 404)")
+        with self.assertRaises(restore.GhError):
+            restore.gh_json("repos/x", sleep=self.sleeps.append)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.calls(), 1)
+
+    def test_retries_are_bounded(self):
+        self.fail_first(100)
+        with self.assertRaises(restore.GhError) as caught:
+            restore.gh_json("repos/x", sleep=self.sleeps.append)
+        self.assertIn("HTTP 503", str(caught.exception))
+        self.assertEqual(self.sleeps, [5, 10, 20])
+        self.assertEqual(self.calls(), restore.ATTEMPTS)
+
+    def test_download_retry_discards_the_failed_body(self):
+        self.fail_first(1)
+        os.environ["FAKE_GH_BODY"] = "corpus"
+        out = self.tmp / "corpus.zip"
+        sha256 = restore.download("repos/x/zip", out, 1 << 20, sleep=self.sleeps.append)
+        self.assertEqual(out.read_bytes(), b"corpus")
+        self.assertEqual(sha256, hashlib.sha256(b"corpus").hexdigest())
+        self.assertEqual(self.sleeps, [5])
 
 
 if __name__ == "__main__":
