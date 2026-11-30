@@ -2,8 +2,8 @@
 //!
 //! Measures event_count and temporal correlation performance, end-to-end
 //! throughput with mixed detection + correlation, state map pressure from
-//! many unique group keys, percentile/median checks over large windows, and
-//! chained correlations that carry events up the chain.
+//! many unique group keys, percentile/median and distinct-value checks over
+//! large windows, and chained correlations that carry events up the chain.
 
 mod datagen;
 
@@ -461,6 +461,85 @@ level: high
 }
 
 // ---------------------------------------------------------------------------
+// Benchmark: value_count over large windows
+// ---------------------------------------------------------------------------
+
+fn bench_correlation_value_count_window(c: &mut Criterion) {
+    let mut group = c.benchmark_group("correlation_value_count_window");
+    group.sample_size(20);
+
+    // One group fed one event per second into a sliding window of `size`
+    // seconds, after a warm-up that fills the window. `distinct` events each
+    // carry a new user; `repeated` events cycle through ten users.
+    let yaml = |size: usize| {
+        format!(
+            r#"
+title: Login
+id: bench-login-001
+logsource:
+    product: auth
+detection:
+    selection:
+        EventType: 'login'
+    condition: selection
+level: low
+---
+title: Password Spray
+id: corr-spray-001
+correlation:
+    type: value_count
+    rules:
+        - bench-login-001
+    group-by:
+        - Host
+    timespan: {size}s
+    condition:
+        field: User
+        gte: 1000000
+level: high
+"#
+        )
+    };
+
+    let n_events = 1_000usize;
+    for (label, distinct) in [("distinct", true), ("repeated", false)] {
+        for size in [1_000usize, 5_000] {
+            let user = |i: usize| {
+                if distinct {
+                    format!("user{i}")
+                } else {
+                    format!("user{}", i % 10)
+                }
+            };
+            let event = |i: usize| serde_json::json!({"EventType": "login", "Host": "dc-01", "User": user(i)});
+            let collection = parse_sigma_yaml(&yaml(size)).unwrap();
+            let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+            engine.add_collection(&collection).unwrap();
+            let mut ts = 1_000_000i64;
+            for i in 0..size {
+                let _ = engine.process_event_at(&JsonEvent::owned(event(i)), ts);
+                ts += 1;
+            }
+            let event_values: Vec<serde_json::Value> = (size..size + n_events).map(event).collect();
+            let events: Vec<JsonEvent> = event_values.iter().map(JsonEvent::borrow).collect();
+
+            group.throughput(criterion::Throughput::Elements(n_events as u64));
+            group.bench_with_input(BenchmarkId::new(label, size), &events, |b, events| {
+                b.iter(|| {
+                    for event in events {
+                        let result = engine.process_event_at(black_box(event), ts);
+                        black_box(&result);
+                        ts += 1;
+                    }
+                });
+            });
+        }
+    }
+
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Benchmark: tenant-keyed correlation state
 // ---------------------------------------------------------------------------
 
@@ -712,6 +791,7 @@ criterion_group!(
     bench_correlation_state_pressure,
     bench_correlation_window_modes,
     bench_correlation_numeric_window,
+    bench_correlation_value_count_window,
     bench_correlation_tenants,
     bench_correlation_chained_events,
     bench_correlation_absence,

@@ -56,7 +56,7 @@ detection:
   condition: selection
 ```
 
-An empty watchlist matches nothing. A value that is pushed, replaced, or deleted rebuilds the rules that reference the source. The HTTP call returns before that rebuild finishes. Expect the new set to be in effect within about a second, and an expiry to take effect within about 10 seconds of the sweeper.
+An empty watchlist matches nothing. Each indicator matches only its own text, so a pushed `*` matches a literal asterisk, not every event, and `\\fileserver\share` matches that UNC path. A source that should hold Sigma patterns sets `wildcards: true`. {{ added "unreleased" }} A value that is pushed, replaced, or deleted rebuilds the rules that reference the source. The HTTP call returns before that rebuild finishes. Expect the new set to be in effect within about a second, and an expiry to take effect within about 10 seconds of the sweeper.
 
 Each change answers with a `revision`, and `GET /api/v1/sources/<id>/indicators` reports `applied_revision` and `pending`: once `applied_revision` reaches your change's revision, the source cache that rule rebuilds and lookup enrichers read holds it. The refresh a change asks for is never dropped, and a change made while the source is resolving is picked up by one more resolve. Watchlists resolve from memory and do not wait for the slots that network sources share, so sources that are slow or never answer do not delay a push. A change still pending after 30 seconds is logged, and `rsigma_watchlist_refresh_pending` and `rsigma_watchlist_refresh_delay_seconds` track the wait. {{ added "unreleased" }}
 
@@ -142,7 +142,7 @@ sources:
       observables: [ipv4, domain]
 ```
 
-`${source.ti.ipv4}` is the sorted address list. Values in those arrays escape `\`, `*`, and `?`, so a Sigma `|expand` comparison stays exact. `${source.ti.indicators}` is the metadata map, keyed by the raw value. A lookup enricher can read one entry with `extract: '.indicators."${detection.fields.DestinationIp}"'`.
+`${source.ti.ipv4}` is the sorted address list. The pipeline escapes `\`, `*`, and `?` in each value it splices in, as for every source, so a Sigma `|expand` comparison stays exact. {{ added "unreleased" }} `${source.ti.indicators}` is the metadata map, keyed by the raw value. A lookup enricher can read one entry with `extract: '.indicators."${detection.fields.DestinationIp}"'`.
 
 The first poll reads the collection. Later polls ask only for objects added since the last page. One poll reads a bounded number of pages. When the collection is larger, the daemon logs a warning and the next refresh continues from the last page's added date, so give a large collection a `refresh` duration rather than `once`. A poll that repeats its cursor, or that answers 416 for the same filter, fails instead of running without a bound. A failed poll keeps the previous value. The cursor is not stored, so a restart reads the collection again. An indicator stays in the value until the refresh after its `valid_until`. Indicators cut by the cap stay in memory up to twice the cap, so a freed slot can be filled from them. Expired and revoked ids are remembered only so an older copy cannot return.
 

@@ -439,6 +439,17 @@ impl RuntimeEngine {
         }
     }
 
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, summed across engine variants.
+    pub fn take_correlation_window_truncations(&mut self) -> u64 {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.take_window_truncations(),
+            EngineVariant::Routed(router) => router.take_window_truncations(),
+            EngineVariant::Rulesets(engines) => engines.take_window_truncations(),
+        }
+    }
+
     /// Events skipped by `require_tenant` since the previous call, summed across
     /// engine variants.
     pub fn take_untenanted_skipped(&mut self) -> u64 {
@@ -1483,7 +1494,8 @@ async fn resolve_pipelines_async(
     let mut resolved_pipelines = Vec::with_capacity(pipelines.len());
     for pipeline in pipelines {
         if pipeline.is_dynamic() {
-            let mut expanded = TemplateExpander::expand(pipeline, &resolved_data);
+            let mut expanded =
+                TemplateExpander::expand_with_sources(pipeline, &resolved_data, external);
             sources::include::expand_includes(
                 &mut expanded,
                 &resolved_data,
@@ -1621,6 +1633,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }];
 
         let mut engine = RuntimeEngine::new(
@@ -1672,6 +1685,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]);
 
         let err = engine
@@ -1730,6 +1744,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }
     }
 
@@ -1923,6 +1938,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]
     }
 

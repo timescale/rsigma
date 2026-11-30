@@ -45,11 +45,42 @@ For full event extraction details and array-unwrap semantics, see [Evaluating Ru
 
 ## Syslog
 
-Both RFC 3164 (BSD) and RFC 5424 are supported. The parser produces a flat key/value map with fields like `facility`, `severity`, `hostname`, `appname`, `procid`, `msgid`, `message`. Custom structured-data elements from RFC 5424 become keys with their identifier as prefix.
+Both RFC 3164 (BSD) and RFC 5424 are supported.
 
 ```bash
 tail -f /var/log/syslog | rsigma engine eval -r rules/ --input-format syslog
 ```
+
+### Header fields
+
+The header fields are readable under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "unreleased" }}
+
+| Field | From |
+|-------|------|
+| `syslog.timestamp` | The header timestamp, RFC 3339 |
+| `syslog.hostname` | HOSTNAME |
+| `syslog.appname` | APP-NAME (RFC 5424) or the tag (RFC 3164) |
+| `syslog.procid` | PROCID or the PID in the tag |
+| `syslog.msgid` | MSGID |
+| `syslog.facility`, `syslog.severity` | The priority value |
+| `syslog.sd.<id>.<param>` | Each RFC 5424 structured-data parameter |
+
+The message body can neither replace these fields nor supply one the header lacks, so a rule on `syslog.hostname` or `syslog.appname`, and a correlation grouped on them, behaves the same for every body shape. A repeated structured-data parameter keeps its first value.
+
+Each body shape also keeps the names it had before:
+
+- **Plain body:** `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, each structured-data parameter as `<id>.<param>`, and the body as `_raw`. A structured-data parameter whose `<id>.<param>` would be a `syslog.*` header name (an element with ID `syslog` and a parameter named after a header field, or an ID starting with `syslog.sd.`) is kept only as `syslog.sd.<id>.<param>`. The retained event holds these fields plus the `syslog.*` names. {{ added "unreleased" }}
+- **JSON body:** the body's own fields, plus `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` for each header value present.
+
+On a JSON body, only body content that collides with a header value moves to `body.<key>`; every other body key stays where it is: {{ added "unreleased" }}
+
+- A top-level `syslog.<field>` key (one of the seven header fields above) or `syslog.sd.<...>` key moves, so `{"syslog.hostname": "x"}` becomes `body.syslog.hostname`.
+- The `<field>` and `sd` members of a top-level `syslog` object move under `body.syslog.<member>`; its other members stay, so `{"syslog": {"note": "x"}}` still reads as `syslog.note`.
+- A top-level `syslog_<field>` or `sd.<id>.<param>` key moves only when the header writes that name: with a HOSTNAME in the header, `{"syslog_hostname": "x"}` becomes `body.syslog_hostname`, and without one it stays as it was.
+
+So the `syslog.*` names hold the header's values or nothing, and the older names hold the header's value whenever the header has one. Before, a JSON body field with an older name won over the header. New rules should use the `syslog.*` names, which work for both body shapes.
+
+Correlation windows are timed as before: a plain body by its header `timestamp`, and a JSON body by its own timestamp fields (see [Timestamp extraction](#timestamp-extraction)). Add `--timestamp-field syslog.timestamp` to time both shapes by the relay's header.
 
 ### Timezone handling
 
@@ -91,6 +122,8 @@ Build with the `logfmt` feature:
 cargo install --locked rsigma --features logfmt
 ```
 
+A key that appears more than once keeps its first value, for rules, for the retained event, and for selectors and templates alike. The daemon counts the dropped repeats in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
+
 Auto-detect does not consider logfmt because the format is ambiguous against plain text. Pass `--input-format logfmt` explicitly.
 
 ## CEF/ArcSight (feature-gated)
@@ -105,6 +138,8 @@ The parser produces:
 
 - `cef_version`, `deviceVendor`, `deviceProduct`, `deviceVersion`, `signatureId`, `name`, and `severity` (the seven header fields).
 - Every extension key/value pair as a top-level field.
+
+An extension never replaces a header field: an extension named `name`, `severity`, or another header field name is dropped, and a repeated extension key keeps its first value. Rules, the retained event, selectors, and templates all see the same value, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
 
 In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "unreleased" }}
 
@@ -206,6 +241,8 @@ LogRecord fields are flattened into a JSON event:
 
 Key-value map bodies are flattened to top-level fields so a Sigma rule against `EventID` works against an OTLP log whose `body` is `{"EventID": 4625, ...}`.
 
+A body map key or attribute that collides with a field the record writes, with a resource attribute path, or with `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a resource or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "unreleased" }}
+
 Build with `daemon-otlp`:
 
 ```bash
@@ -216,13 +253,13 @@ For agent configurations (Alloy, Vector, Fluent Bit, OpenTelemetry Collector), s
 
 ## Plain text
 
-The fallback. Each line wraps as a `PlainEvent` that supports keyword-only matching. Use this when your inputs are unstructured log lines and rules use field-less `keywords:` blocks.
+The fallback. Each line wraps as a `PlainEvent`, for keyword matching. Use this when your inputs are unstructured log lines and rules use field-less `keywords:` blocks.
 
 ```bash
 rsigma engine eval -r rules/ --input-format plain < unstructured.log
 ```
 
-Plain text is the fastest format because there is no structured parsing. Lines are evaluated against rules that use keyword detection only; rules with field-based selections never match plain text events because there are no fields to match against.
+Plain text is the fastest format because there is no structured parsing. Keywords match anywhere in the line. The line is also the field `_raw`, as on a syslog event with a plain body, so a selection on `_raw` matches it, and the retained event, selectors, and templates read the same value. Every other field is absent. {{ added "unreleased" }}
 
 ## Auto-detect
 

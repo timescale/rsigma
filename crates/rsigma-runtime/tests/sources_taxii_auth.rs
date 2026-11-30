@@ -44,6 +44,7 @@ fn source(url: &str, auth: TaxiiAuthConfig) -> DynamicSource {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     }
 }
 

@@ -40,6 +40,7 @@ fn registry(max: usize) -> WatchlistRegistry {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     }])
 }
 
@@ -78,6 +79,7 @@ fn loaded(count: usize) -> LogProcessor {
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         };
         resolver.resolve(&source).await.unwrap();
 

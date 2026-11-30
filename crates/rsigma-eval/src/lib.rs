@@ -139,7 +139,7 @@ pub use engine::{Engine, apply_filters};
 pub use error::{EvalError, Result};
 pub use event::{
     Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent, KvEvent, MapEvent, MappedEvent,
-    PlainEvent,
+    PlainEvent, json_field,
 };
 pub use exemplar::{
     ExemplarReport, ExemplarResult, ExemplarRunError, MissingExemplars, run_exemplars,

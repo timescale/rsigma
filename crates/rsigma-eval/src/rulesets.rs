@@ -646,6 +646,19 @@ impl RulesetEngines {
             .sum()
     }
 
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, summed across units.
+    pub fn take_window_truncations(&mut self) -> u64 {
+        self.units
+            .iter_mut()
+            .map(|unit| match &mut unit.engine {
+                UnitEngine::Detection(_) => 0,
+                UnitEngine::Correlation(engine) => engine.take_window_truncations(),
+                UnitEngine::Routed(router) => router.take_window_truncations(),
+            })
+            .sum()
+    }
+
     /// Events skipped by `require_tenant` since the previous call, summed across
     /// units.
     pub fn take_untenanted_skipped(&mut self) -> u64 {

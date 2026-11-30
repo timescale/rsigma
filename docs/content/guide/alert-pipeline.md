@@ -139,7 +139,7 @@ The fingerprint is built from selectors over the `EvaluationResult` namespace:
 |----------|-------------|
 | `rule` | the rule id, falling back to the rule title |
 | `level` | the severity, lowercased (`high`, `critical`, ...) |
-| `event.<path>` | a dotted path into the retained event JSON (requires a retained event; see below) |
+| `event.<path>` | a field of the retained event JSON, looked up the way rules look it up: a literal dotted key (`"actor.id"`) first, then the nested path, following arrays and `name[N]` indices (requires a retained event; see below) {{ added "unreleased" }} |
 | `match.<field>` | a matched field value (detection results only) |
 | `enrichment.<path>` | a dotted path into `enrichments` (so [enrichers](enrichers.md) can supply fingerprint fields) |
 | `correlation.group_key.<field>` | a group-by value (correlation results only) |

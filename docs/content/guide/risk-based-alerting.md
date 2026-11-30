@@ -45,7 +45,7 @@ When an `incident:` block is configured, a per-entity sliding-window accumulator
 
 The incident is one flat NDJSON object disambiguated by a `risk_incident_id` (UUIDv4). It carries the entity, the window score, the contributing tactics and sources, the window bounds, the `trigger` (`score` or `tactic_count`), and the top contributing detections (`include: refs` for lightweight references, the default, or `include: results` for full event-stripped results), bounded by the caps. It is delivered through the same sink path as the alert pipeline's incidents, optionally to a dedicated NATS subject.
 
-The window score and the tactic, source, and result counts are exact over the window. Each entity folds its contributions into time buckets, one second wide for a window of up to 1440 seconds and `window / 1440` seconds wide for a longer one, and a bucket leaves the window when its newest contribution does. On a `24h` window, a contribution can keep counting for up to a minute after it passes the window edge, and it never stops counting early. {{ added "unreleased" }}
+The window score and the tactic, source, and result counts are exact over the window, for any window length: a contribution stops counting on the second it passes the window edge. Each entity keeps its risk sum and contribution count per second that had contributions, and the newest contribution time of each tactic and source, so its state holds at most one small entry per second of the window with contributions. {{ added "unreleased" }}
 
 Three caps bound memory:
 
@@ -112,7 +112,7 @@ Point the daemon at it with `--risk /etc/rsigma/risk.yml` or `daemon.risk: /etc/
 
 When `--state-db` is set, a versioned risk snapshot is saved to the SQLite store in its own `rsigma_risk_state` table on the periodic and shutdown hooks beside the correlation and alert-pipeline snapshots, and restored on boot with window-aware pruning (contributions already past the window are dropped, entities left empty are skipped). `--clear-state` skips the restore and `--keep-state` forces it, matching the other state domains; a snapshot written by a newer release starts fresh with a warning.
 
-The snapshot holds each entity's window buckets as well as its samples, so the score and counts after a restart match those before it. A snapshot from an earlier release holds only the samples, and the restored aggregates are rebuilt from them. A restore that would exceed `max_open_entities` or a tenant's quota keeps the highest-ranked entities, in the same order the caps use. {{ added "unreleased" }}
+The snapshot holds each entity's per-second window aggregates as well as its samples, so the score and counts after a restart match those before it. A snapshot from an earlier release holds only the samples, and the restored aggregates are rebuilt from them. A restore that would exceed `max_open_entities` or a tenant's quota keeps the highest-ranked entities, in the same order the caps use. {{ added "unreleased" }}
 
 ## Observability
 

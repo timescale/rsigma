@@ -273,63 +273,117 @@ fn random_salt() -> [u8; 16] {
 
 /// Deterministic, salted field redactor.
 ///
-/// Each configured dotted path is navigated with the same object-key /
-/// numeric-index semantics as the enrichment template engine, with one
-/// deliberate divergence: when a non-numeric segment meets an array, the path
-/// fans out to every element (fail-closed, so a fixture never leaks one array
-/// element). Each matched leaf is replaced with
+/// Each configured path redacts every value the matcher would read for that
+/// field name: a top-level key equal to the whole path (`"user.email"` as one
+/// key), and the nested path, with `name[N]` indices. A numeric segment that
+/// meets an array also indexes it, as the enrichment templates read it, and a
+/// non-numeric segment that meets an array fans out to every element
+/// (fail-closed, so a fixture never leaks one array element). Each matched
+/// leaf is replaced with
 /// `rsigma:redacted:<16 hex chars of SHA-256(salt || canonical value)>`, so
 /// equal inputs map to equal tokens within a session (preserving correlation
 /// cardinality on replay) while the per-session salt blocks dictionary
 /// reversal and cross-fixture linkage.
 pub(crate) struct Redactor {
-    paths: Vec<Vec<String>>,
+    paths: Vec<(String, Vec<Step>)>,
     salt: [u8; 16],
+}
+
+/// One step of a redaction path.
+enum Step {
+    /// An object key; on an array, a numeric key is an index and any other
+    /// key fans out to every element.
+    Key(String),
+    /// A positional `[N]` index, negative from the end.
+    Index(i64),
+}
+
+/// Parse a field path the way the matcher does: dot-separated segments, each
+/// a key optionally followed by `[N]` index groups, with `\[` and `\]`
+/// escaping literal brackets.
+fn parse_steps(path: &str) -> Vec<Step> {
+    use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
+    let mut steps = Vec::new();
+    for part in path.split('.') {
+        let indices = first_unescaped(part, b'[').and_then(|pos| {
+            let mut out = Vec::new();
+            let mut rest = &part[pos..];
+            while !rest.is_empty() {
+                let inner = rest.strip_prefix('[')?;
+                let close = inner.find(']')?;
+                out.push(inner[..close].parse::<i64>().ok()?);
+                rest = &inner[close + 1..];
+            }
+            Some((pos, out))
+        });
+        match indices {
+            Some((pos, indices)) => {
+                if pos > 0 {
+                    steps.push(Step::Key(unescape_brackets(&part[..pos]).into_owned()));
+                }
+                steps.extend(indices.into_iter().map(Step::Index));
+            }
+            None => steps.push(Step::Key(unescape_brackets(part).into_owned())),
+        }
+    }
+    steps
 }
 
 impl Redactor {
     pub(crate) fn new(paths: &[String], salt: [u8; 16]) -> Self {
-        let paths = paths
-            .iter()
-            .map(|p| p.split('.').map(str::to_string).collect())
-            .collect();
+        let paths = paths.iter().map(|p| (p.clone(), parse_steps(p))).collect();
         Self { paths, salt }
     }
 
     pub(crate) fn redact(&self, value: &mut serde_json::Value) {
-        for path in &self.paths {
-            redact_at(value, path, &self.salt);
+        for (path, steps) in &self.paths {
+            let walk_reads_the_same_key =
+                matches!(steps.as_slice(), [Step::Key(key)] if key == path);
+            if !walk_reads_the_same_key
+                && let Some(flat) = value.as_object_mut().and_then(|map| map.get_mut(path))
+            {
+                *flat = token(flat, &self.salt);
+            }
+            redact_at(value, steps, &self.salt);
         }
     }
 }
 
-fn redact_at(value: &mut serde_json::Value, segments: &[String], salt: &[u8; 16]) {
+fn redact_at(value: &mut serde_json::Value, steps: &[Step], salt: &[u8; 16]) {
     use serde_json::Value;
-    match segments.split_first() {
+    let Some((step, rest)) = steps.split_first() else {
         // Path fully consumed: this is the leaf to redact.
-        None => *value = token(value, salt),
-        Some((seg, rest)) => match value {
-            Value::Object(map) => {
-                if let Some(child) = map.get_mut(seg.as_str()) {
+        *value = token(value, salt);
+        return;
+    };
+    match (step, value) {
+        (Step::Key(key), Value::Object(map)) => {
+            if let Some(child) = map.get_mut(key.as_str()) {
+                redact_at(child, rest, salt);
+            }
+            // A path that resolves to nothing is a no-op.
+        }
+        (Step::Key(key), Value::Array(arr)) => {
+            if let Ok(idx) = key.parse::<usize>() {
+                if let Some(child) = arr.get_mut(idx) {
                     redact_at(child, rest, salt);
                 }
-                // A path that resolves to nothing is a no-op.
-            }
-            Value::Array(arr) => {
-                if let Ok(idx) = seg.parse::<usize>() {
-                    if let Some(child) = arr.get_mut(idx) {
-                        redact_at(child, rest, salt);
-                    }
-                } else {
-                    // Non-numeric segment meets an array: fan out to every
-                    // element and apply the same segment to each (fail-closed).
-                    for elem in arr.iter_mut() {
-                        redact_at(elem, segments, salt);
-                    }
+            } else {
+                // Non-numeric segment meets an array: fan out to every
+                // element and apply the same segment to each (fail-closed).
+                for elem in arr.iter_mut() {
+                    redact_at(elem, steps, salt);
                 }
             }
-            _ => {}
-        },
+        }
+        (Step::Index(index), Value::Array(arr)) => {
+            let len = arr.len() as i64;
+            let idx = if *index < 0 { len + index } else { *index };
+            if let Some(child) = usize::try_from(idx).ok().and_then(|i| arr.get_mut(i)) {
+                redact_at(child, rest, salt);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -398,6 +452,39 @@ mod tests {
         let out = redact(&["ips.0"], json!({"ips": ["1.1.1.1", "2.2.2.2"]}));
         assert_eq!(out["ips"][0], serde_json::Value::String(tok("1.1.1.1")));
         assert_eq!(out["ips"][1], "2.2.2.2");
+    }
+
+    #[test]
+    fn a_flat_dotted_key_is_redacted_with_the_nested_path() {
+        let out = redact(
+            &["user.email"],
+            json!({"user.email": "flat@x", "user": {"email": "nested@x"}}),
+        );
+        assert_eq!(out["user.email"], serde_json::Value::String(tok("flat@x")));
+        assert_eq!(
+            out["user"]["email"],
+            serde_json::Value::String(tok("nested@x"))
+        );
+    }
+
+    #[test]
+    fn bracket_indices_follow_the_matcher() {
+        let out = redact(
+            &["hosts[1].ip", "tags[-1]", r"odd\[0\]"],
+            json!({
+                "hosts": [{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}],
+                "tags": ["a", "b"],
+                "odd[0]": "literal"
+            }),
+        );
+        assert_eq!(out["hosts"][0]["ip"], "10.0.0.1");
+        assert_eq!(
+            out["hosts"][1]["ip"],
+            serde_json::Value::String(tok("10.0.0.2"))
+        );
+        assert_eq!(out["tags"][0], "a");
+        assert_eq!(out["tags"][1], serde_json::Value::String(tok("b")));
+        assert_eq!(out["odd[0]"], serde_json::Value::String(tok("literal")));
     }
 
     #[test]

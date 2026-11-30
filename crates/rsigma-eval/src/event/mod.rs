@@ -14,8 +14,8 @@ mod mapped;
 mod number;
 mod plain;
 
-pub use json::JsonEvent;
 pub(crate) use json::resolve_array_index;
+pub use json::{JsonEvent, json_field};
 pub use kv::KvEvent;
 pub use map::MapEvent;
 pub use mapped::MappedEvent;
@@ -390,8 +390,9 @@ impl KeyWalker<'_, '_> {
     }
 }
 
-/// Visit flat field names (no nesting) within `budget`.
-pub(crate) fn visit_flat_field_keys<'a>(
+/// Visit flat field names (no nesting) within `budget`, the way
+/// [`Event::visit_field_keys`] does for a flat event.
+pub fn visit_flat_field_keys<'a>(
     keys: impl IntoIterator<Item = &'a str>,
     budget: &FieldKeyBudget,
     visit: &mut impl FnMut(&'a str),

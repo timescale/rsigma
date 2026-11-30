@@ -333,6 +333,7 @@ async fn resolver_file_source_end_to_end() {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     let resolver = DefaultSourceResolver::new();
@@ -365,6 +366,7 @@ async fn resolver_use_cached_on_failure() {
         on_error: ErrorPolicy::UseCached,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     let result = resolver.resolve(&source).await.unwrap();
@@ -391,6 +393,7 @@ async fn resolver_use_default_on_failure() {
         on_error: ErrorPolicy::UseDefault,
         required: true,
         default: Some(default_val),
+        wildcards: false,
     };
 
     let result = resolver.resolve(&source).await.unwrap();
@@ -414,6 +417,7 @@ async fn resolver_fail_policy_returns_error() {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     let result = resolver.resolve(&source).await;
@@ -469,6 +473,7 @@ vars:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         },
         DynamicSource {
             id: "env_config".to_string(),
@@ -483,6 +488,7 @@ vars:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         },
     ];
 

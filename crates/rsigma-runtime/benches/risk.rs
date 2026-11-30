@@ -6,7 +6,9 @@
 //! Low cardinality is the hot, single-entity accumulation case; high
 //! cardinality exercises the many-distinct-entities store path. The capped
 //! groups measure a full entity store taking new entities and one entity
-//! taking more contributions than it keeps samples for.
+//! taking more contributions than it keeps samples for. The long-window group
+//! measures one entity whose `24h` window holds a contribution every second,
+//! so each new contribution also expires one.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -142,5 +144,33 @@ fn bench_risk_caps(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_risk, bench_risk_caps);
+fn bench_risk_long_window(c: &mut Criterion) {
+    let mut group = c.benchmark_group("risk_long_window");
+    group.sample_size(10);
+    let layer = parse_risk_config(
+        "score:\n  level_scores:\n    high: 40\n\
+         objects:\n  - type: src_ip\n    selector: match.SourceIp\n\
+         incident:\n  score_threshold: 1000000000\n  window: 24h\n",
+    )
+    .unwrap();
+    let window = 86_400usize;
+    let fill: Vec<ProcessResult> = (0..window)
+        .map(|_| vec![detection("10.0.0.1", Level::High)])
+        .collect();
+    let more = batch(1);
+    group.bench_function("full_window_one_entity", |b| {
+        b.iter_batched(
+            || {
+                let mut state = RiskState::default();
+                run(&layer, &mut state, &fill, 0);
+                state
+            },
+            |mut state| run(&layer, &mut state, &more, window as i64),
+            BatchSize::LargeInput,
+        );
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_risk, bench_risk_caps, bench_risk_long_window);
 criterion_main!(benches);

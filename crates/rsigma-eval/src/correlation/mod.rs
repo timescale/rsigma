@@ -5,6 +5,7 @@
 
 mod buffers;
 mod compiler;
+mod distinct;
 mod keys;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ use buffers::FullEntry;
 pub use buffers::{EventBuffer, EventRef, EventRefBuffer};
 pub(crate) use buffers::{RefEntry, Retained};
 pub use compiler::compile_correlation;
+pub use distinct::DistinctValues;
 pub use keys::GroupKey;
 pub(crate) use types::CompiledAbsence;
 pub use types::{CompiledCondition, CompiledCorrelation, GroupByField};

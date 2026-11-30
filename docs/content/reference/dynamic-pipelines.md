@@ -74,6 +74,12 @@ vars:
 
 Source references expand only in `vars:` and `include:`. Typed transformation fields such as `add_condition.conditions.<field>` do not expand `${source.*}` directly. Bind the source to `vars:` and use `value_placeholders` instead.
 
+### Source values match literally
+
+A `vars:` value is Sigma value text, where `*` and `?` are wildcards and `\` escapes them. Every value spliced in from a source has `\`, `*`, and `?` escaped, in whole-value and inline substitution alike, so it matches only identical text: a watchlist entry of `*` matches only a literal asterisk, a URL with `?` in its query string matches only that URL, and a UNC path such as `\\host\share` matches the same text. The pipeline's own text around an inline reference keeps its wildcards, so `"*-${source.env.suffix}"` still matches any prefix. {{ added "unreleased" }}
+
+A source whose values are meant as Sigma patterns sets `wildcards: true` (see [Dynamic Sources](dynamic-sources.md#schema)), and its values are spliced in unchanged. TAXII and `format: stix` sources escape their observable arrays themselves, so their values are spliced in as built. The cached value that `lookup` enrichers read is the source data as resolved either way. {{ added "unreleased" }}
+
 ## Include directives
 
 A source that resolves to a JSON array of transformation objects can supply pipeline transformations:

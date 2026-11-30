@@ -63,46 +63,7 @@ impl<'a> Event for JsonEvent<'a> {
     /// [`EventValue::Array`] so the matcher applies any-member semantics
     /// (rather than only testing the first element).
     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
-        let value: &Value = &self.inner;
-
-        if let Some(obj) = value.as_object() {
-            if let Some(v) = obj.get(path) {
-                return Some(EventValue::from(v));
-            }
-
-            if path.contains('.') || path.contains('[') || path.contains('\\') {
-                // Most candidate-index probes miss. If the first path segment
-                // is absent at the root, skip path parsing and traversal.
-                if let Some(root) = path_root_key(path)
-                    && !obj.contains_key(root.as_ref())
-                {
-                    return None;
-                }
-                let ops = parse_path_ops(path);
-                let mut collected: Vec<EventValue<'_>> = Vec::new();
-                collect_by_ops(value, &ops, &mut collected);
-                return match collected.len() {
-                    0 => None,
-                    1 => collected.pop(),
-                    _ => Some(EventValue::Array(collected)),
-                };
-            }
-
-            return None;
-        }
-
-        if path.contains('.') || path.contains('[') || path.contains('\\') {
-            let ops = parse_path_ops(path);
-            let mut collected: Vec<EventValue<'_>> = Vec::new();
-            collect_by_ops(value, &ops, &mut collected);
-            return match collected.len() {
-                0 => None,
-                1 => collected.pop(),
-                _ => Some(EventValue::Array(collected)),
-            };
-        }
-
-        None
+        json_field(&self.inner, path)
     }
 
     fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
@@ -174,6 +135,45 @@ impl<'a> Event for JsonEvent<'a> {
 
     fn has_any_field(&self) -> bool {
         super::json_has_any_field(&self.inner)
+    }
+}
+
+/// Look up a field in a JSON value the way the matcher does.
+///
+/// A literal key equal to the whole path wins (`"actor.id"` as one key),
+/// then the path is walked as dot-separated segments with positional
+/// `name[N]` indices. A segment that crosses an array follows every element:
+/// one hit is returned as-is, several as an [`EventValue::Array`].
+///
+/// Every surface that reads an event field by name (alert-pipeline and risk
+/// selectors, enrichment templates) uses this function, so it resolves the
+/// same value a rule matched on.
+pub fn json_field<'a>(value: &'a Value, path: &str) -> Option<EventValue<'a>> {
+    let nested = |path: &str| path.contains('.') || path.contains('[') || path.contains('\\');
+    if let Some(obj) = value.as_object() {
+        if let Some(v) = obj.get(path) {
+            return Some(EventValue::from(v));
+        }
+        if !nested(path) {
+            return None;
+        }
+        // Most candidate-index probes miss. If the first path segment is
+        // absent at the root, skip path parsing and traversal.
+        if let Some(root) = path_root_key(path)
+            && !obj.contains_key(root.as_ref())
+        {
+            return None;
+        }
+    } else if !nested(path) {
+        return None;
+    }
+    let ops = parse_path_ops(path);
+    let mut collected: Vec<EventValue<'_>> = Vec::new();
+    collect_by_ops(value, &ops, &mut collected);
+    match collected.len() {
+        0 => None,
+        1 => collected.pop(),
+        _ => Some(EventValue::Array(collected)),
     }
 }
 

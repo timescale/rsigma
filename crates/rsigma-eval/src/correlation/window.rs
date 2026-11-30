@@ -4,6 +4,7 @@ use rsigma_parser::{ConditionExpr, CorrelationType, WindowMode};
 use serde::Serialize;
 
 use super::CompiledCondition;
+use super::distinct::DistinctValues;
 
 // =============================================================================
 // Window State
@@ -18,8 +19,9 @@ use super::CompiledCondition;
 pub enum WindowState {
     /// For `event_count`: timestamps of matching events.
     EventCount { timestamps: VecDeque<i64> },
-    /// For `value_count`: (timestamp, field_value) pairs.
-    ValueCount { entries: VecDeque<(i64, String)> },
+    /// For `value_count`: each distinct field value with the newest time it
+    /// was seen.
+    ValueCount(DistinctValues),
     /// For `temporal` / `temporal_ordered`: rule_ref -> list of hit timestamps.
     Temporal {
         rule_hits: HashMap<String, VecDeque<i64>>,
@@ -82,9 +84,7 @@ impl WindowState {
             CorrelationType::EventCount => WindowState::EventCount {
                 timestamps: VecDeque::new(),
             },
-            CorrelationType::ValueCount => WindowState::ValueCount {
-                entries: VecDeque::new(),
-            },
+            CorrelationType::ValueCount => WindowState::ValueCount(DistinctValues::default()),
             CorrelationType::Temporal | CorrelationType::TemporalOrdered => WindowState::Temporal {
                 rule_hits: HashMap::new(),
             },
@@ -120,11 +120,7 @@ impl WindowState {
                     timestamps.pop_front();
                 }
             }
-            WindowState::ValueCount { entries } => {
-                while entries.front().is_some_and(|(t, _)| *t < cutoff) {
-                    entries.pop_front();
-                }
-            }
+            WindowState::ValueCount(values) => values.evict(cutoff),
             WindowState::Temporal { rule_hits } => {
                 for timestamps in rule_hits.values_mut() {
                     while timestamps.front().is_some_and(|&t| t < cutoff) {
@@ -160,7 +156,7 @@ impl WindowState {
     pub fn is_empty(&self) -> bool {
         match self {
             WindowState::EventCount { timestamps } => timestamps.is_empty(),
-            WindowState::ValueCount { entries } => entries.is_empty(),
+            WindowState::ValueCount(values) => values.is_empty(),
             WindowState::Temporal { rule_hits } => rule_hits.is_empty(),
             WindowState::NumericAgg { entries } => entries.is_empty(),
             WindowState::Absence {
@@ -203,7 +199,7 @@ impl WindowState {
     pub fn latest_timestamp(&self) -> Option<i64> {
         match self {
             WindowState::EventCount { timestamps } => timestamps.back().copied(),
-            WindowState::ValueCount { entries } => entries.back().map(|(t, _)| *t),
+            WindowState::ValueCount(values) => values.latest(),
             WindowState::Temporal { rule_hits } => {
                 rule_hits.values().filter_map(|ts| ts.back().copied()).max()
             }
@@ -228,7 +224,7 @@ impl WindowState {
     pub fn earliest_timestamp(&self) -> Option<i64> {
         match self {
             WindowState::EventCount { timestamps } => timestamps.front().copied(),
-            WindowState::ValueCount { entries } => entries.front().map(|(t, _)| *t),
+            WindowState::ValueCount(values) => values.earliest(),
             WindowState::Temporal { rule_hits } => rule_hits
                 .values()
                 .filter_map(|ts| ts.front().copied())
@@ -248,23 +244,26 @@ impl WindowState {
         }
     }
 
-    /// Enforce a per-group entry cap by dropping the oldest entries.
+    /// Enforce a per-group entry cap by dropping the oldest entries, and
+    /// return how many in-window entries were dropped.
     ///
     /// `cap` is the maximum number of retained entries (clamped to at least
-    /// 1). For temporal state the cap applies to each referenced rule's hit
-    /// deque independently, since the deques are what grow with event rate.
+    /// 1). For `value_count` an entry is a distinct value, so repeats of a
+    /// value never fill the cap. For temporal state the cap applies to each
+    /// referenced rule's hits independently, and hits in the same second are
+    /// already one entry.
     ///
-    /// When `preserve_front` is set (session windows), the oldest entry is
-    /// kept and truncation happens behind it: the front entry anchors the
-    /// session's total-span cap (`timespan`), so dropping it would silently
-    /// let the session extend past the cap. Truncation can only under-count;
-    /// it never extends a window.
-    pub fn truncate_oldest(&mut self, cap: usize, preserve_front: bool) {
+    /// When `preserve_front` is set (session windows), the session's start
+    /// is kept: the oldest entry anchors the session's total-span cap
+    /// (`timespan`), so dropping it would silently let the session extend
+    /// past the cap. Truncation can only under-count; it never extends a
+    /// window.
+    pub fn truncate_oldest(&mut self, cap: usize, preserve_front: bool) -> usize {
         let cap = cap.max(1);
 
-        fn truncate_deque<T>(deque: &mut VecDeque<T>, cap: usize, preserve_front: bool) {
+        fn truncate_deque<T>(deque: &mut VecDeque<T>, cap: usize, preserve_front: bool) -> usize {
             if deque.len() <= cap {
-                return;
+                return 0;
             }
             if preserve_front {
                 let anchor = deque.pop_front().expect("len > cap >= 1");
@@ -272,32 +271,28 @@ impl WindowState {
                 let excess = deque.len() - (cap - 1);
                 deque.drain(..excess);
                 deque.push_front(anchor);
+                excess
             } else {
                 let excess = deque.len() - cap;
                 deque.drain(..excess);
+                excess
             }
         }
 
         match self {
             WindowState::EventCount { timestamps } => {
-                truncate_deque(timestamps, cap, preserve_front);
+                truncate_deque(timestamps, cap, preserve_front)
             }
-            WindowState::ValueCount { entries } => {
-                truncate_deque(entries, cap, preserve_front);
-            }
-            WindowState::Temporal { rule_hits } => {
-                for timestamps in rule_hits.values_mut() {
-                    truncate_deque(timestamps, cap, preserve_front);
-                }
-            }
-            WindowState::NumericAgg { entries } => {
-                truncate_deque(entries, cap, preserve_front);
-            }
-            WindowState::Absence { positive_hits, .. } => {
-                for timestamps in positive_hits.values_mut() {
-                    truncate_deque(timestamps, cap, preserve_front);
-                }
-            }
+            WindowState::ValueCount(values) => values.truncate(cap, preserve_front),
+            WindowState::Temporal { rule_hits } => rule_hits
+                .values_mut()
+                .map(|timestamps| truncate_deque(timestamps, cap, preserve_front))
+                .sum(),
+            WindowState::NumericAgg { entries } => truncate_deque(entries, cap, preserve_front),
+            WindowState::Absence { positive_hits, .. } => positive_hits
+                .values_mut()
+                .map(|timestamps| truncate_deque(timestamps, cap, preserve_front))
+                .sum(),
         }
     }
 
@@ -305,7 +300,7 @@ impl WindowState {
     pub fn clear(&mut self) {
         match self {
             WindowState::EventCount { timestamps } => timestamps.clear(),
-            WindowState::ValueCount { entries } => entries.clear(),
+            WindowState::ValueCount(values) => values.clear(),
             WindowState::Temporal { rule_hits } => rule_hits.clear(),
             WindowState::NumericAgg { entries } => entries.clear(),
             WindowState::Absence {
@@ -349,20 +344,21 @@ impl WindowState {
     }
 
     /// Record a value_count hit with the field value.
-    pub fn push_value_count(&mut self, ts: i64, value: String) {
-        if let WindowState::ValueCount { entries } = self {
-            insert_ordered(entries, (ts, value), |(t, _)| *t);
+    pub fn push_value_count(&mut self, ts: i64, value: impl AsRef<str>) {
+        if let WindowState::ValueCount(values) = self {
+            values.push(ts, value.as_ref());
         }
     }
 
-    /// Record a temporal hit for a specific rule reference.
+    /// Record a temporal hit for a specific rule reference. A hit in a second
+    /// the rule already has is not stored again.
     pub fn push_temporal(&mut self, ts: i64, rule_ref: &str) {
         if let WindowState::Temporal { rule_hits } = self {
             let hits = match rule_hits.get_mut(rule_ref) {
                 Some(hits) => hits,
                 None => rule_hits.entry(rule_ref.to_string()).or_default(),
             };
-            insert_ordered(hits, ts, |&t| t);
+            insert_distinct_second(hits, ts);
         }
     }
 
@@ -380,7 +376,7 @@ impl WindowState {
                 Some(hits) => hits,
                 None => positive_hits.entry(rule_ref.to_string()).or_default(),
             };
-            insert_ordered(hits, ts, |&t| t);
+            insert_distinct_second(hits, ts);
         }
     }
 
@@ -455,9 +451,7 @@ impl WindowState {
             WindowState::EventCount { timestamps } => {
                 bound(timestamps, clamp_to, drop_after, |t| t, |&t| t);
             }
-            WindowState::ValueCount { entries } => {
-                bound(entries, clamp_to, drop_after, |(t, _)| t, |(t, _)| *t);
-            }
+            WindowState::ValueCount(values) => values.bound(clamp_to, drop_after),
             WindowState::Temporal { rule_hits } => {
                 for hits in rule_hits.values_mut() {
                     bound(hits, clamp_to, drop_after, |t| t, |&t| t);
@@ -533,11 +527,7 @@ impl WindowState {
             (WindowState::EventCount { timestamps }, CorrelationType::EventCount) => {
                 timestamps.len() as f64
             }
-            (WindowState::ValueCount { entries }, CorrelationType::ValueCount) => {
-                // Count distinct values
-                let distinct: HashSet<&String> = entries.iter().map(|(_, v)| v).collect();
-                distinct.len() as f64
-            }
+            (WindowState::ValueCount(values), CorrelationType::ValueCount) => values.len() as f64,
             (WindowState::Temporal { rule_hits }, CorrelationType::Temporal) => {
                 // If an extended expression is provided, evaluate it
                 if let Some(expr) = extended_expr {
@@ -602,7 +592,7 @@ impl WindowState {
     pub fn entry_count(&self) -> usize {
         match self {
             WindowState::EventCount { timestamps } => timestamps.len(),
-            WindowState::ValueCount { entries } => entries.len(),
+            WindowState::ValueCount(values) => values.len(),
             WindowState::Temporal { rule_hits } => rule_hits.values().map(VecDeque::len).sum(),
             WindowState::NumericAgg { entries } => entries.len(),
             WindowState::Absence {
@@ -638,9 +628,8 @@ impl WindowState {
             (WindowState::EventCount { timestamps }, CorrelationType::EventCount) => {
                 Some(timestamps.len() as f64)
             }
-            (WindowState::ValueCount { entries }, CorrelationType::ValueCount) => {
-                let distinct: HashSet<&String> = entries.iter().map(|(_, v)| v).collect();
-                Some(distinct.len() as f64)
+            (WindowState::ValueCount(values), CorrelationType::ValueCount) => {
+                Some(values.len() as f64)
             }
             (
                 WindowState::Temporal { rule_hits },
@@ -677,6 +666,23 @@ fn insert_ordered<T>(deque: &mut VecDeque<T>, entry: T, ts: impl Fn(&T) -> i64) 
     } else {
         let pos = deque.partition_point(|e| ts(e) <= t);
         deque.insert(pos, entry);
+    }
+}
+
+/// Insert `ts` at its position unless a hit in the same second is already
+/// there. Temporal conditions only ask whether and when a rule fired, so a
+/// second hit in the same second adds nothing.
+fn insert_distinct_second(deque: &mut VecDeque<i64>, ts: i64) {
+    match deque.back() {
+        Some(&last) if last == ts => {}
+        None => deque.push_back(ts),
+        Some(&last) if last < ts => deque.push_back(ts),
+        Some(_) => {
+            let pos = deque.partition_point(|&t| t < ts);
+            if deque.get(pos) != Some(&ts) {
+                deque.insert(pos, ts);
+            }
+        }
     }
 }
 

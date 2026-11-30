@@ -13,7 +13,7 @@ use rsigma_eval::{
 };
 
 use crate::engine::RuntimeEngine;
-use crate::input::{EventInputDecoded, InputFormat, parse_line};
+use crate::input::{EventInputDecoded, InputFormat, parse_line_counted};
 use crate::metrics::MetricsHook;
 use crate::ruleset::RuleSource;
 use crate::tap::{TapPayload, TapRegistry, TapStage};
@@ -482,6 +482,7 @@ impl LogProcessor {
         let future_skipped = engine.take_future_skipped();
         let quota_evictions = engine.take_tenant_quota_evictions();
         let cap_evictions = engine.take_correlation_cap_evictions();
+        let truncated = engine.take_correlation_window_truncations();
         let elapsed = start.elapsed().as_secs_f64();
         let per_event_latency = elapsed / event_refs.len() as f64;
 
@@ -499,6 +500,9 @@ impl LogProcessor {
         }
         if cap_evictions > 0 {
             self.metrics.on_correlation_cap_evictions(cap_evictions);
+        }
+        if truncated > 0 {
+            self.metrics.on_correlation_window_truncated(truncated);
         }
 
         // Phase 3: Merge results per input line and update metrics
@@ -687,18 +691,18 @@ impl LogProcessor {
         }
 
         let parse_start = Instant::now();
-        let parsed_lines: Vec<Option<EventInputDecoded>> =
+        let parsed_lines: Vec<Option<(EventInputDecoded, usize)>> =
             if batch.iter().map(String::len).sum::<usize>() < PARALLEL_PARSE_BYTES {
                 batch
                     .iter()
                     .enumerate()
-                    .map(|(index, line)| parse_line(line, format_at(index)))
+                    .map(|(index, line)| parse_line_counted(line, format_at(index)))
                     .collect()
             } else {
                 batch
                     .par_iter()
                     .enumerate()
-                    .map(|(index, line)| parse_line(line, format_at(index)))
+                    .map(|(index, line)| parse_line_counted(line, format_at(index)))
                     .collect()
             };
         self.metrics
@@ -712,7 +716,7 @@ impl LogProcessor {
         let mut parse_error_indices = Vec::new();
 
         for (line_idx, (line, decoded)) in batch.iter().zip(parsed_lines).enumerate() {
-            let Some(decoded) = decoded else {
+            let Some((decoded, dropped)) = decoded else {
                 if !line.trim().is_empty() {
                     self.metrics.on_parse_error();
                     parse_error_indices.push(line_idx);
@@ -720,6 +724,12 @@ impl LogProcessor {
                 }
                 continue;
             };
+            if dropped > 0 {
+                self.metrics.on_input_duplicate_fields(
+                    kv_format_label(format_at(line_idx)),
+                    dropped as u64,
+                );
+            }
 
             // For JSON events with an event filter, apply the filter which
             // may produce multiple payloads (e.g. `.records[]`).
@@ -826,6 +836,10 @@ impl LogProcessor {
             let skipped = engine.take_ruleset_skipped();
             let quota = engine.take_tenant_quota_evictions();
             let cap = engine.take_correlation_cap_evictions();
+            let truncated = engine.take_correlation_window_truncations();
+            if truncated > 0 {
+                self.metrics.on_correlation_window_truncated(truncated);
+            }
             let untenanted = engine.take_untenanted_skipped();
             let future = engine.take_future_skipped();
             let idle_tenants: &[Option<TenantId>] = if event_tenants.is_empty() {
@@ -1231,6 +1245,18 @@ fn empty_results(count: usize) -> Vec<ProcessResult> {
     (0..count).map(|_| ProcessResult::new()).collect()
 }
 
+/// The `format` label of a key-value event decoded with `format`. Auto-detect
+/// yields a key-value event only on its syslog path.
+fn kv_format_label(format: &InputFormat) -> &'static str {
+    match format {
+        #[cfg(feature = "logfmt")]
+        InputFormat::Logfmt => "logfmt",
+        #[cfg(feature = "cef")]
+        InputFormat::Cef => "cef",
+        _ => "syslog",
+    }
+}
+
 /// Whether a line decoded as `actual` decodes the same way under the
 /// configured format `configured`, so replaying it with that format is exact.
 fn replays_as(configured: &InputFormat, actual: &InputFormat) -> bool {
@@ -1579,6 +1605,93 @@ correlation:
             .collect();
         proc.process_batch_with_format(&lines, &InputFormat::Json, None);
         assert_eq!(metrics.0.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn window_truncations_and_duplicate_fields_reach_the_metrics_hook() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct Counts {
+            truncated: AtomicU64,
+            duplicates: AtomicU64,
+        }
+
+        impl MetricsHook for Counts {
+            fn on_parse_error(&self) {}
+            fn on_events_processed(&self, _: u64) {}
+            fn on_detection_matches(&self, _: u64) {}
+            fn on_correlation_matches(&self, _: u64) {}
+            fn observe_processing_latency(&self, _: f64) {}
+            fn on_input_queue_depth_change(&self, _: i64) {}
+            fn on_back_pressure(&self) {}
+            fn observe_batch_size(&self, _: u64) {}
+            fn on_output_queue_depth_change(&self, _: i64) {}
+            fn observe_pipeline_latency(&self, _: f64) {}
+            fn set_correlation_state_entries(&self, _: u64) {}
+            fn on_correlation_window_truncated(&self, count: u64) {
+                self.truncated.fetch_add(count, Ordering::Relaxed);
+            }
+            fn on_input_duplicate_fields(&self, format: &'static str, count: u64) {
+                assert_eq!(format, "syslog");
+                self.duplicates.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rules.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Base
+id: base-rule
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Corr
+rsigma.max_group_entries: '2'
+correlation:
+    type: value_count
+    rules:
+        - base-rule
+    group-by:
+        - Host
+    timespan: 1h
+    condition:
+        field: User
+        gte: 5
+"#,
+        )
+        .unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        let metrics = Arc::new(Counts::default());
+        let proc = LogProcessor::new(engine, metrics.clone());
+
+        let lines: Vec<String> = ["a", "b", "a", "c", "d"]
+            .iter()
+            .map(|user| {
+                format!(
+                    r#"{{"EventID": 1, "Host": "h", "User": "{user}", "@timestamp": "2024-01-01T00:00:00Z"}}"#
+                )
+            })
+            .collect();
+        proc.process_batch_lines(&lines[..3], &identity_filter);
+        assert_eq!(metrics.truncated.load(Ordering::Relaxed), 0);
+        proc.process_batch_with_format(&lines[3..], &InputFormat::Json, None);
+        assert_eq!(metrics.truncated.load(Ordering::Relaxed), 2);
+
+        let syslog = r#"<165>1 2024-01-15T10:30:00Z h app - - [x k="1" k="2"][x k="3"] msg"#;
+        proc.process_batch_with_format(
+            &[syslog.to_string()],
+            &InputFormat::Syslog(Default::default()),
+            None,
+        );
+        assert_eq!(metrics.duplicates.load(Ordering::Relaxed), 4);
     }
 
     #[test]
@@ -2585,6 +2698,7 @@ transformations:
             on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]);
         engine.load_rules().unwrap();
         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));

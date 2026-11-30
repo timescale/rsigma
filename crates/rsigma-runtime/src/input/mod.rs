@@ -28,7 +28,7 @@ pub use self::cef::parse_cef;
 pub use self::json::parse_json;
 #[cfg(feature = "logfmt")]
 pub use self::logfmt::parse_logfmt;
-pub use self::syslog::{SyslogConfig, parse_syslog};
+pub use self::syslog::{SyslogConfig, SyslogEvent, parse_syslog};
 pub use auto::auto_detect;
 pub use plain::parse_plain;
 
@@ -66,6 +66,8 @@ impl Default for InputFormat {
 pub enum EventInputDecoded {
     Json(JsonEvent<'static>),
     Kv(KvEvent),
+    /// A syslog line with a plain-text body.
+    Syslog(SyslogEvent),
     Plain(PlainEvent),
 }
 
@@ -74,6 +76,7 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.get_field(path),
             EventInputDecoded::Kv(e) => e.get_field(path),
+            EventInputDecoded::Syslog(e) => e.get_field(path),
             EventInputDecoded::Plain(e) => e.get_field(path),
         }
     }
@@ -82,6 +85,7 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.any_string_value(pred),
             EventInputDecoded::Kv(e) => e.any_string_value(pred),
+            EventInputDecoded::Syslog(e) => e.any_string_value(pred),
             EventInputDecoded::Plain(e) => e.any_string_value(pred),
         }
     }
@@ -90,6 +94,7 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.all_string_values(),
             EventInputDecoded::Kv(e) => e.all_string_values(),
+            EventInputDecoded::Syslog(e) => e.all_string_values(),
             EventInputDecoded::Plain(e) => e.all_string_values(),
         }
     }
@@ -98,6 +103,7 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.to_json(),
             EventInputDecoded::Kv(e) => e.to_json(),
+            EventInputDecoded::Syslog(e) => e.to_json(),
             EventInputDecoded::Plain(e) => e.to_json(),
         }
     }
@@ -106,6 +112,7 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.field_keys(),
             EventInputDecoded::Kv(e) => e.field_keys(),
+            EventInputDecoded::Syslog(e) => e.field_keys(),
             EventInputDecoded::Plain(e) => e.field_keys(),
         }
     }
@@ -118,6 +125,7 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.visit_field_keys(budget, visit),
             EventInputDecoded::Kv(e) => e.visit_field_keys(budget, visit),
+            EventInputDecoded::Syslog(e) => e.visit_field_keys(budget, visit),
             EventInputDecoded::Plain(e) => e.visit_field_keys(budget, visit),
         }
     }
@@ -126,7 +134,28 @@ impl Event for EventInputDecoded {
         match self {
             EventInputDecoded::Json(e) => e.has_any_field(),
             EventInputDecoded::Kv(e) => e.has_any_field(),
+            EventInputDecoded::Syslog(e) => e.has_any_field(),
             EventInputDecoded::Plain(e) => e.has_any_field(),
+        }
+    }
+
+    fn top_level_keys(&self) -> Option<Vec<std::borrow::Cow<'_, str>>> {
+        match self {
+            EventInputDecoded::Json(_) | EventInputDecoded::Kv(_) => None,
+            EventInputDecoded::Syslog(e) => e.top_level_keys(),
+            EventInputDecoded::Plain(e) => e.top_level_keys(),
+        }
+    }
+
+    /// A plain or syslog event has few keys, so the candidate index looks up
+    /// only those instead of probing every indexed field. JSON and key-value
+    /// events, which often hold more keys than there are indexed fields, keep
+    /// the probing path.
+    fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
+        match self {
+            EventInputDecoded::Json(_) | EventInputDecoded::Kv(_) => false,
+            EventInputDecoded::Syslog(e) => e.visit_top_level_keys(visit),
+            EventInputDecoded::Plain(e) => e.visit_top_level_keys(visit),
         }
     }
 }
@@ -141,17 +170,24 @@ impl Event for EventInputDecoded {
 /// For `InputFormat::Auto`, invalid JSON falls through to syslog or plain
 /// text (never returns `None` for non-empty lines).
 pub fn parse_line(line: &str, format: &InputFormat) -> Option<EventInputDecoded> {
+    parse_line_counted(line, format).map(|(decoded, _)| decoded)
+}
+
+/// Like [`parse_line`], also returning how many later occurrences of a
+/// repeated key the decoded event dropped (logfmt keys, CEF extensions, and
+/// syslog structured-data parameters keep their first value).
+pub fn parse_line_counted(line: &str, format: &InputFormat) -> Option<(EventInputDecoded, usize)> {
     if line.trim().is_empty() {
         return None;
     }
     Some(match format {
-        InputFormat::Auto(syslog_config) => auto_detect(line, syslog_config),
-        InputFormat::Json => parse_json(line)?,
-        InputFormat::Syslog(config) => parse_syslog(line, config),
-        InputFormat::Plain => parse_plain(line),
+        InputFormat::Auto(syslog_config) => auto::auto_detect_counted(line, syslog_config),
+        InputFormat::Json => (parse_json(line)?, 0),
+        InputFormat::Syslog(config) => syslog::parse_syslog_counted(line, config),
+        InputFormat::Plain => (parse_plain(line), 0),
         #[cfg(feature = "logfmt")]
-        InputFormat::Logfmt => parse_logfmt(line),
+        InputFormat::Logfmt => logfmt::parse_logfmt_counted(line),
         #[cfg(feature = "cef")]
-        InputFormat::Cef => parse_cef(line)?,
+        InputFormat::Cef => cef::parse_cef_counted(line)?,
     })
 }

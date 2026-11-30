@@ -4,9 +4,13 @@ use serde_json::Value;
 
 use super::{Event, EventValue, FieldKeyBudget, FieldKeyOverflow};
 
-/// Raw log line event (keyword matching only).
+/// Raw log line event, for keyword matching.
 ///
-/// `get_field` always returns `None`. Useful for keyword-only Sigma rules.
+/// The line is also the field `_raw`, the one field its JSON form holds, so
+/// a rule, a selector, and a template all read the same value. Every other
+/// field is absent.
+const RAW_FIELD: &str = "_raw";
+
 #[derive(Debug, Clone)]
 pub struct PlainEvent {
     raw: String,
@@ -23,8 +27,8 @@ impl PlainEvent {
 }
 
 impl Event for PlainEvent {
-    fn get_field(&self, _path: &str) -> Option<EventValue<'_>> {
-        None
+    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+        (path == RAW_FIELD).then(|| EventValue::Str(Cow::Borrowed(&self.raw)))
     }
 
     fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
@@ -36,7 +40,7 @@ impl Event for PlainEvent {
     }
 
     fn to_json(&self) -> Value {
-        serde_json::json!({ "_raw": self.raw })
+        serde_json::json!({ RAW_FIELD: self.raw })
     }
 
     /// Plain log lines have no structured field surface; the synthetic
@@ -59,7 +63,12 @@ impl Event for PlainEvent {
     }
 
     fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
-        Some(Vec::new())
+        Some(vec![Cow::Borrowed(RAW_FIELD)])
+    }
+
+    fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
+        visit(RAW_FIELD);
+        true
     }
 }
 
@@ -69,9 +78,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn plain_get_field_always_none() {
+    fn plain_get_field_reads_only_raw() {
         let event = PlainEvent::new("raw log line".into());
         assert_eq!(event.get_field("anything"), None);
+        assert_eq!(
+            event.get_field("_raw"),
+            Some(EventValue::Str(Cow::Borrowed("raw log line")))
+        );
+        assert_eq!(event.top_level_keys(), Some(vec![Cow::Borrowed("_raw")]));
     }
 
     #[test]

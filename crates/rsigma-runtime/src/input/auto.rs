@@ -9,40 +9,48 @@
 //! logfmt and CEF are **not** part of auto-detect because their syntax is
 //! too ambiguous for reliable detection (any line with `=` could be logfmt).
 
-use super::{EventInputDecoded, SyslogConfig, parse_json, parse_plain, parse_syslog};
+use super::{EventInputDecoded, SyslogConfig, parse_json, parse_plain};
 
 /// Auto-detect the format of a single line and parse it.
 ///
 /// The `syslog_config` is used when the syslog path is selected (e.g. to
 /// honor `--syslog-tz` even in auto-detect mode).
 pub fn auto_detect(line: &str, syslog_config: &SyslogConfig) -> EventInputDecoded {
+    auto_detect_counted(line, syslog_config).0
+}
+
+/// Like [`auto_detect`], also returning how many repeated keys the decoded
+/// event dropped.
+pub(crate) fn auto_detect_counted(
+    line: &str,
+    syslog_config: &SyslogConfig,
+) -> (EventInputDecoded, usize) {
     // 1. Try JSON first (fast: just check if it starts with '{' or '[').
     let trimmed = line.trim_start();
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Some(decoded) = parse_json(line)
     {
-        return decoded;
+        return (decoded, 0);
     }
 
     // 2. Try syslog: if the line starts with '<' (priority), it's likely syslog.
     if trimmed.starts_with('<') {
-        let decoded = parse_syslog(line, syslog_config);
+        let (decoded, dropped) = super::syslog::parse_syslog_counted(line, syslog_config);
         // Check if syslog extracted meaningful fields (not just _raw).
         if has_syslog_fields(&decoded) {
-            return decoded;
+            return (decoded, dropped);
         }
     }
 
     // 3. Fall back to plain text.
-    parse_plain(line)
+    (parse_plain(line), 0)
 }
 
 /// Check if the syslog adapter extracted meaningful structured fields
-/// beyond just `_raw`. The syslog adapter never returns `Plain`, so only
-/// `Kv` and `Json` variants are possible here.
+/// beyond just `_raw`. The syslog adapter returns only `Syslog` and `Json`.
 fn has_syslog_fields(decoded: &EventInputDecoded) -> bool {
     match decoded {
-        EventInputDecoded::Kv(kv) => kv.fields().iter().any(|(k, _)| k != "_raw"),
+        EventInputDecoded::Syslog(event) => event.fields().iter().any(|(k, _)| k != "_raw"),
         EventInputDecoded::Json(_) => true,
         _ => false,
     }
@@ -73,9 +81,9 @@ mod tests {
         assert!(
             matches!(
                 decoded,
-                EventInputDecoded::Kv(_) | EventInputDecoded::Json(_)
+                EventInputDecoded::Syslog(_) | EventInputDecoded::Json(_)
             ),
-            "Expected Kv or Json for syslog, got Plain"
+            "Expected Syslog or Json for syslog, got Plain"
         );
     }
 
@@ -115,7 +123,7 @@ mod tests {
         assert!(matches!(results[0], EventInputDecoded::Json(_)));
         assert!(matches!(
             results[1],
-            EventInputDecoded::Kv(_) | EventInputDecoded::Json(_)
+            EventInputDecoded::Syslog(_) | EventInputDecoded::Json(_)
         ));
         assert!(matches!(results[2], EventInputDecoded::Plain(_)));
     }
@@ -129,7 +137,7 @@ mod tests {
         let decoded = auto_detect("<34>Oct 11 22:14:15 mymachine su: test", &config);
         assert!(matches!(
             decoded,
-            EventInputDecoded::Kv(_) | EventInputDecoded::Json(_)
+            EventInputDecoded::Syslog(_) | EventInputDecoded::Json(_)
         ));
     }
 
@@ -143,9 +151,9 @@ mod tests {
         assert!(
             matches!(
                 decoded,
-                EventInputDecoded::Kv(_) | EventInputDecoded::Json(_)
+                EventInputDecoded::Syslog(_) | EventInputDecoded::Json(_)
             ),
-            "Expected Kv or Json for syslog, got Plain"
+            "Expected Syslog or Json for syslog, got Plain"
         );
         assert!(decoded.get_field("hostname").is_some());
         assert!(

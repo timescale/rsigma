@@ -512,10 +512,12 @@ fn resolve_validate_sources(
 
             for pipeline in &pipelines {
                 if pipeline.is_dynamic() {
-                    let mut expanded = rsigma_runtime::sources::template::TemplateExpander::expand(
-                        pipeline,
-                        &resolved_data,
-                    );
+                    let mut expanded =
+                        rsigma_runtime::sources::template::TemplateExpander::expand_with_sources(
+                            pipeline,
+                            &resolved_data,
+                            &external_sources,
+                        );
                     if let Err(e) = rsigma_runtime::sources::include::expand_includes(
                         &mut expanded,
                         &resolved_data,

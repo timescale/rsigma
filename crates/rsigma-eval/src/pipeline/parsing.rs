@@ -1562,8 +1562,14 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         })?,
     };
     let default = obj.get(ykey("default")).cloned();
+    let wildcards = match obj.get(ykey("wildcards")) {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            EvalError::Pipeline(format!("source '{id}': wildcards must be true or false"))
+        })?,
+    };
 
-    Ok(DynamicSource {
+    let source = DynamicSource {
         id,
         source_type,
         refresh,
@@ -1571,7 +1577,15 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         on_error,
         required,
         default,
-    })
+        wildcards,
+    };
+    if source.wildcards && source.escapes_values() {
+        return Err(EvalError::Pipeline(format!(
+            "source '{}': wildcards does not apply to STIX and TAXII sources, which escape their own values",
+            source.id
+        )));
+    }
+    Ok(source)
 }
 
 /// Parse a standalone sources YAML file (top-level `sources:` block).
@@ -1697,7 +1711,7 @@ fn parse_extract_expr(
 }
 
 /// Keys every dynamic source type accepts.
-const SOURCE_COMMON_KEYS: &[&str] = &["id", "type", "on_error", "required", "default"];
+const SOURCE_COMMON_KEYS: &[&str] = &["id", "type", "on_error", "required", "default", "wildcards"];
 
 /// Type-specific keys each dynamic source type accepts, or `None` for an
 /// unknown type.

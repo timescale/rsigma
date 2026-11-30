@@ -1,0 +1,1 @@
+<165>1 2024-01-15T10:30:00Z web01 sshd 42 AUTH - {"syslog.hostname":"forged","syslog_hostname":"forged","syslog":{"appname":"forged"},"sd":{"x":{"y":"z"}},"sd.origin.ip":"forged","@timestamp":"1999-01-01T00:00:00Z"}

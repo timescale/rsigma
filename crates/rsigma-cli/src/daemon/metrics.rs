@@ -29,6 +29,7 @@ pub struct Metrics {
     pub correlation_absence_evicted_total: IntCounterVec,
     pub correlation_absence_late_negatives_total: IntCounter,
     pub correlation_state_evictions_total: IntCounter,
+    pub correlation_window_truncated_total: IntCounter,
     pub reloads_total: IntCounter,
     pub reloads_failed: IntCounter,
     pub api_auth_failures: IntCounterVec,
@@ -41,6 +42,7 @@ pub struct Metrics {
     pub input_dropped_total: IntCounterVec,
     pub input_invalid_utf8_total: IntCounterVec,
     pub input_source_failed_total: IntCounterVec,
+    pub input_duplicate_fields_total: IntCounterVec,
     pub pipeline_latency: Histogram,
     pub batch_size_histogram: Histogram,
     pub dlq_events: IntCounter,
@@ -300,6 +302,12 @@ impl Metrics {
             "Correlation windows dropped because the state store hit max_state_entries",
         ))
         .unwrap();
+        let correlation_window_truncated_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_window_truncated_total",
+            "In-window correlation entries dropped because a group reached its per-group \
+             entry cap (max_group_entries)",
+        ))
+        .unwrap();
         let reloads_total = IntCounter::with_opts(Opts::new(
             "rsigma_reloads_total",
             "Total rule reload attempts",
@@ -408,6 +416,18 @@ impl Metrics {
             input_invalid_utf8_total.with_label_values(&[source]);
         }
         input_source_failed_total.with_label_values(&["stdin"]);
+        let input_duplicate_fields_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_input_duplicate_fields_total",
+                "Repeated keys dropped from decoded key-value events (the first value \
+                 is kept), by input format",
+            ),
+            &["format"],
+        )
+        .unwrap();
+        for format in ["logfmt", "cef", "syslog"] {
+            input_duplicate_fields_total.with_label_values(&[format]);
+        }
         let pipeline_latency = Histogram::with_opts(
             HistogramOpts::new(
                 "rsigma_pipeline_latency_seconds",
@@ -565,6 +585,9 @@ impl Metrics {
         registry
             .register(Box::new(correlation_state_evictions_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(correlation_window_truncated_total.clone()))
+            .unwrap();
         registry.register(Box::new(reloads_total.clone())).unwrap();
         registry.register(Box::new(reloads_failed.clone())).unwrap();
         registry
@@ -594,6 +617,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(input_source_failed_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(input_duplicate_fields_total.clone()))
             .unwrap();
         registry
             .register(Box::new(pipeline_latency.clone()))
@@ -1844,6 +1870,7 @@ impl Metrics {
             correlation_absence_evicted_total,
             correlation_absence_late_negatives_total,
             correlation_state_evictions_total,
+            correlation_window_truncated_total,
             reloads_total,
             reloads_failed,
             api_auth_failures,
@@ -1856,6 +1883,7 @@ impl Metrics {
             input_dropped_total,
             input_invalid_utf8_total,
             input_source_failed_total,
+            input_duplicate_fields_total,
             pipeline_latency,
             batch_size_histogram,
             dlq_events,
@@ -2150,6 +2178,12 @@ impl MetricsHook for Metrics {
             .inc();
     }
 
+    fn on_input_duplicate_fields(&self, format: &'static str, count: u64) {
+        self.input_duplicate_fields_total
+            .with_label_values(&[format])
+            .inc_by(count);
+    }
+
     fn on_tenant_rejected(&self, channel: &'static str, reason: &'static str) {
         self.tenant_rejected_total
             .with_label_values(&[channel, reason])
@@ -2186,6 +2220,10 @@ impl MetricsHook for Metrics {
 
     fn on_correlation_absence_late_negatives(&self, count: u64) {
         self.correlation_absence_late_negatives_total.inc_by(count);
+    }
+
+    fn on_correlation_window_truncated(&self, count: u64) {
+        self.correlation_window_truncated_total.inc_by(count);
     }
 
     fn on_correlation_cap_evictions(&self, count: u64) {

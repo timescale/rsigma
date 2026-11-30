@@ -9,8 +9,13 @@ use super::EventInputDecoded;
 
 /// Parse a logfmt line into a KvEvent.
 pub fn parse_logfmt(line: &str) -> EventInputDecoded {
-    let pairs = crate::parse::logfmt::parse(line);
-    EventInputDecoded::Kv(KvEvent::new(pairs))
+    parse_logfmt_counted(line).0
+}
+
+/// Like [`parse_logfmt`], also returning how many repeated keys were dropped.
+pub(crate) fn parse_logfmt_counted(line: &str) -> (EventInputDecoded, usize) {
+    let (event, dropped) = KvEvent::new_counted(crate::parse::logfmt::parse(line));
+    (EventInputDecoded::Kv(event), dropped)
 }
 
 #[cfg(test)]

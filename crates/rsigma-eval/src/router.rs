@@ -897,6 +897,14 @@ impl<L> SchemaRouter<L> {
             .map_or(0, |c| c.take_cap_evictions())
     }
 
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, draining the counter.
+    pub fn take_window_truncations(&mut self) -> u64 {
+        self.correlation
+            .as_mut()
+            .map_or(0, |c| c.take_window_truncations())
+    }
+
     /// Events skipped by `require_tenant` since the previous call, draining the
     /// counter.
     pub fn take_untenanted_skipped(&mut self) -> u64 {

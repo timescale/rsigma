@@ -81,7 +81,7 @@ let resolver = DefaultSourceResolver::with_cache(cache);
 2. **Parse**: raw bytes are parsed on the blocking thread pool according to the declared `DataFormat` (JSON, YAML, lines, CSV, and with `stix-source`, STIX). `format: stix` builds the observable arrays and the `indicators` map. Array values escape `\`, `*`, and `?`. The `indicators` keys stay raw. `extract` does not apply to that format. A TAXII poll builds its value on the blocking pool too.
 3. **Extract**: an optional expression (jq, JSONPath, or CEL) selects a subset of the parsed data.
 4. **Cache**: successful results are stored for `use_cached` error policy fallback.
-5. **Template expansion**: `TemplateExpander` substitutes `${source.<id>}` references with resolved values.
+5. **Template expansion**: `TemplateExpander` substitutes `${source.<id>}` references with resolved values, escaping `\`, `*`, and `?` in each so it matches literally, unless the source sets `wildcards: true`. Values from a TAXII or `format: stix` source, which escapes its own arrays, are spliced as built.
 
 ### Resolving all sources
 
@@ -140,7 +140,12 @@ The `template` module replaces `${source.<id>}` and `${source.<id>.<path>}` refe
 use rsigma_runtime::sources::TemplateExpander;
 
 // Returns a new pipeline with vars expanded using resolved source data.
+// Spliced values are escaped so they match only identical text.
 let expanded_pipeline = TemplateExpander::expand(&pipeline, &resolved_map);
+
+// Values from a source declared with `wildcards: true` keep their Sigma
+// wildcard meaning.
+let expanded_pipeline = TemplateExpander::expand_with_sources(&pipeline, &resolved_map, &sources);
 ```
 
 ## Feature flags

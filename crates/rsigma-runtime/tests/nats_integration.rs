@@ -460,6 +460,7 @@ async fn dynamic_source_authenticates_with_the_connect_config() {
         on_error: ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     let anonymous = DefaultSourceResolver::new();

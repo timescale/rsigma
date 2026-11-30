@@ -73,6 +73,45 @@ const DEFAULT_ABSENCE_GROUP_ENTRIES: usize = 1_000;
 /// evictions.
 const ABSENCE_CAP_WARN_SECS: i64 = 60;
 
+/// Window entries dropped by the per-group entry cap, counted for metrics
+/// and logged at most once per [`ABSENCE_CAP_WARN_SECS`] of event time.
+#[derive(Debug, Default)]
+struct WindowTruncations {
+    /// Dropped since the last `take_window_truncations`.
+    total: u64,
+    /// Dropped since the last warning.
+    pending: u64,
+    warned_at: Option<i64>,
+}
+
+impl WindowTruncations {
+    /// Count `dropped` in-window entries of `corr` and warn when due.
+    fn record(&mut self, corr: &CompiledCorrelation, cap: usize, dropped: usize, now: i64) {
+        if dropped == 0 {
+            return;
+        }
+        self.total += dropped as u64;
+        self.pending += dropped as u64;
+        if self
+            .warned_at
+            .is_some_and(|last| (last..last.saturating_add(ABSENCE_CAP_WARN_SECS)).contains(&now))
+        {
+            return;
+        }
+        self.warned_at = Some(now);
+        log::warn!(
+            "Correlation '{}' reached its per-group entry cap of {cap}: {} in-window \
+             entr(ies) dropped since the last warning, so its aggregate may be short; \
+             raise rsigma.max_group_entries or max_group_entries",
+            corr.id
+                .as_deref()
+                .or(corr.name.as_deref())
+                .unwrap_or(&corr.title),
+            std::mem::take(&mut self.pending),
+        );
+    }
+}
+
 /// Event retention a correlation needs for itself and for the chain above it.
 #[derive(Debug, Clone, Default)]
 struct Retention {
@@ -182,6 +221,8 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     tenant_quota_evictions: u64,
     /// Entries evicted because the store hit `max_state_entries`.
     cap_evictions: u64,
+    /// In-window entries dropped by the per-group entry cap.
+    window_truncations: WindowTruncations,
     /// Sequence number the next processed event gets. Retained buffer entries
     /// carry it so a parent correlation can skip an event it already merged.
     next_event_seq: u64,
@@ -249,6 +290,7 @@ impl<L> CorrelationEngine<L> {
             tenant_keys: HashMap::new(),
             tenant_quota_evictions: 0,
             cap_evictions: 0,
+            window_truncations: WindowTruncations::default(),
             next_event_seq: 1,
             retention: Vec::new(),
             retention_dirty: true,
@@ -1085,6 +1127,13 @@ impl<L> CorrelationEngine<L> {
         std::mem::take(&mut self.cap_evictions)
     }
 
+    /// In-window entries dropped by a per-group entry cap
+    /// ([`CorrelationConfig::max_group_entries`] or `rsigma.max_group_entries`)
+    /// since the previous call, draining the counter.
+    pub fn take_window_truncations(&mut self) -> u64 {
+        std::mem::take(&mut self.window_truncations.total)
+    }
+
     /// Run stateless detection only (no correlation), delegating to the inner engine.
     ///
     /// Returns one [`EvaluationResult`] per matched detection. Takes `&self`
@@ -1446,7 +1495,7 @@ impl<L> CorrelationEngine<L> {
                 if let Some(ref fields) = corr.condition.field
                     && let Some(key) = composite_value_count_key(event, fields)
                 {
-                    state.push_value_count(ts, key);
+                    state.push_value_count(ts, &key);
                 }
             }
             CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
@@ -1469,7 +1518,9 @@ impl<L> CorrelationEngine<L> {
         // Enforce the per-group entry cap. Session windows keep their oldest
         // entry as the span anchor so truncation cannot silently extend the
         // `timespan` cap.
-        state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
+        let dropped = state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
+        self.window_truncations
+            .record(corr, max_group_entries, dropped, ts);
 
         // Push event into the buffer its retention requires, which can be
         // stronger than this correlation's own mode when a parent retains
@@ -1779,7 +1830,13 @@ impl<L> CorrelationEngine<L> {
         let reset = decision == WindowDecision::Reset;
         if let Some(state) = self.state.get_mut(&state_key) {
             state.push_positive_hit(ts, rule_ref);
-            state.truncate_oldest(max_group_entries, false);
+            let dropped = state.truncate_oldest(max_group_entries, false);
+            self.window_truncations.record(
+                &self.correlations[corr_idx],
+                max_group_entries,
+                dropped,
+                ts,
+            );
         }
 
         let cutoff = ts
@@ -2718,7 +2775,7 @@ impl<L> CorrelationEngine<L> {
                     (CorrelationType::Temporal | CorrelationType::TemporalOrdered, _) => {
                         state.push_temporal(ts, &fired_ref);
                     }
-                    (_, Contribution::Value(value)) => state.push_value_count(ts, value),
+                    (_, Contribution::Value(value)) => state.push_value_count(ts, &value),
                     (_, Contribution::Numeric(n)) => state.push_numeric(ts, n),
                     (_, Contribution::Count) => state.push_event_count(ts),
                     (_, Contribution::Missing) => {}
@@ -2726,11 +2783,14 @@ impl<L> CorrelationEngine<L> {
 
                 // Same per-group cap as the direct path; session windows
                 // keep the span anchor.
-                state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
+                let dropped =
+                    state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
 
                 // `self.state` and `self.correlations` are disjoint fields, so
                 // the mutable state borrow and this read coexist.
                 let corr = &self.correlations[corr_idx];
+                self.window_truncations
+                    .record(corr, max_group_entries, dropped, ts);
                 let fired = state.check_condition(
                     &corr.condition,
                     corr_type,

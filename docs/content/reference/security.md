@@ -38,7 +38,7 @@ For the SECURITY policy and disclosure process, see [`SECURITY.md`](../security-
 | One-to-many field mapping | `MAX_FIELD_MAPPING_COMBINATIONS`, `MAX_FIELD_MAPPING_BRANCHES_PER_RULE` | 4,096 branches per selection, 16,384 per rule for one transformation | `field_name_mapping` and other field-name transformations | Pipeline error naming the rule. {{ added "unreleased" }} |
 | Correlation chain depth | `MAX_CHAIN_DEPTH` | 10 | Engine | Stops chaining beyond 10 levels; logs at `WARN` (`rsigma_eval::correlation_engine`). Cycle detection at load time does not recurse, so a reference chain of any length loads or fails with `CorrelationCycle` instead of crashing. {{ added "unreleased" }} |
 | Correlation state entries | `max_state_entries` | 100,000 | Engine, all correlation rules combined | Hard cap; eviction drops the stalest 10% with a `WARN` log when reached. Watch via `rsigma_correlation_state_entries`; dropped windows count in `rsigma_correlation_state_evictions_total`. {{ added "unreleased" }} |
-| Entries per correlation group | `max_group_entries` | 10,000 | Engine, per correlation and group key | Oldest entries are dropped (a session keeps its first entry). For `event_count` and `value_count` the default rises to one more than the largest threshold in the condition. {{ added "unreleased" }} |
+| Entries per correlation group | `max_group_entries` | 10,000 | Engine, per correlation and group key | Oldest entries are dropped (a session keeps its first entry). For `event_count` and `value_count` the default rises to one more than the largest threshold in the condition. {{ added "unreleased" }} A `value_count` entry is a distinct value, so repeats never fill the cap, and dropped in-window entries count in `rsigma_correlation_window_truncated_total`. {{ added "unreleased" }} |
 | Future event timestamps | `max_future_skew` | 5 minutes | Engine, every event that feeds a correlation and restored state | An event further ahead of the wall clock is skipped for correlation and counted in `rsigma_correlation_future_events_skipped_total`; a smaller lead is clamped to the wall clock. {{ added "unreleased" }} |
 
 These limits are sized so that the engine remains bounded under pathological input (a single rule of unbounded size, a single event of unbounded size, or an attacker-controlled JSON document with multi-megabyte nesting). They were chosen to be larger than every plausible real Sigma rule and well above any legitimate JSON event.
@@ -476,6 +476,18 @@ Supply-chain signal:
 - Grype scans block the Docker push on any critical CVE.
 
 See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/docker.yml) and [`.github/workflows/release-binaries.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/release-binaries.yml) for the full pipelines.
+
+### Ignored advisories
+
+{{ added "unreleased" }}
+
+`cargo audit` fails CI on any vulnerability advisory, and `cargo deny` also on an unmaintained notice for a crate the workspace depends on directly. These advisories are ignored, each with its reason in `deny.toml` and, where `cargo audit` would fail on it, `.cargo/audit.toml`. Each is removed as soon as its condition clears.
+
+| Advisory | Crate | Why it is ignored | Removed when |
+|----------|-------|-------------------|--------------|
+| `RUSTSEC-2026-0620` | `curve25519-dalek` 4.1.3, reached through `async-nats` and `nkeys` (the `daemon-nats` feature) | The flaw is in the AVX-512 backend, which version 4.1.3 compiles only on a nightly compiler, and it affects scalar multiplication of an attacker-chosen point. Release binaries and the Docker image build with the pinned stable toolchain, so they do not contain that backend. `async-nats` uses `nkeys` only to load the client's seed and sign the server's nonce, which multiplies the fixed base point, so no build reaches the affected operation. `nkeys` 0.4.5, the newest release, requires `curve25519-dalek` 4, and a `[patch]` would not reach users who install from crates.io. | `nkeys` releases on `curve25519-dalek` 5.1 or later and `async-nats` accepts it |
+| `RUSTSEC-2026-0543` | `chrono` | Unmaintained notice only, with no vulnerability; no maintained replacement exists. | A maintained replacement is available or `chrono` is maintained again |
+| `RUSTSEC-2026-0542` | `humantime` | Unmaintained notice only, because it wraps `chrono`. | Same as `chrono` |
 
 ## Threat model summary
 

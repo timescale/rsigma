@@ -64,6 +64,7 @@ fn make_file_source(path: &str) -> DynamicSource {
         required: true,
         timeout: None,
         default: None,
+        wildcards: false,
     }
 }
 
@@ -82,6 +83,7 @@ fn make_file_source_with_extract(path: &str, extract: ExtractExpr) -> DynamicSou
         required: true,
         timeout: None,
         default: None,
+        wildcards: false,
     }
 }
 
@@ -429,6 +431,7 @@ transformations:
         on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     // Rule using the placeholder

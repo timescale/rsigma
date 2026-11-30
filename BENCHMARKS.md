@@ -424,9 +424,9 @@ A live session group costs ~256 B settled, dominated by the `GroupKey` heap stri
 |----------|-----------:|----------:|----------------------:|
 | `event_count` session, 1k groups @ 30s (240 ev/window) | 1.08 Melem/s | 2.2 MiB | ~10 B |
 | `event_count` sliding, 1k groups @ 30s (240 ev/window) | 1.06 Melem/s | 2.2 MiB | ~10 B |
-| `value_count` session, 1k groups @ 30s, distinct strings | 306 Kelem/s | 21.1 MiB | ~92 B |
+| `value_count` session, 1k groups @ 30s, distinct strings | 437 Kelem/s | 20.4 MiB | ~89 B |
 | `event_count` session, 100 groups @ 1 ev/s (7,200 ev/window) | 1.10 Melem/s | 6.3 MiB | ~9 B |
-| `value_count` session, 100 groups @ 1 ev/s, distinct (1,800 ev/window) | 57 Kelem/s | 16.0 MiB | ~93 B |
+| `value_count` session, 100 groups @ 1 ev/s, distinct (1,800 ev/window) | 661 Kelem/s | 14.5 MiB | ~85 B |
 
 **C. Mode comparison** (10k groups, 1M events, 1h window): sliding 915 Kelem/s, tumbling 959 Kelem/s, session 997 Kelem/s, all at a 6.6 MiB peak. Memory differences between modes come only from how long entries are retained, not from per-event overhead.
 
@@ -638,8 +638,8 @@ Reload now includes the fail-closed dynamic-source re-resolution that `load_rule
 - **Rule count scales well**: runtime throughput is flat from 100 to 1,000 rules thanks to indexed field matching.
 - **Correlation is efficient**: temporal correlations (1.76M elem/s) are ~2x faster than event-count correlations (~900K elem/s), and both scale linearly with events; the mixed-workload pipeline sustains ~500K events/sec.
 - **Window modes cost the same per event**: sliding, tumbling, and session all run at ~1.2-1.3 Melem/s on an identical workload. The window decision is O(1); choosing `session` over `sliding` is free at evaluation time.
-- **Correlation memory is bounded by entry count, not bytes**: the `max_state_entries` cap (default 100k) held 1M unique session keys to a 39.8 MiB peak via stalest-first eviction. Within the cap, per-group deques grow with timespan x event rate: ~10 B per in-window event for `event_count`, ~92 B for `value_count` with distinct string values.
-- **`value_count` distinct counting is the correlation bottleneck**: the distinct count is recomputed per event over the whole window (O(W) per event), so throughput drops from ~1.1 Melem/s to 57 Kelem/s at 1,800 distinct values per window; CPU collapses before memory does. Prefer shorter windows or `event_count` where distinctness is not required.
+- **Correlation memory is bounded by entry count, not bytes**: the `max_state_entries` cap (default 100k) held 1M unique session keys to a 39.8 MiB peak via stalest-first eviction. Within the cap, per-group deques grow with timespan x event rate: ~10 B per in-window event for `event_count`. A `value_count` window keeps each distinct value once, ~85 to 89 B per distinct string value, and a repeated value adds nothing.
+- **`value_count` distinct counting no longer rescans the window**: each window stores its distinct values once in a byte arena, finds them through a hash table, and expires them from a time-ordered queue, so an event costs a lookup and a queue push and the distinct count is read in O(1); at 1,800 distinct values per window throughput holds at ~660 Kelem/s, where recounting the window on every event held 57 Kelem/s.
 - **Every wire format lands within one order of magnitude**: JSON 1.1M, logfmt 631K, CEF 527K, and OTLP decode 440K events/sec per core, with EVTX binary parsing at 195K records/sec. Format choice moves single-core ingest capacity by at most ~2.5x.
 - **`--observe-fields` is the priciest per-event observability opt-in**: ~0.3 us per event on seven-key events (~25% of the JSON pipeline cost on this workload), versus effectively free schema observation. It scales with event key count.
 - **Routed evaluation costs less than it looks**: the ~2x gap versus an unrouted engine is mostly the routed engines doing real matching on pipeline-mapped fields the unmapped baseline can never match. Pure dispatch (classify + route) is sub-microsecond.
