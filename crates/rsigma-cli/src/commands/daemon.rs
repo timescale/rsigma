@@ -1209,8 +1209,7 @@ fn resolve_audit_settings(
 ) -> daemon::audit::AuditSettings {
     use daemon::audit::{
         AuditRateLimit, AuditSettings, DEFAULT_MAX_AGE, DEFAULT_MAX_BODY_BYTES,
-        DEFAULT_MAX_ENTRIES, DEFAULT_MIN_ENTRIES_PER_PRINCIPAL, DEFAULT_RATE_LIMIT_PER,
-        DEFAULT_RATE_LIMIT_REQUESTS,
+        DEFAULT_MAX_ENTRIES, DEFAULT_RATE_LIMIT_PER, DEFAULT_RATE_LIMIT_REQUESTS,
     };
 
     let partial = base
@@ -1240,9 +1239,6 @@ fn resolve_audit_settings(
         .and_then(|a| a.max_body_bytes)
         .unwrap_or(DEFAULT_MAX_BODY_BYTES as u64) as usize;
     let sink = partial.and_then(|a| a.sink.clone());
-    let min_entries_per_principal = partial
-        .and_then(|a| a.min_entries_per_principal)
-        .unwrap_or(DEFAULT_MIN_ENTRIES_PER_PRINCIPAL);
     let rate_limit = partial.and_then(|a| a.rate_limit.as_ref());
     let requests = rate_limit
         .and_then(|r| r.requests)
@@ -1265,7 +1261,6 @@ fn resolve_audit_settings(
         max_entries,
         max_age,
         max_body_bytes,
-        min_entries_per_principal,
         rate_limit,
         sink,
     }
@@ -1468,6 +1463,15 @@ fn resolve_disposition_settings(
         eprintln!("daemon.dispositions.max_rules must be greater than zero");
         process::exit(exit_code::CONFIG_ERROR);
     }
+    let max_rules_total = d
+        .and_then(|d| d.max_rules_total)
+        .unwrap_or(config::defaults::DISPOSITIONS_MAX_RULES_TOTAL);
+    if max_rules_total < max_rules {
+        eprintln!(
+            "daemon.dispositions.max_rules_total ({max_rules_total}) must be at least daemon.dispositions.max_rules ({max_rules})"
+        );
+        process::exit(exit_code::CONFIG_ERROR);
+    }
 
     daemon::server::DispositionSettings {
         enabled,
@@ -1477,6 +1481,7 @@ fn resolve_disposition_settings(
             numerator,
             min_sample,
             max_rules,
+            max_rules_total,
             ..Default::default()
         },
     }

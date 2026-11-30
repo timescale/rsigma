@@ -1,12 +1,23 @@
 //! Shared by the OTLP fuzz targets: a flattened log record's metadata keys
-//! come only from the record, its resource, and its scope, never from the
-//! body or the attributes.
+//! hold the record's, its resource's, and its scope's values, and the body
+//! and attributes can neither replace them nor answer a resource or scope
+//! path the record lacks.
 
 use rsigma_runtime::{ExportLogsServiceRequest, LogRecordConverter};
 use serde_json::Value;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a field path below this value can match a member `member`
+/// accepts: paths walk objects and every element of an array.
+fn has_members(value: &Value, member: &dyn Fn(&str) -> bool) -> bool {
+    match value {
+        Value::Object(map) => map.keys().any(|k| member(k)),
+        Value::Array(items) => items.iter().any(|v| has_members(v, member)),
+        _ => false,
+    }
 }
 
 /// Settle every record of `request` with `converter`, check each accepted
@@ -48,17 +59,28 @@ pub fn settle_and_check(
                         assert!(resource_keys.contains(key), "{key} not from the resource");
                     }
                 }
-                for key in ["@timestamp", "resource", "scope"] {
-                    assert!(!map.contains_key(key), "{key} written from content");
+                if let Some(resource) = map.get("resource") {
+                    assert!(!has_members(resource, &|_| true), "resource answers a path");
                 }
+                if let Some(scope) = map.get("scope") {
+                    assert!(
+                        !has_members(scope, &|m| m == "name" || m == "version"),
+                        "scope answers a scope path"
+                    );
+                }
+                // A record field the record writes holds the record's value.
                 let expect = |key: &str, value: Option<Value>| {
-                    assert_eq!(map.get(key), value.as_ref(), "{key}");
+                    if let Some(value) = value {
+                        assert_eq!(map.get(key), Some(&value), "{key}");
+                    }
                 };
-                assert_eq!(map.contains_key("timestamp"), record.time_unix_nano != 0);
-                assert_eq!(
-                    map.contains_key("observed_timestamp"),
-                    record.observed_time_unix_nano != 0
-                );
+                if record.time_unix_nano != 0 {
+                    assert!(map.contains_key("timestamp"));
+                    assert!(!map.contains_key("@timestamp"), "@timestamp shadows the record");
+                }
+                if record.observed_time_unix_nano != 0 {
+                    assert!(map.contains_key("observed_timestamp"));
+                }
                 expect(
                     "severity_number",
                     (record.severity_number != 0).then(|| record.severity_number.into()),
@@ -75,16 +97,15 @@ pub fn settle_and_check(
                     "span_id",
                     (!record.span_id.is_empty()).then(|| hex(&record.span_id).into()),
                 );
-                if map.contains_key("body") {
-                    assert!(record.body.is_some(), "body written from content");
-                }
+                // The scope's names hold its values or are absent.
                 let name = scope.map(|s| s.name.as_str()).unwrap_or_default();
                 let version = scope.map(|s| s.version.as_str()).unwrap_or_default();
-                expect("scope.name", (!name.is_empty()).then(|| name.into()));
-                expect(
-                    "scope.version",
-                    (!version.is_empty()).then(|| version.into()),
-                );
+                let scope_field = |key: &str, value: &str| {
+                    let value: Option<Value> = (!value.is_empty()).then(|| value.into());
+                    assert_eq!(map.get(key), value.as_ref(), "{key}");
+                };
+                scope_field("scope.name", name);
+                scope_field("scope.version", version);
             }
         }
     }

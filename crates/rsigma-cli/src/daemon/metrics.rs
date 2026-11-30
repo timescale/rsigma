@@ -1537,7 +1537,7 @@ impl Metrics {
             .unwrap();
         let disposition_tracked_rules = IntGauge::with_opts(Opts::new(
             "rsigma_disposition_tracked_rules",
-            "(tenant, rule) pairs the disposition store holds counts for",
+            "Rules the disposition store holds counts for, across all tenants",
         ))
         .unwrap();
         registry

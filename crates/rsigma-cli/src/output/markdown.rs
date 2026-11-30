@@ -2,9 +2,12 @@
 //!
 //! Every value is rendered so a CommonMark or GitHub Flavored Markdown reader
 //! shows it as literal text: no emphasis, links, images, autolinks, HTML,
-//! headings, lists, tables, or code it did not ask for. The module uses only
-//! `std`, so the fuzz targets include it by path.
+//! headings, lists, tables, math, or code it did not ask for. A character is
+//! escaped only where it could start or close such syntax, so identifiers,
+//! paths, hashes, and dotted field names are written as they are. The module
+//! uses only `std`, so the fuzz targets and benchmarks include it by path.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// True for the characters written as a line break in a report: a value is
@@ -17,116 +20,507 @@ fn is_line_break(c: char) -> bool {
 }
 
 /// True for the characters written as a numeric character reference so the
-/// report never carries them raw: the other controls and the bidirectional
-/// formatting controls.
+/// report never carries them raw: the other controls, the bidirectional
+/// formatting controls, and the byte order mark (which a reader drops at the
+/// start of a document).
 fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
-/// Whether the ASCII punctuation character at byte `i` of `bytes` can form
-/// markup.
-///
-/// `,`, `;`, `/`, `?`, and `(` never do (brackets are always written as
-/// references, so a parenthesis cannot close a link). `.` does in a run
-/// (`...`), after `www` (an autolink), and after leading digits (an ordered
-/// list marker), as `)` does after leading digits. `-` does in a run (`--`)
-/// and at the start (a list marker or rule). `:` does at the start (a
-/// definition) and anywhere a word follows it (a URL scheme or an emoji
-/// shortcode). Everything else always may. Every character tested is ASCII,
-/// so neighbouring bytes stand for neighbouring characters.
-fn is_markup(bytes: &[u8], i: usize, leading_digits: usize) -> bool {
-    let prev = i.checked_sub(1).map(|p| bytes[p]);
-    let next = bytes.get(i + 1).copied();
-    let after_leading_digits = i > 0 && i == leading_digits;
-    match bytes[i] {
-        b',' | b';' | b'/' | b'?' | b'(' => false,
-        b')' => after_leading_digits,
-        b'.' => {
-            prev == Some(b'.')
-                || next == Some(b'.')
-                || after_leading_digits
-                || (i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"www"))
-        }
-        b'-' => i == 0 || prev == Some(b'-') || next == Some(b'-'),
-        b':' => i == 0 || next.is_some_and(|b| b != b' '),
-        _ => true,
+/// Bytes that may need escaping somewhere: ASCII controls and DEL, the lead
+/// bytes of every non-ASCII line break and hidden character (`0xC2`, `0xD8`,
+/// `0xE2`, `0xEF`), and the ASCII punctuation that takes part in Markdown or HTML
+/// syntax. Text without any of them, and without a space at either end, is
+/// returned as it is after one pass over its bytes.
+const CANDIDATE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 0x20 {
+        table[b] = true;
+        b += 1;
     }
+    table[0x7f] = true;
+    table[0xc2] = true;
+    table[0xd8] = true;
+    table[0xe2] = true;
+    table[0xef] = true;
+    let syntax = b"\\`*_~=+^|$%<>&[]!@{#-.):";
+    let mut i = 0;
+    while i < syntax.len() {
+        table[syntax[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// The position of the first [`CANDIDATE`] byte in `bytes`, folding eight
+/// bytes at a time so the common clean case runs without a branch per byte.
+fn first_candidate(bytes: &[u8]) -> Option<usize> {
+    let mut chunks = bytes.chunks_exact(8);
+    let mut offset = 0;
+    for chunk in &mut chunks {
+        let mut hit = false;
+        for &b in chunk {
+            hit |= CANDIDATE[b as usize];
+        }
+        if hit {
+            return chunk
+                .iter()
+                .position(|&b| CANDIDATE[b as usize])
+                .map(|i| offset + i);
+        }
+        offset += 8;
+    }
+    chunks
+        .remainder()
+        .iter()
+        .position(|&b| CANDIDATE[b as usize])
+        .map(|i| offset + i)
+}
+
+/// Whether `b` may be (the first byte of) a space or line break.
+fn maybe_blank(b: u8) -> bool {
+    b <= b' ' || b == 0xc2 || b == 0xe2
+}
+
+/// The character starting at byte `at`, decoding only when it is not ASCII.
+fn char_at(value: &str, at: usize) -> Option<char> {
+    match value.as_bytes().get(at) {
+        Some(&b) if b < 0x80 => Some(b as char),
+        Some(_) => value[at..].chars().next(),
+        None => None,
+    }
+}
+
+/// The character ending at byte `at`, decoding only when it is not ASCII.
+fn char_before(value: &str, at: usize) -> Option<char> {
+    match at.checked_sub(1).map(|p| value.as_bytes()[p]) {
+        Some(b) if b < 0x80 => Some(b as char),
+        Some(_) => value[..at].chars().next_back(),
+        None => None,
+    }
+}
+
+/// How one character (or a run of one delimiter character) is written.
+enum Write {
+    /// Prefix every character of the run with a backslash.
+    Backslash,
+    /// Write this text instead of the character.
+    Text(&'static str),
+    /// Write the character as a numeric character reference.
+    Reference,
+}
+
+fn is_space(c: Option<char>) -> bool {
+    c.is_none_or(|c| c.is_whitespace() || is_line_break(c))
+}
+
+/// Whitespace after a delimiter: only ASCII spaces, tabs, and line breaks
+/// count, since readers differ on the rest and a delimiter before other
+/// whitespace may open.
+fn is_space_after(c: Option<char>) -> bool {
+    c.is_none_or(|c| matches!(c, ' ' | '\t') || is_line_break(c))
+}
+
+/// Punctuation before a delimiter as the flanking rules read it. Readers
+/// differ on which non-ASCII characters are punctuation, so every non-ASCII
+/// character that is not alphanumeric counts, which makes a delimiter after
+/// it more likely to open and so to be escaped.
+fn is_punct_before(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric()))
+}
+
+/// Punctuation after a delimiter: only ASCII punctuation counts, for the same
+/// reason (a delimiter before a non-ASCII symbol is read as able to open).
+fn is_punct_after(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_ascii_punctuation())
+}
+
+/// Whether a delimiter run between `prev` and `next` can open emphasis-like
+/// syntax (it is left-flanking). The end of the value counts as punctuation,
+/// because the text that follows it in a report may be.
+fn can_open(prev: Option<char>, next: Option<char>) -> bool {
+    if next.is_none() {
+        return is_space(prev) || is_punct_before(prev);
+    }
+    !is_space_after(next) && (!is_punct_after(next) || is_space(prev) || is_punct_before(prev))
+}
+
+/// Whether a run of `_` can open emphasis: left-flanking, and either not
+/// right-flanking or after punctuation, so `snake_case` cannot.
+fn underscore_opens(prev: Option<char>, next: Option<char>) -> bool {
+    let right =
+        !is_space(prev) && (!is_punct_before(prev) || is_space(next) || is_punct_after(next));
+    can_open(prev, next) && (!right || is_punct_before(prev))
+}
+
+/// Whether `rest` (the text after an `&`) makes an entity or numeric
+/// character reference.
+fn entity_follows(rest: &[u8]) -> bool {
+    let rest = rest.strip_prefix(b"#").unwrap_or(rest);
+    let name = rest
+        .iter()
+        .take(32)
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    name > 0 && rest.get(name) == Some(&b';')
+}
+
+/// Whether a `:` followed by `rest` opens an emoji shortcode such as
+/// `:smile:` or `:100:`. A name of digits only is a time, not a shortcode,
+/// except the two numeric emoji names.
+fn shortcode_follows(rest: &[u8]) -> bool {
+    let name = rest
+        .iter()
+        .take(64)
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        .count();
+    if name == 0 || rest.get(name) != Some(&b':') {
+        return false;
+    }
+    let name = &rest[..name];
+    !name.iter().all(u8::is_ascii_digit) || name == b"100" || name == b"1234"
+}
+
+/// Whether the text after an `@` makes it a mention or part of an email
+/// address that a reader would link.
+fn mention_or_email(prev: Option<char>, rest: &[u8]) -> bool {
+    if !rest
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    let domain = rest
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        .count();
+    !prev.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        || rest[..domain.saturating_sub(1)].contains(&b'.')
+}
+
+/// Decide how the character `c` at byte `i` of `value` is written, and how
+/// many bytes the decision covers (a delimiter run is decided as a whole), or
+/// `None` to write it as it is.
+fn decide(
+    value: &str,
+    i: usize,
+    c: char,
+    (start, end, leading_digits): (usize, usize, usize),
+) -> (Option<Write>, usize) {
+    let bytes = value.as_bytes();
+    let width = c.len_utf8();
+    // The flanking rules read the written text: a character written as a
+    // reference ends in `;` before a delimiter and starts with `&` after one,
+    // and a line break inside the value is a space.
+    let written = |c: Option<char>, at: usize, before: bool| match c {
+        Some(c) if (c == ' ' || is_line_break(c)) && (at < start || at >= end) => {
+            Some(if before { ';' } else { '&' })
+        }
+        Some(c) if is_line_break(c) => Some(' '),
+        Some(c) if is_hidden(c) => Some(if before { ';' } else { '&' }),
+        other => other,
+    };
+    let raw_prev = char_before(value, i);
+    let prev = written(
+        raw_prev,
+        i.saturating_sub(raw_prev.map_or(0, char::len_utf8)),
+        true,
+    );
+    let next = written(char_at(value, i + width), i + width, false);
+    let rest = &bytes[i + width..];
+    let at_start = i == 0;
+    let one = |write| (Some(write), width);
+    match c {
+        ' ' if i < start || i >= end => one(Write::Text("&#x20;")),
+        c if is_line_break(c) => one(Write::Text(if i < start || i >= end {
+            "&#x20;"
+        } else {
+            " "
+        })),
+        '\0' => one(Write::Text("\u{FFFD}")),
+        c if is_hidden(c) => one(Write::Reference),
+        '`' => one(Write::Backslash),
+        '<' => one(Write::Text("&lt;")),
+        '&' if entity_follows(rest) => one(Write::Text("&amp;")),
+        // Before punctuation, or before a character written as a reference
+        // (which starts with `&`), a bare backslash would escape it.
+        '\\' if next.is_none_or(|n| {
+            n.is_ascii_punctuation()
+                || is_hidden(n)
+                || is_line_break(n)
+                || (n == ' ' && i + 1 >= end)
+        }) =>
+        {
+            one(Write::Backslash)
+        }
+        '>' if at_start => one(Write::Backslash),
+        '!' if next == Some('[') => one(Write::Backslash),
+        // `\[` opens LaTeX math in some readers, so brackets are references.
+        '[' if at_start || matches!(next, Some('[' | '^')) => one(Write::Text("&#91;")),
+        ']' if matches!(next, Some('(' | '[' | ':')) => one(Write::Text("&#93;")),
+        // Heading attributes: a `{...}` group that ends the line.
+        '{' if rest
+            .iter()
+            .position(|&b| b == b'}')
+            .is_some_and(|close| rest[close + 1..].iter().all(|&b| b == b' ')) =>
+        {
+            one(Write::Backslash)
+        }
+        '@' if mention_or_email(prev, rest) => one(Write::Backslash),
+        ':' if (at_start && (is_space(next) || next == Some(':')))
+            || rest.starts_with(b"//")
+            || shortcode_follows(rest) =>
+        {
+            one(Write::Backslash)
+        }
+        '.' | ')' => {
+            let list_marker = (1..=9).contains(&i) && i == leading_digits && is_space(next);
+            let www = c == '.'
+                && i >= 3
+                && bytes[i - 3..i].eq_ignore_ascii_case(b"www")
+                && !value[..i - 3]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric);
+            if list_marker || www {
+                one(if c == ')' {
+                    Write::Text("&#41;")
+                } else {
+                    Write::Backslash
+                })
+            } else {
+                (None, width)
+            }
+        }
+        '#' => {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'#').count();
+            let heading = at_start && run <= 6 && is_space(value[i + run..].chars().next());
+            let closing = i + run == bytes.len() && (at_start || is_space(prev));
+            if heading || closing {
+                (Some(Write::Backslash), run)
+            } else {
+                (None, run)
+            }
+        }
+        '-' if at_start
+            && (is_space(next)
+                || next == Some('#')
+                || value
+                    .chars()
+                    .all(|c| matches!(c, '-' | ' ' | '\t') || is_line_break(c))) =>
+        {
+            one(Write::Backslash)
+        }
+        '*' | '_' | '~' | '=' | '+' | '^' | '$' | '|' | '%' => {
+            let run = bytes[i..].iter().take_while(|&&b| b == c as u8).count();
+            let after = written(char_at(value, i + run), i + run, false);
+            // Extension delimiters (`~`, `^`, `$`, `=`, `+`, `|`) open
+            // wherever text follows them in some readers, whatever precedes
+            // them; the end of the value may be followed by text in a report.
+            let ext_opens = after.is_none_or(|a| !is_space_after(Some(a)));
+            let escape = match c {
+                '*' => at_start || !(prev == Some(' ') && after == Some(' ')),
+                '_' => at_start || underscore_opens(prev, after),
+                // At the start, `~ ` begins a definition and `~~~` a fence.
+                '~' => at_start || ext_opens,
+                // `$$` opens display math even before a space.
+                '$' => run >= 2 || ext_opens,
+                '^' => ext_opens || after == Some('['),
+                '=' => at_start || (run >= 2 && ext_opens),
+                '+' => (at_start && is_space(after)) || (run >= 2 && ext_opens),
+                '|' => run >= 2 && ext_opens,
+                // `%%` comments pair whatever surrounds them.
+                _ => run >= 2,
+            };
+            (escape.then_some(Write::Backslash), run)
+        }
+        _ => (None, width),
+    }
+}
+
+/// Whether the candidate byte at `i` is plainly literal where it stands, so
+/// the full rules in [`decide`] can be skipped: punctuation common in
+/// identifiers, paths, and times, between ordinary characters and away from
+/// the start of the value.
+#[inline]
+fn plainly_literal(bytes: &[u8], i: usize) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric());
+    let prev = i.checked_sub(1).and_then(|p| bytes.get(p));
+    let next = bytes.get(i + 1);
+    match bytes[i] {
+        b'\\' => word(next),
+        b'_' => word(prev) && word(next),
+        b'-' => i > 0,
+        b'.' | b')' => {
+            i > 9 && word(prev) && word(next) && !bytes[i - 3..i].eq_ignore_ascii_case(b"www")
+        }
+        b':' => {
+            i > 0
+                && !next.is_some_and(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-')
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The position of the first candidate byte that is not [`plainly_literal`].
+/// Past a first candidate that is, as in a path or an identifier, the
+/// candidates of each 64-byte block are gathered into a mask so only their
+/// positions are looked at.
+#[inline]
+fn first_needing_rules(bytes: &[u8]) -> Option<usize> {
+    let first = first_candidate(bytes)?;
+    if !plainly_literal(bytes, first) {
+        return Some(first);
+    }
+    first_needing_rules_from(bytes, first + 1)
+}
+
+#[inline(never)]
+fn first_needing_rules_from(bytes: &[u8], mut from: usize) -> Option<usize> {
+    while from < bytes.len() {
+        let block = &bytes[from..bytes.len().min(from + 64)];
+        let mut mask = 0u64;
+        for (j, &b) in block.iter().enumerate() {
+            mask |= u64::from(CANDIDATE[b as usize]) << j;
+        }
+        while mask != 0 {
+            let i = from + mask.trailing_zeros() as usize;
+            if !plainly_literal(bytes, i) {
+                return Some(i);
+            }
+            mask &= mask - 1;
+        }
+        from += block.len();
+    }
+    None
 }
 
 /// Escape `value` as inline Markdown text.
 ///
-/// Line breaks become spaces. ASCII punctuation that can form markup (see
-/// [`is_markup`]) is backslash-escaped, except `<`, `>`, `&`, brackets, and a
-/// list-marker `)`, which become character references (a backslash before a
-/// bracket opens math in some readers). Other control and
-/// bidirectional characters become numeric character references, and spaces at
-/// either end are written as references so a reader does not trim them. NUL,
-/// which Markdown reads as U+FFFD, is written as U+FFFD.
-pub(crate) fn inline(value: &str) -> String {
-    let blank = |c: char| c == ' ' || is_line_break(c);
+/// Line breaks become spaces, spaces at either end become references so a
+/// reader does not trim them, and other control and bidirectional characters
+/// become numeric character references; NUL, which Markdown reads as U+FFFD,
+/// is written as U+FFFD. A Markdown or HTML character is escaped only where
+/// it could open or close syntax: `<` always, `` ` `` always, `&` before an
+/// entity name, `\` before punctuation or at the end, emphasis-like
+/// delimiters (`*`, `_`, `~`, `=`, `+`, `^`, `$`, `|`, `%`) where they could
+/// open, `[` and `]` where a link, image, footnote, wikilink, or task item
+/// could form (as references, since `\[` opens math in some readers),
+/// `#`, `-`, `+`, `>`, `:`, and an ordered-list `.` or `)` at the start,
+/// a heading's closing `#`s, and autolink, mention, and emoji-shortcode
+/// openers. Text that needs nothing is returned borrowed.
+pub(crate) fn inline(value: &str) -> Cow<'_, str> {
     let bytes = value.as_bytes();
-    let start = value.find(|c| !blank(c)).unwrap_or(value.len());
-    let end = value
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !blank(*c))
-        .map_or(start, |(i, c)| i + c.len_utf8());
+    let edge_space = bytes.first() == Some(&b' ') || bytes.last() == Some(&b' ');
+    let first = first_needing_rules(bytes);
+    if !edge_space && first.is_none() {
+        return Cow::Borrowed(value);
+    }
+    let blank = |c: char| c == ' ' || is_line_break(c);
+    let start = if bytes.first().is_some_and(|&b| maybe_blank(b)) {
+        value.find(|c| !blank(c)).unwrap_or(value.len())
+    } else {
+        0
+    };
+    let end = if bytes.last().is_some_and(|&b| maybe_blank(b) || b >= 0x80) {
+        value
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !blank(*c))
+            .map_or(start, |(i, c)| i + c.len_utf8())
+    } else {
+        bytes.len()
+    };
     let leading_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    let mut out = String::with_capacity(value.len() + value.len() / 4);
-    // Characters written as they are are copied a run at a time.
+    let mut out: Option<String> = None;
     let mut copied = 0;
-    let mut next = 0;
-    while next < bytes.len() {
-        let i = next;
-        if bytes[i].is_ascii_alphanumeric() {
-            next += 1;
+    let mut i = if edge_space { 0 } else { first.unwrap_or(0) };
+    let mut flagged = first.filter(|_| !edge_space);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if flagged.take() != Some(i)
+            && (!CANDIDATE[b as usize] || plainly_literal(bytes, i))
+            && !(b == b' ' && (i < start || i >= end))
+        {
+            i = if (start..end).contains(&i) {
+                first_candidate(&bytes[i + 1..end]).map_or(end, |n| i + 1 + n)
+            } else {
+                i + 1
+            };
             continue;
         }
-        let Some(c) = value[i..].chars().next() else {
+        let Some(c) = char_at(value, i) else {
             break;
         };
-        next += c.len_utf8();
-        let mut escape = |out: &mut String, replacement: &dyn Fn(&mut String)| {
+        let (write, covered) = decide(value, i, c, (start, end, leading_digits));
+        if let Some(write) = write {
+            let out = out.get_or_insert_with(|| String::with_capacity(value.len() + 16));
             out.push_str(&value[copied..i]);
-            replacement(out);
-            copied = i + c.len_utf8();
-        };
+            match write {
+                Write::Backslash => {
+                    for c in value[i..i + covered].chars() {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                }
+                Write::Text(text) => out.push_str(text),
+                Write::Reference => {
+                    let _ = write!(out, "&#x{:X};", c as u32);
+                }
+            }
+            copied = i + covered;
+        }
+        i += covered.max(1);
+    }
+    match out {
+        Some(mut out) => {
+            out.push_str(&value[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(value),
+    }
+}
+
+/// Escape `value` for a GitHub Flavored Markdown table cell: as [`inline`],
+/// with every bare `|` written as `\|` so it does not end the cell. A table
+/// removes that backslash before reading the cell's text, so a `|` that
+/// [`inline`] escaped (one that could open a spoiler) is written as `&#124;`.
+pub(crate) fn cell(value: &str) -> Cow<'_, str> {
+    let escaped = inline(value);
+    if !escaped.contains('|') {
+        return escaped;
+    }
+    let mut out = String::with_capacity(escaped.len() + 8);
+    let mut chars = escaped.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            ' ' if i >= start && i < end => {}
-            c if blank(c) => {
-                let edge = i < start || i >= end;
-                escape(&mut out, &|out| {
-                    out.push_str(if edge { "&#x20;" } else { " " });
-                });
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+                out.push_str("&#124;");
             }
-            '<' => escape(&mut out, &|out| out.push_str("&lt;")),
-            '>' => escape(&mut out, &|out| out.push_str("&gt;")),
-            '&' => escape(&mut out, &|out| out.push_str("&amp;")),
-            // `\[` opens LaTeX math in some readers.
-            '[' => escape(&mut out, &|out| out.push_str("&#91;")),
-            ']' => escape(&mut out, &|out| out.push_str("&#93;")),
-            ')' if is_markup(bytes, i, leading_digits) => {
-                escape(&mut out, &|out| out.push_str("&#41;"));
+            '\\' => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
             }
-            '\0' => escape(&mut out, &|out| out.push('\u{FFFD}')),
-            c if c.is_ascii_punctuation() && is_markup(bytes, i, leading_digits) => {
-                escape(&mut out, &|out| {
-                    out.push('\\');
-                    out.push(c);
-                });
-            }
-            c if is_hidden(c) => escape(&mut out, &|out| {
-                let _ = write!(out, "&#x{:X};", c as u32);
-            }),
-            _ => {}
+            '|' => out.push_str("\\|"),
+            c => out.push(c),
         }
     }
-    out.push_str(&value[copied..]);
-    out
+    Cow::Owned(out)
 }
 
 /// The longest code-span fence written. CommonMark readers cap the backtick
@@ -143,8 +537,20 @@ const MAX_FENCE: usize = 32;
 /// [`MAX_FENCE`] (readers stop matching long fences) cannot be shown literally
 /// in a code span, so it is written as [`inline`] text instead.
 pub(crate) fn code(value: &str) -> String {
-    let printable_ascii = value.bytes().all(|b| (0x20..0x7f).contains(&b));
-    let value: std::borrow::Cow<'_, str> = if !printable_ascii && value.contains(is_line_break) {
+    let bytes = value.as_bytes();
+    let mut longest = 0;
+    let mut run = 0;
+    let mut printable_ascii = true;
+    for &b in bytes {
+        printable_ascii &= (0x20..0x7f).contains(&b);
+        if b == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let value: Cow<'_, str> = if !printable_ascii && value.contains(is_line_break) {
         value
             .chars()
             .map(|c| if is_line_break(c) { ' ' } else { c })
@@ -153,26 +559,12 @@ pub(crate) fn code(value: &str) -> String {
     } else {
         value.into()
     };
-    if value.is_empty() || (!printable_ascii && value.contains(is_hidden)) {
-        return inline(&value);
+    if value.is_empty() || longest >= MAX_FENCE || (!printable_ascii && value.contains(is_hidden)) {
+        return inline(&value).into_owned();
     }
-    let mut longest = 0;
-    let mut run = 0;
-    for &b in value.as_bytes() {
-        if b == b'`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    if longest >= MAX_FENCE {
-        return inline(&value);
-    }
-    let all_spaces = value.bytes().all(|b| b == b' ');
     let pad = value.starts_with('`')
         || value.ends_with('`')
-        || (!all_spaces && value.starts_with(' ') && value.ends_with(' '));
+        || (value.starts_with(' ') && value.ends_with(' ') && !value.bytes().all(|b| b == b' '));
     let mut out = String::with_capacity(value.len() + 2 * (longest + 2));
     for _ in 0..=longest {
         out.push('`');
@@ -190,11 +582,21 @@ pub(crate) fn code(value: &str) -> String {
     out
 }
 
+/// Whether `line` could be a table delimiter row (`|---|:--:|`), which would
+/// turn the line before it into a table header.
+fn delimiter_row(line: &str) -> bool {
+    line.contains('-')
+        && line
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+}
+
 /// Escape a multi-line `value` as Markdown paragraphs.
 ///
 /// Each line is escaped with [`inline`], so no line can start a block of its
-/// own; consecutive lines stay in one paragraph and a blank line separates
-/// paragraphs.
+/// own, and a line that could be a table delimiter row has its `-`, `|`, and
+/// `:` escaped; consecutive lines stay in one paragraph and a blank line
+/// separates paragraphs.
 pub(crate) fn text(value: &str) -> String {
     let mut paragraphs: Vec<Vec<String>> = vec![Vec::new()];
     let normalized = value.replace("\r\n", "\n");
@@ -204,7 +606,26 @@ pub(crate) fn text(value: &str) -> String {
                 paragraphs.push(Vec::new());
             }
         } else if let Some(paragraph) = paragraphs.last_mut() {
-            paragraph.push(inline(line));
+            let escaped = if delimiter_row(line) {
+                let first = line.find(|c| c != ' ').unwrap_or(0);
+                let last = line.rfind(|c| c != ' ').unwrap_or(0);
+                let mut out = String::with_capacity(line.len() * 2);
+                for (i, c) in line.char_indices() {
+                    match c {
+                        '-' | '|' | ':' => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                        ' ' if i < first || i > last => out.push_str("&#x20;"),
+                        '\t' => out.push_str("&#x9;"),
+                        c => out.push(c),
+                    }
+                }
+                out
+            } else {
+                inline(line).into_owned()
+            };
+            paragraph.push(escaped);
         }
     }
     paragraphs
@@ -222,7 +643,7 @@ mod tests {
     use comrak::{Arena, Options, parse_document};
 
     /// A reader with every extension that adds inline or block syntax.
-    pub(super) fn options() -> Options<'static> {
+    pub(crate) fn options() -> Options<'static> {
         let mut options = Options::default();
         let ext = &mut options.extension;
         ext.strikethrough = true;
@@ -256,7 +677,6 @@ mod tests {
         ext.inline_code_attributes = true;
         ext.link_attributes = true;
         ext.cjk_friendly_emphasis = true;
-        options.parse.smart = true;
         options.parse.relaxed_autolinks = true;
         options
     }
@@ -268,10 +688,38 @@ mod tests {
         for child in node.children() {
             match &child.data.borrow().value {
                 NodeValue::Text(text) => out.push_str(text),
+                // A lone pair of delimiters the reader leaves as written.
+                NodeValue::EscapedTag(tag) => {
+                    out.push_str(tag);
+                    out.push_str(&plain_text(child)?);
+                    out.push_str(tag);
+                }
                 other => return Err(format!("unexpected {other:?}")),
             }
         }
         Ok(out)
+    }
+
+    /// Append the plain text of `node`'s inline children to `line`, starting
+    /// a new entry in `lines` at each soft break.
+    fn collect_lines<'a>(
+        node: &'a AstNode<'a>,
+        line: &mut String,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for child in node.children() {
+            match &child.data.borrow().value {
+                NodeValue::Text(text) => line.push_str(text),
+                NodeValue::SoftBreak => lines.push(std::mem::take(line)),
+                NodeValue::EscapedTag(tag) => {
+                    line.push_str(tag);
+                    collect_lines(child, line, lines)?;
+                    line.push_str(tag);
+                }
+                other => return Err(format!("unexpected {other:?}")),
+            }
+        }
+        Ok(())
     }
 
     /// The value as a reader should show it after escaping.
@@ -306,8 +754,8 @@ mod tests {
         plain_text(paragraph)
     }
 
-    /// Parse `markdown` and return the text of the one code span in its one
-    /// list item.
+    /// Parse `markdown` and return the text of the code span in its one list
+    /// item, or of the plain text written instead of one.
     fn list_item_code(markdown: &str) -> Result<String, String> {
         let arena = Arena::new();
         let root = parse_document(&arena, markdown, &options());
@@ -316,15 +764,16 @@ mod tests {
             .and_then(|list| list.first_child())
             .and_then(|item| item.first_child())
             .ok_or("no paragraph")?;
-        if root.children().count() != 1 || paragraph.children().count() != 1 {
-            return Err(format!("expected one inline: {markdown:?}"));
+        if root.children().count() != 1 {
+            return Err(format!("expected one block: {markdown:?}"));
         }
-        let span = paragraph.first_child().ok_or("no inline")?;
-        match &span.data.borrow().value {
-            NodeValue::Code(code) => Ok(code.literal.clone()),
-            NodeValue::Text(text) => Ok(text.to_string()),
-            other => Err(format!("unexpected {other:?}")),
+        if paragraph.children().count() == 1
+            && let Some(span) = paragraph.first_child()
+            && let NodeValue::Code(code) = &span.data.borrow().value
+        {
+            return Ok(code.literal.clone());
         }
+        plain_text(paragraph)
     }
 
     /// Check that `value` shows as itself as inline text, a code span, a
@@ -382,6 +831,22 @@ mod tests {
             }
         }
 
+        let table = format!("| h |\n|---|\n| {} |\n", cell(value));
+        let arena = Arena::new();
+        let root = parse_document(&arena, &table, &options());
+        let body = root
+            .first_child()
+            .filter(|t| matches!(t.data.borrow().value, NodeValue::Table(_)))
+            .and_then(|t| t.children().nth(1))
+            .ok_or_else(|| format!("expected a table with a body row: {table:?}"))?;
+        if body.children().count() != 1 {
+            return Err(format!("expected one cell: {table:?}"));
+        }
+        let got = plain_text(body.first_child().ok_or("no cell")?)?;
+        if got != expected {
+            return Err(format!("cell: {got:?} != {expected:?}"));
+        }
+
         let arena = Arena::new();
         let paragraphs = text(value);
         let root = parse_document(&arena, &paragraphs, &options());
@@ -391,15 +856,7 @@ mod tests {
                 return Err(format!("expected paragraphs: {paragraphs:?}"));
             }
             let mut line = String::new();
-            for child in block.children() {
-                match &child.data.borrow().value {
-                    NodeValue::Text(t) => line.push_str(t),
-                    NodeValue::SoftBreak => {
-                        lines.push(std::mem::take(&mut line));
-                    }
-                    other => return Err(format!("unexpected {other:?} in {paragraphs:?}")),
-                }
-            }
+            collect_lines(block, &mut line, &mut lines)?;
             lines.push(line);
         }
         let want: Vec<String> = value
@@ -473,6 +930,58 @@ mod tests {
             "1x)",
             "123",
             "`".repeat(88).as_str(),
+            "__init__ _x_ *y* a_b_ _a_b",
+            "/__pycache__/x",
+            "~a~ ~~b~~ =c= ==d== +e+ ++f++ ^g^ $h$ |i| ||j|| %%k%%",
+            "a~b~c a==b==c a++b++c a^b^c a$b$c a||b||c",
+            "x ^[note] y [^1]",
+            "path\\ end\\",
+            "path\\\u{1}x\\\u{202e}y\\\nz\\ ",
+            "\\*not em\\* \\_x\\_",
+            "&copy; &#65; &#x41; &amp &AT",
+            "# x",
+            "## ",
+            "title ##",
+            "###",
+            "- x",
+            "-",
+            "- - -",
+            "+ x",
+            "++",
+            "* x",
+            "> x",
+            ": x",
+            "::: note",
+            "1. x",
+            "1.",
+            "1) x",
+            "[x] y",
+            "[ ] task",
+            "a [b] c",
+            "[a]: https://x.example",
+            "![alt](x)",
+            "[[wiki]] [a][b] [c][]",
+            "{#id} {.c} {k=v}",
+            "http://x.example HTTPS://Y.example ftp://z abc://d",
+            "www.x.example (www.y.example) xwww.z",
+            "see the docs at WWW.EXAMPLE.ORG today",
+            "a@b.example @mention @@x mail@host u@.x.y u@-x.y",
+            ":smile: :+1: :100: :1234: :12: 12:34:56",
+            "| a | b |\n|---|---|\n| c | d |",
+            "|---|",
+            "a | b\n:--|--:",
+            "=== \n---",
+            "line\nnext",
+            "a  \nb",
+            "\u{feff}\"x",
+            "1.\n- y\n1)\nx",
+            "a\n~ b\n~~~ c\n~~ d",
+            "a | b\n-|||----|||----|",
+            "---\n \n--",
+            "$\u{2002}x$ ~\u{2002}y~",
+            "a~b~1c |~b~=bc c a==b=1c |~b~ %$y$\u{19}%",
+            "base64== next==",
+            "HKLM\\SOFTWARE\\Classes\\CLSID\\{8C1A}\\InprocServer32",
             format!("x{}y", "`".repeat(31)).as_str(),
         ] {
             check(value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
@@ -485,7 +994,60 @@ mod tests {
         let started = std::time::Instant::now();
         let escaped = inline(&value);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        assert_eq!(escaped.matches("&#41;").count(), 1);
+        assert!(!escaped.contains("&#41;"));
+        let markers = format!("{}{}", "1".repeat(50_000), ") ".repeat(50_000));
+        assert_eq!(inline(&markers).matches("&#41;").count(), 0);
+        assert_eq!(inline("12) x").matches("&#41;").count(), 1);
+    }
+
+    #[test]
+    fn ordinary_values_are_written_as_they_are() {
+        for value in [
+            "process_creation",
+            "snake_case_field_name",
+            "event.User",
+            "match.CommandLine",
+            "attack.t1059.001",
+            "rule-whoami",
+            "C:\\Windows\\System32\\cmd.exe",
+            "CORP\\alice",
+            "/usr/bin/whoami",
+            "/var/log/auth.log",
+            "f8bcd62a829b1126",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "00000000-0000-0000-0000-0000000000aa",
+            "10.0.0.1",
+            "fe80::1",
+            "2026-07-26T12:00:00Z",
+            "12:30:45",
+            "cmd.exe /c whoami --all -v",
+            "Detects whoami execution, a common discovery step.",
+            "alice's laptop (lab)",
+            "user@host",
+            "100% done; 3 of 4?",
+            "a * b",
+            "x = y",
+            "a | b",
+            "C#",
+            "#123",
+            "a > b",
+            "AT&T",
+            "1.5",
+            "v1.2.3",
+            "-v",
+            "price $ 5",
+        ] {
+            assert!(
+                matches!(inline(value), Cow::Borrowed(v) if v == value),
+                "{value:?} -> {:?}",
+                inline(value)
+            );
+            check(value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+        }
+        for value in ["process_creation", "event.User", "C:\\Windows"] {
+            assert_eq!(code(value), format!("`{value}`"));
+            assert!(matches!(cell(value), Cow::Borrowed(_)));
+        }
     }
 
     #[test]

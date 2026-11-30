@@ -22,7 +22,6 @@ use rsigma_runtime::Sink;
 pub const DEFAULT_MAX_ENTRIES: u64 = 10_000;
 pub const DEFAULT_MAX_AGE: &str = "720h";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 65_536;
-pub const DEFAULT_MIN_ENTRIES_PER_PRINCIPAL: u64 = 100;
 pub const DEFAULT_RATE_LIMIT_REQUESTS: u32 = 600;
 pub const DEFAULT_RATE_LIMIT_PER: &str = "1m";
 
@@ -40,7 +39,6 @@ pub struct AuditSettings {
     pub max_entries: u64,
     pub max_age: Duration,
     pub max_body_bytes: usize,
-    pub min_entries_per_principal: u64,
     pub rate_limit: Option<AuditRateLimit>,
     pub sink: Option<String>,
 }
@@ -50,7 +48,6 @@ pub struct AuditConfig {
     pub max_entries: u64,
     pub max_age: Duration,
     pub max_body_bytes: usize,
-    pub min_entries_per_principal: u64,
     pub rate_limit: Option<AuditRateLimit>,
 }
 
@@ -254,11 +251,7 @@ impl AuditLog {
         let age_cutoff = now_ts() - self.config.max_age.as_secs() as i64;
         match self
             .store
-            .prune_audit(
-                self.config.max_entries,
-                age_cutoff,
-                self.config.min_entries_per_principal,
-            )
+            .prune_audit(self.config.max_entries, age_cutoff)
             .await
         {
             Ok(pruned) => {

@@ -320,7 +320,7 @@ A token with `silences:write`, including one held by an MCP client steered by pr
 
 The silence API also bounds the work one request can cause. {{ added "unreleased" }} Sizes are checked before anything compiles: a 64 KiB body, 32 matchers, 256-byte selectors, ids, and `created_by`, 1024-byte values, and a 4096-byte comment. Each regex compiles off the async runtime with a 64 KiB size limit and a 64 KiB search cache, and the regexes of all API silences share a 64 MiB budget. A value must be a regex on its own, so it cannot close the full-match anchors and match everything. Silences restored from the state database pass the same checks and the dynamic-silence caps; one that fails is left out and counted.
 
-A token with `dispositions:write` feeds the per-rule false-positive ratio. {{ added "unreleased" }} The daemon refuses a disposition for a rule that is not loaded, so arbitrary rule ids cannot create store entries or metric series, and it counts at most `daemon.dispositions.max_rules` (default 10000) rules per tenant, so one tenant's rules cannot crowd out another's. {{ added "unreleased" }} A request carries at most 1000 records, identity fields are capped at 256 bytes, and a timestamp more than 5 minutes ahead is refused. Incident-scoped records read only their own incident, and gauge refresh, pruning, and restore take time linear in the rules tracked.
+A token with `dispositions:write` feeds the per-rule false-positive ratio. {{ added "unreleased" }} The daemon refuses a disposition for a rule that is not loaded, so arbitrary rule ids cannot create store entries or metric series, and it counts at most `daemon.dispositions.max_rules` (default 10000) rules per tenant, so one tenant's rules cannot crowd out another's, and at most `daemon.dispositions.max_rules_total` (default 100000) across all tenants, so the store stays bounded however many tenants post. {{ added "unreleased" }} A request carries at most 1000 records, identity fields are capped at 256 bytes, and a timestamp more than 5 minutes ahead is refused. Incident-scoped records read only their own incident, and gauge refresh, pruning, and restore take time linear in the rules tracked.
 
 The alert-pipeline snapshot in `--state-db` restores entry by entry. {{ added "unreleased" }} An entry that does not parse is logged, counted in `rsigma_alert_pipeline_restore_skipped_total`, and left out, so one bad dedup alert does not discard the silences, incidents, and other alerts beside it, and it does not abort a batch run. Retained values nest at most 160 levels (deeper subtrees are kept as JSON text), which covers every event ingest parses, so every snapshot the daemon writes reads back.
 
@@ -346,7 +346,7 @@ When the daemon runs with `--state-db`, an append-only audit log records every c
 
 - **Auto-enable.** No extra flag: configuring `--state-db` turns the trail on. Set `daemon.api.audit.enabled: false` to disable while keeping correlation state persistence.
 - **Bounded digest buffering.** Audited routes buffer at most `max_body_bytes` (default 65536) to compute the digest; larger bodies get `413 Payload Too Large` (before the handler runs) and the rejected attempt is recorded with a `null` digest.
-- **Retention.** `max_age` (default 720h) and `max_entries` (default 10000) prune the SQLite table on startup and on each state-save tick. `max_entries` is shared among principals (one token within one tenant), each keeping its newest rows up to a common cap and at least `min_entries_per_principal` (default 100), so a token writing far more than `max_entries` evicts only its own records, never another tenant's or an `all_tenants` token's. {{ added "unreleased" }}
+- **Retention.** `max_age` (default 720h) and `max_entries` (default 10000) prune the SQLite table on startup and on each state-save tick. `max_entries` is a hard cap shared among principals (one token within one tenant), each keeping its newest rows up to a common share, so a token writing far more than `max_entries` evicts only its own records, never another tenant's or an `all_tenants` token's, and the table never holds more than `max_entries` rows. {{ added "unreleased" }}
 - **Write rate limit.** `daemon.api.audit.rate_limit` (default 600 per minute per token) refuses audited writes over the limit with `429` before the handler runs, and records one summary row with a `rejected` count per window instead of a row per refused request, so a flood cannot fill the table. {{ added "unreleased" }}
 - **Optional sink.** `daemon.api.audit.sink` mirrors each record as a JSON line through a bounded queue; when the queue is full, lines are dropped and counted in `rsigma_audit_sink_dropped_total`, so slow downstreams cannot backlog the daemon. {{ added "unreleased" }}
 - **Auth denials stay separate.** Failed authentication increments `rsigma_api_auth_failures_total` and is logged at warn; it is not duplicated in the audit table.
@@ -495,6 +495,18 @@ Supply-chain signal:
 - Grype scans block the Docker push on any critical CVE.
 
 See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/docker.yml) and [`.github/workflows/release-binaries.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/release-binaries.yml) for the full pipelines.
+
+### Ignored advisories
+
+{{ added "unreleased" }}
+
+`cargo audit` fails CI on any vulnerability advisory, and `cargo deny` also on an unmaintained notice for a crate the workspace depends on directly. These advisories are ignored, each with its reason in `deny.toml` and, where `cargo audit` would fail on it, `.cargo/audit.toml`. Each is removed as soon as its condition clears.
+
+| Advisory | Crate | Why it is ignored | Removed when |
+|----------|-------|-------------------|--------------|
+| `RUSTSEC-2026-0620` | `curve25519-dalek` 4.1.3, reached through `async-nats` and `nkeys` (the `daemon-nats` feature) | The flaw is in the AVX-512 backend, which version 4.1.3 compiles only on a nightly compiler, and it affects scalar multiplication of an attacker-chosen point. Release binaries and the Docker image build with the pinned stable toolchain, so they do not contain that backend. `async-nats` uses `nkeys` only to load the client's seed and sign the server's nonce, which multiplies the fixed base point, so no build reaches the affected operation. `nkeys` 0.4.5, the newest release, requires `curve25519-dalek` 4, and a `[patch]` would not reach users who install from crates.io. | `nkeys` releases on `curve25519-dalek` 5.1 or later and `async-nats` accepts it |
+| `RUSTSEC-2026-0543` | `chrono` | Unmaintained notice only, with no vulnerability; no maintained replacement exists. | A maintained replacement is available or `chrono` is maintained again |
+| `RUSTSEC-2026-0542` | `humantime` | Unmaintained notice only, because it wraps `chrono`. | Same as `chrono` |
 
 ## Threat model summary
 

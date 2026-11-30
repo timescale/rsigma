@@ -317,11 +317,10 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
         "# Incident {}\n\n",
         md::inline(&incident.incident_id)
     ));
-    let generated = match chrono::DateTime::parse_from_rfc3339(&bundle.generated_at) {
-        Ok(_) => bundle.generated_at.clone(),
-        Err(_) => md::inline(&bundle.generated_at),
-    };
-    out.push_str(&format!("- Generated: {generated}\n"));
+    out.push_str(&format!(
+        "- Generated: {}\n",
+        md::inline(&bundle.generated_at)
+    ));
     out.push_str(&format!("- State: {}\n", md::inline(incident.state)));
     if let Some(level) = &incident.max_level {
         out.push_str(&format!("- Highest severity: {}\n", md::inline(level)));
@@ -370,7 +369,7 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|value| md::inline(&scalar(value)))
+                .map(|value| md::inline(&scalar(value)).into_owned())
                 .collect();
             out.push_str(&format!(
                 "- {}: {}\n",
@@ -458,7 +457,11 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
             out.push_str(&format!("- Level: {}\n", level.as_str()));
         }
         if !document.tags.is_empty() {
-            let tags: Vec<String> = document.tags.iter().map(|tag| md::inline(tag)).collect();
+            let tags: Vec<String> = document
+                .tags
+                .iter()
+                .map(|tag| md::inline(tag).into_owned())
+                .collect();
             out.push_str(&format!("- Tags: {}\n", tags.join(", ")));
         }
         out.push('\n');

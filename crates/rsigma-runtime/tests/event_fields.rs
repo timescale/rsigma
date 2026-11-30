@@ -4,16 +4,23 @@
 
 use std::sync::Arc;
 
-use rsigma_eval::{CorrelationConfig, EvaluationResult, ProcessResultExt};
+use rsigma_eval::{CorrelationConfig, EvaluationResult, ProcessResult, ProcessResultExt};
 use rsigma_runtime::enrichment::render_template;
 use rsigma_runtime::{InputFormat, LogProcessor, NoopMetrics, RuntimeEngine, Selector};
 use serde_json::{Value, json};
 
 fn processor(rules_yaml: &str) -> (LogProcessor, tempfile::TempDir) {
+    processor_with(rules_yaml, CorrelationConfig::default())
+}
+
+fn processor_with(
+    rules_yaml: &str,
+    config: CorrelationConfig,
+) -> (LogProcessor, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let rule_path = dir.path().join("rules.yml");
     std::fs::write(&rule_path, rules_yaml).unwrap();
-    let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+    let mut engine = RuntimeEngine::new(rule_path, vec![], config, false);
     engine.load_rules().unwrap();
     let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
     proc.set_include_event(true);
@@ -153,29 +160,49 @@ fn syslog_line(time: &str, body_time: &str, json: bool) -> String {
     format!("<38>1 {time} web01 sshd 77 - - {body}")
 }
 
+/// Correlation counts for three `web01`/`sshd` lines two minutes apart by
+/// the relay clock and one second apart by the body.
+fn syslog_window(json: bool, config: CorrelationConfig) -> (Vec<usize>, Vec<ProcessResult>) {
+    let (proc, _dir) = processor_with(SYSLOG_RULES, config);
+    let syslog = InputFormat::Syslog(rsigma_runtime::input::SyslogConfig::default());
+    let batch = vec![
+        syslog_line("2024-01-15T10:00:00Z", "2024-01-15T10:00:00Z", json),
+        syslog_line("2024-01-15T10:02:00Z", "2024-01-15T10:00:01Z", json),
+        syslog_line("2024-01-15T10:02:30Z", "2024-01-15T09:00:00Z", json),
+    ];
+    let results = proc.process_batch_with_format(&batch, &syslog, None);
+    let counts = results.iter().map(|r| r.correlation_count()).collect();
+    (counts, results)
+}
+
 #[test]
 fn syslog_rules_and_windows_behave_the_same_for_plain_and_json_bodies() {
+    // A plain body is timed by the header; a JSON body by its own
+    // `@timestamp`, unless `syslog.timestamp` is listed first.
+    let relay_first = CorrelationConfig {
+        timestamp_fields: std::iter::once("syslog.timestamp".to_string())
+            .chain(CorrelationConfig::default().timestamp_fields)
+            .collect(),
+        ..CorrelationConfig::default()
+    };
+    assert_eq!(
+        syslog_window(true, CorrelationConfig::default()).0,
+        [0, 1, 0]
+    );
+    assert_eq!(syslog_window(true, relay_first.clone()).0, [0, 0, 1]);
     for json in [false, true] {
-        let (proc, _dir) = processor(SYSLOG_RULES);
         let syslog = InputFormat::Syslog(rsigma_runtime::input::SyslogConfig::default());
-        // Two minutes apart by the relay clock, one second apart by the body.
-        let batch = vec![
-            syslog_line("2024-01-15T10:00:00Z", "2024-01-15T10:00:00Z", json),
-            syslog_line("2024-01-15T10:02:00Z", "2024-01-15T10:00:01Z", json),
-            syslog_line("2024-01-15T10:02:30Z", "2024-01-15T09:00:00Z", json),
-        ];
-        let results = proc.process_batch_with_format(&batch, &syslog, None);
-        let correlations: Vec<usize> = results.iter().map(|r| r.correlation_count()).collect();
-        assert_eq!(
-            correlations,
-            [0, 0, 1],
-            "the window follows the relay time (json body: {json})"
-        );
+        let (correlations, results) = syslog_window(json, relay_first.clone());
+        assert_eq!(correlations, [0, 0, 1], "json body: {json}");
         let correlation = results[2].correlations().next().unwrap();
         assert_eq!(
             correlation.as_correlation().unwrap().group_key,
             [("syslog.hostname".to_string(), "web01".to_string())]
         );
+        let batch: Vec<String> = ["2024-01-15T10:00:00Z"]
+            .iter()
+            .map(|t| syslog_line(t, t, json))
+            .collect();
 
         for (field, value, matches) in [
             ("syslog.hostname", "web01", true),

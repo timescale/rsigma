@@ -95,9 +95,13 @@ Because of the map-body flattening, a rule that selects `EventID: 4625` against 
 
 ### Record metadata comes only from the record
 
-The keys in the table that come from the record, its resource, or its scope cannot be written by the body or the attributes, which the sender fills with arbitrary content. A body map key or attribute named after a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`), or naming the resource or scope namespace (`resource`, `resource.<name>`, `scope`, or `scope.<name>`), is kept under `attr.<key>` instead. {{ added "unreleased" }}
+The keys in the table that come from the record, its resource, or its scope cannot be written by the body or the attributes, which the sender fills with arbitrary content. A body map key or attribute keeps its own name unless it collides with one of them, in which case it is kept under `attr.<key>`: {{ added "unreleased" }}
 
-So an attribute `severity_text: "INFO"` on an `ERROR` record lands at `attr.severity_text` and `severity_text` stays `ERROR`, and a body key `resource.service.name` lands at `attr.resource.service.name` instead of posing as a resource attribute the record does not carry. `@timestamp` is renamed too, because the correlation engine reads it before `timestamp`, so a body could otherwise move the record in time. Rules that read such a key from content should use its `attr.` name.
+- A record field the record writes: `timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, and `body` (written only for a body that is not a map). `@timestamp` moves when the record writes `timestamp`, because the correlation engine reads it first.
+- Any `resource.<name>` key, and a `resource` map or an array holding one, since resource attributes may have any name.
+- `scope.name` and `scope.version`, and a `scope` map with a `name` or `version` member or an array holding one.
+
+So an attribute `severity_text: "INFO"` on an `ERROR` record lands at `attr.severity_text` and `severity_text` stays `ERROR`, while on a record without a severity text it stays `severity_text`. A body key `resource.service.name` lands at `attr.resource.service.name` instead of posing as a resource attribute, and an attribute `scope: "openid email"` keeps its name. Rules that read a moved key from content should use its `attr.` name.
 
 ## Tenancy
 

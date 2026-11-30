@@ -67,6 +67,7 @@ pub(crate) const DISPOSITIONS_WINDOW: &str = "30d";
 pub(crate) const DISPOSITIONS_NUMERATOR: &str = "fp_only";
 pub(crate) const DISPOSITIONS_MIN_SAMPLE: u64 = 5;
 pub(crate) const DISPOSITIONS_MAX_RULES: usize = 10_000;
+pub(crate) const DISPOSITIONS_MAX_RULES_TOTAL: usize = 100_000;
 /// Verdict-driven evidence capture (`daemon.capture.*`). Off by default and
 /// startup-only: enabling it or changing bounds requires a daemon restart.
 pub(crate) const CAPTURE_ENABLED: bool = false;
@@ -255,6 +256,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 numerator: Some(DISPOSITIONS_NUMERATOR.to_string()),
                 min_sample: Some(DISPOSITIONS_MIN_SAMPLE),
                 max_rules: Some(DISPOSITIONS_MAX_RULES),
+                max_rules_total: Some(DISPOSITIONS_MAX_RULES_TOTAL),
             }),
             capture: Some(CapturePartial {
                 enabled: Some(CAPTURE_ENABLED),

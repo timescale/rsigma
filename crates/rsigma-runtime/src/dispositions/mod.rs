@@ -31,8 +31,9 @@ pub use record::{
 };
 pub use snapshot::{DispositionSnapshot, RuleBucketsSnapshot, SNAPSHOT_VERSION};
 pub use store::{
-    DEFAULT_BUCKET, DEFAULT_MAX_RULES, DEFAULT_MAX_SEEN_IDS, DEFAULT_MIN_SAMPLE, DEFAULT_WINDOW,
-    DispositionConfig, DispositionStore, IngestOutcome, Numerator, RuleSummary, VerdictCounts,
+    DEFAULT_BUCKET, DEFAULT_MAX_RULES, DEFAULT_MAX_RULES_TOTAL, DEFAULT_MAX_SEEN_IDS,
+    DEFAULT_MIN_SAMPLE, DEFAULT_WINDOW, DispositionConfig, DispositionStore, IngestOutcome,
+    Numerator, RuleSummary, VerdictCounts,
 };
 
 use serde_json::json;

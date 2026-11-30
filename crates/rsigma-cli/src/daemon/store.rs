@@ -232,32 +232,30 @@ pub struct AuditPrune {
     pub principals: usize,
 }
 
-/// The per-principal row cap that fits `counts` (each principal's record
-/// count) in `max_entries`, or `None` when every principal fits as it is.
+/// How `max_entries` rows are shared among principals with `counts` rows
+/// each: every principal keeps up to `cap` rows, and `extra` of those over the
+/// cap keep one more, or `None` when every principal fits as it is.
 ///
-/// The cap is the largest value at which the principals' capped counts sum to
-/// at most `max_entries` (smaller principals keep everything and pass their
-/// unused share on), raised to `min_per_principal`.
-pub(crate) fn audit_principal_cap(
-    counts: &mut [u64],
-    max_entries: u64,
-    min_per_principal: u64,
-) -> Option<u64> {
+/// `cap` is the largest value at which the principals' capped counts fit in
+/// `max_entries`, so a principal with fewer rows keeps all of them and passes
+/// its unused share on, and every principal keeps at least
+/// `max_entries / principals` rows (or all of its own). `extra` is what the
+/// cap leaves over, so the total is exactly `max_entries`.
+pub(crate) fn audit_principal_cap(counts: &mut [u64], max_entries: u64) -> Option<(u64, u64)> {
     if counts.iter().sum::<u64>() <= max_entries {
         return None;
     }
     counts.sort_unstable();
     let mut remaining = max_entries;
-    let mut cap = 0;
     for (i, &count) in counts.iter().enumerate() {
-        let share = remaining / (counts.len() - i) as u64;
+        let over = (counts.len() - i) as u64;
+        let share = remaining / over;
         if count > share {
-            cap = share;
-            break;
+            return Some((share, remaining - share * over));
         }
         remaining -= count;
     }
-    Some(cap.max(min_per_principal))
+    None
 }
 
 /// SQLite-backed state store for persisting correlation state across restarts.
@@ -650,19 +648,19 @@ impl SqliteStateStore {
     }
 
     /// Drop records older than `age_cutoff_ts`, then share `max_entries`
-    /// among the principals (one token within one tenant) that have records.
+    /// among the principals (one token within one tenant) that have records,
+    /// so the table never holds more than `max_entries` rows.
     ///
-    /// Each principal keeps its newest records up to a common cap: the
-    /// largest cap at which the principals' records fit in `max_entries`, and
-    /// never below `min_per_principal`. A principal with fewer records than
-    /// the cap keeps them all, and its unused share goes to the others, so a
-    /// caller writing far more than `max_entries` evicts only its own
-    /// records.
+    /// Each principal keeps its newest records up to a common cap (see
+    /// [`audit_principal_cap`]). A principal with fewer records than the cap
+    /// keeps them all and its unused share goes to the others, so a caller
+    /// writing far more than `max_entries` evicts only its own records. The
+    /// rows the cap leaves over go, one each, to the principals over the cap
+    /// whose next row is the most recent.
     pub async fn prune_audit(
         &self,
         max_entries: u64,
         age_cutoff_ts: i64,
-        min_per_principal: u64,
     ) -> Result<AuditPrune, String> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -688,18 +686,24 @@ impl SqliteStateStore {
             };
             let principals = counts.len();
             let mut by_count = 0;
-            if let Some(cap) = audit_principal_cap(&mut counts, max_entries, min_per_principal) {
+            if let Some((cap, extra)) = audit_principal_cap(&mut counts, max_entries) {
+                let to_sql = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
                 by_count = tx
                     .execute(
-                        "DELETE FROM rsigma_audit_log WHERE id IN (
-                            SELECT id FROM (
-                                SELECT id, ROW_NUMBER() OVER (
-                                    PARTITION BY tenant, token ORDER BY id DESC
-                                ) AS newest
-                                FROM rsigma_audit_log
-                            ) WHERE newest > ?1
-                         )",
-                        rusqlite::params![i64::try_from(cap).unwrap_or(i64::MAX)],
+                        "WITH ranked AS (
+                            SELECT id, ROW_NUMBER() OVER (
+                                PARTITION BY tenant, token ORDER BY id DESC
+                            ) AS newest
+                            FROM rsigma_audit_log
+                         ),
+                         extra AS (
+                            SELECT id FROM ranked WHERE newest = ?1 + 1
+                            ORDER BY id DESC LIMIT ?2
+                         )
+                         DELETE FROM rsigma_audit_log
+                         WHERE id IN (SELECT id FROM ranked WHERE newest > ?1)
+                           AND id NOT IN (SELECT id FROM extra)",
+                        rusqlite::params![to_sql(cap), to_sql(extra)],
                     )
                     .map_err(|e| format!("prune audit by count: {e}"))?;
             }
@@ -1335,7 +1339,7 @@ mod tests {
             rejected: None,
         };
         store.insert_audit(&old).await.unwrap();
-        let pruned = store.prune_audit(1, 500, 0).await.unwrap();
+        let pruned = store.prune_audit(1, 500).await.unwrap();
         assert_eq!(pruned.by_age, 1);
 
         let (count, entries) = store.query_audit(10, 0, None, None, None).await.unwrap();
@@ -1382,7 +1386,7 @@ mod tests {
                 .unwrap();
         }
 
-        let pruned = store.prune_audit(100, 0, 5).await.unwrap();
+        let pruned = store.prune_audit(100, 0).await.unwrap();
         assert_eq!(pruned.by_age, 0);
         assert_eq!(pruned.principals, 3);
         assert_eq!(pruned.by_count, 420);
@@ -1400,16 +1404,92 @@ mod tests {
         assert_eq!(rows[0].ts, 2_499, "the newest rows are kept");
 
         // A second prune with nothing new changes nothing.
-        assert_eq!(store.prune_audit(100, 0, 5).await.unwrap().by_count, 0);
+        assert_eq!(store.prune_audit(100, 0).await.unwrap().by_count, 0);
+    }
+
+    #[tokio::test]
+    async fn the_table_never_holds_more_than_max_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        // 30 principals, 5 rows each, and a flood from one more: far more
+        // principals than 20 rows can give 100 each.
+        let mut ts = 1_000;
+        for round in 0..5 {
+            for principal in 0..30 {
+                ts += 1;
+                let token = format!("t{principal}");
+                store
+                    .insert_audit(&audit_row(ts, Some(&token), Some("tenant-x")))
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..(round * 40) {
+                ts += 1;
+                store
+                    .insert_audit(&audit_row(ts, Some("flood"), Some("tenant-f")))
+                    .await
+                    .unwrap();
+            }
+        }
+        let pruned = store.prune_audit(20, 0).await.unwrap();
+        assert_eq!(pruned.principals, 31);
+        let (total, rows) = store.query_audit(1000, 0, None, None, None).await.unwrap();
+        assert_eq!(total, 20);
+        let mut per_principal = std::collections::HashMap::new();
+        for row in &rows {
+            *per_principal.entry(row.token.clone().unwrap()).or_insert(0) += 1;
+        }
+        assert!(per_principal.values().all(|&n| n == 1), "{per_principal:?}");
+
+        // With room for every principal, each keeps its rows and the flood
+        // keeps what is left.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        for principal in 0..30 {
+            store
+                .insert_audit(&audit_row(10, Some(&format!("t{principal}")), None))
+                .await
+                .unwrap();
+        }
+        for ts in 0..500 {
+            store
+                .insert_audit(&audit_row(20 + ts, Some("flood"), None))
+                .await
+                .unwrap();
+        }
+        store.prune_audit(100, 0).await.unwrap();
+        let (total, _) = store.query_audit(1, 0, None, None, None).await.unwrap();
+        assert_eq!(total, 100);
+        let (_, rows) = store.query_audit(1000, 0, None, None, None).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.token.as_deref() == Some("flood"))
+                .count(),
+            70
+        );
     }
 
     #[test]
     fn the_principal_cap_shares_max_entries_fairly() {
-        assert_eq!(audit_principal_cap(&mut [3, 4], 10, 0), None);
-        assert_eq!(audit_principal_cap(&mut [1000, 10, 10], 100, 0), Some(80));
-        assert_eq!(audit_principal_cap(&mut [60, 60], 100, 0), Some(50));
-        assert_eq!(audit_principal_cap(&mut [1000, 1000, 1000], 9, 5), Some(5));
-        assert_eq!(audit_principal_cap(&mut [7], 0, 0), Some(0));
+        assert_eq!(audit_principal_cap(&mut [3, 4], 10), None);
+        assert_eq!(audit_principal_cap(&mut [1000, 10, 10], 100), Some((80, 0)));
+        assert_eq!(audit_principal_cap(&mut [60, 60], 100), Some((50, 0)));
+        assert_eq!(
+            audit_principal_cap(&mut [1000, 1000, 1000], 10),
+            Some((3, 1))
+        );
+        assert_eq!(audit_principal_cap(&mut [5; 30], 20), Some((0, 20)));
+        assert_eq!(audit_principal_cap(&mut [7], 0), Some((0, 0)));
+        for (counts, max) in [
+            (vec![9, 1, 4, 100, 3], 17),
+            (vec![2; 50], 7),
+            (vec![1, 50, 50], 60),
+        ] {
+            let mut sorted = counts.clone();
+            let (cap, extra) = audit_principal_cap(&mut sorted, max).unwrap();
+            let kept: u64 = counts.iter().map(|&n| n.min(cap)).sum::<u64>() + extra;
+            assert_eq!(kept, max, "{counts:?}");
+        }
     }
 
     #[tokio::test]

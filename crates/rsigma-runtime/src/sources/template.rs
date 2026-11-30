@@ -6,7 +6,8 @@
 //! A pipeline variable is Sigma value text, where `*` and `?` are wildcards
 //! and `\` escapes them. Source data is not written by the pipeline author,
 //! so every value spliced in from a source is escaped to match literally,
-//! unless its source sets `wildcards: true`.
+//! unless its source sets `wildcards: true` or escapes its own values (TAXII
+//! and `format: stix`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,7 +33,9 @@ impl TemplateExpander {
 
     /// Like [`expand`](Self::expand), but values from a source in `sources`
     /// that sets `wildcards: true` are spliced in unescaped, so their `*` and
-    /// `?` act as Sigma wildcards.
+    /// `?` act as Sigma wildcards, and values from a source that
+    /// [escapes its own values](DynamicSource::escapes_values) are spliced as
+    /// the source built them.
     pub fn expand_with_sources(
         pipeline: &Pipeline,
         resolved: &HashMap<String, serde_json::Value>,
@@ -40,7 +43,7 @@ impl TemplateExpander {
     ) -> Pipeline {
         let patterns: HashSet<&str> = sources
             .iter()
-            .filter(|source| source.wildcards)
+            .filter(|source| source.wildcards || source.escapes_values())
             .map(|source| source.id.as_str())
             .collect();
         Self::expand_with(pipeline, resolved, &patterns)
@@ -425,6 +428,35 @@ mod tests {
 
         let all_literal = TemplateExpander::expand(&pipeline, &resolved);
         assert_eq!(all_literal.vars["pattern"], [r"x\*y\?"]);
+    }
+
+    #[test]
+    fn stix_values_are_spliced_as_the_source_escaped_them() {
+        use rsigma_eval::pipeline::sources::{DataFormat, SourceType};
+        let vars = HashMap::from([("urls".to_string(), vec!["${source.feed.url}".to_string()])]);
+        let pipeline = Pipeline {
+            name: "test".to_string(),
+            priority: 0,
+            vars,
+            apply_modifiers: Default::default(),
+            transformations: vec![],
+            finalizers: vec![],
+            source_refs: vec![],
+        };
+        let resolved = HashMap::from([(
+            "feed".to_string(),
+            serde_json::json!({"url": [r"http://bad.example/a.php\?id=1"]}),
+        )]);
+        let mut feed = source("feed", false);
+        feed.source_type = SourceType::File {
+            path: "feed.json".into(),
+            format: DataFormat::Stix,
+            extract: None,
+            stix: None,
+        };
+        assert!(feed.escapes_values());
+        let expanded = TemplateExpander::expand_with_sources(&pipeline, &resolved, &[feed]);
+        assert_eq!(expanded.vars["urls"], [r"http://bad.example/a.php\?id=1"]);
     }
 
     #[test]

@@ -3,10 +3,9 @@
 //! Lifecycle is evaluated at each resolve against the caller's clock. An
 //! indicator whose `valid_until` has passed stays in the value until the next
 //! refresh, so the source refresh interval is the expiry granularity. Expired
-//! and revoked indicators are not kept as objects. Array values and the
-//! `indicators` keys are the raw observable text; a pipeline splices array
-//! values in escaped, as it does for every source, so a Sigma comparison
-//! stays exact.
+//! and revoked indicators are not kept as objects. Array values escape `\`,
+//! `*`, and `?` so a Sigma comparison stays exact. The `indicators` map uses
+//! the raw value as its key.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
@@ -352,7 +351,7 @@ impl IndicatorSet {
         for (index, item) in kept.iter().enumerate() {
             for (key, value) in &item.observables {
                 if let Some(bucket) = values.get_mut(key) {
-                    bucket.insert(value.clone());
+                    bucket.insert(escape_sigma_literal(value));
                     let entries = metadata.entry(value.as_str()).or_default();
                     if entries.len() < METADATA_CAP && entries.last() != Some(&index) {
                         entries.push(index);
@@ -487,6 +486,18 @@ fn keep(
             observables: selected,
         },
     })
+}
+
+/// Escape `\`, `*`, and `?` so Sigma treats them as literal characters.
+fn escape_sigma_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '*' | '?') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn metadata_json(item: &Kept) -> serde_json::Value {
@@ -902,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn arrays_and_indicator_keys_hold_the_raw_observable_text() {
+    fn escapes_sigma_wildcards_in_arrays_and_keeps_raw_indicator_keys() {
         let pattern = r"[url:value = 'http://bad.example/a.php?id=1'] OR [domain-name:value = '*'] OR [file:name = 'C:\\\\Windows\\\\a*b']";
         let mut options = StixOptions::all();
         options.observables = vec![
@@ -918,12 +929,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             built.value["url"],
-            serde_json::json!(["http://bad.example/a.php?id=1"])
+            serde_json::json!(["http://bad.example/a.php\\?id=1"])
         );
-        assert_eq!(built.value["domain"], serde_json::json!(["*"]));
+        assert_eq!(built.value["domain"], serde_json::json!(["\\*"]));
         assert_eq!(
             built.value["file_name"],
-            serde_json::json!([r"C:\Windows\a*b"])
+            serde_json::json!(["C:\\\\Windows\\\\a\\*b"])
         );
         let indicators = built.value["indicators"].as_object().unwrap();
         assert!(indicators.contains_key("http://bad.example/a.php?id=1"));

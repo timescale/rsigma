@@ -23,6 +23,8 @@ pub const DEFAULT_MIN_SAMPLE: u64 = 5;
 pub const DEFAULT_MAX_SEEN_IDS: usize = 100_000;
 /// Default ceiling on the `(tenant, rule)` pairs the store counts.
 pub const DEFAULT_MAX_RULES: usize = 10_000;
+/// Default ceiling on the rules counted across every tenant.
+pub const DEFAULT_MAX_RULES_TOTAL: usize = 100_000;
 
 /// Whether the false-positive ratio numerator counts false positives only or
 /// also benign true positives.
@@ -75,6 +77,10 @@ pub struct DispositionConfig {
     /// for a rule its tenant does not count yet is refused once the tenant is
     /// at the ceiling; rules already counted keep counting.
     pub max_rules: usize,
+    /// Ceiling on the rules counted across every tenant together, so no
+    /// number of tenants grows the store without limit. A disposition for a
+    /// rule its tenant does not count yet is refused once it is reached.
+    pub max_rules_total: usize,
 }
 
 impl Default for DispositionConfig {
@@ -86,6 +92,7 @@ impl Default for DispositionConfig {
             min_sample: DEFAULT_MIN_SAMPLE,
             max_seen_ids: DEFAULT_MAX_SEEN_IDS,
             max_rules: DEFAULT_MAX_RULES,
+            max_rules_total: DEFAULT_MAX_RULES_TOTAL,
         }
     }
 }
@@ -141,6 +148,10 @@ pub enum IngestOutcome {
     /// yet, and the tenant already counts [`DispositionConfig::max_rules`]
     /// rules.
     RuleCapReached,
+    /// The disposition names a `(tenant, rule)` pair the store does not count
+    /// yet, and the store already counts [`DispositionConfig::max_rules_total`]
+    /// rules across every tenant.
+    TotalRuleCapReached,
 }
 
 /// A per-rule rolling summary for the `GET` view and the scorecard feed.
@@ -241,11 +252,21 @@ impl DispositionStore {
         self.rules.insert(key, buckets);
     }
 
-    /// Whether `tenant` is at [`DispositionConfig::max_rules`] and does not
-    /// count `key` yet.
-    fn over_rule_cap(&self, key: &(Option<TenantId>, String)) -> bool {
-        !self.rules.contains_key(key)
-            && self.tenant_rule_counts.get(&key.0).copied().unwrap_or(0) >= self.config.max_rules
+    /// Which ceiling, if any, refuses counting `key`: the tenant's
+    /// [`DispositionConfig::max_rules`] or the store's
+    /// [`DispositionConfig::max_rules_total`]. A rule already counted is never
+    /// refused.
+    fn rule_cap(&self, key: &(Option<TenantId>, String)) -> Option<IngestOutcome> {
+        if self.rules.contains_key(key) {
+            None
+        } else if self.tenant_rule_counts.get(&key.0).copied().unwrap_or(0) >= self.config.max_rules
+        {
+            Some(IngestOutcome::RuleCapReached)
+        } else if self.rules.len() >= self.config.max_rules_total {
+            Some(IngestOutcome::TotalRuleCapReached)
+        } else {
+            None
+        }
     }
 
     /// The store's configuration.
@@ -289,8 +310,8 @@ impl DispositionStore {
             return IngestOutcome::Duplicate;
         }
         let rule_key = (disposition.tenant.clone(), rule_id);
-        if self.over_rule_cap(&rule_key) {
-            return IngestOutcome::RuleCapReached;
+        if let Some(refused) = self.rule_cap(&rule_key) {
+            return refused;
         }
         // Order the seen entry by the disposition's own timestamp so the
         // idempotency key lives exactly as long as its bucket can contribute to
@@ -540,7 +561,7 @@ impl DispositionStore {
             let key = (rule.tenant, rule.rule_id);
             if key.1.is_empty()
                 || key.1.len() > super::record::MAX_DISPOSITION_ID_BYTES
-                || self.over_rule_cap(&key)
+                || self.rule_cap(&key).is_some()
             {
                 over_limit += 1;
                 continue;
@@ -794,6 +815,50 @@ mod tests {
         });
         let stats = restored.restore_detailed(snapshot, 20, true).unwrap();
         assert_eq!(stats.restored, 4);
+    }
+
+    #[test]
+    fn the_total_ceiling_bounds_the_store_whatever_the_number_of_tenants() {
+        let mut store = DispositionStore::new(DispositionConfig {
+            min_sample: 1,
+            max_rules: 2,
+            max_rules_total: 5,
+            ..Default::default()
+        });
+        let mut accepted = 0;
+        let mut refused = 0;
+        for tenant in 0..10 {
+            for rule in ["a", "b"] {
+                let tenant = format!("t{tenant}");
+                match store.apply(&disp_tenant(rule, "true_positive", 10, &tenant), 10) {
+                    IngestOutcome::Accepted => accepted += 1,
+                    IngestOutcome::TotalRuleCapReached => refused += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!((accepted, refused), (5, 15));
+        assert_eq!(store.rule_count(), 5);
+        // Rules already counted keep counting.
+        assert_eq!(
+            store.apply(&disp_tenant("a", "false_positive", 11, "t0"), 11),
+            IngestOutcome::Accepted
+        );
+        // The per-tenant ceiling is reported first.
+        assert_eq!(
+            store.apply(&disp_tenant("c", "true_positive", 12, "t0"), 12),
+            IngestOutcome::RuleCapReached
+        );
+        let snapshot = store.snapshot();
+        let mut smaller = DispositionStore::new(DispositionConfig {
+            min_sample: 1,
+            max_rules: 2,
+            max_rules_total: 3,
+            ..Default::default()
+        });
+        let stats = smaller.restore_detailed(snapshot, 20, true).unwrap();
+        assert_eq!(stats.restored, 3);
+        assert_eq!(smaller.rule_count(), 3);
     }
 
     #[test]

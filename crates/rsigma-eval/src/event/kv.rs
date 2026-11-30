@@ -11,63 +11,73 @@ use super::{Event, EventValue, FieldKeyBudget, FieldKeyOverflow};
 ///
 /// A key that appears more than once keeps its first value. The later
 /// occurrences are dropped when the event is built, so field lookups, keyword
-/// matching, and [`Event::to_json`] all see the same single value, and
-/// [`KvEvent::duplicates`] reports how many were dropped.
+/// matching, and [`Event::to_json`] all see the same single value.
+/// [`KvEvent::new_counted`] reports how many were dropped.
 #[derive(Debug, Clone)]
 pub struct KvEvent {
     fields: Vec<(String, String)>,
-    aliases: Option<&'static KvAliases>,
-    /// Bit `i` is set when alias `i` resolves.
-    resolved: u32,
-    duplicates: u32,
-}
-
-/// Alternative names a [`KvEvent`] answers to: `(alias, name)` pairs, at
-/// most 32. See [`KvEvent::with_aliases`].
-#[derive(Debug)]
-pub struct KvAliases(&'static [(&'static str, &'static str)]);
-
-impl KvAliases {
-    /// A table of `(alias, name)` pairs. Pairs past the 32nd are ignored.
-    pub const fn new(pairs: &'static [(&'static str, &'static str)]) -> Self {
-        let pairs = if pairs.len() > 32 {
-            pairs.split_at(32).0
-        } else {
-            pairs
-        };
-        KvAliases(pairs)
-    }
 }
 
 /// Key count above which duplicate detection switches from a pairwise scan to
 /// a hash set.
 const DEDUP_LINEAR_MAX: usize = 24;
 
-/// Length, first byte, and last byte of a key: equal keys have equal
-/// signatures.
-fn key_signature(key: &str) -> u64 {
+/// Words in the duplicate filter, one bit per [`key_class`].
+const FILTER_WORDS: usize = 16;
+
+/// A bit of the duplicate filter, hashed from a key's length and first and
+/// last bytes: equal keys get the same bit.
+fn key_class(key: &str) -> usize {
     let bytes = key.as_bytes();
-    let first = u64::from(bytes.first().copied().unwrap_or(0));
-    let last = u64::from(bytes.last().copied().unwrap_or(0));
-    ((bytes.len() as u64) << 16) | (first << 8) | last
+    let first = u32::from(bytes.first().copied().unwrap_or(0));
+    let last = u32::from(bytes.last().copied().unwrap_or(0));
+    let mixed = (bytes.len() as u32 | first << 8 | last << 16).wrapping_mul(0x9E37_79B1);
+    (mixed >> (32 - (FILTER_WORDS * 64).trailing_zeros())) as usize
+}
+
+/// Whether two keys share a [`key_class`], the only way a key can repeat.
+fn may_repeat(fields: &[(String, String)]) -> bool {
+    let mut filter = [0u64; FILTER_WORDS];
+    for (key, _) in fields {
+        let class = key_class(key);
+        let (word, bit) = (&mut filter[class >> 6], 1u64 << (class & 63));
+        if *word & bit != 0 {
+            return true;
+        }
+        *word |= bit;
+    }
+    false
 }
 
 impl KvEvent {
     /// Build an event from key-value pairs in input order. A repeated key
     /// keeps its first value.
-    pub fn new(mut fields: Vec<(String, String)>) -> Self {
+    pub fn new(fields: Vec<(String, String)>) -> Self {
+        Self::new_counted(fields).0
+    }
+
+    /// Like [`KvEvent::new`], also returning how many later occurrences of
+    /// a repeated key were dropped.
+    pub fn new_counted(mut fields: Vec<(String, String)>) -> (Self, usize) {
         let before = fields.len();
+        if !may_repeat(&fields) {
+            return (Self { fields }, 0);
+        }
         if before <= DEDUP_LINEAR_MAX {
-            // Compare a cheap signature first; keys rarely repeat.
-            let mut signatures = [0u64; DEDUP_LINEAR_MAX];
+            // Keys rarely repeat: a key whose filter bit is new is unique, and
+            // only the rest are compared with the keys kept before them.
+            let mut filter = [0u64; FILTER_WORDS];
             let mut kept = 0;
             for i in 0..before {
-                let signature = key_signature(&fields[i].0);
-                let repeat =
-                    (0..kept).any(|j| signatures[j] == signature && fields[j].0 == fields[i].0);
+                let class = key_class(&fields[i].0);
+                let (word, bit) = (class >> 6, 1u64 << (class & 63));
+                let repeat = filter[word] & bit != 0
+                    && fields[..kept].iter().any(|(k, _)| *k == fields[i].0);
+                filter[word] |= bit;
                 if !repeat {
-                    signatures[kept] = signature;
-                    fields.swap(kept, i);
+                    if kept != i {
+                        fields.swap(kept, i);
+                    }
                     kept += 1;
                 }
             }
@@ -83,94 +93,22 @@ impl KvEvent {
             let mut keep = keep.into_iter();
             fields.retain(|_| keep.next().unwrap_or(false));
         }
-        Self {
-            duplicates: u32::try_from(before - fields.len()).unwrap_or(u32::MAX),
-            fields,
-            aliases: None,
-            resolved: 0,
-        }
+        let dropped = before - fields.len();
+        (Self { fields }, dropped)
     }
 
-    /// Also answer to each `(alias, name)` in `aliases`: when the event has
-    /// field `name` and no field called `alias`, `alias` reads the same value,
-    /// and the JSON form and field keys list it beside `name`. The value is
-    /// not repeated for keyword matching.
-    pub fn with_aliases(mut self, aliases: &'static KvAliases) -> Self {
-        let (mut present, mut shadowed) = (0u32, 0u32);
-        for (key, _) in &self.fields {
-            for (i, (alias, name)) in aliases.0.iter().enumerate() {
-                if key.len() == name.len() && key == name {
-                    present |= 1 << i;
-                } else if key.len() == alias.len() && key == alias {
-                    shadowed |= 1 << i;
-                }
-            }
-        }
-        self.resolved = present & !shadowed;
-        self.aliases = Some(aliases);
-        self
-    }
-
-    /// The fields in input order, each key once. Aliases are not listed.
+    /// The fields in input order, each key once.
     pub fn fields(&self) -> &[(String, String)] {
         &self.fields
-    }
-
-    fn value(&self, key: &str) -> Option<&str> {
-        self.fields
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// The aliases that resolve, with the fields they name.
-    fn resolved_aliases(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        let mut bits = self.resolved;
-        std::iter::from_fn(move || {
-            if bits == 0 {
-                return None;
-            }
-            let i = bits.trailing_zeros();
-            bits &= bits - 1;
-            Some(self.alias(i))
-        })
-    }
-
-    /// The field a resolving alias named `path` reads.
-    fn alias_target(&self, path: &str) -> Option<&'static str> {
-        let mut bits = self.resolved;
-        while bits != 0 {
-            let (alias, name) = self.alias(bits.trailing_zeros());
-            if alias.len() == path.len() && alias == path {
-                return Some(name);
-            }
-            bits &= bits - 1;
-        }
-        None
-    }
-
-    fn keys(&self) -> impl Iterator<Item = &str> {
-        self.fields
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .chain(self.resolved_aliases().map(|(alias, _)| alias))
-    }
-
-    /// How many later occurrences of a repeated key were dropped.
-    pub fn duplicates(&self) -> usize {
-        self.duplicates as usize
-    }
-
-    fn alias(&self, i: u32) -> (&'static str, &'static str) {
-        self.aliases.map_or(("", ""), |table| table.0[i as usize])
     }
 }
 
 impl Event for KvEvent {
     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
-        self.value(path)
-            .or_else(|| self.value(self.alias_target(path)?))
-            .map(|v| EventValue::Str(Cow::Borrowed(v)))
+        self.fields
+            .iter()
+            .find(|(k, _)| k == path)
+            .map(|(_, v)| EventValue::Str(Cow::Borrowed(v.as_str())))
     }
 
     fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
@@ -185,24 +123,21 @@ impl Event for KvEvent {
     }
 
     fn to_json(&self) -> Value {
-        let mut map: serde_json::Map<String, Value> = self
+        let map: serde_json::Map<String, Value> = self
             .fields
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
-        for (alias, name) in self.resolved_aliases() {
-            if let Some(value) = self.value(name) {
-                map.insert(alias.to_string(), Value::String(value.to_string()));
-            }
-        }
         Value::Object(map)
     }
 
     fn field_keys(&self) -> Vec<Cow<'_, str>> {
         let mut keys = Vec::new();
-        super::visit_flat_field_keys(self.keys(), &FieldKeyBudget::default(), &mut |key| {
-            keys.push(Cow::Borrowed(key))
-        });
+        super::visit_flat_field_keys(
+            self.fields.iter().map(|(k, _)| k.as_str()),
+            &FieldKeyBudget::default(),
+            &mut |key| keys.push(Cow::Borrowed(key)),
+        );
         keys
     }
 
@@ -211,7 +146,11 @@ impl Event for KvEvent {
         budget: &FieldKeyBudget,
         visit: &mut dyn FnMut(&str),
     ) -> FieldKeyOverflow {
-        super::visit_flat_field_keys(self.keys(), budget, &mut |key| visit(key))
+        super::visit_flat_field_keys(
+            self.fields.iter().map(|(k, _)| k.as_str()),
+            budget,
+            &mut |key| visit(key),
+        )
     }
 
     fn has_any_field(&self) -> bool {
@@ -219,11 +158,16 @@ impl Event for KvEvent {
     }
 
     fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
-        Some(self.keys().map(Cow::Borrowed).collect())
+        Some(
+            self.fields
+                .iter()
+                .map(|(k, _)| Cow::Borrowed(k.as_str()))
+                .collect(),
+        )
     }
 
     fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
-        for key in self.keys() {
+        for (key, _) in &self.fields {
             visit(key);
         }
         true
@@ -274,8 +218,8 @@ mod tests {
     #[test]
     fn a_repeated_key_keeps_its_first_value_in_every_view() {
         for n in [2, 40] {
-            let event = KvEvent::new(repeated(n));
-            assert_eq!(event.duplicates(), 2);
+            let (event, dropped) = KvEvent::new_counted(repeated(n));
+            assert_eq!(dropped, 2);
             assert_eq!(
                 event.get_field("user"),
                 Some(EventValue::Str(Cow::Borrowed("alice")))
@@ -289,41 +233,6 @@ mod tests {
             assert_eq!(keys[0], "k0");
             assert_eq!(keys[1], "user");
         }
-    }
-
-    #[test]
-    fn an_alias_reads_its_field_in_every_view() {
-        static ALIASES: KvAliases =
-            KvAliases::new(&[("host", "syslog.host"), ("app", "syslog.app")]);
-        let event = KvEvent::new(vec![
-            ("syslog.host".into(), "web01".into()),
-            ("msg".into(), "hi".into()),
-        ])
-        .with_aliases(&ALIASES);
-        assert_eq!(
-            event.get_field("host"),
-            Some(EventValue::Str(Cow::Borrowed("web01")))
-        );
-        assert_eq!(event.get_field("app"), None, "its field is missing");
-        assert_eq!(
-            event.to_json(),
-            json!({"syslog.host": "web01", "msg": "hi", "host": "web01"})
-        );
-        let keys: Vec<String> = event.field_keys().iter().map(|k| k.to_string()).collect();
-        assert_eq!(keys, ["syslog.host", "msg", "host"]);
-        assert_eq!(event.top_level_keys().unwrap().len(), 3);
-        assert_eq!(event.all_string_values().len(), 2);
-
-        let shadowed = KvEvent::new(vec![
-            ("syslog.host".into(), "web01".into()),
-            ("host".into(), "own".into()),
-        ])
-        .with_aliases(&ALIASES);
-        assert_eq!(
-            shadowed.get_field("host"),
-            Some(EventValue::Str(Cow::Borrowed("own")))
-        );
-        assert_eq!(shadowed.to_json()["host"], "own");
     }
 
     #[test]

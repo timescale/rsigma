@@ -15,7 +15,7 @@ CLI flags and library API calls always take precedence over `custom_attributes` 
 
 | Attribute | Effect | Equivalent CLI flag | Scope |
 |-----------|--------|---------------------|-------|
-| `rsigma.timestamp_field` | Prepends a field name to the timestamp extraction priority list. Default list: `syslog.timestamp`, `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. `syslog.timestamp` leads it {{ added "unreleased" }} | `--timestamp-field` | Engine |
+| `rsigma.timestamp_field` | Prepends a field name to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. | `--timestamp-field` | Engine |
 | `rsigma.suppress` | Suppression window for repeated correlation alerts. Duration string: `5m`, `1h`, `30s`. | `--suppress` | Engine + per-correlation |
 | `rsigma.action` | Post-fire action: `alert` (keep state, re-alert) or `reset` (clear window). | `--action` | Engine + per-correlation |
 | `rsigma.window` | Correlation window mode: `sliding`, `tumbling`, or `session`. Overrides `correlation.window`. See [Correlation Rules](../guide/correlations.md#time-windows). {{ added "unreleased" }} | None | Per-correlation |

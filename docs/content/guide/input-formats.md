@@ -53,7 +53,7 @@ tail -f /var/log/syslog | rsigma engine eval -r rules/ --input-format syslog
 
 ### Header fields
 
-The header fields are written under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "unreleased" }}
+The header fields are readable under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "unreleased" }}
 
 | Field | From |
 |-------|------|
@@ -67,11 +67,20 @@ The header fields are written under one namespace, with the same names whether t
 
 The message body can neither replace these fields nor supply one the header lacks, so a rule on `syslog.hostname` or `syslog.appname`, and a correlation grouped on them, behaves the same for every body shape. A repeated structured-data parameter keeps its first value.
 
-A plain body becomes the field `_raw`. A body that parses as a JSON object is merged in as its own fields. A top-level body key that could stand for a header field (`syslog`, `syslog.<name>`, one of the older JSON-body names below, `sd`, or `sd.<name>`) moves to `body.<key>`, so `{"syslog_hostname": "x"}` in the body becomes `body.syslog_hostname`. {{ added "unreleased" }}
+Each body shape also keeps the names it had before:
 
-The older names are kept for existing rules, written only from the header: `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, and `<id>.<param>` on events with a plain body, and `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` on events with a JSON body. On a JSON body the older names now always hold the header value; before, a body field with the same name won. New rules should use the `syslog.*` names, which work for both body shapes. {{ added "unreleased" }}
+- **Plain body:** `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, each structured-data parameter as `<id>.<param>`, and the body as `_raw`. A structured-data parameter whose `<id>.<param>` would be a `syslog.*` header name (an element with ID `syslog` and a parameter named after a header field, or an ID starting with `syslog.sd.`) is kept only as `syslog.sd.<id>.<param>`. The retained event holds these fields plus the `syslog.*` names. {{ added "unreleased" }}
+- **JSON body:** the body's own fields, plus `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` for each header value present.
 
-`syslog.timestamp` leads the default timestamp fields (see [Timestamp extraction](#timestamp-extraction)), so correlation windows use the relay's header time for plain and JSON bodies alike, even when a JSON body carries its own `@timestamp`. {{ added "unreleased" }}
+On a JSON body, only body content that collides with a header value moves to `body.<key>`; every other body key stays where it is: {{ added "unreleased" }}
+
+- A top-level `syslog.<field>` key (one of the seven header fields above) or `syslog.sd.<...>` key moves, so `{"syslog.hostname": "x"}` becomes `body.syslog.hostname`.
+- The `<field>` and `sd` members of a top-level `syslog` object move under `body.syslog.<member>`; its other members stay, so `{"syslog": {"note": "x"}}` still reads as `syslog.note`.
+- A top-level `syslog_<field>` or `sd.<id>.<param>` key moves only when the header writes that name: with a HOSTNAME in the header, `{"syslog_hostname": "x"}` becomes `body.syslog_hostname`, and without one it stays as it was.
+
+So the `syslog.*` names hold the header's values or nothing, and the older names hold the header's value whenever the header has one. Before, a JSON body field with an older name won over the header. New rules should use the `syslog.*` names, which work for both body shapes.
+
+Correlation windows are timed as before: a plain body by its header `timestamp`, and a JSON body by its own timestamp fields (see [Timestamp extraction](#timestamp-extraction)). Add `--timestamp-field syslog.timestamp` to time both shapes by the relay's header.
 
 ### Timezone handling
 
@@ -232,7 +241,7 @@ LogRecord fields are flattened into a JSON event:
 
 Key-value map bodies are flattened to top-level fields so a Sigma rule against `EventID` works against an OTLP log whose `body` is `{"EventID": 4625, ...}`.
 
-A body map key or attribute named after a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`), or naming the `resource` or `scope` namespace (`resource`, `resource.<name>`, `scope`, `scope.<name>`), is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a resource or scope value the record does not carry. {{ added "unreleased" }}
+A body map key or attribute that collides with a field the record writes, with a resource attribute path, or with `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a resource or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "unreleased" }}
 
 Build with `daemon-otlp`:
 
@@ -269,12 +278,11 @@ logfmt and CEF are not part of the auto-detect chain because they overlap too mu
 
 Correlation windows need a timestamp. RSigma tries a configurable list of fields in order, taking the first non-empty value that parses. The default list:
 
-1. `syslog.timestamp` (the syslog header) {{ added "unreleased" }}
-2. `@timestamp` (ECS, Elastic-style)
-3. `timestamp`
-4. `EventTime` (Sysmon)
-5. `TimeCreated` (Windows Event Log)
-6. `eventTime` (Okta, AWS CloudTrail)
+1. `@timestamp` (ECS, Elastic-style)
+2. `timestamp`
+3. `EventTime` (Sysmon)
+4. `TimeCreated` (Windows Event Log)
+5. `eventTime` (Okta, AWS CloudTrail)
 
 Prepend your own with `--timestamp-field` (repeatable):
 

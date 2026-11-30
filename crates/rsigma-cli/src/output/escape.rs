@@ -23,37 +23,44 @@ pub(crate) fn is_terminal_control(c: char) -> bool {
         )
 }
 
+/// Whether `b` is below space, DEL, or non-ASCII: the bytes that can start an
+/// [`is_terminal_control`] character.
+#[inline(always)]
+fn needs_look(b: u8) -> bool {
+    !(0x20..0x7f).contains(&b)
+}
+
 /// Whether `s` holds an [`is_terminal_control`] character.
 ///
-/// Eight bytes at a time, plain ASCII text other than C0 controls and DEL is
-/// skipped without decoding; only a word holding such a byte or a non-ASCII
-/// byte is looked at char by char.
+/// Plain ASCII text other than C0 controls and DEL is skipped 64 bytes at a
+/// time with a branch-free fold the compiler vectorizes; only a block holding
+/// such a byte or a non-ASCII byte is looked at char by char.
 pub(crate) fn has_terminal_control(s: &str) -> bool {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(word) = bytes.get(i..i + 8) {
-            let x = u64::from_le_bytes([
-                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-            ]);
-            let below_space = x.wrapping_sub(ONES * 0x20) & !x & HIGH;
-            let del = (x ^ (ONES * 0x7f)).wrapping_sub(ONES) & !(x ^ (ONES * 0x7f)) & HIGH;
-            if below_space | del | (x & HIGH) == 0 {
-                i += 8;
-                continue;
+        if let Some(block) = bytes.get(i..i + 64)
+            && !block.iter().fold(false, |hit, &b| hit | needs_look(b))
+        {
+            i += 64;
+            continue;
+        }
+        let end = (i + 64).min(bytes.len());
+        // Decode only from the first byte that needs a look; everything
+        // before it in the block is plain ASCII.
+        match bytes[i..end].iter().position(|&b| needs_look(b)) {
+            None => i = end,
+            Some(at) => {
+                i += at;
+                let Some(c) = s[i..].chars().next() else {
+                    break;
+                };
+                if is_terminal_control(c) {
+                    return true;
+                }
+                i += c.len_utf8();
             }
         }
-        // `i` is at a char boundary: only whole ASCII words were skipped and
-        // every step below moves past one whole char.
-        let Some(c) = s[i..].chars().next() else {
-            break;
-        };
-        if is_terminal_control(c) {
-            return true;
-        }
-        i += c.len_utf8();
     }
     false
 }

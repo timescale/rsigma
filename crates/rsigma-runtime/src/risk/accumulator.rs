@@ -18,7 +18,10 @@
 //! pipeline; the only shared access is the read-only `GET /api/v1/risk` view
 //! behind an `RwLock`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -162,6 +165,36 @@ impl Thresholds {
 
 type EntityKey = (Option<TenantId>, String, String);
 type EntityId = u64;
+
+/// Hashes the sequential, internally assigned [`EntityId`]s with one
+/// multiplication, so the per-second expiry steps that look entities up by
+/// id stay cheap.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type ById<V> = HashMap<EntityId, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+/// The hash of an entity key, computed from borrowed parts so a lookup
+/// allocates nothing.
+fn key_hash(hasher: &RandomState, tenant: Option<&TenantId>, kind: &str, value: &str) -> u64 {
+    hasher.hash_one((tenant, kind, value))
+}
 type TacticCounts<T> = [T; tactics::COUNT];
 
 /// Reclamation order: the smallest rank is reclaimed first.
@@ -186,7 +219,6 @@ struct Slice {
 /// contributed and the order it first appeared in.
 #[derive(Debug)]
 struct Source {
-    name: Arc<str>,
     last: i64,
     seen: u64,
 }
@@ -261,9 +293,14 @@ struct LiveStats {
 /// contribution leaves them exactly when it passes the window edge, whatever
 /// the window length. A tactic or source is in the window while its newest
 /// contribution is, so each keeps only that time.
+///
+/// A source's entry in `source_expiry` holds a time at or before its newest
+/// contribution and moves only when the window edge reaches it, so a source
+/// contributing every second costs one heap operation per window length.
 #[derive(Debug)]
 struct Entity {
     id: EntityId,
+    key: EntityKey,
     /// One entry per second with contributions, oldest first.
     slices: VecDeque<Slice>,
     score: i64,
@@ -273,26 +310,29 @@ struct Entity {
     tactic_last: TacticCounts<Option<i64>>,
     tactic_seen: TacticCounts<u64>,
     sources: HashMap<Arc<str>, Source>,
-    /// `sources` ordered by their newest contribution time.
-    source_expiry: BTreeSet<(i64, Arc<str>)>,
+    /// One entry per source, keyed at or before its newest contribution time.
+    source_expiry: BinaryHeap<Reverse<(i64, Arc<str>)>>,
     samples: Samples,
     seq: u64,
     last_fired: Option<i64>,
     last_seen: i64,
     rank: Rank,
+    /// The key of this entity's live entry in `RiskState::expiry`.
+    scheduled: Option<i64>,
 }
 
 impl Entity {
-    fn new(id: EntityId, last_seen: i64) -> Self {
+    fn new(id: EntityId, key: EntityKey, last_seen: i64) -> Self {
         Entity {
             id,
+            key,
             slices: VecDeque::new(),
             score: 0,
             count: 0,
             tactic_last: [None; tactics::COUNT],
             tactic_seen: [0; tactics::COUNT],
             sources: HashMap::new(),
-            source_expiry: BTreeSet::new(),
+            source_expiry: BinaryHeap::new(),
             samples: Samples::default(),
             seq: 0,
             last_fired: None,
@@ -304,6 +344,7 @@ impl Entity {
                 last_seen,
                 id,
             },
+            scheduled: None,
         }
     }
 
@@ -312,12 +353,12 @@ impl Entity {
         self.seq
     }
 
-    /// The oldest contribution time any aggregate still holds: the entity
-    /// next changes when the cutoff reaches it.
+    /// A time at or before the oldest contribution time any aggregate still
+    /// holds: the entity does not change before the cutoff reaches it.
     fn expiry(&self) -> Option<i64> {
         let slice = self.slices.front().map(|s| s.ts);
         let tactic = self.tactic_last.iter().flatten().min().copied();
-        let source = self.source_expiry.first().map(|(ts, _)| *ts);
+        let source = self.source_expiry.peek().map(|Reverse((ts, _))| *ts);
         [slice, tactic, source].into_iter().flatten().min()
     }
 
@@ -358,20 +399,14 @@ impl Entity {
     /// Note that `rule` contributed at `ts`.
     fn touch_source(&mut self, rule: &str, ts: i64, seq: u64) {
         if let Some(source) = self.sources.get_mut(rule) {
-            if ts > source.last {
-                let name = source.name.clone();
-                self.source_expiry.remove(&(source.last, name.clone()));
-                self.source_expiry.insert((ts, name));
-                source.last = ts;
-            }
+            source.last = source.last.max(ts);
             return;
         }
         let name: Arc<str> = Arc::from(rule);
-        self.source_expiry.insert((ts, name.clone()));
+        self.source_expiry.push(Reverse((ts, name.clone())));
         self.sources.insert(
-            name.clone(),
+            name,
             Source {
-                name,
                 last: ts,
                 seen: seq,
             },
@@ -409,11 +444,19 @@ impl Entity {
                 *last = None;
             }
         }
-        while let Some((ts, _)) = self.source_expiry.first()
+        while let Some(Reverse((ts, _))) = self.source_expiry.peek()
             && *ts <= cutoff
         {
-            if let Some((_, name)) = self.source_expiry.pop_first() {
-                self.sources.remove(&name);
+            let Some(Reverse((_, name))) = self.source_expiry.pop() else {
+                break;
+            };
+            match self.sources.get(&name) {
+                Some(source) if source.last > cutoff => {
+                    self.source_expiry.push(Reverse((source.last, name)));
+                }
+                _ => {
+                    self.sources.remove(&name);
+                }
             }
         }
         self.samples.prune(cutoff);
@@ -540,12 +583,16 @@ pub struct CapTrim {
 /// behind an `RwLock` so `GET /api/v1/risk` can read it).
 #[derive(Debug, Default)]
 pub struct RiskState {
-    entities: HashMap<EntityKey, Entity>,
-    keys: HashMap<EntityId, EntityKey>,
+    entities: ById<Entity>,
+    /// The id of each entity, found by hashing its key with `id_hasher` and
+    /// comparing the key the entity holds.
+    ids: hashbrown::HashTable<EntityId>,
+    id_hasher: RandomState,
     /// Reclamation order per tenant, kept in step with `entities`.
     ranks: HashMap<Option<TenantId>, BTreeSet<Rank>>,
-    /// Each entity's next bucket expiry.
-    expiry: BTreeSet<(i64, EntityId)>,
+    /// Each entity's `scheduled` expiry, earliest first. An entry whose key
+    /// is no longer its entity's `scheduled` time is stale and skipped.
+    expiry: BinaryHeap<Reverse<(i64, EntityId)>>,
     /// The triggers `ranks` was computed with.
     thresholds: Thresholds,
     next_id: EntityId,
@@ -584,33 +631,28 @@ fn rank_of(thresholds: Thresholds, entity: &Entity) -> Rank {
 fn rerank(
     ranks: &mut HashMap<Option<TenantId>, BTreeSet<Rank>>,
     thresholds: Thresholds,
-    tenant: &Option<TenantId>,
     entity: &mut Entity,
 ) {
     let next = rank_of(thresholds, entity);
     if next == entity.rank {
         return;
     }
-    let set = ranks.entry(tenant.clone()).or_default();
+    let set = ranks.entry(entity.key.0.clone()).or_default();
     set.remove(&entity.rank);
     set.insert(next);
     entity.rank = next;
 }
 
-fn move_expiry(
-    expiry: &mut BTreeSet<(i64, EntityId)>,
-    id: EntityId,
-    before: Option<i64>,
-    after: Option<i64>,
-) {
-    if before == after {
-        return;
-    }
-    if let Some(ts) = before {
-        expiry.remove(&(ts, id));
-    }
-    if let Some(ts) = after {
-        expiry.insert((ts, id));
+/// Stale `RiskState::expiry` entries allowed beyond one per entity before
+/// the heap is rebuilt.
+const EXPIRY_SLACK: usize = 1_024;
+
+/// Schedule `entity` at `at`. A later time is only set after its entry was
+/// popped, so the entity's key never passes its expiry.
+fn schedule(expiry: &mut BinaryHeap<Reverse<(i64, EntityId)>>, entity: &mut Entity, at: i64) {
+    if entity.scheduled != Some(at) {
+        entity.scheduled = Some(at);
+        expiry.push(Reverse((at, entity.id)));
     }
 }
 
@@ -637,11 +679,27 @@ impl RiskState {
         entity_type: &str,
         entity_value: &str,
     ) -> bool {
-        self.entities.contains_key(&(
-            tenant.cloned(),
-            entity_type.to_string(),
-            entity_value.to_string(),
-        ))
+        self.find_id(tenant, entity_type, entity_value).is_some()
+    }
+
+    /// The id of the entity with this key.
+    fn find_id(&self, tenant: Option<&TenantId>, kind: &str, value: &str) -> Option<EntityId> {
+        let hash = key_hash(&self.id_hasher, tenant, kind, value);
+        self.ids
+            .find(hash, |id| {
+                self.entities.get(id).is_some_and(|entity| {
+                    entity.key.0.as_ref() == tenant && entity.key.1 == kind && entity.key.2 == value
+                })
+            })
+            .copied()
+    }
+
+    fn unindex(&mut self, entity: &Entity) {
+        let (tenant, kind, value) = &entity.key;
+        let hash = key_hash(&self.id_hasher, tenant.as_ref(), kind, value);
+        if let Ok(slot) = self.ids.find_entry(hash, |id| *id == entity.id) {
+            slot.remove();
+        }
     }
 
     /// Total sample contributions kept across all entities (for the state
@@ -658,47 +716,63 @@ impl RiskState {
         }
         self.thresholds = thresholds;
         self.ranks.clear();
-        for (key, entity) in &mut self.entities {
+        for entity in self.entities.values_mut() {
             entity.rank = rank_of(thresholds, entity);
             self.ranks
-                .entry(key.0.clone())
+                .entry(entity.key.0.clone())
                 .or_default()
                 .insert(entity.rank);
         }
     }
 
-    fn insert_entity(&mut self, key: EntityKey, mut entity: Entity) {
+    fn insert_entity(&mut self, mut entity: Entity) {
         entity.rank = rank_of(self.thresholds, &entity);
         self.ranks
-            .entry(key.0.clone())
+            .entry(entity.key.0.clone())
             .or_default()
             .insert(entity.rank);
         if let Some(ts) = entity.expiry() {
-            self.expiry.insert((ts, entity.id));
+            schedule(&mut self.expiry, &mut entity, ts);
         }
         self.samples += entity.samples.len();
-        self.keys.insert(entity.id, key.clone());
-        self.entities.insert(key, entity);
+        let (tenant, kind, value) = &entity.key;
+        let hash = key_hash(&self.id_hasher, tenant.as_ref(), kind, value);
+        let (entities, hasher) = (&self.entities, &self.id_hasher);
+        self.ids.insert_unique(hash, entity.id, |id| {
+            entities.get(id).map_or(0, |e| {
+                key_hash(hasher, e.key.0.as_ref(), &e.key.1, &e.key.2)
+            })
+        });
+        self.entities.insert(entity.id, entity);
     }
 
     fn remove_entity(&mut self, id: EntityId) -> bool {
-        let Some(key) = self.keys.remove(&id) else {
+        let Some(entity) = self.entities.remove(&id) else {
             return false;
         };
-        let Some(entity) = self.entities.remove(&key) else {
-            return false;
-        };
+        self.unindex(&entity);
+        let key = &entity.key;
         if let Some(set) = self.ranks.get_mut(&key.0) {
             set.remove(&entity.rank);
             if set.is_empty() {
                 self.ranks.remove(&key.0);
             }
         }
-        if let Some(ts) = entity.expiry() {
-            self.expiry.remove(&(ts, id));
-        }
         self.samples -= entity.samples.len();
+        self.compact_expiry();
         true
+    }
+
+    /// Rebuild `expiry` from the live entries once stale ones dominate.
+    fn compact_expiry(&mut self) {
+        if self.expiry.len() <= 2 * self.entities.len() + EXPIRY_SLACK {
+            return;
+        }
+        self.expiry = self
+            .entities
+            .values()
+            .filter_map(|entity| Some(Reverse((entity.scheduled?, entity.id))))
+            .collect();
     }
 
     fn allocate_id(&mut self) -> EntityId {
@@ -707,33 +781,36 @@ impl RiskState {
     }
 
     /// Drop expired contributions from every entity they belong to and remove the
-    /// entities left empty, returning how many were removed.
-    fn advance(&mut self, cutoff: i64) -> usize {
+    /// entities left empty, returning how many were removed. `touched` is the
+    /// entity being recorded, which the caller reranks.
+    fn advance(&mut self, cutoff: i64, touched: Option<EntityId>) -> usize {
         let mut aged = 0;
-        while let Some(&(ts, id)) = self.expiry.first() {
+        while let Some(&Reverse((ts, id))) = self.expiry.peek() {
             if ts > cutoff {
                 break;
             }
-            self.expiry.pop_first();
-            let Some(key) = self.keys.get(&id) else {
+            self.expiry.pop();
+            let Some(entity) = self.entities.get_mut(&id) else {
                 continue;
             };
-            let Some(entity) = self.entities.get_mut(key) else {
+            if entity.scheduled != Some(ts) {
                 continue;
-            };
+            }
+            entity.scheduled = None;
             let before = entity.samples.len();
             entity.expire(cutoff);
             self.samples = self.samples - before + entity.samples.len();
             match entity.expiry() {
                 Some(next) => {
-                    self.expiry.insert((next, id));
-                    rerank(&mut self.ranks, self.thresholds, &key.0, entity);
+                    schedule(&mut self.expiry, entity, next);
+                    if touched != Some(id) {
+                        rerank(&mut self.ranks, self.thresholds, entity);
+                    }
                 }
                 None => {
-                    // `expiry` no longer holds this entity's entry.
-                    let key = key.clone();
-                    if let Some(entity) = self.entities.remove(&key) {
-                        self.keys.remove(&id);
+                    if let Some(entity) = self.entities.remove(&id) {
+                        self.unindex(&entity);
+                        let key = &entity.key;
                         if let Some(set) = self.ranks.get_mut(&key.0) {
                             set.remove(&entity.rank);
                             if set.is_empty() {
@@ -845,20 +922,18 @@ impl RiskState {
     ) -> RecordOutcome {
         self.sync(cfg);
         let cutoff = cfg.cutoff(now);
-        let aged_evicted = self.advance(cutoff);
-        let key = (
-            tenant.cloned(),
-            entity_type.to_string(),
-            entity_value.to_string(),
-        );
+        let mut id = self.find_id(tenant, entity_type, entity_value);
+        let aged_evicted = self.advance(cutoff, id);
+        // The window may have emptied and dropped the entity.
+        id = id.filter(|id| self.entities.contains_key(id));
 
         let mut quota_evicted = false;
         let mut cap_evicted = 0;
-        if !self.entities.contains_key(&key) {
+        if id.is_none() {
             if let Some(cap) = cfg.caps.max_open_entities_per_tenant
                 && self.count_for_tenant(tenant) >= cap.max(1)
             {
-                quota_evicted = self.evict_lowest(Some(&key.0)).is_some();
+                quota_evicted = self.evict_lowest(Some(&tenant.cloned())).is_some();
             }
             let cap = cfg.caps.max_open_entities.max(1);
             let mut victims = Vec::new();
@@ -872,11 +947,17 @@ impl RiskState {
             if !victims.is_empty() {
                 self.warn_cap_evictions(&victims, cap);
             }
-            let id = self.allocate_id();
-            self.insert_entity(key.clone(), Entity::new(id, now));
+            let new_id = self.allocate_id();
+            let key = (
+                tenant.cloned(),
+                entity_type.to_string(),
+                entity_value.to_string(),
+            );
+            self.insert_entity(Entity::new(new_id, key, now));
+            id = Some(new_id);
         }
 
-        let Some(entity) = self.entities.get_mut(&key) else {
+        let Some(entity) = id.and_then(|id| self.entities.get_mut(&id)) else {
             return RecordOutcome {
                 incident: None,
                 links: crate::FindingLinks::default(),
@@ -885,8 +966,8 @@ impl RiskState {
                 quota_evicted,
             };
         };
-        let expiry_before = entity.expiry();
         let samples_before = entity.samples.len();
+        let ts = contribution.ts;
         entity.add(&contribution);
         entity.last_seen = entity.last_seen.max(now);
         let seq = entity.seq;
@@ -895,7 +976,11 @@ impl RiskState {
             .push(seq, contribution, cfg.caps.max_results_per_incident);
         entity.samples.prune(cutoff);
         self.samples = self.samples - samples_before + entity.samples.len();
-        move_expiry(&mut self.expiry, entity.id, expiry_before, entity.expiry());
+        // The contribution holds `ts` in every aggregate it touched, so the
+        // entity now expires no later than `ts`.
+        if entity.scheduled.is_none_or(|at| ts < at) {
+            schedule(&mut self.expiry, entity, ts);
+        }
 
         let tactic_count = entity.tactic_count();
         let built = self
@@ -918,7 +1003,8 @@ impl RiskState {
                     entity,
                 ))
             });
-        rerank(&mut self.ranks, self.thresholds, &key.0, entity);
+        rerank(&mut self.ranks, self.thresholds, entity);
+        self.compact_expiry();
         let (incident, links) = match built {
             Some((incident, links)) => (Some(incident), links),
             None => (None, crate::FindingLinks::default()),
@@ -937,16 +1023,19 @@ impl RiskState {
     /// out at `now`, returning the number removed (for eviction accounting).
     pub fn tick(&mut self, cfg: &IncidentConfig, now: i64) -> usize {
         self.sync(cfg);
-        self.advance(cfg.cutoff(now))
+        self.advance(cfg.cutoff(now), None)
     }
 
     /// Capture the accumulator into a versioned persistence snapshot.
     pub fn snapshot(&self) -> RiskStateSnapshot {
         let entities = self
             .entities
-            .iter()
+            .values()
             .map(
-                |((tenant, entity_type, entity_value), entity)| EntitySnapshot {
+                |entity @ Entity {
+                     key: (tenant, entity_type, entity_value),
+                     ..
+                 }| EntitySnapshot {
                     tenant: tenant.clone(),
                     entity_type: entity_type.clone(),
                     entity_value: entity_value.clone(),
@@ -1039,11 +1128,11 @@ impl RiskState {
                 std::mem::take(&mut saved.entity_type),
                 std::mem::take(&mut saved.entity_value),
             );
-            if self.entities.contains_key(&key) {
+            if self.find_id(key.0.as_ref(), &key.1, &key.2).is_some() {
                 continue;
             }
             let id = self.allocate_id();
-            let mut entity = Entity::new(id, saved.last_seen);
+            let mut entity = Entity::new(id, key, saved.last_seen);
             entity.last_fired = saved.last_fired;
             if snap.version >= 4 {
                 entity.restore_window(&saved, cutoff);
@@ -1061,7 +1150,7 @@ impl RiskState {
                 let seq = entity.next_seq();
                 entity.samples.push(seq, c, max_samples);
             }
-            self.insert_entity(key, entity);
+            self.insert_entity(entity);
             stats.restored += 1;
         }
         let trim = self.enforce_caps(cfg);
@@ -1081,7 +1170,8 @@ impl RiskState {
     pub fn views(&self, cfg: &IncidentConfig, now: i64) -> Vec<RiskEntityView> {
         let cutoff = cfg.cutoff(now);
         let mut out = Vec::new();
-        for ((tenant, entity_type, entity_value), entity) in &self.entities {
+        for entity in self.entities.values() {
+            let (tenant, entity_type, entity_value) = &entity.key;
             let Some(live) = entity.live(cutoff) else {
                 continue;
             };
@@ -1233,16 +1323,31 @@ mod tests {
     /// Every index agrees with the entities, and every entity's aggregates
     /// equal the sum of its slices.
     fn assert_consistent(st: &RiskState) {
-        assert_eq!(st.keys.len(), st.entities.len());
+        assert_eq!(st.ids.len(), st.entities.len());
+        let mut indexed: Vec<EntityId> = st.ids.iter().copied().collect();
+        indexed.sort_unstable();
+        let mut ids: Vec<EntityId> = st.entities.keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(indexed, ids);
         let ranked: usize = st.ranks.values().map(BTreeSet::len).sum();
         assert_eq!(ranked, st.entities.len());
-        assert_eq!(st.expiry.len(), st.entities.len());
+        assert!(st.expiry.len() <= 2 * st.entities.len() + EXPIRY_SLACK);
         let mut samples = 0;
-        for (key, entity) in &st.entities {
-            assert_eq!(st.keys[&entity.id], *key);
+        for (id, entity) in &st.entities {
+            assert_eq!(entity.id, *id);
+            assert_eq!(
+                st.find_id(entity.key.0.as_ref(), &entity.key.1, &entity.key.2),
+                Some(*id)
+            );
+            let key = &entity.key;
             assert!(st.ranks[&key.0].contains(&entity.rank));
             assert_eq!(entity.rank, rank_of(st.thresholds, entity));
-            assert!(st.expiry.contains(&(entity.expiry().unwrap(), entity.id)));
+            let at = entity.scheduled.expect("every entity is scheduled");
+            assert!(
+                at <= entity.expiry().unwrap(),
+                "scheduled no later than its expiry"
+            );
+            assert!(st.expiry.iter().any(|e| e.0 == (at, entity.id)));
             let score: i64 = entity.slices.iter().map(|s| s.score).sum();
             let count: u64 = entity.slices.iter().map(|s| s.count).sum();
             assert_eq!(entity.score, score);
@@ -1261,7 +1366,13 @@ mod tests {
             }
             assert_eq!(entity.source_expiry.len(), entity.sources.len());
             for (name, source) in &entity.sources {
-                assert!(entity.source_expiry.contains(&(source.last, name.clone())));
+                assert!(
+                    entity
+                        .source_expiry
+                        .iter()
+                        .any(|Reverse((ts, n))| n == name && *ts <= source.last),
+                    "a source's entry is no later than its newest time"
+                );
                 assert!(has_slice(source.last), "a source's newest time has a slice");
             }
             samples += entity.samples.len();

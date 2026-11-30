@@ -268,7 +268,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `timestamp_fields` | `Vec<String>` | `["syslog.timestamp", "@timestamp", "timestamp", "EventTime", "TimeCreated", "eventTime"]` | Field names to try for timestamp extraction, in priority order |
+| `timestamp_fields` | `Vec<String>` | `["@timestamp", "timestamp", "EventTime", "TimeCreated", "eventTime"]` | Field names to try for timestamp extraction, in priority order |
 | `timestamp_fallback` | `TimestampFallback` | `WallClock` | `WallClock` (use `Utc::now()`) or `Skip` (skip event from correlation) |
 | `max_state_entries` | `usize` | `100,000` | Hard cap across all correlations and group keys |
 | `max_group_entries` | `Option<usize>` | `None` | Cap on retained entries within a single group's window state. `None` applies `DEFAULT_MAX_GROUP_ENTRIES` (10,000), raised to one more than the largest threshold of an `event_count` or `value_count` condition. Oldest entries dropped on overflow (session windows keep their span anchor). A `value_count` entry is a distinct value; dropped in-window entries are drained by `take_window_truncations` |
@@ -317,7 +317,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 
 ### Timestamp Extraction
 
-- **Field priority list**: configurable ordered list of fields to try (default: `syslog.timestamp`, `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`)
+- **Field priority list**: configurable ordered list of fields to try (default: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`)
 - **Format support**: RFC 3339, `%Y-%m-%dT%H:%M:%S` and `%Y-%m-%d %H:%M:%S` with an optional fractional second (read as UTC), epoch seconds, epoch milliseconds (auto-detected if value > 10^12). The time-part modifiers (`|hour`, `|day`, and the others) accept the same formats. For correlation, a value before 1970, a non-finite number, or a date past the representable range does not count as a timestamp, so the next timestamp field and then `timestamp_fallback` apply.
 - **Fallback policy**: `WallClock` (use `Utc::now()`, good for real-time streaming) or `Skip` (skip event from correlation, recommended for batch/replay)
 
