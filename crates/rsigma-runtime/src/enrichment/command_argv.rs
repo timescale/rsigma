@@ -56,6 +56,8 @@ pub(crate) struct ArgvAnalysis {
     owners: Vec<usize>,
     /// Whether the program at each index reads a `+` argument as an option.
     plus_options: Vec<bool>,
+    /// Whether each argument is the separate value of the option before it.
+    option_values: Vec<bool>,
     args_start: usize,
 }
 
@@ -71,6 +73,18 @@ impl ArgvAnalysis {
     /// this index.
     pub(crate) fn args_start(&self) -> usize {
         self.args_start
+    }
+
+    /// Whether `argv[index]` is an option's value, so a `--` there does not
+    /// end the options.
+    fn is_option_value(&self, index: usize) -> bool {
+        self.option_values.get(index).copied().unwrap_or(false)
+    }
+
+    fn mark_option_value(&mut self, index: usize) {
+        if let Some(slot) = self.option_values.get_mut(index) {
+            *slot = true;
+        }
     }
 
     /// Whether the program that reads `argv[index]` takes `+` options.
@@ -187,6 +201,7 @@ pub(crate) fn analyze(argv: &[String]) -> ArgvAnalysis {
         roles: vec![Role::Unknown; n],
         owners: vec![0; n],
         plus_options: vec![false; n],
+        option_values: vec![false; n],
         args_start: n,
     };
     let mut at = 0;
@@ -400,6 +415,7 @@ impl<'a> Getopt<'a> {
         }
         let index = self.next;
         a.set(index, value_role(role), self.owner);
+        a.mark_option_value(index);
         self.next += 1;
         Some(index)
     }
@@ -814,6 +830,9 @@ fn parse_powershell(args: &[String], at: usize, a: &mut ArgvAnalysis, pwsh: bool
                     PsParam::Flag => i += 1,
                     PsParam::Value => {
                         a.set(value, Role::Own, at);
+                        if !attached {
+                            a.mark_option_value(value);
+                        }
                         i = value + 1;
                     }
                     PsParam::File | PsParam::CommandWithArgs => {
@@ -3008,7 +3027,7 @@ pub(crate) fn leading_dash_problem(
             continue;
         }
         let start = analysis.args_start().min(i);
-        if argv[start..i].iter().any(|arg| arg == "--") {
+        if (start..i).any(|j| argv[j] == "--" && !analysis.is_option_value(j)) {
             continue;
         }
         let lead = &value[..1];
@@ -3298,6 +3317,16 @@ mod tests {
         rejected(&["ruby", "-C", "/tmp", "-e", V]);
         rejected(&["lua", "-l", "socket", "-e", V]);
         rejected(&["lua", "-l", "socket", V]);
+    }
+
+    /// A `--` taken as an option's value does not end the options.
+    #[test]
+    fn a_double_dash_option_value_does_not_end_the_options() {
+        let refused = |argv: &[&str], value: &str| command_argv_render(&owned(argv), value).1;
+        assert!(refused(&["docker", "inspect", "-n", "--", "web", V], "-cl"));
+        assert!(refused(&["docker", "logs", "--tail", "--", V], "-f"));
+        assert!(!refused(&["docker", "inspect", "-n", "x", "--", V], "-cl"));
+        assert!(!refused(&["docker", "inspect", "--", V], "-cl"));
     }
 
     #[test]
