@@ -146,14 +146,24 @@ pub(crate) fn srv_targets_from_answers(
 }
 
 /// A DNS host name a URL can carry as its host unchanged.
+///
+/// The label check alone admits an `xn--` label that is not valid punycode,
+/// which the URL parser rejects, so the parser has the last word.
 fn is_plain_host_name(host: &str) -> bool {
-    host.split('.').all(|label| {
+    let labels_ok = host.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    })
+    });
+    labels_ok
+        && Url::parse(&format!("https://{host}/"))
+            .ok()
+            .is_some_and(|url| {
+                url.host_str()
+                    .is_some_and(|parsed| parsed.eq_ignore_ascii_case(host))
+            })
 }
 
 /// Records of the wanted type, keeping only DNSSEC-Secure ones when required.
@@ -525,7 +535,17 @@ mod tests {
     fn srv_target_names_must_be_plain_host_names() {
         assert!(is_plain_host_name("taxii.example.test"));
         assert!(is_plain_host_name("_svc.example-1.test"));
-        for bad in ["a/b.test", "a@b.test", "a\\b", "a..b", "a b", "a:443"] {
+        assert!(is_plain_host_name("xn--bcher-kva.example.test"));
+        for bad in [
+            "a/b.test",
+            "a@b.test",
+            "a\\b",
+            "a..b",
+            "a b",
+            "a:443",
+            "xn--i.example.test",
+            "xn--.example.test",
+        ] {
             assert!(!is_plain_host_name(bad), "{bad}");
         }
         let target = SrvTarget {
