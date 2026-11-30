@@ -105,6 +105,7 @@ impl Bundle {
         mut root: serde_json::Value,
         opts: &ParseOptions,
     ) -> Result<Self, crate::ParseError> {
+        opts.check_deadline()?;
         validate_value_limits(&root, opts)?;
 
         let map = root.as_object_mut().ok_or_else(|| {
@@ -201,24 +202,59 @@ impl Bundle {
             allow_custom: opts.allow_custom,
             exempt_predefined_tlp_marking_refs: opts.exempt_predefined_tlp_marking_refs,
         };
+        opts.check_deadline()?;
         bundle.validate_refs()?;
         Ok(bundle)
     }
 
     /// Build a bundle from already-parsed objects (no reference validation).
-    pub fn from_objects(id: StixId, objects: Vec<StixObject>) -> Self {
+    ///
+    /// Properties a typed object carries beyond its typed fields, as objects
+    /// from [`objects_with_extra_properties`](Self::objects_with_extra_properties)
+    /// or a [`StixStore`](crate::store::StixStore) do, move to
+    /// [`extra_properties`](Self::extra_properties), where a parsed bundle
+    /// keeps them. A custom object keeps all of its properties.
+    pub fn from_objects(id: StixId, mut objects: Vec<StixObject>) -> Self {
         let mut id_index = HashMap::with_capacity(objects.len());
-        for (index, object) in objects.iter().enumerate() {
+        let mut extra_properties = HashMap::new();
+        for (index, object) in objects.iter_mut().enumerate() {
             id_index.insert(object.id().as_str().to_owned(), index);
+            #[cfg(feature = "serde")]
+            {
+                let extra = object.take_extra_properties();
+                if !extra.is_empty() {
+                    extra_properties.insert(object.id().as_str().to_owned(), extra);
+                }
+            }
         }
         Self {
             id,
             objects,
             id_index,
-            extra_properties: HashMap::new(),
+            extra_properties,
             allow_custom: false,
             exempt_predefined_tlp_marking_refs: false,
         }
+    }
+
+    /// Every object with the properties this bundle captured for it beside
+    /// its typed fields (custom `x_*` properties, top-level extension
+    /// properties, and other unknown top-level properties) carried on the
+    /// object itself, so each one serializes as it was read.
+    ///
+    /// This is the form a [`StixStore`](crate::store::StixStore) keeps.
+    #[cfg(feature = "serde")]
+    pub fn objects_with_extra_properties(&self) -> Vec<StixObject> {
+        self.objects
+            .iter()
+            .map(|object| {
+                let mut object = object.clone();
+                if let Some(extra) = self.extra_properties(object.id()) {
+                    object.attach_extra_properties(extra);
+                }
+                object
+            })
+            .collect()
     }
 
     fn custom_object_in_bundle(&self, id: &StixId) -> bool {
@@ -400,7 +436,9 @@ impl Bundle {
         Ok(())
     }
 
-    fn object_wire_value(&self, object: &StixObject) -> Option<serde_json::Value> {
+    /// Wire JSON of `object` with the custom and extension properties captured
+    /// for its id, the view parse-time validation checks selectors against.
+    pub(crate) fn object_wire_value(&self, object: &StixObject) -> Option<serde_json::Value> {
         let mut wire = serde_json::to_value(object).ok()?;
         if let Some(extra) = self.extra_properties(object.id())
             && let Some(obj) = wire.as_object_mut()
@@ -657,97 +695,17 @@ fn validate_language_content_semantics(
     Ok(())
 }
 
+/// Write the properties captured beside `obj`'s typed fields back at its top
+/// level, where the wire carried them: custom `x_*` properties, top-level
+/// extension properties, and other unknown properties alike. The extension
+/// entries that declare top-level properties stay in `extensions`.
 #[cfg(feature = "serde")]
 fn merge_extra_properties_for_wire(
-    object: &StixObject,
     obj: &mut serde_json::Map<String, serde_json::Value>,
     extra: &BTreeMap<String, serde_json::Value>,
 ) {
-    use crate::model::common::ExtensionType;
-
-    let mut extension_props = BTreeMap::new();
     for (key, prop) in extra {
-        if key.starts_with("x_") {
-            obj.insert(key.clone(), prop.clone());
-        } else {
-            extension_props.insert(key.clone(), prop.clone());
-        }
-    }
-    if extension_props.is_empty() {
-        return;
-    }
-
-    let extension_id = extension_maps_for_object(object)
-        .into_iter()
-        .find_map(|map| {
-            map.0.iter().find_map(|(key, entry)| {
-                (key.starts_with("extension-definition--")
-                    && entry.extension_type == Some(ExtensionType::ToplevelPropertyExtension))
-                .then(|| key.clone())
-            })
-        })
-        .unwrap_or_else(|| "extension-definition--unknown".to_owned());
-
-    let extensions = obj
-        .entry("extensions".to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let Some(ext_map) = extensions.as_object_mut() else {
-        return;
-    };
-    let entry = ext_map
-        .entry(extension_id)
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let Some(entry_obj) = entry.as_object_mut() else {
-        return;
-    };
-    entry_obj.insert(
-        "extension_type".to_owned(),
-        serde_json::Value::String(ExtensionType::ToplevelPropertyExtension.as_str().to_owned()),
-    );
-    for (key, prop) in extension_props {
-        entry_obj.insert(key, prop);
-    }
-}
-
-#[cfg(feature = "serde")]
-fn extension_maps_for_object(object: &StixObject) -> Vec<&crate::model::common::ExtensionMap> {
-    use crate::model::meta::{ExtensionDefinition, MarkingDefinition, MetaObject};
-    use crate::model::sco::ScoObject;
-
-    match object {
-        StixObject::Sdo(sdo) => vec![&sdo.common_props().extensions],
-        StixObject::Sro(sro) => vec![&sro.common_props().extensions],
-        StixObject::Sco(sco) => match sco {
-            ScoObject::Artifact(v) => vec![&v.common.extensions],
-            ScoObject::AutonomousSystem(v) => vec![&v.common.extensions],
-            ScoObject::Directory(v) => vec![&v.common.extensions],
-            ScoObject::DomainName(v) => vec![&v.common.extensions],
-            ScoObject::EmailAddr(v) => vec![&v.common.extensions],
-            ScoObject::EmailMessage(v) => vec![&v.common.extensions],
-            ScoObject::File(v) => vec![&v.common.extensions],
-            ScoObject::Ipv4Addr(v) => vec![&v.common.extensions],
-            ScoObject::Ipv6Addr(v) => vec![&v.common.extensions],
-            ScoObject::MacAddr(v) => vec![&v.common.extensions],
-            ScoObject::Mutex(v) => vec![&v.common.extensions],
-            ScoObject::NetworkTraffic(v) => vec![&v.common.extensions],
-            ScoObject::Process(v) => vec![&v.common.extensions],
-            ScoObject::Software(v) => vec![&v.common.extensions],
-            ScoObject::Url(v) => vec![&v.common.extensions],
-            ScoObject::UserAccount(v) => vec![&v.common.extensions],
-            ScoObject::WindowsRegistryKey(v) => vec![&v.common.extensions],
-            ScoObject::X509Certificate(v) => vec![&v.common.extensions],
-            ScoObject::Custom(v) => vec![&v.common.extensions],
-        },
-        StixObject::Meta(meta) => match meta {
-            MetaObject::MarkingDefinition(MarkingDefinition { extensions, .. }) => {
-                vec![extensions]
-            }
-            MetaObject::ExtensionDefinition(ExtensionDefinition { common, .. }) => {
-                vec![&common.extensions]
-            }
-            MetaObject::LanguageContent(content) => vec![&content.common.extensions],
-        },
-        StixObject::Custom(_) => Vec::new(),
+        obj.entry(key.clone()).or_insert_with(|| prop.clone());
     }
 }
 
@@ -770,7 +728,7 @@ impl serde::Serialize for Bundle {
                 if let Some(extra) = self.extra_properties(object.id())
                     && let Some(obj) = value.as_object_mut()
                 {
-                    merge_extra_properties_for_wire(object, obj, extra);
+                    merge_extra_properties_for_wire(obj, extra);
                 }
                 serialized_objects.push(value);
             }

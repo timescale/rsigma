@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::{Method, StatusCode, header::HeaderMap};
@@ -28,6 +28,8 @@ pub(crate) struct TaxiiHttp {
     pub retry: RetryPolicy,
     pub max_response_bytes: usize,
     pub parse_options: ParseOptions,
+    /// How long one envelope may take to parse.
+    pub parse_timeout: Duration,
     pub clock_skew: Arc<std::sync::RwLock<Option<i64>>>,
     pub server_trust: ServerTrustPolicy,
     pub tlsa_cache: TlsaCache,
@@ -262,19 +264,39 @@ impl TaxiiHttp {
         })
     }
 
-    pub fn decode_json<T: serde::de::DeserializeOwned>(
-        &self,
-        response: &TaxiiResponse,
-    ) -> Result<T, TaxiiError> {
-        serde_json::from_slice(&response.body).map_err(|err| TaxiiError::MalformedResponse {
-            reason: err.to_string(),
-        })
+    /// Parse a JSON body, taking it from `response`. A body over
+    /// [`INLINE_JSON_BYTES`] is parsed on the blocking pool, so a large
+    /// response does not stall the async runtime.
+    pub async fn decode_json<T>(&self, response: &mut TaxiiResponse) -> Result<T, TaxiiError>
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+    {
+        let body = std::mem::take(&mut response.body);
+        let inline = body.len() <= INLINE_JSON_BYTES;
+        let parse = move || {
+            serde_json::from_slice(&body).map_err(|err| TaxiiError::MalformedResponse {
+                reason: err.to_string(),
+            })
+        };
+        if inline {
+            return parse();
+        }
+        match tokio::task::spawn_blocking(parse).await {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(TaxiiError::MalformedResponse {
+                reason: format!("response parse did not finish: {err}"),
+            }),
+        }
     }
 
     /// Parse an envelope body on the blocking pool, so a large page does not
-    /// stall the async runtime.
+    /// stall the async runtime, within the client's timeout.
     pub async fn decode_envelope(&self, body: Vec<u8>) -> Result<TaxiiEnvelope, TaxiiError> {
-        let options = self.parse_options.clone();
+        let mut options = self.parse_options.clone();
+        if let Some(deadline) = Instant::now().checked_add(self.parse_timeout) {
+            options.deadline = Some(options.deadline.map_or(deadline, |set| set.min(deadline)));
+        }
         match tokio::task::spawn_blocking(move || parse_envelope(&body, &options)).await {
             Ok(result) => result,
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
@@ -364,6 +386,9 @@ pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
 /// Redirect hops followed under an address filter, matching reqwest's default.
 const MAX_REDIRECTS: usize = 10;
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest JSON response body parsed on the async runtime itself.
+pub(crate) const INLINE_JSON_BYTES: usize = 64 * 1024;
 pub(crate) const DEFAULT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_STATUS_MAX_POLLS: u32 = 120;
 

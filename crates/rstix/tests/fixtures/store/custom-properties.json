@@ -1,0 +1,115 @@
+{
+  "type": "bundle",
+  "id": "bundle--44444444-4444-4444-8444-444444444444",
+  "objects": [
+    {
+      "type": "identity",
+      "spec_version": "2.1",
+      "id": "identity--11111111-1111-4111-8111-111111111111",
+      "created": "2016-05-12T08:17:27.000Z",
+      "modified": "2016-05-12T08:17:27.000Z",
+      "name": "Creator Org",
+      "vendor_tier": "gold",
+      "x_acme_contract": { "tier": 2, "regions": ["eu", "us"] }
+    },
+    {
+      "type": "extension-definition",
+      "spec_version": "2.1",
+      "id": "extension-definition--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "created": "2016-05-12T08:17:27.000Z",
+      "modified": "2016-05-12T08:17:27.000Z",
+      "created_by_ref": "identity--11111111-1111-4111-8111-111111111111",
+      "name": "Case handling",
+      "schema": "https://example.org/schema/case.json",
+      "version": "1.0.0",
+      "extension_types": ["property-extension"]
+    },
+    {
+      "type": "extension-definition",
+      "spec_version": "2.1",
+      "id": "extension-definition--cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "created": "2016-05-12T08:17:27.000Z",
+      "modified": "2016-05-12T08:17:27.000Z",
+      "created_by_ref": "identity--11111111-1111-4111-8111-111111111111",
+      "name": "Scoring",
+      "schema": "https://example.org/schema/score.json",
+      "version": "1.0.0",
+      "extension_types": ["toplevel-property-extension"]
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--33333333-3333-4333-8333-333333333333",
+      "created": "2016-05-12T08:17:27.000Z",
+      "modified": "2016-05-12T08:17:27.000Z",
+      "created_by_ref": "identity--11111111-1111-4111-8111-111111111111",
+      "name": "Feed indicator",
+      "pattern": "[ipv4-addr:value = '198.51.100.7']",
+      "pattern_type": "stix",
+      "valid_from": "2016-05-12T08:17:27.000Z",
+      "x_acme_source": "informant",
+      "toplevel_score": 7,
+      "extensions": {
+        "extension-definition--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb": {
+          "extension_type": "property-extension",
+          "handler": "case 7"
+        },
+        "extension-definition--cccccccc-cccc-4ccc-8ccc-cccccccccccc": {
+          "extension_type": "toplevel-property-extension"
+        }
+      },
+      "object_marking_refs": ["marking-definition--bab4a63c-aab9-4723-a3c3-079ae6f0b36e"],
+      "granular_markings": [
+        {
+          "selectors": ["x_acme_source"],
+          "marking_ref": "marking-definition--e828b379-4398-4577-93c8-9d3c7c13d7b5"
+        },
+        {
+          "selectors": ["toplevel_score"],
+          "marking_ref": "marking-definition--939a9414-1955-4a77-93a3-5a4ec65c9b6e"
+        },
+        {
+          "selectors": ["extensions.extension-definition--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.handler"],
+          "marking_ref": "marking-definition--55d920b0-5207-4b24-b6c0-c3b2c5f18b3e"
+        }
+      ]
+    },
+    {
+      "type": "ipv4-addr",
+      "spec_version": "2.1",
+      "id": "ipv4-addr--ff26c055-6336-5bc5-b98d-13d6226742dd",
+      "value": "198.51.100.3",
+      "x_first_seen": "2016-05-12T08:17:27.000Z",
+      "object_marking_refs": ["marking-definition--94868c89-73b8-4b43-b99e-6a4f9d6ded18"],
+      "granular_markings": [
+        {
+          "selectors": ["x_first_seen"],
+          "marking_ref": "marking-definition--e828b379-4398-4577-93c8-9d3c7c13d7b5"
+        }
+      ]
+    },
+    {
+      "type": "x-acme-thing",
+      "spec_version": "2.1",
+      "id": "x-acme-thing--4ca45d45-df4d-4613-8980-bac22d278fa5",
+      "created": "2016-05-12T08:17:27.000Z",
+      "modified": "2016-05-12T08:17:27.000Z",
+      "created_by_ref": "identity--11111111-1111-4111-8111-111111111111",
+      "name": "Custom thing",
+      "x_note": "internal only",
+      "toplevel_score": 3,
+      "extensions": {
+        "extension-definition--cccccccc-cccc-4ccc-8ccc-cccccccccccc": {
+          "extension_type": "toplevel-property-extension"
+        }
+      },
+      "object_marking_refs": ["marking-definition--94868c89-73b8-4b43-b99e-6a4f9d6ded18"],
+      "granular_markings": [
+        {
+          "selectors": ["x_note"],
+          "marking_ref": "marking-definition--e828b379-4398-4577-93c8-9d3c7c13d7b5"
+        }
+      ]
+    }
+  ]
+}

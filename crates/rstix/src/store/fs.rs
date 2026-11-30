@@ -65,14 +65,17 @@ impl FsStore {
     /// Stored values are already decoded, so loading never applies RFC 2047
     /// decoding whatever
     /// [`decode_email_encoded_words`](ParseOptions::decode_email_encoded_words)
-    /// says. Files that fail to load are listed in [`FsStore::load_report`].
+    /// says. A [`deadline`](ParseOptions::deadline) is dropped, since every
+    /// later reload and write check would pass it. Files that fail to load
+    /// are listed in [`FsStore::load_report`].
     pub fn open_with_parse_options(
         root: impl AsRef<Path>,
         parse_options: ParseOptions,
     ) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join(OBJECTS_DIR)).map_err(|err| StoreError::io(&root, err))?;
-        let parse_options = parse_options.decode_email_encoded_words(false);
+        let mut parse_options = parse_options.decode_email_encoded_words(false);
+        parse_options.deadline = None;
         let (memory, report) = Self::read_memory_from_disk(&root, &parse_options)?;
         Ok(Self {
             root,
@@ -221,8 +224,9 @@ fn read_object_file(path: &Path, parse_options: &ParseOptions) -> Result<Vec<Sti
     let stem = path.file_stem().and_then(|stem| stem.to_str());
     let mut objects = Vec::with_capacity(envelope.versions.len());
     for value in envelope.versions {
-        let (object, _extra) = deserialize_stix_object_from_value(value, parse_options)
+        let (mut object, extra) = deserialize_stix_object_from_value(value, parse_options)
             .map_err(|err| err.to_string())?;
+        object.attach_extra_properties(&extra);
         let expected = object_file_stem(object.id()).map_err(|err| err.to_string())?;
         if stem != Some(expected.as_str()) {
             return Err(format!(
@@ -263,7 +267,12 @@ impl StixStore for FsStore {
         for object in bundle.objects() {
             object_file_stem(object.id())?;
         }
-        self.check_reloadable(&bundle.objects().iter().collect::<Vec<_>>())?;
+        self.check_reloadable(
+            &bundle
+                .objects_with_extra_properties()
+                .iter()
+                .collect::<Vec<_>>(),
+        )?;
         let report = self.memory.import_bundle(bundle)?;
         for object in bundle.objects() {
             self.persist_object(object.id())?;

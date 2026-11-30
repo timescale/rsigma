@@ -36,13 +36,35 @@ enrichers:
     max_results: 1
 "#;
 
+const INDICATORS: &str = include_str!("../../rstix/tests/fixtures/store/multi-indicators.json");
+const MATCHED_ID: &str = "indicator--aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
 fn seed_store(root: &std::path::Path) {
-    let bundle = rstix::parse_bundle(include_str!(
-        "../../rstix/tests/fixtures/store/multi-indicators.json"
-    ))
-    .expect("parse bundle");
+    seed_store_from(root, INDICATORS);
+}
+
+fn seed_store_from(root: &std::path::Path, json: &str) {
+    let bundle = rstix::parse_bundle(json).expect("parse bundle");
     let store = FsStore::open(root).expect("open store");
     store.import_bundle(&bundle).expect("import");
+}
+
+/// The stored indicator reaches enrichment with its custom properties.
+#[test]
+fn stix_store_enrichment_keeps_the_indicator_custom_properties() {
+    let mut bundle: serde_json::Value = serde_json::from_str(INDICATORS).expect("fixture");
+    let custom = serde_json::json!({ "tier": 2, "regions": ["eu", "us"] });
+    for object in bundle["objects"].as_array_mut().expect("objects") {
+        if object["id"] == MATCHED_ID {
+            object["x_acme_source"] = serde_json::json!("informant");
+            object["x_acme_contract"] = custom.clone();
+        }
+    }
+    let store_dir = tempdir().expect("tempdir");
+    seed_store_from(store_dir.path(), &bundle.to_string());
+    let matched = assert_store_enriches(store_dir.path());
+    assert_eq!(matched["x_acme_source"], "informant", "{matched}");
+    assert_eq!(matched["x_acme_contract"], custom, "{matched}");
 }
 
 #[test]
@@ -64,7 +86,8 @@ fn stix_store_with_a_corrupt_file_still_starts_and_enriches() {
     assert_store_enriches(store_dir.path());
 }
 
-fn assert_store_enriches(store_dir: &std::path::Path) {
+/// The detection is enriched with the one matching indicator, which is returned.
+fn assert_store_enriches(store_dir: &std::path::Path) -> serde_json::Value {
     let rule = temp_file(".yml", HASH_RULE);
     let enrichers = temp_file(".yml", ENRICHERS_YAML);
     let output_file = tempfile::NamedTempFile::new().unwrap();
@@ -108,10 +131,8 @@ fn assert_store_enriches(store_dir: &std::path::Path) {
         .and_then(|v| v.as_array())
         .expect("stix_indicators enrichment");
     assert_eq!(matches.len(), 1);
-    assert_eq!(
-        matches[0]["id"],
-        "indicator--aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-    );
+    assert_eq!(matches[0]["id"], MATCHED_ID);
+    matches[0].clone()
 }
 
 const TOKEN_ENRICHERS_YAML: &str = r#"
@@ -131,8 +152,9 @@ const NEW_HASH: &str = "644bf17e482f";
 const NEW_INDICATOR_ID: &str = "indicator--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 /// An indicator written to the store after start-up is found once the
-/// daemon reloads, and `text_match: token` does not match the stored
-/// indicator whose hash only starts with the event's.
+/// daemon reloads, even with a corrupt file written beside it, and
+/// `text_match: token` does not match the stored indicator whose hash only
+/// starts with the event's.
 #[test]
 fn stix_store_reload_picks_up_new_indicators_for_token_searches() {
     let store_dir = tempdir().expect("tempdir");
@@ -184,6 +206,11 @@ fn stix_store_reload_picks_up_new_indicators_for_token_searches() {
         .expect("open store")
         .upsert(&indicator)
         .expect("upsert");
+    std::fs::write(
+        store_dir.path().join("objects").join("broken.json"),
+        "{not json",
+    )
+    .expect("write corrupt file");
     // 429 means a reload is already pending, which reloads the store too.
     let reload = || {
         let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");

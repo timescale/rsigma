@@ -1,0 +1,21 @@
+{
+  "type": "bundle",
+  "id": "bundle--0000$000-0000-0000-0000-000000000050",
+  "objects": [
+    {
+      "type": "marking-definition",
+      "spec_version": "2.1",
+      "id": "marking-definition--e828b379-4398-4577-93c8-9d3c7c13d7b5",
+      "created": "2022-03-1191T4:5:00.000Z",
+      "name": "TLPeeeeee",
+      "created": "2016-05-12T08:17:27.000Z",
+      "modified": "2016-05-12T08:17:27.000Z",
+      "pattern": "[file:hashes.MD5 = '644bf17e482f////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////443f763b0b7355b14372']",
+      "pattern_type": "stix",
+      "valid_from": "2016-05-12T08:17:27.000Z",
+      "object_marking_refs": [
+        "marking-definition--e828b379-4398-4577-93c8-9d3c7c13d7b5"
+      ]
+    }
+  ]
+}

@@ -8,7 +8,9 @@ use rsigma_eval::pipeline::sources::{DataFormat, ExtractExpr};
 
 use super::extract::apply_extract;
 use super::file::parse_data;
-use super::{MAX_SOURCE_RESPONSE_BYTES, ResolvedValue, SourceError, SourceErrorKind};
+use super::{
+    DEFAULT_SOURCE_TIMEOUT, MAX_SOURCE_RESPONSE_BYTES, ResolvedValue, SourceError, SourceErrorKind,
+};
 use crate::egress::{
     EgressPolicy, ProxyRoutes, SendError, default_egress_policy, egress_client_builder,
     send_checked,
@@ -21,8 +23,6 @@ use crate::egress::{
 /// are applied via [`reqwest::RequestBuilder::timeout`] so a shared client is
 /// safe even when callers want different timeouts.
 static DEFAULT_HTTP_SOURCE_CLIENT: OnceLock<SourceClient> = OnceLock::new();
-
-const DEFAULT_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The shared source client and the egress policy it was built with, so the
 /// per-request URL check uses the same policy as the client's resolver.
@@ -88,13 +88,16 @@ pub async fn resolve_http(
         extract_expr,
         timeout,
         MAX_SOURCE_RESPONSE_BYTES,
-        move |text| parse_data(text, format),
+        move |text, _| parse_data(text, format),
     )
     .await
 }
 
 /// Same as [`resolve_http`] but with a configurable response body size limit
 /// and parser.
+///
+/// `timeout` bounds the request, and then, from when parsing starts, the
+/// parse. `parse` gets the instant it should stop by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_http_with_limit<F>(
     url: &str,
@@ -107,8 +110,9 @@ pub(crate) async fn resolve_http_with_limit<F>(
     parse: F,
 ) -> Result<ResolvedValue, SourceError>
 where
-    F: FnOnce(&str) -> Result<serde_json::Value, SourceError> + Send + 'static,
+    F: FnOnce(&str, Option<Instant>) -> Result<serde_json::Value, SourceError> + Send + 'static,
 {
+    let timeout = timeout.unwrap_or(DEFAULT_SOURCE_TIMEOUT);
     let SourceClient {
         client,
         policy,
@@ -125,9 +129,7 @@ where
             kind: SourceErrorKind::Fetch(format!("invalid HTTP method '{method_str}': {e}")),
         })?;
 
-    let mut request = client
-        .request(reqwest_method, url)
-        .timeout(timeout.unwrap_or(DEFAULT_SOURCE_TIMEOUT));
+    let mut request = client.request(reqwest_method, url).timeout(timeout);
 
     for (key, value) in headers {
         let expanded_value = expand_env_vars(value);
@@ -180,7 +182,8 @@ where
 
     let body = read_body_capped(response, max_bytes).await?;
 
-    let parsed = super::run_blocking(move || parse(&body)).await?;
+    let deadline = super::parse_deadline(timeout);
+    let parsed = super::run_blocking(timeout, move || parse(&body, deadline)).await?;
 
     let data = if let Some(expr) = extract_expr {
         apply_extract(&parsed, expr)?

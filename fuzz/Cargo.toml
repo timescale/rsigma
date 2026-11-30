@@ -22,7 +22,7 @@ tree-sitter-yaml = "0.7"
 yaml_serde = "0.10"
 regex = "1"
 arbitrary = { version = "1", features = ["derive"] }
-rstix = { path = "../crates/rstix", features = ["serde", "pattern", "validate", "taxii", "store"] }
+rstix = { path = "../crates/rstix", features = ["serde", "pattern", "validate", "taxii", "store", "store-fs", "marking"] }
 tokio = { version = "1", features = ["rt"] }
 comrak = { version = "1.2", default-features = false, features = ["attributes"] }
 percent-encoding = "2"
@@ -237,6 +237,16 @@ doc = false
 [[bin]]
 name = "fuzz_rstix_store_query"
 path = "fuzz_targets/fuzz_rstix_store_query.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rstix_store_load"
+path = "fuzz_targets/fuzz_rstix_store_load.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rstix_marking"
+path = "fuzz_targets/fuzz_rstix_marking.rs"
 doc = false
 
 [[bin]]

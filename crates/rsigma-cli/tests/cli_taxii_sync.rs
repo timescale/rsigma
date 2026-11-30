@@ -524,3 +524,63 @@ fn sync_refuses_a_metadata_host_even_through_a_proxy() {
         );
     });
 }
+
+#[test]
+fn sync_keeps_custom_and_extension_properties() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../rstix/tests/fixtures/store/custom-properties.json"
+    ))
+    .expect("fixture");
+    let objects: Vec<serde_json::Value> = fixture["objects"]
+        .as_array()
+        .expect("objects")
+        .iter()
+        .map(|object| {
+            let mut object = object.clone();
+            let map = object.as_object_mut().expect("object");
+            map.remove("object_marking_refs");
+            map.remove("granular_markings");
+            object
+        })
+        .collect();
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_objects(&server, &objects).await;
+        let store_dir = tempdir().expect("tempdir");
+        let api = api_root_url(&server);
+        rsigma()
+            .args([
+                "taxii",
+                "sync",
+                "--server",
+                &server.uri(),
+                "--api-root",
+                &api,
+                "--collection",
+                "col1",
+                "--store",
+                store_dir.path().to_str().unwrap(),
+                "--allow-custom",
+                "--allow-invalid",
+                "--allow-insecure-http",
+                "--no-preflight",
+                "--disable-capability-check",
+                "--output-format",
+                "json",
+            ])
+            .assert()
+            .success();
+
+        let store = FsStore::open_with_parse_options(
+            store_dir.path(),
+            rstix::model::ParseOptions::default().allow_custom(true),
+        )
+        .expect("reopen store");
+        for wire in &objects {
+            let id = StixId::parse(wire["id"].as_str().unwrap()).unwrap();
+            let stored = store.get(&id).expect("get").expect("stored");
+            assert_eq!(&serde_json::to_value(&stored).unwrap(), wire, "{id}");
+        }
+    });
+}

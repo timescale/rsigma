@@ -74,6 +74,40 @@ impl StixObject {
         crate::model::ref_paths::collect_ref_paths(self, &mut paths);
         refs.extend(paths.into_iter().map(|(_, id)| id));
     }
+
+    /// Carry `extra` (properties a parse captured beside the typed fields)
+    /// on the object itself, so it serializes with them. A custom object
+    /// takes them into its wire JSON.
+    #[cfg(feature = "serde")]
+    pub(crate) fn attach_extra_properties(&mut self, extra: &BTreeMap<String, serde_json::Value>) {
+        if extra.is_empty() {
+            return;
+        }
+        let target = match self {
+            Self::Sdo(sdo) => &mut sdo.common_props_mut().extra,
+            Self::Sro(sro) => &mut sro.common_props_mut().extra,
+            Self::Sco(sco) => &mut sco.common_props_mut().extra,
+            Self::Meta(meta) => meta.extra_mut(),
+            Self::Custom(custom) => {
+                if let Some(raw) = custom.raw.as_object_mut() {
+                    for (key, value) in extra {
+                        raw.insert(key.clone(), value.clone());
+                    }
+                }
+                return;
+            }
+        };
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+
+    /// Move the properties a typed object carries beyond its typed fields
+    /// out of it. A custom object keeps everything in its wire JSON.
+    #[cfg(feature = "serde")]
+    pub(crate) fn take_extra_properties(&mut self) -> BTreeMap<String, serde_json::Value> {
+        drain_common_extra(self)
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -94,49 +128,41 @@ pub(crate) fn peel_custom_properties(
     extra
 }
 
+/// Properties nested in a `toplevel-property-extension` entry that the
+/// object does not also carry at its top level, where STIX puts them.
+///
+/// The entry itself stays in `extensions`, so the object is written back
+/// with the extension it declared.
 #[cfg(feature = "serde")]
-fn peel_toplevel_property_extensions(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
+fn hoist_toplevel_property_extensions(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    extra: &BTreeMap<String, serde_json::Value>,
 ) -> BTreeMap<String, serde_json::Value> {
     use crate::model::common::ExtensionType;
 
-    let Some(extensions) = obj.remove("extensions") else {
-        return BTreeMap::new();
+    let mut hoisted = BTreeMap::new();
+    let Some(extensions) = obj.get("extensions").and_then(serde_json::Value::as_object) else {
+        return hoisted;
     };
-    let Some(mut ext_map) = extensions.as_object().cloned() else {
-        obj.insert("extensions".into(), extensions);
-        return BTreeMap::new();
-    };
-
-    let keys: Vec<String> = ext_map.keys().cloned().collect();
-    let mut peeled = BTreeMap::new();
-    for key in keys {
-        let Some(entry) = ext_map.remove(&key) else {
+    for entry in extensions.values() {
+        let Some(entry) = entry.as_object() else {
             continue;
         };
-        let Some(entry_obj) = entry.as_object() else {
-            ext_map.insert(key, entry);
-            continue;
-        };
-        let is_toplevel = entry_obj
+        let is_toplevel = entry
             .get("extension_type")
             .and_then(serde_json::Value::as_str)
             .and_then(ExtensionType::from_str_value)
             .is_some_and(|kind| kind == ExtensionType::ToplevelPropertyExtension);
         if !is_toplevel {
-            ext_map.insert(key, entry);
             continue;
         }
-        for (prop, value) in entry_obj {
-            if prop != "extension_type" {
-                peeled.insert(prop.clone(), value.clone());
+        for (prop, value) in entry {
+            if prop != "extension_type" && !obj.contains_key(prop) && !extra.contains_key(prop) {
+                hoisted.insert(prop.clone(), value.clone());
             }
         }
     }
-    if !ext_map.is_empty() {
-        obj.insert("extensions".into(), serde_json::Value::Object(ext_map));
-    }
-    peeled
+    hoisted
 }
 
 #[cfg(feature = "serde")]
@@ -186,6 +212,7 @@ pub fn deserialize_stix_object_from_value(
     value: serde_json::Value,
     opts: &ParseOptions,
 ) -> Result<(StixObject, BTreeMap<String, serde_json::Value>), crate::ParseError> {
+    opts.check_deadline()?;
     let mut map = value.as_object().cloned().ok_or_else(|| {
         crate::ParseError::Json(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -194,7 +221,8 @@ pub fn deserialize_stix_object_from_value(
     })?;
 
     let mut extra = peel_custom_properties(&mut map);
-    extra.extend(peel_toplevel_property_extensions(&mut map));
+    let hoisted = hoist_toplevel_property_extensions(&map, &extra);
+    extra.extend(hoisted);
     let typed_value = serde_json::Value::Object(map);
     let wire_for_extra = typed_value.as_object().cloned();
 

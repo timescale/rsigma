@@ -184,3 +184,34 @@ fn unmodeled_top_level_property_captured_in_extra_properties() {
         .expect("unmodeled top-level property captured");
     assert_eq!(extra.get("vendor_tier"), Some(&serde_json::json!("gold")));
 }
+
+#[test]
+fn parsing_stops_once_the_deadline_has_passed() {
+    use rstix::model::ParseOptions;
+    use std::time::{Duration, Instant};
+
+    let raw = load_spec_fixture("bundle/bundle-minimal.json");
+    let passed = ParseOptions::default().deadline(Instant::now());
+    assert!(matches!(
+        Bundle::parse_with_options(&raw, &passed),
+        Err(ParseError::DeadlineExceeded)
+    ));
+    assert!(matches!(
+        Bundle::parse_reader_with_options(raw.as_bytes(), &passed),
+        Err(ParseError::DeadlineExceeded)
+    ));
+    let object = load_spec_fixture("sdo/indicator-minimal.json");
+    assert!(matches!(
+        rstix::parse_object_with_extras_and_options(&object, &passed),
+        Err(ParseError::DeadlineExceeded)
+    ));
+
+    let later = ParseOptions::default().deadline(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(
+        Bundle::parse_with_options(&raw, &later)
+            .expect("parses before the deadline")
+            .objects()
+            .len(),
+        3
+    );
+}

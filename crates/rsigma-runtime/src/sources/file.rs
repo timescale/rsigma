@@ -1,7 +1,7 @@
 //! File source resolver: reads data from local files.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rsigma_eval::pipeline::sources::{DataFormat, ExtractExpr};
 
@@ -9,10 +9,22 @@ use super::extract::apply_extract;
 use super::{ResolvedValue, SourceError, SourceErrorKind};
 
 /// Resolve a file source by reading and parsing the file at `path`.
+///
+/// The parse fails with a timeout after the 30-second default source timeout.
 pub async fn resolve_file(
     path: &Path,
     format: DataFormat,
     extract_expr: Option<&ExtractExpr>,
+) -> Result<ResolvedValue, SourceError> {
+    resolve_file_within(path, format, extract_expr, super::DEFAULT_SOURCE_TIMEOUT).await
+}
+
+/// [`resolve_file`] with the parse bounded by `parse_timeout`.
+pub(crate) async fn resolve_file_within(
+    path: &Path,
+    format: DataFormat,
+    extract_expr: Option<&ExtractExpr>,
+    parse_timeout: Duration,
 ) -> Result<ResolvedValue, SourceError> {
     let contents = tokio::fs::read_to_string(path)
         .await
@@ -21,7 +33,7 @@ pub async fn resolve_file(
             kind: SourceErrorKind::Fetch(format!("failed to read {}: {e}", path.display())),
         })?;
 
-    let parsed = super::run_blocking(move || parse_data(&contents, format)).await?;
+    let parsed = super::run_blocking(parse_timeout, move || parse_data(&contents, format)).await?;
 
     let data = if let Some(expr) = extract_expr {
         apply_extract(&parsed, expr)?

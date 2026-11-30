@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
-use crate::core::{QueryableStixObject, ScoKind, StixId, StixObjectKind};
+use crate::core::{QueryableStixObject, ScoKind, StixId, StixObjectKind, StixTimestamp};
 use crate::id::generate_sco_id;
 use crate::model::stix_object::StixObject;
 use crate::model::{Bundle, ScoObject};
@@ -345,7 +345,7 @@ impl StixStore for MemoryStore {
             .iter()
             .map(|object| object.id().clone())
             .collect();
-        let mut report = self.import_objects(bundle.objects())?;
+        let mut report = self.import_objects(&bundle.objects_with_extra_properties())?;
         report.unresolved_references = audit_unresolved_refs(self, &source_ids)?;
         Ok(report)
     }
@@ -355,13 +355,10 @@ impl StixStore for MemoryStore {
         let mut report = ImportReport::default();
         let mut imported_scos = Vec::new();
         for object in objects {
-            let existed = self.contains(object.id())?;
             match upsert_tracked(self, object)? {
                 UpsertOutcome::Added => report.objects_added += 1,
                 UpsertOutcome::Updated => report.objects_updated += 1,
                 UpsertOutcome::Deduplicated => report.objects_deduplicated += 1,
-                UpsertOutcome::Unchanged if existed => report.objects_deduplicated += 1,
-                UpsertOutcome::Unchanged => report.objects_added += 1,
             }
             if let StixObject::Sco(sco) = object {
                 imported_scos.push(sco.id().as_str());
@@ -384,7 +381,6 @@ enum UpsertOutcome {
     Added,
     Updated,
     Deduplicated,
-    Unchanged,
 }
 
 fn index_kind(
@@ -594,15 +590,48 @@ fn upsert_versioned_tracked(
         index_object(store, obj)?;
         return Ok(UpsertOutcome::Added);
     }
-    if let Some(last) = entry.last() {
-        if last == obj {
+    let Some(stamp) = version_stamp(obj) else {
+        if entry.last() == Some(obj) {
             return Ok(UpsertOutcome::Deduplicated);
         }
         entry.push(obj.clone());
         index_object(store, obj)?;
         return Ok(UpsertOutcome::Updated);
+    };
+    if let Some(same) = entry
+        .iter()
+        .position(|stored| version_stamp(stored).as_ref() == Some(&stamp))
+    {
+        if entry[same] == *obj {
+            return Ok(UpsertOutcome::Deduplicated);
+        }
+        entry[same] = obj.clone();
+    } else {
+        let at = entry.partition_point(|stored| {
+            version_stamp(stored).is_none_or(|stored_stamp| stored_stamp < stamp)
+        });
+        entry.insert(at, obj.clone());
     }
-    Ok(UpsertOutcome::Unchanged)
+    if let Some(latest) = entry.last() {
+        index_object(store, latest)?;
+    }
+    Ok(UpsertOutcome::Updated)
+}
+
+/// The `modified` time that tells versions of one id apart, read from the
+/// wire for custom objects such as MITRE ATT&CK's `x-mitre-*` types.
+///
+/// Versions are kept in `modified` order, so storing an older version again
+/// adds it to the history without making it the latest.
+fn version_stamp(obj: &StixObject) -> Option<StixTimestamp> {
+    match obj {
+        StixObject::Custom(custom) => custom
+            .raw
+            .get("modified")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| StixTimestamp::parse(value).ok()),
+        other => other.modified().cloned(),
+    }
 }
 
 fn upsert_versioned(store: &MemoryStore, obj: &StixObject) -> Result<(), StoreError> {

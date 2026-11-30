@@ -27,6 +27,17 @@ pub enum MetaObject {
 
 impl MetaObject {
     #[cfg(feature = "serde")]
+    pub(crate) fn extra_mut(
+        &mut self,
+    ) -> &mut std::collections::BTreeMap<String, serde_json::Value> {
+        match self {
+            Self::MarkingDefinition(inner) => &mut inner.extra,
+            Self::ExtensionDefinition(inner) => &mut inner.common.extra,
+            Self::LanguageContent(inner) => &mut inner.common.extra,
+        }
+    }
+
+    #[cfg(feature = "serde")]
     pub(crate) fn drain_extra(&mut self) -> std::collections::BTreeMap<String, serde_json::Value> {
         match self {
             Self::MarkingDefinition(inner) => std::mem::take(&mut inner.extra),

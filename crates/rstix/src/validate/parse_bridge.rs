@@ -71,6 +71,10 @@ pub(crate) fn diagnostics_from_parse_error(
             DiagnosticCode::E0001,
             format!("JSON string length {len} exceeds max_string_length ({max})"),
         )],
+        ParseError::DeadlineExceeded => vec![Diagnostic::new(
+            DiagnosticCode::E0001,
+            "parse did not finish before its deadline",
+        )],
         ParseError::UnknownObjectType(type_name) => vec![
             Diagnostic::new(
                 DiagnosticCode::E0002,

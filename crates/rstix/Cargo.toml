@@ -153,6 +153,10 @@ name = "store_fs"
 required-features = ["store-fs", "serde"]
 
 [[test]]
+name = "store_properties"
+required-features = ["store-fs", "marking"]
+
+[[test]]
 name = "taxii_client"
 required-features = ["taxii"]
 
@@ -187,6 +191,11 @@ required-features = ["pattern"]
 
 [[bench]]
 name = "bundle_validation"
+harness = false
+required-features = ["serde"]
+
+[[bench]]
+name = "email_decoding"
 harness = false
 required-features = ["serde"]
 

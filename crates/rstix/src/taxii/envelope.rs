@@ -66,7 +66,8 @@ impl RawEnvelope {
     fn into_envelope(self, opts: &ParseOptions) -> Result<TaxiiEnvelope, TaxiiError> {
         let mut objects = Vec::with_capacity(self.objects.len());
         for value in self.objects {
-            let (object, _) = deserialize_stix_object_from_value(value, opts)?;
+            let (mut object, extra) = deserialize_stix_object_from_value(value, opts)?;
+            object.attach_extra_properties(&extra);
             objects.push(object);
         }
         Ok(TaxiiEnvelope {
@@ -215,6 +216,44 @@ mod tests {
             max_string_length: max_string,
             ..ParseOptions::default()
         }
+    }
+
+    #[test]
+    fn envelope_objects_keep_the_properties_beside_their_typed_fields() {
+        let objects = serde_json::json!([
+            {
+                "type": "indicator",
+                "spec_version": "2.1",
+                "id": "indicator--33333333-3333-4333-8333-333333333333",
+                "created": "2016-05-12T08:17:27.000Z",
+                "modified": "2016-05-12T08:17:27.000Z",
+                "pattern": "[ipv4-addr:value = '198.51.100.7']",
+                "pattern_type": "stix",
+                "valid_from": "2016-05-12T08:17:27.000Z",
+                "x_acme_source": "informant",
+                "toplevel_score": 7,
+                "extensions": {
+                    "extension-definition--cccccccc-cccc-4ccc-8ccc-cccccccccccc": {
+                        "extension_type": "toplevel-property-extension"
+                    }
+                }
+            },
+            {
+                "type": "x-acme-thing",
+                "spec_version": "2.1",
+                "id": "x-acme-thing--4ca45d45-df4d-4613-8980-bac22d278fa5",
+                "x_note": "internal only"
+            }
+        ]);
+        let body = serde_json::json!({ "more": false, "objects": objects }).to_string();
+        let envelope = parse_envelope(body.as_bytes(), &ParseOptions::default().allow_custom(true))
+            .expect("envelope");
+        let written: Vec<serde_json::Value> = envelope
+            .objects
+            .iter()
+            .map(|object| serde_json::to_value(object).expect("serialize"))
+            .collect();
+        assert_eq!(serde_json::Value::Array(written), objects);
     }
 
     #[test]

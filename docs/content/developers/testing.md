@@ -239,6 +239,8 @@ cargo bench -p rsigma --bench output_escape
 
 `output_escape` includes the CLI's std-only output escapers and audit write limiter by source path, because the `rsigma` crate has no library target. {{ added "unreleased" }}
 
+STIX parsing has two suites: `cargo bench -p rstix --bench email_decoding` times RFC 2047 decoding of real-world headers and of 64 KiB and 1 MiB headers that open encoded-words without closing them, and the parse of feed bundles mixing indicators and `email-message` objects, and `cargo bench -p rsigma-runtime --features stix-source --bench stix_source` times building a `format: stix` source value from feeds of 10,000 and 100,000 indicators. {{ added "unreleased" }}
+
 One bench target is not a Criterion suite: `correlation_memory` installs a counting global allocator and reports peak/settled heap for correlation window-state stress scenarios (high-cardinality group keys, long-lived chatty sessions), which Criterion cannot measure. It prints an aligned table and finishes in about half a minute:
 
 ```bash

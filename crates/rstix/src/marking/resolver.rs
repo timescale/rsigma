@@ -1,6 +1,6 @@
 //! Effective marking resolution over a bundle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::{IdentityId, MarkingDefinitionId};
 use crate::model::Bundle;
@@ -20,7 +20,8 @@ const TLP2_EXTENSION_ID: &str = "extension-definition--60477d8d-78ac-1058-8160-d
 /// Resolved marking state for an object or property.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectiveMarking {
-    /// Most restrictive TLP 2.0 level among applied markings.
+    /// Most restrictive TLP 2.0 level among applied markings, including the
+    /// markings applied to those marking definitions.
     pub tlp_level: Option<TlpV2Level>,
     /// Statement marking texts applied.
     pub statement_markings: Vec<String>,
@@ -28,23 +29,74 @@ pub struct EffectiveMarking {
     pub language_tags: Vec<String>,
     /// All marking-definition ids contributing to this resolution.
     pub all_marking_ids: Vec<MarkingDefinitionId>,
-    /// Marking-definition refs present on the object but absent from the bundle index.
+    /// Marking-definition refs, on the object or on a marking definition it
+    /// uses, that neither the bundle nor the predefined TLP ids resolve.
     pub unresolved_marking_refs: Vec<MarkingDefinitionId>,
+    /// Marking definitions that claim a TLP level, by the TLP 2.0 extension,
+    /// a `tlp` definition, or a `TLP:` name, that is not a known level.
+    pub unrecognized_tlp_refs: Vec<MarkingDefinitionId>,
+    /// Entries of a custom object's `object_marking_refs` that are not
+    /// marking-definition ids, and of its `granular_markings` that are not
+    /// granular markings, as written. Parsing rejects both on typed objects.
+    pub invalid_marking_refs: Vec<String>,
+}
+
+impl EffectiveMarking {
+    /// True when every contributing marking resolved to a definition whose
+    /// TLP level, if it claims one, is known, and every marking entry parsed.
+    pub fn is_resolved(&self) -> bool {
+        self.unresolved_marking_refs.is_empty()
+            && self.unrecognized_tlp_refs.is_empty()
+            && self.invalid_marking_refs.is_empty()
+    }
+
+    /// True if this marking permits disclosure in `context`.
+    ///
+    /// Always false while [`is_resolved`](Self::is_resolved) is false, since
+    /// a marking that cannot be read may forbid the disclosure.
+    pub fn permits_disclosure(&self, context: DisclosureContext) -> bool {
+        self.is_resolved()
+            && self
+                .tlp_level
+                .is_none_or(|level| level.permits_disclosure(context))
+    }
+}
+
+/// What the definitions indexed under one marking-definition id say.
+#[derive(Clone, Debug, Default)]
+struct IndexedMarking {
+    tlp_level: Option<TlpV2Level>,
+    unrecognized_tlp: bool,
+    statements: Vec<String>,
+    marked_by: Vec<MarkingDefinitionId>,
 }
 
 /// Resolves effective TLP and statement markings from a bundle.
+///
+/// The nine predefined TLP 1.x and 2.0 marking-definition ids resolve to
+/// their levels whether or not the bundle holds their definitions, and a
+/// definition stored under one of those ids cannot change its level.
 pub struct MarkingResolver<'b> {
     bundle: &'b Bundle,
-    markings: HashMap<String, MarkingDefinition>,
+    markings: HashMap<String, IndexedMarking>,
 }
 
 impl<'b> MarkingResolver<'b> {
     /// Build a resolver indexing all `marking-definition` objects in `bundle`.
     pub fn new(bundle: &'b Bundle) -> Self {
-        let mut markings = HashMap::new();
+        let mut markings: HashMap<String, IndexedMarking> = predefined_tlp_levels()
+            .map(|(id, level)| {
+                let indexed = IndexedMarking {
+                    tlp_level: Some(level),
+                    ..IndexedMarking::default()
+                };
+                (id.to_owned(), indexed)
+            })
+            .collect();
         for object in bundle.objects() {
             if let StixObject::Meta(MetaObject::MarkingDefinition(marking)) = object {
-                markings.insert(marking.id.as_str().to_owned(), marking.clone());
+                let indexed = markings.entry(marking.id.as_str().to_owned()).or_default();
+                index_definition(indexed, marking);
             }
         }
         Self { bundle, markings }
@@ -58,7 +110,9 @@ impl<'b> MarkingResolver<'b> {
     /// Effective marking for the whole object (object-level refs; most restrictive wins).
     pub fn effective_for_object(&self, obj: &StixObject) -> EffectiveMarking {
         let refs = object_marking_refs(obj);
-        self.resolve_marking_refs(obj, &refs, &[])
+        let mut effective = self.resolve_marking_refs(obj, &refs, &[]);
+        effective.invalid_marking_refs = invalid_marking_entries(obj, false);
+        effective
     }
 
     /// Effective marking for a specific property path or granular selector (e.g. `name`, `labels.[0]`).
@@ -67,27 +121,50 @@ impl<'b> MarkingResolver<'b> {
     }
 
     /// Effective marking for a granular selector against `obj`.
+    ///
+    /// Object-level markings apply to every property, and granular markings
+    /// whose selectors cover `selector` add to them; the most restrictive TLP
+    /// level wins. Selectors resolve against the object together with the
+    /// custom and extension properties the bundle captured for it, as at
+    /// parse time. A granular marking that does not parse may cover any
+    /// selector, so it is listed in
+    /// [`invalid_marking_refs`](EffectiveMarking::invalid_marking_refs).
     pub fn effective_for_selector(&self, obj: &StixObject, selector: &str) -> EffectiveMarking {
-        let wire = match serde_json::to_value(obj) {
-            Ok(value) => value,
-            Err(_) => return self.effective_for_object(obj),
+        let mut refs = object_marking_refs(obj);
+        let (granular_refs, language_tags) = match self.bundle.object_wire_value(obj) {
+            Some(wire) => granular_contributions_for_selector(obj, selector, &wire),
+            None => all_granular_contributions(obj),
         };
-        let (marking_refs, language_tags) =
-            granular_contributions_for_selector(obj, selector, &wire);
-        if marking_refs.is_empty() && language_tags.is_empty() {
-            return self.effective_for_object(obj);
-        }
-        self.resolve_marking_refs(obj, &marking_refs, &language_tags)
+        refs.extend(granular_refs);
+        let mut effective = self.resolve_marking_refs(obj, &refs, &language_tags);
+        effective.invalid_marking_refs = invalid_marking_entries(obj, true);
+        effective
     }
 
-    /// True if disclosure of `obj` to `audience` is permitted under effective TLP rules.
+    /// True if disclosure of all of `obj` to `audience` is permitted under effective TLP rules.
+    ///
+    /// Counts the object-level markings and every granular marking, since
+    /// disclosing the object discloses each marked property. False while any
+    /// of those markings is unresolved, claims an unknown TLP level, or does
+    /// not parse.
     pub fn permits_disclosure(&self, obj: &StixObject, audience: &IdentityId) -> bool {
-        let effective = self.effective_for_object(obj);
-        let context = disclosure_context_for_audience(obj, audience);
-        match effective.tlp_level {
-            None => true,
-            Some(level) => level.permits_disclosure(context),
-        }
+        let mut refs = object_marking_refs(obj);
+        refs.extend(all_granular_contributions(obj).0);
+        let mut effective = self.resolve_marking_refs(obj, &refs, &[]);
+        effective.invalid_marking_refs = invalid_marking_entries(obj, true);
+        effective.permits_disclosure(disclosure_context_for_audience(obj, audience))
+    }
+
+    /// True if disclosure of the content `selector` picks out of `obj` to
+    /// `audience` is permitted, under [`effective_for_selector`](Self::effective_for_selector).
+    pub fn permits_property_disclosure(
+        &self,
+        obj: &StixObject,
+        selector: &str,
+        audience: &IdentityId,
+    ) -> bool {
+        self.effective_for_selector(obj, selector)
+            .permits_disclosure(disclosure_context_for_audience(obj, audience))
     }
 
     fn resolve_marking_refs(
@@ -96,41 +173,187 @@ impl<'b> MarkingResolver<'b> {
         refs: &[MarkingDefinitionId],
         language_tags: &[String],
     ) -> EffectiveMarking {
-        let mut effective = EffectiveMarking {
-            language_tags: language_tags.to_vec(),
-            ..EffectiveMarking::default()
-        };
+        let mut built = Resolution::default();
+        built.effective.language_tags = language_tags.to_vec();
         let self_id = obj.id().as_str();
         for marking_id in refs {
-            if marking_id.as_stix_id().as_str() == self_id {
+            let key = marking_id.as_stix_id().as_str();
+            if key == self_id || !built.listed.insert(key) {
                 continue;
             }
-            effective.all_marking_ids.push(marking_id.clone());
-            let Some(marking) = self.markings.get(marking_id.as_stix_id().as_str()) else {
-                effective.unresolved_marking_refs.push(marking_id.clone());
+            built.effective.all_marking_ids.push(marking_id.clone());
+            let Some(marking) = self.markings.get(key) else {
+                built.unresolved(marking_id);
                 continue;
             };
-            if let Some(level) = tlp_level_from_marking(marking) {
-                effective.tlp_level = Some(most_restrictive(effective.tlp_level, level));
-            }
-            if let Some(statement) = StatementMarking::from_marking_definition(marking) {
-                effective.statement_markings.push(statement.statement);
-            }
-            for inherited in &marking.object_marking_refs {
-                if inherited.as_stix_id().as_str() == self_id {
-                    continue;
+            built.apply_tlp(marking_id, marking);
+            for statement in &marking.statements {
+                if built.statements.insert(statement) {
+                    built.effective.statement_markings.push(statement.clone());
                 }
-                if let Some(level) = self
-                    .markings
-                    .get(inherited.as_stix_id().as_str())
-                    .and_then(tlp_level_from_marking)
-                {
-                    effective.tlp_level = Some(most_restrictive(effective.tlp_level, level));
+            }
+            self.apply_inherited(&mut built, marking, self_id);
+        }
+        built.effective
+    }
+
+    /// Apply the TLP markings on `marking`, and on the definitions those
+    /// markings name, to `built`.
+    fn apply_inherited<'a>(
+        &'a self,
+        built: &mut Resolution<'a>,
+        marking: &'a IndexedMarking,
+        self_id: &str,
+    ) {
+        let mut pending: Vec<&MarkingDefinitionId> = marking.marked_by.iter().collect();
+        while let Some(id) = pending.pop() {
+            let key = id.as_stix_id().as_str();
+            if key == self_id || !built.inherited.insert(key) {
+                continue;
+            }
+            match self.markings.get(key) {
+                Some(inherited) => {
+                    built.apply_tlp(id, inherited);
+                    pending.extend(&inherited.marked_by);
                 }
+                None => built.unresolved(id),
             }
         }
-        effective
     }
+}
+
+/// An [`EffectiveMarking`] being built, with the sets that keep each of its
+/// lists free of repeats in time linear in the markings read.
+#[derive(Default)]
+struct Resolution<'a> {
+    effective: EffectiveMarking,
+    listed: HashSet<&'a str>,
+    inherited: HashSet<&'a str>,
+    unresolved: HashSet<&'a str>,
+    unrecognized: HashSet<&'a str>,
+    statements: HashSet<&'a str>,
+}
+
+impl<'a> Resolution<'a> {
+    fn unresolved(&mut self, id: &'a MarkingDefinitionId) {
+        if self.unresolved.insert(id.as_stix_id().as_str()) {
+            self.effective.unresolved_marking_refs.push(id.clone());
+        }
+    }
+
+    fn apply_tlp(&mut self, id: &'a MarkingDefinitionId, marking: &IndexedMarking) {
+        if let Some(level) = marking.tlp_level {
+            self.effective.tlp_level = Some(most_restrictive(self.effective.tlp_level, level));
+        }
+        if marking.unrecognized_tlp && self.unrecognized.insert(id.as_stix_id().as_str()) {
+            self.effective.unrecognized_tlp_refs.push(id.clone());
+        }
+    }
+}
+
+/// Merge what `marking` says into the entry for its id.
+///
+/// A predefined TLP id keeps the level from the predefined table.
+fn index_definition(indexed: &mut IndexedMarking, marking: &MarkingDefinition) {
+    if predefined_tlp_level(marking.id.as_str()).is_none() {
+        let mut claim = TlpClaim::default();
+        read_tlp_claims(marking, &mut claim);
+        if let Some(level) = claim.level {
+            indexed.tlp_level = Some(most_restrictive(indexed.tlp_level, level));
+        }
+        indexed.unrecognized_tlp |= claim.unrecognized;
+    }
+    if let Some(statement) = StatementMarking::from_marking_definition(marking) {
+        indexed.statements.push(statement.statement);
+    }
+    indexed
+        .marked_by
+        .extend(marking.object_marking_refs.iter().cloned());
+}
+
+#[derive(Default)]
+struct TlpClaim {
+    level: Option<TlpV2Level>,
+    unrecognized: bool,
+}
+
+impl TlpClaim {
+    fn add(&mut self, level: Option<TlpV2Level>) {
+        match level {
+            Some(level) => self.level = Some(most_restrictive(self.level, level)),
+            None => self.unrecognized = true,
+        }
+    }
+}
+
+/// Every TLP level a custom marking definition claims, by the TLP 2.0
+/// extension, a legacy `tlp` definition, or a `TLP:` name.
+fn read_tlp_claims(marking: &MarkingDefinition, claim: &mut TlpClaim) {
+    if let Some(entry) = marking.extensions.get(TLP2_EXTENSION_ID) {
+        claim.add(
+            entry
+                .properties
+                .get("tlp_2_0")
+                .and_then(serde_json::Value::as_str)
+                .and_then(TlpV2Level::from_extension_value),
+        );
+    }
+    let legacy = marking
+        .definition
+        .as_ref()
+        .and_then(|value| value.get("tlp"));
+    let legacy_type = marking
+        .definition_type
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("tlp"));
+    if legacy.is_some() || legacy_type {
+        claim.add(
+            legacy
+                .and_then(serde_json::Value::as_str)
+                .and_then(TlpV2Level::from_extension_value),
+        );
+    }
+    if let Some(name) = marking.name.as_deref().map(str::trim)
+        && let Some(prefix) = name.get(..4)
+        && prefix.eq_ignore_ascii_case("tlp:")
+    {
+        // The level is the word after `TLP:`; text after it, as in
+        // `TLP:AMBER (partners only)`, does not change it.
+        let rest = name[4..].trim_start();
+        let word = rest
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '+'))
+            .next()
+            .unwrap_or_default();
+        claim.add(TlpV2Level::from_extension_value(word));
+    }
+}
+
+/// The nine predefined TLP marking-definition ids and their TLP 2.0 levels.
+#[allow(deprecated)]
+fn predefined_tlp_levels() -> impl Iterator<Item = (&'static str, TlpV2Level)> {
+    use crate::model::meta::{
+        TLP1_AMBER_ID, TLP1_GREEN_ID, TLP1_RED_ID, TLP1_WHITE_ID, TLP2_AMBER_ID,
+        TLP2_AMBER_STRICT_ID, TLP2_CLEAR_ID, TLP2_GREEN_ID, TLP2_RED_ID,
+    };
+    [
+        TLP1_WHITE_ID,
+        TLP1_GREEN_ID,
+        TLP1_AMBER_ID,
+        TLP1_RED_ID,
+        TLP2_CLEAR_ID,
+        TLP2_GREEN_ID,
+        TLP2_AMBER_ID,
+        TLP2_AMBER_STRICT_ID,
+        TLP2_RED_ID,
+    ]
+    .into_iter()
+    .filter_map(|id| predefined_tlp_level(id).map(|level| (id, level)))
+}
+
+#[allow(deprecated)]
+fn predefined_tlp_level(id: &str) -> Option<TlpV2Level> {
+    TlpV2Level::from_marking_id_str(id)
+        .or_else(|| TlpV1Level::from_marking_id(id).map(TlpV1Level::to_v2))
 }
 
 fn disclosure_context_for_audience(obj: &StixObject, audience: &IdentityId) -> DisclosureContext {
@@ -164,34 +387,6 @@ fn most_restrictive(current: Option<TlpV2Level>, next: TlpV2Level) -> TlpV2Level
     }
 }
 
-#[allow(deprecated)]
-fn tlp_level_from_marking(marking: &MarkingDefinition) -> Option<TlpV2Level> {
-    if let Some(level) = TlpV2Level::from_marking_id_str(marking.id.as_str()) {
-        return Some(level);
-    }
-    if let Some(entry) = marking.extensions.get(TLP2_EXTENSION_ID)
-        && let Some(tlp) = entry.properties.get("tlp_2_0").and_then(|v| v.as_str())
-        && let Some(level) = TlpV2Level::from_extension_value(tlp)
-    {
-        return Some(level);
-    }
-    if let Some(definition) = &marking.definition
-        && let Some(tlp) = definition.get("tlp").and_then(serde_json::Value::as_str)
-    {
-        let v1 = match tlp.to_ascii_lowercase().as_str() {
-            "white" => Some(TlpV1Level::White),
-            "green" => Some(TlpV1Level::Green),
-            "amber" => Some(TlpV1Level::Amber),
-            "red" => Some(TlpV1Level::Red),
-            _ => None,
-        };
-        if let Some(v1) = v1 {
-            return Some(v1.to_v2());
-        }
-    }
-    TlpV1Level::from_marking_id(marking.id.as_str()).map(TlpV1Level::to_v2)
-}
-
 fn object_marking_refs(object: &StixObject) -> Vec<MarkingDefinitionId> {
     match object {
         StixObject::Sdo(sdo) => sdo_sro_marking_refs(sdo.common_props()),
@@ -204,7 +399,7 @@ fn object_marking_refs(object: &StixObject) -> Vec<MarkingDefinitionId> {
             sdo_sro_marking_refs(&content.common)
         }
         StixObject::Meta(MetaObject::ExtensionDefinition(ext)) => sdo_sro_marking_refs(&ext.common),
-        StixObject::Custom(custom) => custom_object_marking_refs(custom),
+        StixObject::Custom(custom) => custom_object_marking_refs(custom).valid,
     }
 }
 
@@ -234,6 +429,31 @@ fn granular_contributions_for_selector(
     (marking_refs, language_tags)
 }
 
+/// Every granular marking ref and language tag on `object`, whatever its selectors.
+fn all_granular_contributions(object: &StixObject) -> (Vec<MarkingDefinitionId>, Vec<String>) {
+    let mut marking_refs = Vec::new();
+    let mut language_tags = Vec::new();
+    for entry in granular_markings(object) {
+        marking_refs.extend(entry.marking_ref);
+        language_tags.extend(entry.lang.map(|lang| lang.as_str().to_owned()));
+    }
+    (marking_refs, language_tags)
+}
+
+/// Marking entries on a custom object that do not parse, as written: refs
+/// that are not marking-definition ids, and, with `granular`, granular
+/// markings. Parsing rejects both on typed objects.
+fn invalid_marking_entries(object: &StixObject, granular: bool) -> Vec<String> {
+    let StixObject::Custom(custom) = object else {
+        return Vec::new();
+    };
+    let mut invalid = custom_object_marking_refs(custom).invalid;
+    if granular {
+        invalid.extend(custom_granular_markings(custom).invalid);
+    }
+    invalid
+}
+
 fn granular_markings(object: &StixObject) -> Vec<GranularMarking> {
     match object {
         StixObject::Sdo(sdo) => sdo.common_props().granular_markings.clone(),
@@ -248,7 +468,7 @@ fn granular_markings(object: &StixObject) -> Vec<GranularMarking> {
         StixObject::Meta(MetaObject::ExtensionDefinition(ext)) => {
             ext.common.granular_markings.clone()
         }
-        StixObject::Custom(custom) => custom_granular_markings(custom),
+        StixObject::Custom(custom) => custom_granular_markings(custom).valid,
     }
 }
 
@@ -309,9 +529,21 @@ mod property {
             })
             .expect("indicator");
         let object = StixObject::Sdo(SdoObject::Indicator(indicator.clone()));
+        let name = resolver.effective_for_property(&object, "name");
+        assert_eq!(name.tlp_level, Some(TlpV2Level::Red));
         assert_eq!(
-            resolver.effective_for_property(&object, "name").tlp_level,
-            Some(TlpV2Level::Green)
+            name.all_marking_ids
+                .iter()
+                .map(|id| id.as_stix_id().as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                crate::model::meta::TLP2_RED_ID,
+                crate::model::meta::TLP2_GREEN_ID
+            ]
+        );
+        assert_eq!(
+            resolver.effective_for_property(&object, "pattern"),
+            resolver.effective_for_object(&object)
         );
         assert_eq!(
             resolver.effective_for_object(&object).tlp_level,

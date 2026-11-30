@@ -150,3 +150,73 @@ fn encoded_words_that_decode_to_nothing_beside_an_enc_sibling_are_rejected_on_th
     let err = rstix::parse_object(&email_wire("=?UTF-8?Q??=", true)).expect_err("empty subject");
     assert!(err.to_string().contains("subject_enc"), "{err}");
 }
+
+#[test]
+fn a_parse_deadline_does_not_outlive_opening_the_store() {
+    use rstix::model::ParseOptions;
+    use std::time::Instant;
+
+    let root = std::env::temp_dir().join(format!("rstix-fs-deadline-{}", uuid::Uuid::new_v4()));
+    let bundle = parse_bundle(include_str!("fixtures/store/sco-ipv4-minimal.json")).expect("parse");
+    FsStore::open(&root)
+        .expect("open")
+        .import_bundle(&bundle)
+        .expect("import");
+    let store =
+        FsStore::open_with_parse_options(&root, ParseOptions::default().deadline(Instant::now()))
+            .expect("reopen");
+    assert_eq!(store.load_report().versions_loaded, 1);
+    store.import_bundle(&bundle).expect("write check");
+    assert_eq!(store.reload_from_disk().expect("reload").versions_loaded, 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn json_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).expect("fixture dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            json_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "json") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every object a wire parse accepts must load back unchanged under the
+/// options a store reads with, so no parse step changes a value twice.
+#[test]
+fn every_fixture_object_reloads_unchanged_under_the_store_options() {
+    use rstix::model::{ParseOptions, deserialize_stix_object_from_value};
+
+    let mut files = Vec::new();
+    json_files(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
+        &mut files,
+    );
+    let wire = ParseOptions::default().allow_custom(true).interop_bundle();
+    let stored = wire.clone().decode_email_encoded_words(false);
+    let mut checked = 0;
+    for file in files {
+        let text = fs::read_to_string(&file).expect("read fixture");
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let objects = match value.get("objects").and_then(serde_json::Value::as_array) {
+            Some(objects) => objects.clone(),
+            None => vec![value],
+        };
+        for object in objects {
+            let Ok((object, _)) = deserialize_stix_object_from_value(object, &wire) else {
+                continue;
+            };
+            let saved = serde_json::to_value(&object).expect("serialize");
+            let (reloaded, _) =
+                deserialize_stix_object_from_value(saved, &stored).unwrap_or_else(|err| {
+                    panic!("{}: {} does not reload: {err}", file.display(), object.id())
+                });
+            assert_eq!(reloaded, object, "{}: {}", file.display(), object.id());
+            checked += 1;
+        }
+    }
+    assert!(checked > 500, "only {checked} fixture objects parsed");
+}

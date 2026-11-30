@@ -77,6 +77,8 @@ The command goes through the proxy `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` n
 
 Structured summary via the global [`--output-format`](../index.md#global-flags) flag (`json`, `ndjson`, `table`, `csv`, `tsv`). Validation rejections are listed on stderr when progress output is enabled.
 
+Each object is stored as the server sent it, with its custom (`x_*`) properties, top-level extension properties, and other unknown top-level properties. {{ added "unreleased" }}
+
 The store is opened with the `--allow-custom` setting the command writes with. A file under `objects/` that cannot be read or parsed with that setting is skipped with a `warning: skipped store file <path>: <reason>` line on stderr, and the rest of the store still loads. A custom object in a store opened without `--allow-custom` is skipped this way and stays on disk. An object whose stored form would not load back is refused before anything is written, and the command exits `3`. {{ added "unreleased" }}
 
 ## Exit codes
