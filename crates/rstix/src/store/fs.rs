@@ -34,7 +34,8 @@ pub struct SkippedFile {
 /// Outcome of reading a store directory into memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadReport {
-    /// Object versions loaded.
+    /// Object versions loaded. Entries of one file that share a `modified`
+    /// time are one version, and the last of them is kept.
     pub versions_loaded: usize,
     /// Files left out, in file-name order. The other files still load.
     pub skipped: Vec<SkippedFile>,
@@ -155,7 +156,9 @@ impl FsStore {
                     for object in &objects {
                         memory.upsert(object)?;
                     }
-                    report.versions_loaded += objects.len();
+                    if let Some(object) = objects.first() {
+                        report.versions_loaded += memory.get_all_versions(object.id())?.len();
+                    }
                 }
                 Err(reason) => report.skipped.push(SkippedFile { path, reason }),
             }
@@ -560,6 +563,48 @@ mod open {
         assert_eq!(report.skipped.len(), 1, "{report:?}");
         assert_eq!(report.skipped[0].path, misplaced);
         assert!(report.skipped[0].reason.contains("belongs in"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entries_sharing_a_version_load_and_count_once() {
+        let root = temp_root();
+        let objects = root.join(OBJECTS_DIR);
+        fs::create_dir_all(&objects).unwrap();
+        let indicator = |name: &str, modified: &str| {
+            format!(
+                r#"{{"type":"indicator","spec_version":"2.1","id":"indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f","created":"2016-05-12T08:17:27.000Z","modified":"{modified}","name":"{name}","pattern":"[ipv4-addr:value = '198.51.100.8']","pattern_type":"stix","valid_from":"2016-05-12T08:17:27.000Z"}}"#
+            )
+        };
+        let first = indicator("first", "2017-05-12T08:17:27.000Z");
+        let last = indicator("last", "2017-05-12T08:17:27.000Z");
+        let older = indicator("older", "2016-05-12T08:17:27.000Z");
+        fs::write(
+            objects.join("indicator__8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f.json"),
+            format!(r#"{{"versions":[{first},{older},{last},{last}]}}"#),
+        )
+        .unwrap();
+        let sco = r#"{"type":"ipv4-addr","spec_version":"2.1","id":"ipv4-addr--ff26c055-6336-5bc5-b98d-13d6226742dd","value":"198.51.100.3"}"#;
+        fs::write(
+            objects.join("ipv4-addr__ff26c055-6336-5bc5-b98d-13d6226742dd.json"),
+            format!(r#"{{"versions":[{sco},{sco}]}}"#),
+        )
+        .unwrap();
+
+        let store = FsStore::open(&root).expect("open");
+        assert_eq!(store.load_report().versions_loaded, 3);
+        let id = StixId::parse("indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f").unwrap();
+        assert_eq!(
+            store.get(&id).unwrap(),
+            Some(crate::parse_object(&last).unwrap())
+        );
+        for version in store.get_all_versions(&id).unwrap() {
+            store.upsert(&version).expect("write back");
+        }
+        assert_eq!(
+            FsStore::open(&root).unwrap().load_report(),
+            store.load_report()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
