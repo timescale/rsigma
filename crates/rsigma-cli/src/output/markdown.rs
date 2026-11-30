@@ -20,19 +20,25 @@ fn is_line_break(c: char) -> bool {
 }
 
 /// True for the characters written as a numeric character reference so the
-/// report never carries them raw: the other controls and the bidirectional
-/// formatting controls.
+/// report never carries them raw: the other controls, the bidirectional
+/// formatting controls, and the byte order mark (which a reader drops at the
+/// start of a document).
 fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
 /// Bytes that may need escaping somewhere: ASCII controls and DEL, the lead
 /// bytes of every non-ASCII line break and hidden character (`0xC2`, `0xD8`,
-/// `0xE2`), and the ASCII punctuation that takes part in Markdown or HTML
+/// `0xE2`, `0xEF`), and the ASCII punctuation that takes part in Markdown or HTML
 /// syntax. Text without any of them, and without a space at either end, is
 /// returned as it is after one pass over its bytes.
 const CANDIDATE: [bool; 256] = {
@@ -46,6 +52,7 @@ const CANDIDATE: [bool; 256] = {
     table[0xc2] = true;
     table[0xd8] = true;
     table[0xe2] = true;
+    table[0xef] = true;
     let syntax = b"\\`*_~=+^|$%<>&[]!@{#-.):";
     let mut i = 0;
     while i < syntax.len() {
@@ -82,7 +89,7 @@ fn first_candidate(bytes: &[u8]) -> Option<usize> {
 
 /// Whether `b` may be (the first byte of) a space or line break.
 fn maybe_blank(b: u8) -> bool {
-    b == b' ' || b < 0x20 || b == 0xc2 || b == 0xe2
+    b <= b' ' || b == 0xc2 || b == 0xe2
 }
 
 /// The character starting at byte `at`, decoding only when it is not ASCII.
@@ -341,6 +348,65 @@ fn decide(
     }
 }
 
+/// Whether the candidate byte at `i` is plainly literal where it stands, so
+/// the full rules in [`decide`] can be skipped: punctuation common in
+/// identifiers, paths, and times, between ordinary characters and away from
+/// the start of the value.
+#[inline]
+fn plainly_literal(bytes: &[u8], i: usize) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric());
+    let prev = i.checked_sub(1).and_then(|p| bytes.get(p));
+    let next = bytes.get(i + 1);
+    match bytes[i] {
+        b'\\' => word(next),
+        b'_' => word(prev) && word(next),
+        b'-' => i > 0,
+        b'.' | b')' => {
+            i > 9 && word(prev) && word(next) && !bytes[i - 3..i].eq_ignore_ascii_case(b"www")
+        }
+        b':' => {
+            i > 0
+                && !next.is_some_and(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-')
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The position of the first candidate byte that is not [`plainly_literal`].
+/// Past a first candidate that is, as in a path or an identifier, the
+/// candidates of each 64-byte block are gathered into a mask so only their
+/// positions are looked at.
+#[inline]
+fn first_needing_rules(bytes: &[u8]) -> Option<usize> {
+    let first = first_candidate(bytes)?;
+    if !plainly_literal(bytes, first) {
+        return Some(first);
+    }
+    first_needing_rules_from(bytes, first + 1)
+}
+
+#[inline(never)]
+fn first_needing_rules_from(bytes: &[u8], mut from: usize) -> Option<usize> {
+    while from < bytes.len() {
+        let block = &bytes[from..bytes.len().min(from + 64)];
+        let mut mask = 0u64;
+        for (j, &b) in block.iter().enumerate() {
+            mask |= u64::from(CANDIDATE[b as usize]) << j;
+        }
+        while mask != 0 {
+            let i = from + mask.trailing_zeros() as usize;
+            if !plainly_literal(bytes, i) {
+                return Some(i);
+            }
+            mask &= mask - 1;
+        }
+        from += block.len();
+    }
+    None
+}
+
 /// Escape `value` as inline Markdown text.
 ///
 /// Line breaks become spaces, spaces at either end become references so a
@@ -358,7 +424,7 @@ fn decide(
 pub(crate) fn inline(value: &str) -> Cow<'_, str> {
     let bytes = value.as_bytes();
     let edge_space = bytes.first() == Some(&b' ') || bytes.last() == Some(&b' ');
-    let first = first_candidate(bytes);
+    let first = first_needing_rules(bytes);
     if !edge_space && first.is_none() {
         return Cow::Borrowed(value);
     }
@@ -381,10 +447,18 @@ pub(crate) fn inline(value: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut copied = 0;
     let mut i = if edge_space { 0 } else { first.unwrap_or(0) };
+    let mut flagged = first.filter(|_| !edge_space);
     while i < bytes.len() {
         let b = bytes[i];
-        if !CANDIDATE[b as usize] && !(b == b' ' && (i < start || i >= end)) {
-            i += 1;
+        if flagged.take() != Some(i)
+            && (!CANDIDATE[b as usize] || plainly_literal(bytes, i))
+            && !(b == b' ' && (i < start || i >= end))
+        {
+            i = if (start..end).contains(&i) {
+                first_candidate(&bytes[i + 1..end]).map_or(end, |n| i + 1 + n)
+            } else {
+                i + 1
+            };
             continue;
         }
         let Some(c) = char_at(value, i) else {
@@ -890,6 +964,7 @@ mod tests {
             "{#id} {.c} {k=v}",
             "http://x.example HTTPS://Y.example ftp://z abc://d",
             "www.x.example (www.y.example) xwww.z",
+            "see the docs at WWW.EXAMPLE.ORG today",
             "a@b.example @mention @@x mail@host u@.x.y u@-x.y",
             ":smile: :+1: :100: :1234: :12: 12:34:56",
             "| a | b |\n|---|---|\n| c | d |",
@@ -898,6 +973,7 @@ mod tests {
             "=== \n---",
             "line\nnext",
             "a  \nb",
+            "\u{feff}\"x",
             "1.\n- y\n1)\nx",
             "a\n~ b\n~~~ c\n~~ d",
             "a | b\n-|||----|||----|",
