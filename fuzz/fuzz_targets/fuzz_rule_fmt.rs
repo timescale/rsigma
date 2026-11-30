@@ -97,10 +97,8 @@ fuzz_target!(|data: &[u8]| {
             edit.replacement,
             &text[edit.end..]
         );
-        assert_eq!(
-            values(plain),
-            values(spliced.strip_prefix('\u{feff}').unwrap_or(&spliced))
-        );
-        assert_eq!(syntax(plain), syntax(&spliced));
+        let spliced_plain = spliced.strip_prefix('\u{feff}').unwrap_or(&spliced);
+        assert_eq!(values(plain), values(spliced_plain));
+        assert_eq!(syntax(plain), syntax(spliced_plain));
     }
 });

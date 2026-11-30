@@ -477,6 +477,24 @@ mod tests {
     }
 
     #[test]
+    fn a_second_bom_stays_in_the_untouched_prefix() {
+        let source = "\u{FEFF}\u{FEFF}# header\ntitle: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field:  value  # trailing\n    condition: selection\n";
+        let start = source.find("Field").unwrap();
+        let edit = format_yaml_range(source, start, start)
+            .unwrap()
+            .expect("edit");
+        assert!(edit.start >= source.find("title").unwrap());
+        let mut spliced = String::new();
+        spliced.push_str(&source[..edit.start]);
+        spliced.push_str(&edit.replacement);
+        spliced.push_str(&source[edit.end..]);
+        assert_eq!(
+            spliced,
+            "\u{FEFF}\u{FEFF}# header\ntitle: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value # trailing\n    condition: selection\n"
+        );
+    }
+
+    #[test]
     fn the_splice_guard_refuses_a_replacement_that_changes_the_file() {
         let source = "title: Test\nlogsource:\n  # keep\n  category: test\ndetection:\n  selection:\n    Field: value\n  condition: selection\n";
         let prepared = prepare(source).unwrap();
