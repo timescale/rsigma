@@ -10,7 +10,7 @@ pub(crate) fn check_stix_type(actual: &str, expected: &'static str) -> Result<()
         Ok(())
     } else {
         Err(ModelError::UnexpectedObjectType {
-            expected,
+            expected: expected.into(),
             actual: actual.to_owned(),
         })
     }
