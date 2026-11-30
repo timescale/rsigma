@@ -53,7 +53,7 @@ taxii-store = ["taxii", "store"]
 
 [dependencies]
 phf = { version = "0.14", features = ["macros"] }
-serde_jcs = "0.2"
+serde_jcs = "0.4"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 uuid = { version = "1", features = ["v4", "v5"] }
