@@ -49,6 +49,7 @@
 //! has that name. Webhook templates keep the public behavior, so a webhook
 //! reads an unmatched field only through `event.<path>`.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -115,21 +116,21 @@ pub enum TemplateError {
         enricher_id: String,
         enricher_kind: EnricherKind,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// Reference is malformed (empty `${}`, dotted prefix that is neither
     /// `detection.` nor `correlation.`, …).
     Malformed {
         enricher_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// `${detection.ocsf}` / `${correlation.ocsf}` outside a webhook body, or
     /// inside one but not as a whole JSON value.
     MisplacedOcsf {
         enricher_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
 }
 
@@ -184,9 +185,9 @@ pub fn validate_template_namespace(
     text: &str,
     enricher_kind: EnricherKind,
     enricher_id: &str,
-    field: &'static str,
+    field: impl Into<Cow<'static, str>>,
 ) -> Result<(), TemplateError> {
-    validate_references(text, enricher_kind, enricher_id, field, false)
+    validate_references(text, enricher_kind, enricher_id, field.into(), false)
 }
 
 /// Reject a URL template whose tenant reference lands in the authority.
@@ -258,7 +259,7 @@ pub(crate) fn validate_webhook_body_template(
     webhook_id: &str,
 ) -> Result<(), TemplateError> {
     const FIELD: &str = "body";
-    validate_references(text, kind, webhook_id, FIELD, true)?;
+    validate_references(text, kind, webhook_id, Cow::Borrowed(FIELD), true)?;
 
     let mut first_ocsf: Option<String> = None;
     let mut ocsf_count = 0usize;
@@ -284,7 +285,7 @@ pub(crate) fn validate_webhook_body_template(
         Err(TemplateError::MisplacedOcsf {
             enricher_id: webhook_id.to_string(),
             reference,
-            field: FIELD,
+            field: Cow::Borrowed(FIELD),
         })
     }
 }
@@ -302,7 +303,7 @@ fn validate_references(
     text: &str,
     enricher_kind: EnricherKind,
     enricher_id: &str,
-    field: &'static str,
+    field: Cow<'static, str>,
     allow_ocsf: bool,
 ) -> Result<(), TemplateError> {
     for caps in TEMPLATE_RE.captures_iter(text) {

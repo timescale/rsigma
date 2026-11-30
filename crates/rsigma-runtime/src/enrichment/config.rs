@@ -12,6 +12,7 @@
 //! field. This lives in `rsigma-runtime` (rather than the CLI) so every
 //! in-process consumer of the enrichment pipeline shares one loader.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1479,14 +1480,14 @@ fn validate_templated_fields(
     kind: EnricherKind,
 ) -> Result<(), EnrichersConfigError> {
     let id = cfg.id.as_str();
-    let check = |s: &str, field: &'static str| -> Result<(), EnrichersConfigError> {
+    let check = |s: &str, field: Cow<'static, str>| -> Result<(), EnrichersConfigError> {
         validate_template_namespace(s, kind, id, field).map_err(EnrichersConfigError::Template)
     };
     if let Some(t) = &cfg.template {
-        check(t, "template")?;
+        check(t, Cow::Borrowed("template"))?;
     }
     if let Some(u) = &cfg.url {
-        check(u, "url")?;
+        check(u, Cow::Borrowed("url"))?;
         crate::validate_url_tenant_position(u).map_err(|message| EnrichersConfigError::Scope {
             enricher_id: id.to_string(),
             message,
@@ -1496,31 +1497,28 @@ fn validate_templated_fields(
         // Headers are key/value; we only template the value (the
         // typical case is `Authorization: Bearer ${TOKEN}`). We still
         // surface the header name in the error context for clarity.
-        let static_field: &'static str = Box::leak(format!("headers.{k}").into_boxed_str());
-        check(v, static_field)?;
+        check(v, Cow::Owned(format!("headers.{k}")))?;
     }
     if let Some(b) = &cfg.body {
-        check(b, "body")?;
+        check(b, Cow::Borrowed("body"))?;
     }
     for (i, c) in cfg.command.iter().enumerate() {
-        let static_field: &'static str = Box::leak(format!("command[{i}]").into_boxed_str());
-        check(c, static_field)?;
+        check(c, Cow::Owned(format!("command[{i}]")))?;
     }
     for (k, v) in &cfg.env {
-        let static_field: &'static str = Box::leak(format!("env.{k}").into_boxed_str());
-        check(v, static_field)?;
+        check(v, Cow::Owned(format!("env.{k}")))?;
     }
     if let Some(e) = &cfg.extract {
-        check(e, "extract")?;
+        check(e, Cow::Borrowed("extract"))?;
     }
     if let Some(id) = &cfg.stix_id {
-        check(id, "stix_id")?;
+        check(id, Cow::Borrowed("stix_id"))?;
     }
     if let Some(search) = &cfg.text_search {
-        check(search, "text_search")?;
+        check(search, Cow::Borrowed("text_search"))?;
     }
     if let Some(key) = &cfg.key {
-        check(key, "key")?;
+        check(key, Cow::Borrowed("key"))?;
     }
     Ok(())
 }
@@ -2610,6 +2608,42 @@ enrichers:
         }
         let parsed = parse_enrichers_config(&yaml).unwrap();
         assert_eq!(parsed.enrichers.len(), 7);
+    }
+
+    #[test]
+    fn template_errors_name_the_indexed_or_keyed_field() {
+        let cases = [
+            (
+                entry_yaml(
+                    "command",
+                    "command: [\"/bin/x\", \"${correlation.rule.id}\"]",
+                ),
+                "command[1]",
+            ),
+            (
+                entry_yaml(
+                    "command",
+                    "command: [\"/bin/x\"]\nenv:\n  REP_DB: \"${correlation.rule.id}\"",
+                ),
+                "env.REP_DB",
+            ),
+            (
+                entry_yaml(
+                    "http",
+                    "url: \"https://example.com/\"\nheaders:\n  X-Rule: \"${correlation.rule.id}\"",
+                ),
+                "headers.X-Rule",
+            ),
+        ];
+        for (yaml, field) in &cases {
+            match parse_enrichers_config(yaml) {
+                Err(EnrichersConfigError::Template(crate::TemplateError::CrossNamespace {
+                    field: got,
+                    ..
+                })) => assert_eq!(got, *field),
+                other => panic!("{yaml}: {other:?}"),
+            }
+        }
     }
 
     #[test]

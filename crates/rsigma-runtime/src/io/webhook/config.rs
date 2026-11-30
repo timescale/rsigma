@@ -18,6 +18,7 @@
 //! [`super::sink`]; the queue, retry/backoff, and DLQ routing are the shared
 //! `crate::io::delivery` layer, not re-implemented here.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -315,20 +316,20 @@ pub enum WebhookConfigError {
         webhook_id: String,
         kind: &'static str,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// A templated field had a malformed `${...}` reference.
     MalformedTemplate {
         webhook_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// `${detection.ocsf}` / `${correlation.ocsf}` appeared outside the body,
     /// or in the body but not as a whole JSON value.
     MisplacedOcsf {
         webhook_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// `ocsf_version` was unknown, or set on a webhook whose body does not insert a finding.
     InvalidOcsfVersion { webhook_id: String, message: String },
@@ -508,8 +509,7 @@ fn build_one(
         }
     })?;
     for (name, value) in &cfg.headers {
-        let field: &'static str = Box::leak(format!("headers.{name}").into_boxed_str());
-        check_template(value, ek, &cfg.id, field)?;
+        check_template(value, ek, &cfg.id, format!("headers.{name}"))?;
     }
     if let Some(body) = &cfg.body {
         validate_webhook_body_template(body, ek, &cfg.id)
@@ -729,7 +729,7 @@ fn check_template(
     text: &str,
     kind: EnricherKind,
     id: &str,
-    field: &'static str,
+    field: impl Into<Cow<'static, str>>,
 ) -> Result<(), WebhookConfigError> {
     validate_template_namespace(text, kind, id, field).map_err(|te| template_error(te, kind, id))
 }
