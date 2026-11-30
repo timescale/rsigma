@@ -16,7 +16,21 @@ pub(crate) struct Before<'a> {
     pub values: &'a [yaml_serde::Value],
     pub collection: &'a crate::SigmaCollection,
     pub fingerprint: Vec<String>,
+    /// Every comment in the source, from [`comment_texts`].
+    pub comments: Vec<String>,
     pub kinds: &'a [DocKind],
+}
+
+/// The text of every comment the YAML parser found, sorted. Unlike the
+/// fingerprint, this does not depend on where the comments were attached.
+pub(crate) fn comment_texts(model: &Model) -> Vec<String> {
+    let mut texts: Vec<String> = model
+        .raw_comments
+        .iter()
+        .map(|comment| comment.text.clone())
+        .collect();
+    texts.sort();
+    texts
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -353,6 +367,9 @@ pub(crate) fn check(before: &Before<'_>, output: &str) -> Result<(), FormatError
             None => FINGERPRINT_REASON.to_string(),
         }));
     }
+    if comment_texts(&model) != before.comments {
+        return Err(guard("comments were added or removed"));
+    }
     Ok(())
 }
 
@@ -416,7 +433,20 @@ mod tests {
         values: Vec<yaml_serde::Value>,
         collection: crate::SigmaCollection,
         fingerprint: Vec<String>,
+        comments: Vec<String>,
         kinds: Vec<DocKind>,
+    }
+
+    impl Prepared {
+        fn before(&self) -> Before<'_> {
+            Before {
+                values: &self.values,
+                collection: &self.collection,
+                fingerprint: self.fingerprint.clone(),
+                comments: self.comments.clone(),
+                kinds: &self.kinds,
+            }
+        }
     }
 
     fn prepare(source: &str) -> Prepared {
@@ -428,23 +458,18 @@ mod tests {
         comments::attach(&mut model, source).unwrap();
         let plan = order::plan(&model, &kinds);
         let fingerprint = fingerprint(&model, &kinds, &plan);
+        let comments = comment_texts(&model);
         Prepared {
             values,
             collection,
             fingerprint,
+            comments,
             kinds,
         }
     }
 
     fn check_pair(source: &str, output: &str) -> Result<(), FormatError> {
-        let prepared = prepare(source);
-        let before = Before {
-            values: &prepared.values,
-            collection: &prepared.collection,
-            fingerprint: prepared.fingerprint.clone(),
-            kinds: &prepared.kinds,
-        };
-        check(&before, output)
+        check(&prepare(source).before(), output)
     }
 
     const RULE: &str = "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n";
@@ -528,13 +553,17 @@ mod tests {
     fn fingerprint_is_stable_across_key_order() {
         let source = "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n";
         let reordered = "logsource:\n    category: test\ntitle: Test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n";
-        let prepared = prepare(source);
-        let before = Before {
-            values: &prepared.values,
-            collection: &prepared.collection,
-            fingerprint: prepared.fingerprint.clone(),
-            kinds: &prepared.kinds,
-        };
-        assert!(check(&before, reordered).is_ok());
+        assert!(check(&prepare(source).before(), reordered).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_lost_comment_the_fingerprint_misses() {
+        let mut prepared = prepare(RULE);
+        prepared.comments.push("# lost".to_string());
+        let error = check(&prepared.before(), RULE).unwrap_err();
+        assert_eq!(
+            error,
+            FormatError::Guard("comments were added or removed".to_string())
+        );
     }
 }

@@ -107,6 +107,9 @@ pub fn format_yaml(source: &str) -> Result<FormatOutcome, FormatError> {
 
 /// The source-derived state shared by whole-file and range formatting.
 pub(crate) struct Prepared {
+    /// The source without its BOM, each lone carriage return replaced by a
+    /// line feed.
+    pub text: String,
     pub model: cst::Model,
     pub kinds: Vec<DocKind>,
     pub collection: crate::SigmaCollection,
@@ -122,9 +125,28 @@ impl Prepared {
             values: &self.values,
             collection: &self.collection,
             fingerprint: self.fingerprint.clone(),
+            comments: guard::comment_texts(&self.model),
             kinds: &self.kinds,
         }
     }
+}
+
+/// Replace each carriage return that no line feed follows with a line feed.
+///
+/// YAML reads a lone carriage return as a line break, but tree-sitter counts
+/// rows by line feeds only, so the comment and range logic would put two lines
+/// on one row. The swap keeps every byte offset.
+fn normalize_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() != Some(&'\n') {
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Run the formatter pipeline up to (and including) rendering.
@@ -133,6 +155,8 @@ pub(crate) fn prepare(source: &str) -> Result<Prepared, FormatError> {
         Some(rest) => (rest, true),
         None => (source, false),
     };
+    let text = normalize_breaks(stripped);
+    let stripped = text.as_str();
     let tree = parse_tree(stripped)?;
     if tree.root_node().has_error() {
         let (line, column, message) = error_position(&tree);
@@ -177,6 +201,7 @@ pub(crate) fn prepare(source: &str) -> Result<Prepared, FormatError> {
         });
     }
     Ok(Prepared {
+        text,
         model,
         kinds,
         collection,
@@ -277,6 +302,33 @@ mod tests {
         let outcome = format_yaml(source).unwrap();
         assert!(outcome.changed);
         assert!(outcome.formatted.starts_with("title: Test\n"));
+    }
+
+    #[test]
+    fn a_lone_carriage_return_is_a_line_break() {
+        let source = "title: Test # one\r# two\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    # three\r# four\n    condition: selection\n";
+        let outcome = format_yaml(source).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(
+            outcome.formatted,
+            "title: Test # one\n# two\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    # three\n    # four\n    condition: selection\n"
+        );
+
+        let start = source.find("# three").unwrap();
+        let edit = format_yaml_range(source, start, start)
+            .unwrap()
+            .expect("edit");
+        let spliced = format!(
+            "{}{}{}",
+            &source[..edit.start],
+            edit.replacement,
+            &source[edit.end..]
+        );
+        assert!(spliced.contains("    # three\n    # four\n"), "{spliced:?}");
+        assert!(
+            spliced.contains("title: Test # one\r# two\n"),
+            "{spliced:?}"
+        );
     }
 
     #[test]

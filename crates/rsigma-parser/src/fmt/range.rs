@@ -41,15 +41,16 @@ pub fn format_yaml_range(
         0
     };
     let stripped = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let text = prepared.text.as_str();
     let start = start.saturating_sub(bom);
     let end = end.saturating_sub(bom);
-    let (start, end) = trim_range(stripped, start, end);
+    let (start, end) = trim_range(text, start, end);
 
     let document = select_document(&prepared.model, start, end)?;
     let mut maps = Vec::new();
     collect_maps(
         &prepared.model,
-        stripped,
+        text,
         prepared.model.docs[document].root,
         &[],
         0,
@@ -75,7 +76,7 @@ pub fn format_yaml_range(
 
     splice_checked(
         &prepared.before(),
-        stripped,
+        text,
         region.start,
         region.end,
         &replacement,
