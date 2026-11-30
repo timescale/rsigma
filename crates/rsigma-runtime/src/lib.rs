@@ -91,10 +91,10 @@ pub use capture_spool::{
     bundle_id, disposition_identity, parse_corpus_events, parse_manifest, parse_provenance,
 };
 pub use dispositions::{
-    DEFAULT_MAX_RULES, Disposition, DispositionConfig, DispositionError, DispositionScope,
-    DispositionSnapshot, DispositionStore, IngestOutcome, MAX_DISPOSITION_CLOCK_SKEW_SECS,
-    MAX_DISPOSITION_ID_BYTES, MAX_DISPOSITIONS_PER_REQUEST, Numerator, RawDisposition, RuleSummary,
-    Verdict, parse_dispositions, triage_feed,
+    DEFAULT_MAX_RULES, DEFAULT_MAX_RULES_TOTAL, Disposition, DispositionConfig, DispositionError,
+    DispositionScope, DispositionSnapshot, DispositionStore, IngestOutcome,
+    MAX_DISPOSITION_CLOCK_SKEW_SECS, MAX_DISPOSITION_ID_BYTES, MAX_DISPOSITIONS_PER_REQUEST,
+    Numerator, RawDisposition, RuleSummary, Verdict, parse_dispositions, triage_feed,
 };
 pub use egress::{
     EgressDenial, EgressFilteredResolver, EgressPolicy, ProxyRoutes, default_egress_policy,
@@ -124,7 +124,7 @@ pub use enrichment::{command_argv_render, command_argv_roles};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};
-pub use input::{EventInputDecoded, InputFormat, parse_line};
+pub use input::{EventInputDecoded, InputFormat, parse_line, parse_line_counted};
 pub use io::webhook::{
     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
     build_webhooks, load_webhooks_file,

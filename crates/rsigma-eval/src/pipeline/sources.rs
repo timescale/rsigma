@@ -40,7 +40,26 @@ pub struct DynamicSource {
     /// `false` (the default) escapes `\`, `*`, and `?` in every value spliced
     /// into a pipeline variable, so a feed value matches only identical text.
     /// `true` passes values through, so `*` and `?` act as wildcards.
+    /// Values from a source that [escapes its own values](Self::escapes_values)
+    /// are always passed through, and such a source rejects `true`.
     pub wildcards: bool,
+}
+
+impl DynamicSource {
+    /// Whether the source escapes its own values: a TAXII source or one with
+    /// `format: stix` escapes `\`, `*`, and `?` in its observable arrays, so
+    /// its values are spliced into pipeline variables as built.
+    pub fn escapes_values(&self) -> bool {
+        match &self.source_type {
+            SourceType::Taxii { .. } => true,
+            SourceType::Http { format, .. } | SourceType::File { format, .. } => {
+                *format == DataFormat::Stix
+            }
+            SourceType::Command { .. } | SourceType::Nats { .. } | SourceType::Watchlist { .. } => {
+                false
+            }
+        }
+    }
 }
 
 /// Type-specific configuration for a dynamic source.

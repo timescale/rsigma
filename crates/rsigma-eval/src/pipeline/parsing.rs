@@ -1569,7 +1569,7 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         })?,
     };
 
-    Ok(DynamicSource {
+    let source = DynamicSource {
         id,
         source_type,
         refresh,
@@ -1578,7 +1578,14 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         required,
         default,
         wildcards,
-    })
+    };
+    if source.wildcards && source.escapes_values() {
+        return Err(EvalError::Pipeline(format!(
+            "source '{}': wildcards does not apply to STIX and TAXII sources, which escape their own values",
+            source.id
+        )));
+    }
+    Ok(source)
 }
 
 /// Parse a standalone sources YAML file (top-level `sources:` block).

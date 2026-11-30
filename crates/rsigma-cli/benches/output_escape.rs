@@ -78,9 +78,11 @@ fn markdown(c: &mut Criterion) {
     let mut group = c.benchmark_group("markdown_escape");
     for (name, value) in [
         (
-            "clean",
+            "prose",
             "Detects whoami execution, a common discovery step on Windows hosts.",
         ),
+        ("identifier", "match.CommandLine"),
+        ("path", "C:\\Windows\\System32\\process_creation\\cmd.exe"),
         (
             "hostile",
             "# Owned\n[x](https://evil.example) ![i](y) <b>b</b> `t` *e* www.evil.example",
@@ -92,6 +94,9 @@ fn markdown(c: &mut Criterion) {
         });
         group.bench_with_input(BenchmarkId::new("inline", name), value, |b, v| {
             b.iter(|| black_box(markdown::inline(v)))
+        });
+        group.bench_with_input(BenchmarkId::new("code_copy", name), value, |b, v| {
+            b.iter(|| black_box(format!("`{v}`")))
         });
         group.bench_with_input(BenchmarkId::new("code", name), value, |b, v| {
             b.iter(|| black_box(markdown::code(v)))

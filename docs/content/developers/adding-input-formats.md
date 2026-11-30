@@ -10,17 +10,18 @@ EVTX is not an `InputFormat` line parser: `EvtxFileReader` reads binary `.evtx` 
 
 ## Pick the right `EventInputDecoded` shape
 
-`EventInputDecoded` is a three-arm enum that wraps a typed event payload:
+`EventInputDecoded` is an enum that wraps a typed event payload:
 
 | Variant | Backing type | Use when... |
 |---------|--------------|-------------|
 | `Json` | `rsigma_eval::JsonEvent` | The format maps cleanly onto a JSON object (CEF extensions, key/value with nested structure, GELF). |
 | `Kv` | `rsigma_eval::KvEvent` | The format is a flat `Vec<(String, String)>` of string fields (logfmt, classic key=value lines). |
+| `Syslog` | `input::SyslogEvent` | Used only by the syslog adapter for a plain-text body: a `KvEvent` that also answers the `syslog.*` header names. {{ added "unreleased" }} |
 | `Plain` | `rsigma_eval::PlainEvent` | No structure available; only keyword matching makes sense (raw `/var/log/messages`). |
 
 Pick the shape that minimizes copies. If your format already produces a `serde_json::Value`, use `Json` and bypass the conversion cost. If it produces a flat keyed string list, use `Kv` and the engine consumes it directly.
 
-If you need a fourth shape (a structured non-JSON tree, a typed proto message), open an issue first; adding a new `EventInputDecoded` variant changes every match arm in this module.
+If you need another shape (a structured non-JSON tree, a typed proto message), open an issue first; adding a new `EventInputDecoded` variant changes every match arm in this module.
 
 ## Walkthrough: adding `Lecf` (a hypothetical vendor format)
 

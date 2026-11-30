@@ -265,8 +265,8 @@ Exposed when the triage feedback loop is enabled (`daemon.dispositions.enabled: 
 | `rsigma_rule_false_positive_ratio` | gauge | `rule_title` | Per-rule false-positive ratio over the rolling window. Absent until the rule reaches `min_sample` dispositions. With tenancy enabled, the ratio sums the rule's dispositions across tenants; per-tenant ratios are in `GET /api/v1/dispositions`. {{ added "0.28.0" }} |
 | `rsigma_dispositions_total` | counter | `rule_title`, `verdict` | Analyst dispositions counted, by rule and verdict (`true_positive`, `false_positive`, `benign_true_positive`). |
 | `rsigma_disposition_ingest_total` | counter | `source`, `result` | Ingest outcomes by source (`api`, `file`, `http`, `nats`) and result (`accepted`, `duplicate`, `rejected`). |
-| `rsigma_disposition_ingest_errors_total` | counter | `reason` | Ingest errors by reason (`parse`, `validation`). `unknown_rule` counts a record whose `rule_id` is not a loaded rule, `rule_cap` one refused at `daemon.dispositions.max_rules`, and `batch_size` a request over 1000 records. {{ added "unreleased" }} |
-| `rsigma_disposition_tracked_rules` | gauge | none | `(tenant, rule)` pairs the disposition store counts, against `daemon.dispositions.max_rules`. {{ added "unreleased" }} |
+| `rsigma_disposition_ingest_errors_total` | counter | `reason` | Ingest errors by reason (`parse`, `validation`). `unknown_rule` counts a record whose `rule_id` is not a loaded rule, `rule_cap` one refused at its tenant's `daemon.dispositions.max_rules`, `rule_cap_total` one refused at `daemon.dispositions.max_rules_total`, and `batch_size` a request over 1000 records. {{ added "unreleased" }} |
+| `rsigma_disposition_tracked_rules` | gauge | none | Rules the disposition store counts across all tenants, against `daemon.dispositions.max_rules_total`; each tenant counts at most `daemon.dispositions.max_rules`. {{ added "unreleased" }} |
 
 ## Verdict-driven capture (8 metrics)
 

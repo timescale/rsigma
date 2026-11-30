@@ -1597,7 +1597,6 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 max_entries: config.audit.max_entries,
                 max_age: config.audit.max_age,
                 max_body_bytes: config.audit.max_body_bytes,
-                min_entries_per_principal: config.audit.min_entries_per_principal,
                 rate_limit: config.audit.rate_limit,
             },
             metrics.clone(),

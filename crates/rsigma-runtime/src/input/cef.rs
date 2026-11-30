@@ -16,6 +16,12 @@ use super::EventInputDecoded;
 
 /// Parse a CEF line into a KvEvent. Returns `None` if the line is not valid CEF.
 pub fn parse_cef(line: &str) -> Option<EventInputDecoded> {
+    parse_cef_counted(line).map(|(decoded, _)| decoded)
+}
+
+/// Like [`parse_cef`], also returning how many extensions were dropped for
+/// repeating a key or naming a header field.
+pub(crate) fn parse_cef_counted(line: &str) -> Option<(EventInputDecoded, usize)> {
     // Handle CEF-over-syslog: find where CEF: starts.
     let cef_input = {
         let offset = crate::parse::cef::find_cef_start(line)?;
@@ -34,7 +40,8 @@ pub fn parse_cef(line: &str) -> Option<EventInputDecoded> {
     fields.push(("severity".to_string(), record.severity));
     fields.extend(record.extensions);
 
-    Some(EventInputDecoded::Kv(KvEvent::new(fields)))
+    let (event, dropped) = KvEvent::new_counted(fields);
+    Some((EventInputDecoded::Kv(event), dropped))
 }
 
 #[cfg(test)]
@@ -64,10 +71,10 @@ mod tests {
     fn extensions_never_replace_header_fields() {
         let line = "CEF:0|Vendor|Product|1.0|100|Real|5|deviceVendor=Forged name=Forged severity=1 \
                     cef_version=9 src=10.0.0.1 src=10.0.0.2";
-        let EventInputDecoded::Kv(event) = parse_cef(line).unwrap() else {
+        let (EventInputDecoded::Kv(event), dropped) = parse_cef_counted(line).unwrap() else {
             panic!("CEF decodes to a key-value event");
         };
-        assert_eq!(event.duplicates(), 5);
+        assert_eq!(dropped, 5);
         let json = event.to_json();
         for (field, value) in [
             ("deviceVendor", "Vendor"),
