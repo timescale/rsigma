@@ -283,15 +283,13 @@ fn build_replacement(
 ) -> String {
     let region = &rendered[span.start..span.end];
     let region = region.strip_suffix('\n').unwrap_or(region);
-    let (first, rest) = match region.split_once('\n') {
-        Some((first, rest)) => (first, rest),
-        None => (region, ""),
-    };
+    let mut lines = region.split('\n');
+    let first = lines.next().unwrap_or_default();
     let first = &first[span.child_col.min(first.len())..];
     let delta = source_col as isize - span.child_col as isize;
 
     let mut replacement = String::from(first);
-    for line in rest.split('\n') {
+    for line in lines {
         replacement.push('\n');
         if line.is_empty() {
             continue;
@@ -463,6 +461,19 @@ mod tests {
                 "\u{FEFF}title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
             )
         );
+    }
+
+    #[test]
+    fn a_one_line_mapping_is_replaced_without_a_line_break() {
+        let source = "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field:  value\n    condition: selection\n";
+        let (start, end) = range_of(source, "Field");
+        let formatted = apply(source, start, end).unwrap().expect("edit");
+        assert_eq!(
+            formatted,
+            "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
+        );
+        let (start, end) = range_of(&formatted, "Field");
+        assert_eq!(apply(&formatted, start, end).unwrap(), None);
     }
 
     #[test]
