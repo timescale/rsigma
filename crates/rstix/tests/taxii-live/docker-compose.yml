@@ -26,7 +26,7 @@ services:
       - ./fixtures/certs:/certs:ro
 
   coredns:
-    image: coredns/coredns:1.12.0@sha256:40384aa1f5ea6bfdc77997d243aec73da05f27aed0c5e9d65bfa98933c519d97
+    image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
     command: -conf /etc/coredns/Corefile
     restart: on-failure
     ports:
