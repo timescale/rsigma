@@ -218,6 +218,7 @@ jobs:
       # the script takes it only from a scheduled or dispatched run of this
       # workflow on the default branch and extracts plain files under caps.
       - name: Restore the corpus from the last trusted run
+        id: restore
         env:
           GH_TOKEN: ${{ github.token }}
           FUZZ_TARGET: ${{ matrix.target }}
@@ -241,8 +242,10 @@ jobs:
             -max_len="${FUZZ_MAX_LEN}" \
             "corpus/${FUZZ_TARGET}" "seeds/${FUZZ_TARGET}"
 
+      # Without the restored corpus, the directory holds only the committed
+      # inputs, and uploading it would replace the trusted corpus.
       - name: Upload corpus
-        if: success() || failure()
+        if: (success() || failure()) && steps.restore.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-corpus-${{ matrix.target }}
