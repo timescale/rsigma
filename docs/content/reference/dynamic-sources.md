@@ -418,6 +418,8 @@ extract:
 
 jq's `env`, `$ENV`, `halt`, `halt_error`, and `stderr` are not available in an extract, and a jq definition that calls itself is rejected. An extract fails, and the source's `on_error` applies, when it produces more than 10,000,000 results or more than 256 MiB of result, takes more than 10,000,000 jq generator steps (`range`, `repeat`, `recurse`, `while`, `until`, and the filters built on them), or runs for more than 60 seconds. {{ added "unreleased" }}
 
+A JSONPath expression may nest brackets and parentheses at most 8 levels deep, not counting those inside string literals; `$.a[?(@.b[?(@.c[?(@.d == 1)])])]` uses 6. A deeper one fails to compile, because the JSONPath parser's time grows about threefold with each level of nested filters and function calls. {{ added "unreleased" }}
+
 ## Refresh policies
 
 `refresh:` controls how often the source re-fetches.

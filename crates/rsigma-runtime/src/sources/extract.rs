@@ -108,6 +108,11 @@ impl ExtractProgram {
                 if !vars.is_empty() {
                     return Err("JSONPath has no variables".to_string());
                 }
+                if jsonpath_nesting(path) > MAX_JSONPATH_NESTING {
+                    return Err(format!(
+                        "invalid JSONPath expression: nested deeper than {MAX_JSONPATH_NESTING} brackets and parentheses"
+                    ));
+                }
                 Compiled::JsonPath(
                     jsonpath_rust::parser::parse_json_path(path)
                         .map_err(|e| format!("invalid JSONPath expression: {e}"))?,
@@ -165,6 +170,38 @@ impl ExtractProgram {
         }
         Ok(sink.finish())
     }
+}
+
+/// Deepest nesting of brackets and parentheses a JSONPath expression may have.
+/// The parser re-reads a nested filter or function call once for each
+/// alternative it tries, so parse time grows about threefold per level.
+const MAX_JSONPATH_NESTING: usize = 8;
+
+/// The deepest nesting of `[` and `(` in a JSONPath expression, outside
+/// string literals.
+fn jsonpath_nesting(path: &str) -> usize {
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    let mut quote = None;
+    let mut escape = false;
+    for c in path.chars() {
+        match quote {
+            Some(_) if escape => escape = false,
+            Some(_) if c == '\\' => escape = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '[' | '(' => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                ']' | ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+    }
+    deepest
 }
 
 /// Collects results and enforces the output-count and size limits.
@@ -966,5 +1003,25 @@ mod tests {
         assert!(matches!(err.kind, SourceErrorKind::Extract(m) if m.contains("invalid JSONPath")));
         let err = apply_extract(&json!({}), &ExtractExpr::Cel("1 +".into())).unwrap_err();
         assert!(matches!(err.kind, SourceErrorKind::Extract(m) if m.contains("invalid CEL")));
+    }
+
+    #[test]
+    fn jsonpath_nesting_is_bounded() {
+        let compile = |path: String| ExtractProgram::compile(&ExtractExpr::JsonPath(path), &[]);
+
+        let deepest = "$.a[?(@.b[?(@.c[?(@.d[?(@.e == 1)])])])]";
+        assert_eq!(jsonpath_nesting(deepest), MAX_JSONPATH_NESTING);
+        assert!(compile(deepest.to_string()).is_ok());
+
+        let quoted = format!("$[?@.name == '{}\\'[' && @.x == \"]]((\"]", "(".repeat(64));
+        assert_eq!(jsonpath_nesting(&quoted), 1);
+        assert!(compile(quoted).is_ok());
+
+        let backtracking = format!("$[?{}@.x{}]", "none_of(".repeat(14), ")".repeat(14));
+        let unclosed = format!("$.items{}", "[?none_of(@.s".repeat(40));
+        for path in [backtracking, unclosed] {
+            let error = compile(path).err().expect("refused");
+            assert!(error.contains("nested deeper than 8"), "{error}");
+        }
     }
 }
