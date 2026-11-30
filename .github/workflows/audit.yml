@@ -18,6 +18,11 @@ on:
       - "rust-toolchain.toml"
       - ".github/actions/setup-rust/**"
       - ".github/workflows/audit.yml"
+  # Advisories are published against crates already in the lockfile, so check
+  # main daily even when nothing changed.
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -40,7 +45,7 @@ jobs:
       # it from source every run; saves ~30s per audit invocation.
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
       - run: cargo audit
 
   deny:

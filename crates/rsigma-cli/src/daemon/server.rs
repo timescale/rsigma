@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use axum::Router;
 use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use futures_util::StreamExt;
 use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use rsigma_eval::{
@@ -108,6 +108,7 @@ struct EvaluatedBatch {
 type SharedEventFilter = Arc<dyn Fn(serde_json::Value) -> Vec<serde_json::Value> + Send + Sync>;
 
 use super::health::HealthState;
+use super::json::Json;
 use super::listen::ListenAddr;
 use super::metrics::Metrics;
 use super::reload;

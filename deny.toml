@@ -4,7 +4,7 @@
 # unmaintained deps unilaterally but we want to see them.
 unmaintained = "workspace"
 # Every ignored advisory is listed with its reason and removal condition in
-# docs/content/reference/security.md.
+# docs/content/reference/security.md, which the docs catalogue check enforces.
 ignore = [
     # chrono was marked unmaintained on 2026-11-17 and has no replacement.
     # https://github.com/chronotope/chrono/issues/1768

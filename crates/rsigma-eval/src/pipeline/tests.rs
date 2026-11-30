@@ -3987,6 +3987,40 @@ fn apply_modifiers_first_leaves_items_it_cannot_express() {
 }
 
 #[test]
+fn apply_modifiers_first_keeps_unresolved_placeholders_for_compilation_to_reject() {
+    for detection in [
+        "F|base64: '${source.x}'",
+        "F|wide|base64offset: 'a${source.'",
+        "F|utf16|contains: [ok, '${source.feed.ips}']",
+    ] {
+        let original = conformance_rule(&format!("  sel:\n    {detection}"));
+        let rule = apply_first(&format!("  sel:\n    {detection}"), NO_TRANSFORMATIONS);
+        assert_eq!(
+            conformance_items(&rule),
+            conformance_items(&original),
+            "{detection}"
+        );
+        let collection = rsigma_parser::parse_sigma_yaml(&format!(
+            "title: t\nlogsource:\n  category: test\ndetection:\n  sel:\n    {detection}\n  condition: sel\n"
+        ))
+        .unwrap();
+        for mode in ["first", "last"] {
+            let pipeline = parse_pipeline(&format!(
+                "name: p\napply_modifiers: {mode}\ntransformations: []\n"
+            ))
+            .unwrap();
+            let error = crate::Engine::new_with_pipeline(pipeline)
+                .add_collection(&collection)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("unresolved source placeholder"),
+                "{detection} ({mode}): {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn apply_modifiers_first_lets_value_transformations_see_the_modified_value() {
     let replaced = apply_first(
         "  sel:\n    F|contains: foo",

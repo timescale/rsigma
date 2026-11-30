@@ -6,3 +6,8 @@ self-hosted-runner:
 config-variables: null
 
 paths:
+  # GitHub resolves `$/` to this repository at the workflow's own commit;
+  # actionlint does not know the syntax yet.
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      - 'specifying action "\$/\.github/actions/[a-z-]+" in invalid format because ref is missing'

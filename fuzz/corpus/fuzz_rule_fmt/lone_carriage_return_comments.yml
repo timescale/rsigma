@@ -1,0 +1,8 @@
+title: Test # one# two
+logsource:
+    category: test
+detection:
+    selection:
+        Field: value
+    # three# four
+    condition: selection

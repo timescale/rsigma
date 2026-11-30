@@ -69,12 +69,13 @@ Workspace of {{ rsigma.crate_count }} published crates on [crates.io](https://cr
 ::: tabs
 ::: tab "Prebuilt binary" icon:download
 ```bash
-curl -fsSL -o rsigma.tar.gz \
-  https://github.com/timescale/rsigma/releases/download/v{{ rsigma.version }}/rsigma-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rsigma.tar.gz && sudo install -m 0755 rsigma /usr/local/bin/rsigma
-gh attestation verify rsigma-x86_64-unknown-linux-gnu.tar.gz --repo timescale/rsigma
+curl -fsSLO https://github.com/timescale/rsigma/releases/download/v{{ rsigma.version }}/rsigma-x86_64-unknown-linux-gnu.tar.gz
+gh attestation verify rsigma-x86_64-unknown-linux-gnu.tar.gz --repo timescale/rsigma \
+  --cert-identity 'https://github.com/timescale/rsigma/.github/workflows/release-binaries.yml@refs/tags/v{{ rsigma.version }}' \
+  --deny-self-hosted-runners
+tar -xzf rsigma-x86_64-unknown-linux-gnu.tar.gz && sudo install -m 0755 rsigma /usr/local/bin/rsigma
 ```
-Archives for Linux, macOS, and Windows (x86_64 and arm64) include SLSA build provenance. See [Installation](getting-started/installation.md).
+Archives for Linux, macOS, and Windows (x86_64 and arm64) include signed SLSA build provenance. See [Installation](getting-started/installation.md).
 :::
 ::: tab "Docker" icon:container
 ```bash
@@ -84,7 +85,7 @@ docker run --rm --read-only --cap-drop=ALL \
   -v /path/to/rules:/rules:ro \
   {{ rsigma.docker_image }}:latest rule validate /rules/
 ```
-Multi-arch (`linux/amd64`, `linux/arm64`) images signed with keyless cosign, SPDX SBOM, and SLSA Build L3 provenance. See [Docker deployment](deployment/docker.md).
+Multi-arch (`linux/amd64`, `linux/arm64`) images signed with keyless cosign, with an SPDX SBOM and signed SLSA build provenance. See [Docker deployment](deployment/docker.md).
 :::
 ::: tab "Cargo" icon:package
 ```bash

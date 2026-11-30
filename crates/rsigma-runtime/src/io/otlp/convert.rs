@@ -513,6 +513,12 @@ impl<'a> LogRecordConverter<'a> {
                 self.rejected.too_large += 1;
                 return Some(None);
             }
+            if self.spent_bytes > self.limits.max_request_bytes {
+                let remaining = self.total_records - self.seen_records + 1;
+                self.rejected.over_budget += remaining as u64;
+                self.resource = self.request.resource_logs.len();
+                return None;
+            }
             return Some(Some(RawEvent {
                 payload,
                 ack_token: AckToken::Noop,
@@ -1902,6 +1908,40 @@ mod tests {
             "{} bytes built",
             converter.spent_bytes()
         );
+    }
+
+    #[test]
+    fn accepted_events_stay_within_the_request_budget_their_estimates_fit() {
+        // Every body byte is escaped in JSON, so each event is about six
+        // times its estimate and still within the record limit.
+        let control = "\u{1}".repeat(590);
+        let limits = OtlpLimits {
+            max_records: usize::MAX,
+            max_record_bytes: 4096,
+            max_request_bytes: 64 * 1024,
+        };
+        let log_records = (0..100)
+            .map(|_| LogRecord {
+                body: Some(string_val(&control)),
+                ..Default::default()
+            })
+            .collect();
+        let request = make_request(vec![], None, log_records);
+        let mut converter = LogRecordConverter::new(&request, None, limits);
+        let mut produced = 0usize;
+        let mut accepted = 0u64;
+        for event in converter.by_ref() {
+            produced += event.payload.len();
+            accepted += 1;
+        }
+        let rejected = converter.rejected();
+        assert!(
+            produced <= limits.max_request_bytes,
+            "{produced} bytes accepted"
+        );
+        assert!(accepted > 0);
+        assert_eq!(rejected.too_large, 0);
+        assert_eq!(accepted + rejected.over_budget, 100);
     }
 
     #[test]

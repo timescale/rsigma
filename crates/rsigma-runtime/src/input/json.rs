@@ -39,6 +39,26 @@ mod tests {
     }
 
     #[test]
+    fn serde_json_private_keys_are_ordinary_fields() {
+        let smuggled = parse_json(r#"{"$serde_json::private::RawValue":"{\"EventID\":1}"}"#)
+            .expect("the event parses");
+        assert!(smuggled.get_field("EventID").is_none());
+        assert!(
+            smuggled
+                .get_field("$serde_json::private::RawValue")
+                .is_some()
+        );
+
+        let event = parse_json(r#"{"$serde_json::private::RawValue":5,"EventID":1}"#)
+            .expect("the event parses");
+        assert!(event.get_field("EventID").is_some());
+
+        let number = parse_json(r#"{"$serde_json::private::Number":"1","EventID":1}"#)
+            .expect("the event parses");
+        assert!(number.get_field("EventID").is_some());
+    }
+
+    #[test]
     fn empty_string_returns_none() {
         assert!(parse_json("").is_none());
     }

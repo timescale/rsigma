@@ -77,6 +77,15 @@ jobs:
       contents: write # for release artifacts
 
     steps:
+      # Users verify the attestation against the release workflow at the
+      # vX.Y.Z tag, so a release from any other tag is refused.
+      - name: Require a release tag
+        run: |
+          if [[ ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release archives are attested only from a vX.Y.Z tag, not ${GITHUB_REF}."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -91,10 +100,8 @@ jobs:
       - name: List artifacts
         run: ls -l distrib/
 
-      # Generate a SHA256SUMS manifest that downstream consumers can
-      # verify against the SLSA build-provenance attestation. The
-      # manifest is uploaded as a separate release asset alongside the
-      # archives.
+      # SHA256SUMS lists every archive and is attested with them, so a
+      # verified SHA256SUMS can check archives fetched by other means.
       - name: Generate SHA256SUMS
         working-directory: distrib
         run: |
@@ -105,6 +112,18 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "distrib/*"
+
+      - name: Verify the attestations as users do
+        working-directory: distrib
+        run: |
+          for file in *; do
+            gh attestation verify "${file}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --cert-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+              --deny-self-hosted-runners
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Upload to release
         run: gh release upload "${GITHUB_REF_NAME}" distrib/*

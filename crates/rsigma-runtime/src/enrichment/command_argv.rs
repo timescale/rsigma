@@ -54,6 +54,10 @@ pub(crate) struct ArgvAnalysis {
     roles: Vec<Role>,
     /// The index of the program that reads each argument.
     owners: Vec<usize>,
+    /// Whether the program at each index reads a `+` argument as an option.
+    plus_options: Vec<bool>,
+    /// Whether each argument is the separate value of the option before it.
+    option_values: Vec<bool>,
     args_start: usize,
 }
 
@@ -69,6 +73,27 @@ impl ArgvAnalysis {
     /// this index.
     pub(crate) fn args_start(&self) -> usize {
         self.args_start
+    }
+
+    /// Whether `argv[index]` is an option's value, so a `--` there does not
+    /// end the options.
+    fn is_option_value(&self, index: usize) -> bool {
+        self.option_values.get(index).copied().unwrap_or(false)
+    }
+
+    fn mark_option_value(&mut self, index: usize) {
+        if let Some(slot) = self.option_values.get_mut(index) {
+            *slot = true;
+        }
+    }
+
+    /// Whether the program that reads `argv[index]` takes `+` options.
+    fn reads_plus_options(&self, index: usize) -> bool {
+        self.owners
+            .get(index)
+            .and_then(|owner| self.plus_options.get(*owner))
+            .copied()
+            .unwrap_or(false)
     }
 
     fn set(&mut self, index: usize, role: Role, owner: usize) {
@@ -175,6 +200,8 @@ pub(crate) fn analyze(argv: &[String]) -> ArgvAnalysis {
     let mut analysis = ArgvAnalysis {
         roles: vec![Role::Unknown; n],
         owners: vec![0; n],
+        plus_options: vec![false; n],
+        option_values: vec![false; n],
         args_start: n,
     };
     let mut at = 0;
@@ -183,7 +210,9 @@ pub(crate) fn analyze(argv: &[String]) -> ArgvAnalysis {
         match parse_program(&args, at, &mut analysis) {
             Next::Wrap(next) => at = next,
             Next::Done(start) => {
-                analysis.args_start = start;
+                // An option that takes a value can end the argv, pointing
+                // past it.
+                analysis.args_start = start.min(n);
                 break;
             }
         }
@@ -386,6 +415,7 @@ impl<'a> Getopt<'a> {
         }
         let index = self.next;
         a.set(index, value_role(role), self.owner);
+        a.mark_option_value(index);
         self.next += 1;
         Some(index)
     }
@@ -406,6 +436,11 @@ impl<'a> Getopt<'a> {
     }
 
     fn next(&mut self, a: &mut ArgvAnalysis) -> Option<Event<'a>> {
+        if self.grammar.plus
+            && let Some(slot) = a.plus_options.get_mut(self.owner)
+        {
+            *slot = true;
+        }
         if let Some(offset) = self.letter {
             return Some(self.short(a, offset));
         }
@@ -795,6 +830,9 @@ fn parse_powershell(args: &[String], at: usize, a: &mut ArgvAnalysis, pwsh: bool
                     PsParam::Flag => i += 1,
                     PsParam::Value => {
                         a.set(value, Role::Own, at);
+                        if !attached {
+                            a.mark_option_value(value);
+                        }
                         i = value + 1;
                     }
                     PsParam::File | PsParam::CommandWithArgs => {
@@ -2327,7 +2365,7 @@ fn parse_wrapper(args: &[String], at: usize, a: &mut ArgvAnalysis, wrapper: &Wra
                     operands_left -= 1;
                     continue;
                 }
-                if wrapper.assignments && arg.contains('=') {
+                if wrapper.assignments && literal_equals(arg).is_some() {
                     a.set(i, assignment_role(arg), at);
                     continue;
                 }
@@ -2898,11 +2936,25 @@ fn loads_code(name: &str) -> bool {
 /// The role of a `NAME=VALUE` assignment a wrapper puts in the
 /// environment of the command it runs.
 fn assignment_role(arg: &str) -> Role {
-    match arg.split_once('=') {
+    match literal_equals(arg).map(|at| (&arg[..at], &arg[at + 1..])) {
         Some((name, _)) if has_result_ref(name) => Role::LoaderVariable,
         Some((name, value)) if loads_code(name) && has_result_ref(value) => Role::LoaderVariable,
         _ => Role::Data,
     }
+}
+
+/// The byte offset of the first `=` outside every `${...}` reference. An `=`
+/// inside a reference is gone once it renders, so it cannot make the
+/// argument an assignment.
+fn literal_equals(arg: &str) -> Option<usize> {
+    let mut pos = 0;
+    for (range, _) in template_refs(arg) {
+        if let Some(at) = arg[pos..range.start].find('=') {
+            return Some(pos + at);
+        }
+        pos = range.end;
+    }
+    arg[pos..].find('=').map(|at| pos + at)
 }
 
 // ---------------------------------------------------------------------------
@@ -2956,54 +3008,65 @@ pub(crate) fn starts_with_result_ref(template: &str) -> bool {
 
 /// Why a rendered argv would hand an option to the program that receives
 /// it: an argument whose template starts with a reference renders to a
-/// value starting with `-`, and no literal `--` of that program comes
-/// before it.
+/// value starting with `-` (or `+`, for a shell that reads `+` options), and
+/// no literal `--` of that program comes before it.
 pub(crate) fn leading_dash_problem(
     argv: &[String],
     rendered: &[String],
     analysis: &ArgvAnalysis,
 ) -> Option<String> {
     for (i, (template, value)) in argv.iter().zip(rendered).enumerate().skip(1) {
-        if !value.starts_with('-')
-            || !starts_with_result_ref(template)
+        // An environment reference before the result reference can expand
+        // to nothing, leaving the event value first.
+        let option =
+            value.starts_with('-') || (value.starts_with('+') && analysis.reads_plus_options(i));
+        if !option
+            || !starts_with_result_ref(&resolve_env(template))
             || analysis.role(i) == Role::OptionValue
         {
             continue;
         }
         let start = analysis.args_start().min(i);
-        if argv[start..i].iter().any(|arg| arg == "--") {
+        if (start..i).any(|j| argv[j] == "--" && !analysis.is_option_value(j)) {
             continue;
         }
+        let lead = &value[..1];
         return Some(format!(
-            "command[{i}] starts with '-' from an event value, so the program could read it as an option; put \"--\" before it if the program accepts one"
+            "command[{i}] starts with '{lead}' from an event value, so the program could read it as an option; put \"--\" before it if the program accepts one"
         ));
     }
     None
 }
 
 /// Render `argv` with every result reference replaced by `value`, and
-/// report whether the leading-dash check refuses the result, for the argv
+/// report whether the leading-dash check refuses the result rendered with its
+/// environment references expanded, as the enricher renders it, for the argv
 /// fuzz target.
 #[doc(hidden)]
 pub fn command_argv_render(argv: &[String], value: &str) -> (Vec<String>, bool) {
-    let rendered: Vec<String> = argv
-        .iter()
-        .map(|arg| {
-            let mut out = String::new();
-            let mut pos = 0;
-            for (range, reference) in template_refs(arg) {
-                if matches!(reference, TemplateRef::Result(_)) {
+    let render = |expand_env: bool| -> Vec<String> {
+        argv.iter()
+            .map(|arg| {
+                let mut out = String::new();
+                let mut pos = 0;
+                for (range, reference) in template_refs(arg) {
                     out.push_str(&arg[pos..range.start]);
-                    out.push_str(value);
+                    match reference {
+                        TemplateRef::Result(_) => out.push_str(value),
+                        TemplateRef::Env(name) if expand_env => {
+                            out.push_str(&std::env::var(name).unwrap_or_default())
+                        }
+                        TemplateRef::Env(_) => out.push_str(&arg[range.clone()]),
+                    }
                     pos = range.end;
                 }
-            }
-            out.push_str(&arg[pos..]);
-            out
-        })
-        .collect();
-    let refused = leading_dash_problem(argv, &rendered, &analyze(argv)).is_some();
-    (rendered, refused)
+                out.push_str(&arg[pos..]);
+                out
+            })
+            .collect()
+    };
+    let refused = leading_dash_problem(argv, &render(true), &analyze(argv)).is_some();
+    (render(false), refused)
 }
 
 /// The role names of every argument, for the argv fuzz target.
@@ -3254,6 +3317,71 @@ mod tests {
         rejected(&["ruby", "-C", "/tmp", "-e", V]);
         rejected(&["lua", "-l", "socket", "-e", V]);
         rejected(&["lua", "-l", "socket", V]);
+    }
+
+    /// A `--` taken as an option's value does not end the options.
+    #[test]
+    fn a_double_dash_option_value_does_not_end_the_options() {
+        let refused = |argv: &[&str], value: &str| command_argv_render(&owned(argv), value).1;
+        assert!(refused(&["docker", "inspect", "-n", "--", "web", V], "-cl"));
+        assert!(refused(&["docker", "logs", "--tail", "--", V], "-f"));
+        assert!(!refused(&["docker", "inspect", "-n", "x", "--", V], "-cl"));
+        assert!(!refused(&["docker", "inspect", "--", V], "-cl"));
+    }
+
+    #[test]
+    fn a_plus_value_for_a_shell_is_checked_like_a_dash() {
+        let refused = |argv: &[&str], value: &str| command_argv_render(&owned(argv), value).1;
+        assert!(refused(&["env", "-", "sh", "-s", V], "+o"));
+        assert!(refused(&["sh", "-s", V], "+x"));
+        for argv in [&["sh", "-s", "--", V][..], &["lookup", "--", V]] {
+            assert_eq!(refused(argv, "+o"), refused(argv, "-o"), "{argv:?}");
+        }
+        assert!(!refused(&["lookup", V], "+1555"));
+        let argv = owned(&["sh", "-s", V]);
+        let problem = leading_dash_problem(&argv, &owned(&["sh", "-s", "+o"]), &analyze(&argv));
+        assert!(problem.unwrap().contains("starts with '+'"));
+    }
+
+    /// An environment reference that expands to nothing leaves the event
+    /// value at the start of the argument.
+    #[test]
+    fn an_empty_environment_reference_before_the_value_is_checked_for_a_dash() {
+        let argv = owned(&[
+            "kubectl",
+            "get",
+            "${RSIGMA_TEST_UNSET_PREFIX}${detection.fields.Host}",
+        ]);
+        let rendered = owned(&["kubectl", "get", "-c"]);
+        assert!(leading_dash_problem(&argv, &rendered, &analyze(&argv)).is_some());
+        assert!(command_argv_render(&argv, "-c").1);
+        assert!(!command_argv_render(&argv, "pods").1);
+    }
+
+    #[test]
+    fn a_value_option_at_the_end_keeps_the_argument_start_in_range() {
+        for argv in [
+            &["pwsh", "-NoProfile", "-F"][..],
+            &["pwsh", "-File"],
+            &["powershell", "-CommandWithArgs"],
+        ] {
+            let (roles, start) = command_argv_roles(&owned(argv));
+            assert_eq!(roles.len(), argv.len());
+            assert!(start <= argv.len(), "{argv:?}: {start}");
+        }
+    }
+
+    /// An `=` inside a reference disappears when it renders, so the argument
+    /// is the command the wrapper runs, not an assignment.
+    #[test]
+    fn an_equals_sign_inside_a_reference_does_not_make_an_assignment() {
+        rejected(&["sudo", "VAR=1", "sh${detection.{d=x}"]);
+        rejected(&["env", "${detection.fields.a=b}"]);
+        rejected(&["env", "${detection.fields.a=b}x", "y"]);
+        accepted(&["env", "A=${detection.fields.a=b}", "lookup"]);
+        assert_eq!(literal_equals("a${x=y}b=c"), Some(8));
+        assert_eq!(literal_equals("${x=y}"), None);
+        assert_eq!(literal_equals("k=${x}"), Some(1));
     }
 
     #[test]

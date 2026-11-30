@@ -9,6 +9,7 @@ pub(crate) mod enrichment;
 mod health;
 mod host_guard;
 mod instrumented_resolver;
+pub(crate) mod json;
 pub(crate) mod listen;
 mod metrics;
 #[cfg(feature = "daemon-otlp")]

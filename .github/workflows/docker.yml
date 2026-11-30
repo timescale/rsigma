@@ -6,18 +6,9 @@ on:
       - published
   schedule:
     - cron: "17 5 * * 1"
+  # Rebuild a release by dispatching from its tag: `gh workflow run docker.yml --ref vX.Y.Z`.
+  # The signing identity names the dispatched ref, so any other ref is refused.
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Git ref (tag, branch, or SHA) to build. Defaults to the branch the run is dispatched from."
-        required: false
-        type: string
-        default: ""
-      version:
-        description: "Semver to publish on a manual run, e.g. 0.14.0. Tags {{version}}, {{major}}.{{minor}}, and latest. Leave empty for release-triggered runs."
-        required: false
-        type: string
-        default: ""
 
 permissions: {}
 
@@ -28,6 +19,10 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # The identity users verify the signature against. The push job checks the
+  # new signature with it, and the docs catalogue check requires the documented
+  # pattern to equal it.
+  SIGNER_IDENTITY_REGEXP: '^https://github\.com/timescale/rsigma/\.github/workflows/docker\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$'
 
 jobs:
   build:
@@ -49,9 +44,15 @@ jobs:
       packages: write # push image by digest to GHCR
 
     steps:
+      - name: Require a release tag
+        run: |
+          if [[ ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Images are published only from a vX.Y.Z tag, not ${GITHUB_REF}."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -176,24 +177,24 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Derive minor tag for manual run
-        id: manual
-        if: inputs.version != ''
-        run: echo "minor=${INPUT_VERSION%.*}" >> "${GITHUB_OUTPUT}"
+      # Rebuilding an older release must not move `latest` back to it.
+      - name: Check whether this is the latest release
+        id: release
+        run: |
+          latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          echo "latest=$([[ "${latest}" == "${GITHUB_REF_NAME}" ]] && echo true || echo false)" >> "${GITHUB_OUTPUT}"
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
 
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          # semver tags cover release events; raw tags cover manual workflow_dispatch runs.
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
-            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
-            type=raw,value=${{ steps.manual.outputs.minor }},enable=${{ inputs.version != '' }}
+            type=raw,value=latest,enable=${{ steps.release.outputs.latest }}
           labels: |
             org.opencontainers.image.title=rsigma
             org.opencontainers.image.description=Sigma detection toolkit: parser, evaluator, converter, streaming daemon
@@ -203,9 +204,12 @@ jobs:
         id: manifest
         working-directory: /tmp/digests
         run: |
-          docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${META_JSON}") \
-            $(printf "${REGISTRY}/${IMAGE_NAME}@sha256:%s " *)
+          mapfile -t tag_args < <(jq -r '.tags[] | "-t", .' <<< "${META_JSON}")
+          sources=()
+          for digest in *; do
+            sources+=("${REGISTRY}/${IMAGE_NAME}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
 
           digest=$(docker buildx imagetools inspect \
             "$(jq -cr '.tags[0]' <<< "${META_JSON}")" \
@@ -227,6 +231,27 @@ jobs:
       - name: Sign image with cosign
         run: cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${MANIFEST_DIGEST}"
         env:
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          MANIFEST_DIGEST: ${{ steps.manifest.outputs.digest }}
+
+      - name: Verify the signature and provenance as users do
+        run: |
+          image="${REGISTRY}/${IMAGE_NAME}@${MANIFEST_DIGEST}"
+          cosign verify \
+            --certificate-identity-regexp "${SIGNER_IDENTITY_REGEXP}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${image}" > /dev/null
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${image}" > /dev/null
+          gh attestation verify "oci://${image}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --cert-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --deny-self-hosted-runners
+        env:
+          GH_TOKEN: ${{ github.token }}
           REGISTRY: ${{ env.REGISTRY }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
           MANIFEST_DIGEST: ${{ steps.manifest.outputs.digest }}

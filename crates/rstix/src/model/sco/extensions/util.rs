@@ -23,7 +23,7 @@ pub(crate) fn deserialize_from_entry<T: serde::de::DeserializeOwned>(
     }
     serde_json::from_value(serde_json::Value::Object(obj)).map_err(|err| {
         ModelError::ExtensionDeserializeFailed {
-            key,
+            key: key.into(),
             detail: err.to_string(),
         }
     })
@@ -35,7 +35,7 @@ pub(crate) fn deserialize_from_entry<T>(
     _entry: &crate::model::common::ExtensionEntry,
 ) -> Result<T, crate::model::ModelError> {
     Err(crate::model::ModelError::ExtensionDeserializeFailed {
-        key,
+        key: key.into(),
         detail: "serde feature is required for extension deserialization".into(),
     })
 }

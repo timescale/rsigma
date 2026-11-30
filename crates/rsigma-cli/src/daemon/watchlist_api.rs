@@ -14,12 +14,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rsigma_eval::pipeline::sources::SourceType;
 use rsigma_runtime::RefreshRequests;
@@ -28,6 +28,7 @@ use rsigma_runtime::sources::{WatchlistError, WatchlistItem, WatchlistRegistry, 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::json::Json;
 use super::metrics::Metrics;
 
 /// Largest accepted indicator request body.

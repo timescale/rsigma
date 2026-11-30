@@ -41,15 +41,16 @@ pub fn format_yaml_range(
         0
     };
     let stripped = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let text = prepared.text.as_str();
     let start = start.saturating_sub(bom);
     let end = end.saturating_sub(bom);
-    let (start, end) = trim_range(stripped, start, end);
+    let (start, end) = trim_range(text, start, end);
 
     let document = select_document(&prepared.model, start, end)?;
     let mut maps = Vec::new();
     collect_maps(
         &prepared.model,
-        stripped,
+        text,
         prepared.model.docs[document].root,
         &[],
         0,
@@ -75,7 +76,7 @@ pub fn format_yaml_range(
 
     splice_checked(
         &prepared.before(),
-        stripped,
+        text,
         region.start,
         region.end,
         &replacement,
@@ -282,15 +283,13 @@ fn build_replacement(
 ) -> String {
     let region = &rendered[span.start..span.end];
     let region = region.strip_suffix('\n').unwrap_or(region);
-    let (first, rest) = match region.split_once('\n') {
-        Some((first, rest)) => (first, rest),
-        None => (region, ""),
-    };
+    let mut lines = region.split('\n');
+    let first = lines.next().unwrap_or_default();
     let first = &first[span.child_col.min(first.len())..];
     let delta = source_col as isize - span.child_col as isize;
 
     let mut replacement = String::from(first);
-    for line in rest.split('\n') {
+    for line in lines {
         replacement.push('\n');
         if line.is_empty() {
             continue;
@@ -461,6 +460,37 @@ mod tests {
             format!(
                 "\u{FEFF}title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
             )
+        );
+    }
+
+    #[test]
+    fn a_one_line_mapping_is_replaced_without_a_line_break() {
+        let source = "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field:  value\n    condition: selection\n";
+        let (start, end) = range_of(source, "Field");
+        let formatted = apply(source, start, end).unwrap().expect("edit");
+        assert_eq!(
+            formatted,
+            "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
+        );
+        let (start, end) = range_of(&formatted, "Field");
+        assert_eq!(apply(&formatted, start, end).unwrap(), None);
+    }
+
+    #[test]
+    fn a_second_bom_stays_in_the_untouched_prefix() {
+        let source = "\u{FEFF}\u{FEFF}# header\ntitle: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field:  value  # trailing\n    condition: selection\n";
+        let start = source.find("Field").unwrap();
+        let edit = format_yaml_range(source, start, start)
+            .unwrap()
+            .expect("edit");
+        assert!(edit.start >= source.find("title").unwrap());
+        let mut spliced = String::new();
+        spliced.push_str(&source[..edit.start]);
+        spliced.push_str(&edit.replacement);
+        spliced.push_str(&source[edit.end..]);
+        assert_eq!(
+            spliced,
+            "\u{FEFF}\u{FEFF}# header\ntitle: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value # trailing\n    condition: selection\n"
         );
     }
 

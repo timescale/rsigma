@@ -119,6 +119,9 @@ fn rewrite_item(item: &DetectionItem) -> Option<Vec<DetectionItem>> {
     let mut groups = Vec::with_capacity(item.values.len());
     for value in &item.values {
         let pattern = match value {
+            // Encoding would hide an unresolved placeholder that lowering
+            // rejects, so leave the item for compilation to report it.
+            SigmaValue::String(s) if s.original.contains("${source.") => return None,
             SigmaValue::String(s) => pattern_from_sigma(s),
             SigmaValue::Integer(n) if encodings.is_empty() => literal(n.to_string()),
             SigmaValue::Float(n) if encodings.is_empty() => literal(n.to_string()),

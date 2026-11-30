@@ -103,7 +103,9 @@ pub fn validate_stix_object_ref(id: &StixId) -> Result<(), ModelError> {
 /// Reject empty required string properties at the wire boundary.
 pub fn validate_non_empty_string(value: &str, property: &'static str) -> Result<(), ModelError> {
     if value.is_empty() {
-        Err(ModelError::RequiredStringEmpty { property })
+        Err(ModelError::RequiredStringEmpty {
+            property: property.into(),
+        })
     } else {
         Ok(())
     }

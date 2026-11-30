@@ -688,7 +688,7 @@ fn webhook_body_rejects_ocsf_that_is_not_a_whole_json_value() {
         let err =
             super::validate_webhook_body_template(body, EnricherKind::Detection, "x").unwrap_err();
         assert!(
-            matches!(err, TemplateError::MisplacedOcsf { field: "body", .. }),
+            matches!(&err, TemplateError::MisplacedOcsf { field, .. } if field == "body"),
             "{body}: {err}"
         );
     }

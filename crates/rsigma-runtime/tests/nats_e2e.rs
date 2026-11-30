@@ -10,6 +10,9 @@ use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
 
+const NATS_TAG: &str =
+    "2.10.14@sha256:1f3fcccbc2116701ae0d648bfbb3a0dc285edd4bac2ba8c99fff819588ffc204";
+
 fn can_run_linux_containers() -> bool {
     let output = std::process::Command::new("docker")
         .args(["info", "--format", "{{.OSType}}"])
@@ -32,6 +35,7 @@ macro_rules! skip_without_docker {
 async fn start_nats_jetstream() -> (testcontainers::ContainerAsync<Nats>, String) {
     let cmd = NatsServerCmd::default().with_jetstream();
     let container = Nats::default()
+        .with_tag(NATS_TAG)
         .with_cmd(&cmd)
         .start()
         .await

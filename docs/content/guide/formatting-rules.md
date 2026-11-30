@@ -22,7 +22,7 @@ The first command reports files that are not canonical. The second rewrites them
 
 ## The canonical style
 
-The formatter writes four-space indentation, block collections, and one canonical key order per document kind. It removes blank lines, trailing whitespace, and tabs used for indentation, writes LF line endings, drops a leading BOM, and ends the file with exactly one newline.
+The formatter writes four-space indentation, block collections, and one canonical key order per document kind. It removes blank lines, trailing whitespace, and tabs used for indentation, writes LF line endings, drops a leading BOM, and ends the file with exactly one newline. A carriage return without a line feed ends a line, as YAML reads it, so comments separated only by one stay separate lines. {{ added "unreleased" }}
 
 Sequence items use a dash and a space. A mapping item starts on the dash line and its remaining keys align two spaces past the dash:
 

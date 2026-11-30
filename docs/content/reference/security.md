@@ -185,7 +185,8 @@ Every external parser rsigma ships uses panic-free libraries:
 | STIX pattern | hand-written recursive descent | Bounded by `MAX_PATTERN_BYTES` (64 KiB), `MAX_AST_DEPTH` (64), and the observation and comparison counts, so every tree it builds is shallow enough for the type checker, printer, and evaluator to walk. {{ added "unreleased" }} |
 | Lucene query (reverse conversion) | hand-written tokenizer and precedence-climbing parser | Bounded by `MAX_REVERSE_QUERY_LEN` (64 KiB) and `MAX_REVERSE_QUERY_DEPTH` (64). {{ added "unreleased" }} |
 | Pipeline YAML | `yaml_serde` 0.10 | Same. |
-| Input event JSON | `serde_json` | Bounded by `MAX_LINE_BYTES` (1 MiB) for streaming sources. |
+| Input event JSON | `serde_json` | Bounded by `MAX_LINE_BYTES` (1 MiB) for streaming sources. Built without serde_json's `raw_value` feature, which reads an object whose first key is `$serde_json::private::RawValue` as the JSON text in its value, so a nested object could replace itself with other fields or make the whole event unreadable. Such a key is now an ordinary field, and a unit test fails if a dependency turns the feature back on. {{ added "unreleased" }} |
+| JSONPath extract expression | `jsonpath-rust` (`pest` grammar) | Nesting of brackets and parentheses outside string literals is bounded at 8 levels before the parser runs, since its backtracking time grows about threefold per level of nested filters and function calls. {{ added "unreleased" }} |
 | HTTP request bodies | `reqwest` with explicit size limit | Bounded by `MAX_SOURCE_RESPONSE_BYTES` (10 MiB). |
 | OTLP requests | `prost` + `tonic` | The OTLP receiver enforces upstream size limits at the HTTP/gRPC layer. Protobuf decoding stops at prost's 100-message recursion limit, which bounds `AnyValue` nesting at about 49 levels before conversion runs; a unit test fails if a dependency disables that limit, and the `fuzz_otlp_logs_decode` harness covers the decode and conversion path. {{ added "0.25.0" }} |
 | EVTX records | `evtx` crate | Streaming parse; bounded record-by-record memory usage regardless of file size. |
@@ -484,15 +485,19 @@ Commands that rewrite a tree only touch entries physically inside it. `ruleset b
 
 ## Dependency policy
 
-The repo uses `cargo audit` in CI on every `Cargo.toml` or `Cargo.lock` change. The audit workflow is in [`.github/workflows/audit.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/audit.yml). Dependabot keeps direct dependencies current; transitive fixes are applied via targeted `cargo update -p <crate>` when needed.
+The repo runs `cargo audit` and `cargo deny` in CI on every `Cargo.toml`, `Cargo.lock`, or `deny.toml` change, and daily on `main` so an advisory published against an unchanged lockfile still fails a run. The audit workflow is in [`.github/workflows/audit.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/audit.yml). Dependabot keeps direct dependencies current; transitive fixes are applied via targeted `cargo update -p <crate>` when needed.
 
 Supply-chain signal:
 
 - The `cargo deny` configuration tracks deprecated and yanked crates.
-- The Docker image (`ghcr.io/timescale/rsigma`) is signed with keyless cosign via the GitHub OIDC issuer and ships SLSA Build L3 provenance.
-- Release archives carry SLSA build provenance attestations (verifiable with `gh attestation verify`).
-- The base Docker image is pinned by digest, not tag.
-- Grype scans block the Docker push on any critical CVE.
+- The Docker image (`ghcr.io/timescale/rsigma`) is signed with keyless cosign via the GitHub OIDC issuer and ships a signed SLSA build provenance attestation (SLSA v1.0 Build Level 2). The signing identity is the `docker.yml` workflow at a `vX.Y.Z` tag, and the workflow refuses to publish from any other ref. Verify it as shown in [Docker: Verify the signature](../deployment/docker.md#verify-the-signature).
+- Release archives and their `SHA256SUMS` carry signed SLSA build provenance attestations from the `release-binaries.yml` workflow at the release tag. Verify them as shown in [Installation: Prebuilt binaries](../getting-started/installation.md#prebuilt-binaries).
+- Both release workflows verify their own signatures and attestations with the documented commands before they finish, and the docs catalogue check rejects a documented verification command that is not pinned to the release workflow.
+- crates.io releases are published by `publish.yml` with crates.io trusted publishing (a short-lived OIDC token, no stored API token); a manual rehearsal run never requests the token.
+- The Docker base images and the Dockerfile frontend are pinned by digest, not tag, and so are the container images the test suites start.
+- Third-party GitHub Actions are pinned by commit SHA, and the tools CI installs (`cargo-audit`, `cargo-nextest`, `cargo-llvm-cov`, `wasmtime`, `cargo-fuzz`) and the data it downloads are pinned by version or checksum.
+- The weekly fuzz workflow restores its corpus only from its own scheduled or dispatched runs on the default branch, never from a pull request's run, and extracts it under file-type and size checks (see [Fuzzing: Corpus](../developers/fuzzing.md#corpus)).
+- Grype scans stop a release on any critical CVE before the image is tagged or signed.
 
 See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/docker.yml) and [`.github/workflows/release-binaries.yml`](https://github.com/timescale/rsigma/blob/main/.github/workflows/release-binaries.yml) for the full pipelines.
 

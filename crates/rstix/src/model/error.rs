@@ -1,6 +1,8 @@
 //! Model-level validation errors raised when constructing or validating STIX
 //! values whose invariants cannot be expressed in the type system alone.
 
+use std::borrow::Cow;
+
 /// Errors raised while constructing or validating STIX model values.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -28,7 +30,7 @@ pub enum ModelError {
     #[error("expected STIX type `{expected}`, got `{actual}`")]
     UnexpectedObjectType {
         /// Expected STIX `type` string.
-        expected: &'static str,
+        expected: Cow<'static, str>,
         /// `type` value from the JSON document.
         actual: String,
     },
@@ -115,7 +117,7 @@ pub enum ModelError {
     #[error("SCO extension `{key}` failed to deserialize: {detail}")]
     ExtensionDeserializeFailed {
         /// Extension dictionary key (for example `archive-ext`).
-        key: &'static str,
+        key: Cow<'static, str>,
         /// Underlying serde error message.
         detail: String,
     },
@@ -293,7 +295,7 @@ pub enum ModelError {
     #[error("required property `{property}` must be non-empty")]
     RequiredStringEmpty {
         /// Wire property name.
-        property: &'static str,
+        property: Cow<'static, str>,
     },
     /// `report` or `grouping` `object_refs` is empty.
     #[error("object_refs must contain at least one reference")]
@@ -326,7 +328,7 @@ pub enum ModelError {
     #[error("open vocabulary value `{value}` is invalid for property `{property}`")]
     OpenVocabValueInvalid {
         /// Wire property name.
-        property: &'static str,
+        property: Cow<'static, str>,
         /// Offending value.
         value: String,
     },

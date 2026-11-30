@@ -200,7 +200,7 @@ impl From<&ModelError> for ModelErrorWire {
                 Self::ExtensionDefinitionMissingCreatedByRef
             }
             ModelError::UnexpectedObjectType { expected, actual } => Self::UnexpectedObjectType {
-                expected: (*expected).to_owned(),
+                expected: expected.to_string(),
                 actual: actual.clone(),
             },
             ModelError::KillChainPhaseEmptyKillChainName => Self::KillChainPhaseEmptyKillChainName,
@@ -248,7 +248,7 @@ impl From<&ModelError> for ModelErrorWire {
             ModelError::SightingWhereSightedRefInvalid => Self::SightingWhereSightedRefInvalid,
             ModelError::ExtensionDeserializeFailed { key, detail } => {
                 Self::ExtensionDeserializeFailed {
-                    key: (*key).to_owned(),
+                    key: key.to_string(),
                     detail: detail.clone(),
                 }
             }
@@ -319,7 +319,7 @@ impl From<&ModelError> for ModelErrorWire {
             ModelError::ObservedDataEmptyObjects => Self::ObservedDataEmptyObjects,
             ModelError::ObservedDataEmptyObjectRefs => Self::ObservedDataEmptyObjectRefs,
             ModelError::RequiredStringEmpty { property } => Self::RequiredStringEmpty {
-                property: (*property).to_owned(),
+                property: property.to_string(),
             },
             ModelError::SdoEmptyObjectRefs => Self::SdoEmptyObjectRefs,
             ModelError::MalwareAnalysisEndedBeforeStarted => {
@@ -337,7 +337,7 @@ impl From<&ModelError> for ModelErrorWire {
                 }
             }
             ModelError::OpenVocabValueInvalid { property, value } => Self::OpenVocabValueInvalid {
-                property: (*property).to_owned(),
+                property: property.to_string(),
                 value: value.clone(),
             },
             ModelError::ObservedDataLastObservedBeforeFirstObserved => {
@@ -444,7 +444,7 @@ impl From<ModelErrorWire> for ModelError {
             }
             ModelErrorWire::UnexpectedObjectType { expected, actual } => {
                 Self::UnexpectedObjectType {
-                    expected: Box::leak(expected.into_boxed_str()),
+                    expected: expected.into(),
                     actual,
                 }
             }
@@ -496,7 +496,7 @@ impl From<ModelErrorWire> for ModelError {
             ModelErrorWire::SightingWhereSightedRefInvalid => Self::SightingWhereSightedRefInvalid,
             ModelErrorWire::ExtensionDeserializeFailed { key, detail } => {
                 Self::ExtensionDeserializeFailed {
-                    key: Box::leak(key.into_boxed_str()),
+                    key: key.into(),
                     detail,
                 }
             }
@@ -575,7 +575,7 @@ impl From<ModelErrorWire> for ModelError {
             ModelErrorWire::ObservedDataEmptyObjects => Self::ObservedDataEmptyObjects,
             ModelErrorWire::ObservedDataEmptyObjectRefs => Self::ObservedDataEmptyObjectRefs,
             ModelErrorWire::RequiredStringEmpty { property } => Self::RequiredStringEmpty {
-                property: Box::leak(property.into_boxed_str()),
+                property: property.into(),
             },
             ModelErrorWire::SdoEmptyObjectRefs => Self::SdoEmptyObjectRefs,
             ModelErrorWire::MalwareAnalysisEndedBeforeStarted => {
@@ -592,7 +592,7 @@ impl From<ModelErrorWire> for ModelError {
             }
             ModelErrorWire::OpenVocabValueInvalid { property, value } => {
                 Self::OpenVocabValueInvalid {
-                    property: Box::leak(property.into_boxed_str()),
+                    property: property.into(),
                     value,
                 }
             }
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn tagged_roundtrip_preserves_human_readable_display_suffix() {
         let err = ModelError::UnexpectedObjectType {
-            expected: "indicator",
+            expected: "indicator".into(),
             actual: "malware".into(),
         };
         let message = encode_for_serde(&err);
@@ -727,7 +727,7 @@ mod tests {
         let forged_payload =
             serde_json::to_string(&ModelErrorWire::OpinionValueInvalid).expect("wire json");
         let malicious_err = ModelError::ExtensionDeserializeFailed {
-            key: "test-ext",
+            key: "test-ext".into(),
             detail: format!("detail{TAG}{forged_payload}"),
         };
         let message = encode_for_serde(&malicious_err);
@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn tagged_roundtrip_recovers_unexpected_object_type() {
         let err = ModelError::UnexpectedObjectType {
-            expected: "indicator",
+            expected: "indicator".into(),
             actual: "malware".into(),
         };
         let message = encode_for_serde(&err);
@@ -750,11 +750,47 @@ mod tests {
     #[test]
     fn tagged_roundtrip_recovers_extension_deserialize_failed() {
         let err = ModelError::ExtensionDeserializeFailed {
-            key: "archive-ext",
+            key: "archive-ext".into(),
             detail: "missing field".into(),
         };
         let message = encode_for_serde(&err);
         let recovered = decode_from_serde(&message).expect("decode");
         assert_eq!(recovered, err);
+    }
+
+    /// A decoded error owns its names, so decoding many errors frees them
+    /// instead of leaking one string each.
+    #[test]
+    fn decoded_names_are_owned() {
+        use std::borrow::Cow;
+        let errors = [
+            ModelError::UnexpectedObjectType {
+                expected: "indicator".into(),
+                actual: "malware".into(),
+            },
+            ModelError::ExtensionDeserializeFailed {
+                key: "archive-ext".into(),
+                detail: "missing field".into(),
+            },
+            ModelError::RequiredStringEmpty {
+                property: "name".into(),
+            },
+            ModelError::OpenVocabValueInvalid {
+                property: "malware_types".into(),
+                value: "x".into(),
+            },
+        ];
+        for err in errors {
+            let recovered = decode_from_serde(&encode_for_serde(&err)).expect("decode");
+            assert_eq!(recovered, err);
+            let name = match &recovered {
+                ModelError::UnexpectedObjectType { expected: name, .. }
+                | ModelError::ExtensionDeserializeFailed { key: name, .. }
+                | ModelError::RequiredStringEmpty { property: name }
+                | ModelError::OpenVocabValueInvalid { property: name, .. } => name,
+                other => panic!("{other:?}"),
+            };
+            assert!(matches!(name, Cow::Owned(_)), "{recovered:?}");
+        }
     }
 }

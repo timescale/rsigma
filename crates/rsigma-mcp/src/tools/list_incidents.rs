@@ -89,8 +89,8 @@ fn filter_incidents(value: &mut Value, min_rank: Option<u8>, limit: Option<usize
 mod tests {
     use super::*;
     use crate::daemon::spawn_stub;
+    use crate::test_json::Json;
     use crate::tools::{block_on, operate_handler};
-    use axum::Json;
     use axum::routing::get;
 
     async fn canned() -> Json<Value> {

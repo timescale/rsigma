@@ -15,6 +15,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rsigma_runtime::HostGuard;
 
+use super::json::Json;
+
 /// Liveness and readiness probes skip the check. They expose nothing and
 /// stay open without credentials too, and orchestrators probe them by pod
 /// address, which is rarely an allowed host.
@@ -49,7 +51,7 @@ pub(crate) async fn check_host(
             );
             let status = StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::FORBIDDEN);
             let body = serde_json::json!({ "error": rejection.message() });
-            (status, axum::Json(body)).into_response()
+            (status, Json(body)).into_response()
         }
     }
 }

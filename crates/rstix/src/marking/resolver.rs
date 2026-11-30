@@ -662,4 +662,31 @@ mod disclosure {
         assert!(!resolver.permits_disclosure(&object, &other));
         let _ = (TLP2_AMBER_STRICT_ID, TLP2_CLEAR_ID);
     }
+
+    #[test]
+    fn granular_amber_strict_reaches_only_the_creator() {
+        let creator = "identity--00000000-0000-4000-8000-0000000f0f0f";
+        let json = format!(
+            r#"{{"type":"bundle","id":"bundle--44444444-4444-4444-8444-444444444444","objects":[{{"type":"identity","spec_version":"2.1","id":"{creator}","created":"2016-05-12T08:17:27.000Z","modified":"2016-05-12T08:17:27.000Z","name":"Creator Org"}},{{"type":"indicator","spec_version":"2.1","id":"indicator--33333333-3333-4333-8333-333333333333","created":"2016-05-12T08:17:27.000Z","modified":"2016-05-12T08:17:27.000Z","created_by_ref":"{creator}","description":"Strict context","pattern":"[file:hashes.MD5 = '644bf17e482f443f763b0b7355b14372']","pattern_type":"stix","valid_from":"2016-05-12T08:17:27.000Z","granular_markings":[{{"selectors":["description"],"marking_ref":"{TLP2_AMBER_STRICT_ID}"}}]}}]}}"#
+        );
+        let bundle = crate::model::Bundle::parse_with_options(
+            &json,
+            &crate::model::ParseOptions::default().interop_bundle(),
+        )
+        .expect("parse");
+        let resolver = MarkingResolver::new(&bundle);
+        let object = bundle
+            .objects()
+            .iter()
+            .find(|object| object.id().as_str().starts_with("indicator--"))
+            .expect("indicator");
+        let identity =
+            |id: &str| IdentityId::from_stix_id(id.parse().expect("id")).expect("identity");
+        let creator = identity(creator);
+        let other = identity("identity--22222222-2222-4222-8222-222222222222");
+        assert!(resolver.permits_disclosure(object, &creator));
+        assert!(resolver.permits_property_disclosure(object, "description", &creator));
+        assert!(!resolver.permits_disclosure(object, &other));
+        assert!(!resolver.permits_property_disclosure(object, "description", &other));
+    }
 }

@@ -137,7 +137,11 @@ tempfile = "3.25.0"
 
 # daemon mode dependencies
 tokio = { version = "1", features = ["full"], optional = true }
-axum = { version = "0.8", features = ["json"], optional = true }
+# Without axum's `json` feature, which turns on serde_json's `raw_value`: that
+# makes every `serde_json::Value` read an object whose first key is
+# `$serde_json::private::RawValue` as the JSON text in its value. JSON
+# responses use `daemon::json::Json` instead.
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing"], optional = true }
 async-trait = { version = "0.1", optional = true }
 prometheus = { version = "0.14", default-features = false, optional = true }
 notify = { version = "8.2", optional = true }

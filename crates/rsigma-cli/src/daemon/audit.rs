@@ -15,8 +15,9 @@ use sha2::{Digest, Sha256};
 pub use super::audit_limit::AuditRateLimit;
 use super::audit_limit::{RejectedWindow, WriteLimiter};
 use super::auth::AuthIdentity;
+use super::json::Json;
 use super::metrics::Metrics;
-use super::store::SqliteStateStore;
+use super::store::{AuditPrune, SqliteStateStore};
 use rsigma_runtime::Sink;
 
 pub const DEFAULT_MAX_ENTRIES: u64 = 10_000;
@@ -31,6 +32,10 @@ const SINK_QUEUE: usize = 1024;
 
 /// Seconds between two warnings about dropped sink lines.
 const SINK_DROP_WARN_SECS: i64 = 10;
+
+/// Seconds between two warnings about rows evicted by `max_entries`. Once
+/// the table is full, every audited write evicts a row.
+const EVICTION_WARN_SECS: i64 = 60;
 
 /// Effective audit-trail settings resolved from config and `--state-db`.
 #[derive(Debug, Clone)]
@@ -79,6 +84,42 @@ pub struct AuditLog {
     sink: Option<tokio::sync::mpsc::Sender<String>>,
     limiter: Option<Arc<WriteLimiter>>,
     last_drop_warning: Arc<AtomicI64>,
+    eviction: Eviction,
+}
+
+/// Counts and reports the rows `max_entries` evicts.
+#[derive(Clone)]
+struct Eviction {
+    max_entries: u64,
+    metrics: Arc<Metrics>,
+    last_warning: Arc<AtomicI64>,
+}
+
+impl Eviction {
+    fn record(&self, pruned: AuditPrune) {
+        self.metrics
+            .audit_evicted_total
+            .with_label_values(&["max_entries"])
+            .inc_by(pruned.by_count);
+        if pruned.by_count == 0 {
+            return;
+        }
+        let now = now_ts();
+        let last = self.last_warning.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= EVICTION_WARN_SECS
+            && self
+                .last_warning
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                evicted = pruned.by_count,
+                principals = pruned.principals,
+                max_entries = self.max_entries,
+                "audit log over max_entries; evicted the oldest rows of the principals over their share"
+            );
+        }
+    }
 }
 
 impl AuditLog {
@@ -107,6 +148,11 @@ impl AuditLog {
         let limiter = config
             .rate_limit
             .map(|limit| Arc::new(WriteLimiter::new(limit)));
+        let eviction = Eviction {
+            max_entries: config.max_entries,
+            metrics: metrics.clone(),
+            last_warning: Arc::new(AtomicI64::new(i64::MIN)),
+        };
         Self {
             store,
             config,
@@ -114,6 +160,7 @@ impl AuditLog {
             sink,
             limiter,
             last_drop_warning: Arc::new(AtomicI64::new(i64::MIN)),
+            eviction,
         }
     }
 
@@ -170,8 +217,15 @@ impl AuditLog {
         };
         for window in limiter.finished_windows(Instant::now(), true) {
             let record = Self::rejection_record(window);
-            match self.store.insert_audit(&record).await {
-                Ok(()) => self.metrics.audit_records_total.inc(),
+            match self
+                .store
+                .insert_audit(&record, self.config.max_entries)
+                .await
+            {
+                Ok(pruned) => {
+                    self.metrics.audit_records_total.inc();
+                    self.eviction.record(pruned);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "audit log insert failed");
                     self.metrics.audit_write_errors_total.inc();
@@ -200,10 +254,12 @@ impl AuditLog {
         let metrics = self.metrics.clone();
         let sink = self.sink.clone();
         let last_drop_warning = self.last_drop_warning.clone();
+        let eviction = self.eviction.clone();
         tokio::spawn(async move {
-            match store.insert_audit(&rec).await {
-                Ok(()) => {
+            match store.insert_audit(&rec, eviction.max_entries).await {
+                Ok(pruned) => {
                     metrics.audit_records_total.inc();
+                    eviction.record(pruned);
                     if let Some(sink) = sink
                         && let Ok(json) = serde_json::to_string(&rec)
                         && sink.try_send(json).is_err()
@@ -259,18 +315,7 @@ impl AuditLog {
                     .audit_evicted_total
                     .with_label_values(&["max_age"])
                     .inc_by(pruned.by_age);
-                self.metrics
-                    .audit_evicted_total
-                    .with_label_values(&["max_entries"])
-                    .inc_by(pruned.by_count);
-                if pruned.by_count > 0 {
-                    tracing::warn!(
-                        evicted = pruned.by_count,
-                        principals = pruned.principals,
-                        max_entries = self.config.max_entries,
-                        "audit log over max_entries; evicted the oldest rows of the principals over their share"
-                    );
-                }
+                self.eviction.record(pruned);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "audit log prune failed");
@@ -353,7 +398,7 @@ fn declared_len(headers: &HeaderMap) -> Option<usize> {
 fn payload_too_large(max: usize) -> Response {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
-        axum::Json(serde_json::json!({
+        Json(serde_json::json!({
             "error": "request body exceeds audit max_body_bytes",
             "max_body_bytes": max
         })),
@@ -366,7 +411,7 @@ fn rate_limited(wait: Duration) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, retry_after.to_string())],
-        axum::Json(serde_json::json!({
+        Json(serde_json::json!({
             "error": "audited write rate limit exceeded",
             "hint": "this token made more audited writes than daemon.api.audit.rate_limit allows",
             "retry_after_secs": retry_after,

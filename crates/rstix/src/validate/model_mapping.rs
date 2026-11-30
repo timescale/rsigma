@@ -5,9 +5,7 @@ use crate::model::ModelError;
 use super::diagnostic::DiagnosticCode;
 
 /// Structured pipeline code and default property path for a model error.
-pub(crate) fn model_error_pipeline_mapping(
-    err: &ModelError,
-) -> (DiagnosticCode, Option<&'static str>) {
+pub(crate) fn model_error_pipeline_mapping(err: &ModelError) -> (DiagnosticCode, Option<&str>) {
     match err {
         ModelError::ExternalReferenceMissingSourceName => {
             (DiagnosticCode::E0003, Some("source_name"))
@@ -25,7 +23,9 @@ pub(crate) fn model_error_pipeline_mapping(
         ModelError::ObservedDataEmptyObjectRefs | ModelError::SdoEmptyObjectRefs => {
             (DiagnosticCode::E0008, Some("object_refs"))
         }
-        ModelError::RequiredStringEmpty { property } => (DiagnosticCode::E0003, Some(property)),
+        ModelError::RequiredStringEmpty { property } => {
+            (DiagnosticCode::E0003, Some(property.as_ref()))
+        }
         ModelError::EmailMessageBodyWithMultipart
         | ModelError::EmailMessageMultipartMissing
         | ModelError::EmailMessageMultipartWhenSinglePart => (DiagnosticCode::E0009, Some("body")),
