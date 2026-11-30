@@ -6,7 +6,8 @@
 //! checks and so can hold refs nothing resolves. In both, no object or
 //! property may be disclosed while a marking it carries is unresolved or
 //! claims an unknown TLP level, and an object marked TLP:RED, or TLP:AMBER+STRICT
-//! for a third party, is never disclosed.
+//! for a third party, is never disclosed. A third party is any identity other
+//! than the object's `created_by_ref`, which may be the outsider identity too.
 
 use std::collections::HashSet;
 
@@ -68,20 +69,18 @@ fn check(bundle: &Bundle) {
         let red = refs.iter().any(is_red);
         let strict = refs.iter().any(|id| id != own_id && id == TLP2_AMBER_STRICT_ID);
 
-        let mut audiences = vec![outsider.clone()];
-        if let Some(creator) = wire
+        let creator = wire
             .get("created_by_ref")
             .and_then(|value| value.as_str())
-            .and_then(identity)
-        {
-            audiences.push(creator);
-        }
+            .and_then(identity);
+        let mut audiences = vec![outsider.clone()];
+        audiences.extend(creator.clone());
         for audience in &audiences {
             if resolver.permits_disclosure(object, audience) {
                 assert!(!unresolved, "{own_id} disclosed with an unresolved marking");
                 assert!(!red, "{own_id} disclosed under TLP:RED");
                 assert!(
-                    !(strict && audience == &outsider),
+                    !(strict && creator.as_ref() != Some(audience)),
                     "{own_id} disclosed to a third party under TLP:AMBER+STRICT"
                 );
             }
