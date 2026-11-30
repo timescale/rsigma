@@ -218,8 +218,8 @@ fn parse_extensions(input: &str) -> Vec<(String, String)> {
         return Vec::new();
     }
 
-    let mut pairs = Vec::new();
     let n = segments.len();
+    let mut pairs = Vec::with_capacity(n - 1);
     let mut current_key = extract_last_word(segments[0]);
 
     for (i, segment) in segments.iter().enumerate().skip(1) {

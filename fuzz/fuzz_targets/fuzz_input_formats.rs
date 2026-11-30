@@ -33,10 +33,13 @@ fuzz_target!(|data: &[u8]| {
 fn lookups_agree(decoded: &EventInputDecoded) {
     let json = decoded.to_json();
     let Some(map) = json.as_object() else { return };
-    if let EventInputDecoded::Kv(kv) = decoded {
-        for (key, value) in kv.fields() {
-            assert_eq!(map[key], *value, "{key} keeps its one value");
-        }
+    let fields = match decoded {
+        EventInputDecoded::Kv(kv) => kv.fields(),
+        EventInputDecoded::Syslog(event) => event.fields(),
+        _ => &[],
+    };
+    for (key, value) in fields {
+        assert_eq!(map[key], *value, "{key} keeps its one value");
     }
     for key in map.keys() {
         assert_eq!(
@@ -120,12 +123,22 @@ fn syslog_headers_survive_the_body(body: &str, config: &SyslogConfig) {
             "{field}"
         );
     }
+    let header_member = |name: &str| {
+        expected.iter().any(|(f, _)| f.strip_prefix("syslog.") == Some(name))
+            || name == "sd"
+            || name.starts_with("sd.")
+    };
     for key in json.as_object().into_iter().flat_map(|m| m.keys()) {
-        if key == "syslog" || key.starts_with("syslog.") {
+        if key.strip_prefix("syslog.").is_some_and(header_member) {
             assert!(
                 expected.iter().any(|(f, _)| f == key),
                 "{key} came from the body"
             );
+        }
+    }
+    if let Some(members) = json.get("syslog").and_then(|v| v.as_object()) {
+        for name in members.keys() {
+            assert!(!header_member(name), "syslog.{name} came from the body");
         }
     }
 }

@@ -182,7 +182,7 @@ At the end of the input, eval fires every pending absence obligation, regardless
 | `--max-group-entries N` | Cap retained entries within a single group's window. Unset = 10,000, raised for an `event_count` or `value_count` condition with a larger threshold. {{ added "unreleased" }} |
 | `--max-absence-entries N` | Hard cap on absence groups with a pending deadline. Default 100,000; a hit that would make a group pending at the cap is refused. {{ added "unreleased" }} |
 | `--max-future-skew DURATION` | How far an event timestamp may be ahead of the wall clock before the event is skipped for correlation. Default `5m`; a smaller lead is clamped to the wall clock. {{ added "unreleased" }} |
-| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `syslog.timestamp`, `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`). `syslog.timestamp` leads it {{ added "unreleased" }} |
+| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`). |
 
 For continuous correlation, see [streaming detection](streaming-detection.md).
 

@@ -124,7 +124,7 @@ pub use enrichment::{command_argv_render, command_argv_roles};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};
-pub use input::{EventInputDecoded, InputFormat, parse_line};
+pub use input::{EventInputDecoded, InputFormat, parse_line, parse_line_counted};
 pub use io::webhook::{
     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
     build_webhooks, load_webhooks_file,
