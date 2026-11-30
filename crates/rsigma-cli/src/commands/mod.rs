@@ -1,6 +1,7 @@
 pub(crate) mod backend_build;
 mod backtest;
 mod classify;
+mod completions;
 mod convert;
 mod coverage;
 #[cfg(feature = "daemon")]
@@ -51,6 +52,7 @@ mod visibility;
 pub(crate) use backend_build::{BackendBuildArgs, cmd_build};
 pub(crate) use backtest::{BacktestArgs, apply_backtest_config, cmd_backtest};
 pub(crate) use classify::{ClassifyArgs, cmd_classify};
+pub(crate) use completions::{CompletionsArgs, cmd_completions};
 pub(crate) use convert::{
     ConvertArgs, ListFormatsArgs, cmd_convert, cmd_list_formats, cmd_list_targets,
 };

@@ -4,7 +4,7 @@ description: "Every rsigma command group (engine, rule, backend, pipeline, rules
 
 # CLI Reference
 
-`rsigma` is a single binary that exposes every operation through noun-led command groups: `engine`, `rule`, `backend`, `pipeline`, `hunt`, `taxii`, `mcp`, and `config`. Each subcommand is independent and self-contained; there is no global state. A YAML config file is optional but supported, with strict flag > env > file > default precedence. See the [Configuration Reference](../reference/configuration.md).
+`rsigma` is a single binary that exposes every operation through noun-led command groups: `engine`, `rule`, `backend`, `pipeline`, `hunt`, `taxii`, `mcp`, and `config`, plus the standalone `completions` command. Each subcommand is independent and self-contained; there is no global state. A YAML config file is optional but supported, with strict flag > env > file > default precedence. See the [Configuration Reference](../reference/configuration.md).
 
 `engine daemon` and `pipeline resolve` require the `daemon` Cargo feature; `mcp` requires the `mcp` feature; `taxii sync` and `taxii store` require the `taxii-sync` feature; `hunt run --emit events` requires the `hunt-postgres` feature (`--emit sql` works without it). Prebuilt release archives and the GHCR Docker image are built with `--all-features`, so those commands are present there. Source builds need the matching features enabled.
 
@@ -23,6 +23,7 @@ This reference documents every subcommand with its flag table, verified examples
 | [`mcp`](mcp/serve.md) | `serve` | Run the Model Context Protocol server for agent tooling (`mcp` feature) |
 | [`taxii`](taxii/sync.md) | `sync`, `store` | TAXII collection sync and local bundle import into a STIX store (`taxii-sync` feature) |
 | [`config`](config/init.md) | `init`, `validate`, `show`, `schema`, `path`, `reload` | Scaffold, validate, introspect, and reload the YAML config file |
+| [`completions`](completions.md) | | Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish {{ added "unreleased" }} |
 
 ## Global flags
 
@@ -99,9 +100,10 @@ rsigma
 │   ├── schema                 emit the JSON Schema
 │   ├── path                   list the config files that would be loaded
 │   └── reload                 hot-reload a running daemon (POST /api/v1/reload)
-└── taxii                      (`taxii-sync` feature)
-    ├── sync                   import a TAXII collection into a local store
-    └── store                  import a local STIX bundle file into a store
+├── taxii                      (`taxii-sync` feature)
+│   ├── sync                   import a TAXII collection into a local store
+│   └── store                  import a local STIX bundle file into a store
+└── completions                print a shell completion script
 ```
 
 ## Exit codes
