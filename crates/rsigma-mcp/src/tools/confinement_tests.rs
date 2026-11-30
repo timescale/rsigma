@@ -482,3 +482,213 @@ fn a_multi_ruleset_source_outside_the_root_is_rejected() {
         "{error:?}"
     );
 }
+
+/// The error every path-taking tool returns for `path`, by tool and input.
+/// `file` names the fixture the input expects (a rule, events, enrichers, or
+/// a pipeline).
+fn path_errors(s: &RsigmaMcp, path: &str, file: &str) -> Vec<(String, String)> {
+    let message = |result: Result<serde_json::Value, rmcp::ErrorData>| match result {
+        Ok(value) => format!("accepted: {value}"),
+        Err(error) => error.message.to_string(),
+    };
+    let p = path.to_string();
+    let mut out = Vec::new();
+    let mut push = |tool: &str, result| out.push((tool.to_string(), message(result)));
+    match file {
+        "rule.yml" => {
+            push("parse_rule", s.run_parse_rule(source(&p)));
+            push("lint_rules", s.run_lint_rules(source(&p)));
+            push("author_ads", s.run_author_ads(source(&p)));
+            push(
+                "fix_rules",
+                s.run_fix_rules(FixInput {
+                    yaml: None,
+                    path: Some(p.clone()),
+                    lint_rules: vec![],
+                    write: false,
+                }),
+            );
+            push(
+                "format_rules",
+                s.run_format_rules(FormatInput {
+                    yaml: None,
+                    path: Some(p.clone()),
+                    write: false,
+                }),
+            );
+            push(
+                "list_fields",
+                s.run_list_fields(FieldsInput {
+                    yaml: None,
+                    path: Some(p.clone()),
+                    ruleset: None,
+                    pipelines: vec![],
+                    include_filters: false,
+                }),
+            );
+            push(
+                "validate_rules",
+                block_on(s.run_validate_rules(ValidateInput {
+                    yaml: None,
+                    path: Some(p.clone()),
+                    ruleset: None,
+                    pipelines: vec![],
+                    resolve_sources: false,
+                    fail_level: Default::default(),
+                })),
+            );
+            push(
+                "convert_rules",
+                s.run_convert_rules(ConvertInput {
+                    yaml: None,
+                    path: Some(p.clone()),
+                    ruleset: None,
+                    target: "postgres".to_string(),
+                    format: None,
+                    pipelines: vec![],
+                    options: HashMap::new(),
+                    skip_unsupported: false,
+                }),
+            );
+            let mut input = evaluate();
+            input.yaml = None;
+            input.path = Some(p.clone());
+            push(
+                "evaluate_events path",
+                block_on(s.run_evaluate_events(input)),
+            );
+            push(
+                "tune_rules",
+                s.run_tune_rules(
+                    serde_json::from_value(serde_json::json!({
+                        "path": p, "false_positives": [], "true_positives": [],
+                    }))
+                    .unwrap(),
+                ),
+            );
+            push(
+                "test_exemplars",
+                s.run_test_exemplars(
+                    serde_json::from_value(serde_json::json!({ "path": p })).unwrap(),
+                ),
+            );
+        }
+        "events.ndjson" => {
+            let mut input = evaluate();
+            input.events_path = Some(p.clone());
+            push(
+                "evaluate_events events_path",
+                block_on(s.run_evaluate_events(input)),
+            );
+        }
+        "enrichers.yml" => {
+            let mut input = evaluate();
+            input.enrichers_path = Some(p.clone());
+            push(
+                "evaluate_events enrichers_path",
+                block_on(s.run_evaluate_events(input)),
+            );
+        }
+        _ => {
+            push(
+                "resolve_pipeline",
+                block_on(s.run_resolve_pipeline(ResolvePipelineInput {
+                    pipeline: p.clone(),
+                    resolve_sources: false,
+                })),
+            );
+            push(
+                "list_fields pipelines",
+                s.run_list_fields(FieldsInput {
+                    yaml: Some(VALID_RULE.to_string()),
+                    path: None,
+                    ruleset: None,
+                    pipelines: vec![p.clone()],
+                    include_filters: false,
+                }),
+            );
+            push(
+                "tune_rules pipelines",
+                s.run_tune_rules(
+                    serde_json::from_value(serde_json::json!({
+                        "yaml": VALID_RULE, "pipelines": [p],
+                        "false_positives": [], "true_positives": [],
+                    }))
+                    .unwrap(),
+                ),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_out_of_the_root_hide_whether_files_exist() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new();
+    let s = &fx.server;
+    let outside_name = fx.outside.path().file_name().unwrap().to_string_lossy();
+    symlink(fx.outside.path(), fx.root.path().join("out")).unwrap();
+    std::fs::create_dir(fx.root.path().join("sub")).unwrap();
+    symlink(
+        fx.outside.path().parent().unwrap(),
+        fx.root.path().join("sub").join("up"),
+    )
+    .unwrap();
+
+    for prefix in ["out".to_string(), format!("sub/up/{outside_name}")] {
+        for file in ["rule.yml", "events.ndjson", "enrichers.yml", "pipeline.yml"] {
+            let normalized = |name: &str| -> Vec<(String, String)> {
+                let path = format!("{prefix}/{name}");
+                path_errors(s, &path, file)
+                    .into_iter()
+                    .map(|(tool, error)| (tool, error.replace(&path, "PATH")))
+                    .collect()
+            };
+            let existing = normalized(file);
+            for (tool, error) in &existing {
+                assert!(
+                    error.contains("escapes the configured --rules-dir"),
+                    "{tool} via {prefix}: {error}"
+                );
+            }
+            assert_eq!(existing, normalized("missing.yml"), "{prefix}/{file}");
+            assert_eq!(
+                existing,
+                normalized("missing/deeper.yml"),
+                "{prefix}/{file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn existing_and_missing_files_outside_the_root_fail_alike_in_every_tool() {
+    let fx = Fixture::new();
+    let s = &fx.server;
+    let outside_name = fx.outside.path().file_name().unwrap().to_string_lossy();
+    for file in ["rule.yml", "events.ndjson", "enrichers.yml", "pipeline.yml"] {
+        for prefix in [
+            format!("../{outside_name}"),
+            fx.outside.path().display().to_string(),
+        ] {
+            let normalized = |name: &str| -> Vec<(String, String)> {
+                let path = format!("{prefix}/{name}");
+                path_errors(s, &path, file)
+                    .into_iter()
+                    .map(|(tool, error)| (tool, error.replace(&path, "PATH")))
+                    .collect()
+            };
+            let existing = normalized(file);
+            assert!(
+                existing
+                    .iter()
+                    .all(|(_, error)| error.contains("escapes the configured --rules-dir")),
+                "{existing:?}"
+            );
+            assert_eq!(existing, normalized("missing.yml"), "{prefix}/{file}");
+        }
+    }
+}

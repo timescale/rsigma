@@ -70,7 +70,7 @@ curl -sS http://127.0.0.1:9090/api/v1/correlations
 
 ### `GET /api/v1/correlations/state`
 
-The live per-group window snapshot, the live counterpart of [`engine eval --dump-correlation-state`](../cli/engine/eval.md). Each group reports the current aggregate (`got`) against the `threshold`, whether the condition is currently `met`, the window `entries`, `earliest`/`latest` timestamps, `seconds_to_eviction`, the `last_alert` and `suppression_remaining` (when applicable), and the raw `window` state. Filter with `?id=` (correlation id, name, or title) and `?group=` (substring of the rendered `field=value` key).
+The live per-group window snapshot, the live counterpart of [`engine eval --dump-correlation-state`](../cli/engine/eval.md). With tenancy, both correlation routes list definitions only from the rulesets the reader may see (the unbound ones and those bound to its tenant), and only the reader's groups; an `all_tenants` token sees every ruleset. {{ added "unreleased" }} Each group reports the current aggregate (`got`) against the `threshold`, whether the condition is currently `met`, the window `entries`, `earliest`/`latest` timestamps, `seconds_to_eviction`, the `last_alert` and `suppression_remaining` (when applicable), and the raw `window` state. Filter with `?id=` (correlation id, name, or title) and `?group=` (substring of the rendered `field=value` key).
 
 ```bash
 curl -sS 'http://127.0.0.1:9090/api/v1/correlations/state?group=admin'
@@ -189,6 +189,10 @@ An incident records only a rule *key* per contributing result: the rule id, or t
 - `unique`: exactly one rule carries the key, and `documents` has one entry.
 - `ambiguous`: several loaded rules carry it with differing documentation, and every one is listed. A routed rule set compiles the same rule once per pipeline-set, so this appears when a pipeline rewrites a rule's documentation for one schema but not another.
 - `missing`: no loaded rule carries the key, and `documents` is empty. Expected when the rule set changed while the incident was open.
+
+With [named rulesets](../guide/rulesets.md), a key resolves only against the rulesets that evaluate the incident's tenant: the unbound ones and those bound to that tenant. A tenant's bundle never shows another tenant's overlaid copy of a shared rule, whoever reads it. {{ added "unreleased" }}
+
+The Markdown rendering writes every value from the incident and its rules (identifiers, grouping selectors and values, entities, rule keys, titles, tags, ADS text, and risk entities) as literal text. A character is escaped only where it could start or close Markdown. Line breaks inside a value become spaces, `<` and backticks are always escaped, `&` before an entity name, and other punctuation only where it could open emphasis, a link, an image, an autolink, a heading, a list item, a table, math, or another GitHub Flavored Markdown extension; brackets that could form a link become character references, and code spans use a fence longer than any backtick run in the value. Ordinary identifiers, paths, hashes, dotted field names, and timestamps are written unchanged, so `process_creation`, `match.CommandLine`, and `C:\Windows\System32\cmd.exe` read as they are. A value from an event therefore cannot add structure, links, or HTML to the report. {{ added "unreleased" }}
 
 Risk entities join on the entity type as well as its value, so the user `alice` is never tied to the host `alice`. `matched_on` says which evidence produced the join: `risk_object` when a retained result named the entity in its `risk.objects` enrichment, and `group_key` when the incident retained only references and the join came from its own grouping key. `sources.risk` is `false` when no risk accumulator is configured, which is not the same as an incident with no risk overlap.
 
@@ -326,7 +330,15 @@ curl -sS 'http://127.0.0.1:9090/api/v1/audit?limit=50'
 }
 ```
 
-Retention pruning runs on daemon startup and on every state-save interval (default 30s): rows older than `max_age` (default 720h) are deleted, then the table is trimmed to the newest `max_entries` (default 10000). An optional `sink` emits each record as a JSON line with `on_full=drop` backpressure.
+Retention pruning runs on daemon startup and on every state-save interval (default 30s). Rows older than `max_age` (default 720h) are deleted. Then `max_entries` (default 10000) is shared among principals, where a principal is one token within one tenant (anonymous requests form one principal): each keeps its newest rows up to a common share, the largest at which every principal's rows fit in `max_entries`. A principal with fewer rows than the share keeps them all and passes its unused share on, and the rows left after the even split go to the most recently active principals, so a caller writing far more than `max_entries` evicts only its own rows and the table never holds more than `max_entries`. With more principals than `max_entries`, the `max_entries` most recently active principals keep their newest row each. Rows removed by either rule are counted in `rsigma_audit_evicted_total`, and a count-cap eviction is logged as a warning. {{ added "unreleased" }}
+
+Audited writes are rate limited per token with `daemon.api.audit.rate_limit` (default 600 `requests` per `1m`, with a burst of `requests`; `requests: 0` turns the limit off). A write over the limit is refused with `429` and a `Retry-After` header before its handler runs, counted in `rsigma_audit_rate_limited_total`, and not recorded on its own. Instead, the refusals of one window are recorded as one summary row with `method` and `endpoint` set to `*`, `status` `429`, and a `rejected` count, written when the window ends (or at shutdown). {{ added "unreleased" }}
+
+```json
+{"id": 57, "ts": 1714500060, "method": "*", "endpoint": "*", "token": "a-operator", "tenant": "tenant-a", "status": 429, "rejected": 37}
+```
+
+An optional `sink` emits each record as a JSON line. Lines reach the sink through a bounded queue, so a slow sink drops lines (counted in `rsigma_audit_sink_dropped_total`, with a rate-limited warning) instead of holding API requests; the state database still keeps every row. {{ added "unreleased" }}
 
 ## Dispositions
 
@@ -350,7 +362,7 @@ A record is counted as `rejected`, with the reason in `errors`, when: {{ added "
 - its `rule_id` is not a loaded detection or correlation rule (the rule's id, or its title when it has none);
 - `rule_id`, `fingerprint`, `incident_id`, or `analyst` is over 256 bytes;
 - its `timestamp` is more than 5 minutes in the future (a timestamp up to 5 minutes ahead is placed at ingest time) or older than the rolling window;
-- it would start counting a new `(tenant, rule)` pair while the store already counts `daemon.dispositions.max_rules` (default 10000).
+- it would start counting a rule new to its tenant while that tenant already counts `daemon.dispositions.max_rules` (default 10000) rules, or while the store already counts `daemon.dispositions.max_rules_total` (default 100000) rules across all tenants.
 
 Rejections count in `rsigma_disposition_ingest_errors_total` by reason. An incident-scoped record reads only its own incident, so a batch costs the same however many incidents are open.
 

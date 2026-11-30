@@ -6,7 +6,7 @@ use clap::Args;
 use rsigma_parser::lint::{self, FileLintResult, LintConfig};
 use serde::Deserialize;
 
-use crate::output::{OutputCtx, OutputFormat, Painter};
+use crate::output::{OutputCtx, OutputFormat, Painter, escape_controls};
 
 /// Counts returned by `cmd_lint` so the caller can decide the exit code.
 pub(crate) struct LintCounts {
@@ -373,13 +373,22 @@ fn render_lint_warning(w: &lint::LintWarning, p: &Painter) {
         lint::Severity::Info => (p.blue("info"), p.blue(&format!("[{}]", w.rule))),
         lint::Severity::Hint => (p.dim("hint"), p.dim(&format!("[{}]", w.rule))),
     };
-    println!("  {}{}: {}", severity_label, rule_bracket, w.message);
+    println!(
+        "  {}{}: {}",
+        severity_label,
+        rule_bracket,
+        escape_controls(&w.message)
+    );
     let location = if let Some(span) = &w.span {
         format!("{} (line {})", w.path, span.start_line + 1)
     } else {
         w.path.clone()
     };
-    println!("    {} {}", p.cyan("-->"), p.cyan(&location));
+    println!(
+        "    {} {}",
+        p.cyan("-->"),
+        p.cyan(&escape_controls(&location))
+    );
 }
 
 // ---------------------------------------------------------------------------

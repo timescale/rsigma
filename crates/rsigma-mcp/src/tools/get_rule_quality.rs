@@ -31,7 +31,7 @@ impl RsigmaMcp {
     }
 
     pub(crate) async fn run_get_rule_quality(&self, input: GetRuleQualityInput) -> Value {
-        let mut value = self.daemon_get("/api/v1/dispositions").await;
+        let mut value = self.daemon_get(&["api", "v1", "dispositions"], &[]).await;
         if value.get("ok") != Some(&json!(true)) {
             return value;
         }

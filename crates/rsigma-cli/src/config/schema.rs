@@ -480,6 +480,21 @@ pub(crate) struct AuditPartial {
     /// absent). The SQLite table is always written when audit is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<String>,
+    /// Per-token limit on audited writes. Default: 600 per `1m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<AuditRateLimitPartial>,
+}
+
+/// Per-token limit on audited API writes (`daemon.api.audit.rate_limit`).
+#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
+pub(crate) struct AuditRateLimitPartial {
+    /// Writes each token may make per `per`, also the burst. `0` disables the
+    /// limit. Default: 600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u32>,
+    /// Window length (e.g. `1m`, `30s`). Default: `1m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per: Option<String>,
 }
 
 /// Bearer-token authentication for the daemon API. Token secrets never live
@@ -954,10 +969,16 @@ pub(crate) struct DispositionsPartial {
     /// published (so a single false positive cannot publish a misleading 100%).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_sample: Option<u64>,
-    /// Most `(tenant, rule)` pairs the store counts. A disposition for a new
-    /// pair is refused once it is reached. Default 10000.
+    /// Most rules the store counts for each tenant (and for the untenanted
+    /// set). A disposition for a rule new to a tenant at the ceiling is
+    /// refused. Default 10000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rules: Option<usize>,
+    /// Most rules the store counts across every tenant together. A
+    /// disposition for a new `(tenant, rule)` pair is refused once it is
+    /// reached. Default 100000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rules_total: Option<usize>,
 }
 
 impl Merge for DispositionsPartial {
@@ -969,6 +990,7 @@ impl Merge for DispositionsPartial {
             numerator: over.numerator.or(self.numerator),
             min_sample: over.min_sample.or(self.min_sample),
             max_rules: over.max_rules.or(self.max_rules),
+            max_rules_total: over.max_rules_total.or(self.max_rules_total),
         }
     }
 }

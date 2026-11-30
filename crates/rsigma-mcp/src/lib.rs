@@ -11,10 +11,12 @@
 //! handlers are thin synchronous wrappers over the underlying rsigma crates,
 //! which keeps stdout reserved for the transport (all diagnostics go to stderr).
 
+mod confine;
 mod daemon;
 #[cfg(feature = "http")]
 mod http;
 mod input;
+mod route;
 mod tools;
 
 pub use daemon::{DaemonClient, DaemonConnect, DaemonError};

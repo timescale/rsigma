@@ -78,54 +78,50 @@ fn pointer_segments(path: &str) -> Vec<Segment> {
 
 /// Apply a single [`FixPatch`] to a `yamlpath::Document`, returning a new Document.
 ///
-/// `ReplaceValue` and `Remove` delegate to yamlpatch.
-/// `ReplaceKey` is handled with a custom string-level rename since yamlpatch
-/// has no native "rename key" operation.
+/// Path keys are matched by their decoded text in every YAML scalar style
+/// (plain, single-quoted with `''`, double-quoted with escapes, block scalar
+/// keys), so a quoted key is found exactly and never confused with another key
+/// that has the same text between its quotes. `ReplaceKey` rewrites the key's
+/// exact span. `ReplaceValue`, `ReplaceBool`, and `Remove` delegate to
+/// yamlpatch after the keys on the path are swapped for unique plain
+/// placeholders, which are put back byte for byte afterwards.
 pub fn apply_single_fix_patch(
     doc: &yamlpath::Document,
     patch: &FixPatch,
 ) -> Result<yamlpath::Document, String> {
-    match patch {
-        FixPatch::ReplaceValue { path, new_value } => {
-            let yp = yamlpatch::Patch {
-                route: json_pointer_to_route(path),
-                operation: yamlpatch::Op::Replace(yaml_serde::Value::String(new_value.clone())),
-            };
-            yamlpatch::apply_yaml_patches(doc, &[yp]).map_err(|e| e.to_string())
-        }
-        FixPatch::ReplaceBool { path, new_value } => {
-            let yp = yamlpatch::Patch {
-                route: json_pointer_to_route(path),
-                operation: yamlpatch::Op::Replace(yaml_serde::Value::Bool(*new_value)),
-            };
-            yamlpatch::apply_yaml_patches(doc, &[yp]).map_err(|e| e.to_string())
-        }
-        FixPatch::ReplaceKey { path, new_key } => apply_rename_key(doc, path, new_key),
-        FixPatch::Remove { path } => {
-            let yp = yamlpatch::Patch {
-                route: json_pointer_to_route(path),
-                operation: yamlpatch::Op::Remove,
-            };
-            yamlpatch::apply_yaml_patches(doc, &[yp]).map_err(|e| e.to_string())
-        }
-    }
+    let (path, operation) = match patch {
+        FixPatch::ReplaceValue { path, new_value } => (
+            path,
+            yamlpatch::Op::Replace(yaml_serde::Value::String(new_value.clone())),
+        ),
+        FixPatch::ReplaceBool { path, new_value } => (
+            path,
+            yamlpatch::Op::Replace(yaml_serde::Value::Bool(*new_value)),
+        ),
+        FixPatch::ReplaceKey { path, new_key } => return apply_rename_key(doc, path, new_key),
+        FixPatch::Remove { path } => (path, yamlpatch::Op::Remove),
+    };
+    apply_through_placeholders(doc, path, operation)
 }
 
-/// Rename a YAML key in-place using `query_key_only` to get the exact
-/// byte span of the key, then replacing it in the document source. The new
-/// key is quoted when YAML would not read it back plain.
+/// Rename a YAML key in place: the key the decoded `path` names is located in
+/// the syntax tree and its exact byte span is replaced. The new key is quoted
+/// when YAML would not read it back plain.
 pub fn apply_rename_key(
     doc: &yamlpath::Document,
     path: &str,
     new_key: &str,
 ) -> Result<yamlpath::Document, String> {
-    let route = json_pointer_to_route(path);
-
-    let key_feature = doc
-        .query_key_only(&route)
-        .map_err(|e| format!("route query failed for key rename: {e}"))?;
-
-    let (start, end) = key_feature.location.byte_span;
+    let segments = pointer_segments(path);
+    if !matches!(segments.last(), Some(Segment::Key(_))) {
+        return Err(format!("key rename needs a key path, got `{path}`"));
+    }
+    let spans = keys::key_spans(doc.source(), &segments)?;
+    let (start, end) = spans
+        .last()
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("no key at `{path}`"))?;
     let mut patched = doc.source().to_string();
     patched.replace_range(
         start..end,
@@ -133,6 +129,212 @@ pub fn apply_rename_key(
     );
 
     yamlpath::Document::new(patched).map_err(|e| format!("re-parse after key rename failed: {e}"))
+}
+
+fn apply_through_placeholders(
+    doc: &yamlpath::Document,
+    path: &str,
+    operation: yamlpatch::Op,
+) -> Result<yamlpath::Document, String> {
+    let segments = pointer_segments(path);
+    let spans = keys::key_spans(doc.source(), &segments)?;
+    let source = doc.source();
+    let operation_text = match &operation {
+        yamlpatch::Op::Replace(value) => yaml_serde::to_string(value).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let mut nonce = 0usize;
+    let mut placeholder = || loop {
+        let candidate = format!("rsigma-fix-key-{nonce}");
+        nonce += 1;
+        if !source.contains(&candidate) && !operation_text.contains(&candidate) {
+            return candidate;
+        }
+    };
+
+    let mut swaps: Vec<(usize, usize, String)> = Vec::new();
+    let mut route = Vec::with_capacity(segments.len());
+    for (segment, span) in segments.iter().zip(&spans) {
+        match (segment, span) {
+            (Segment::Index(idx), _) => route.push(Component::Index(*idx)),
+            (Segment::Key(_), Some((start, end))) => {
+                let name = placeholder();
+                route.push(Component::Key(Cow::Owned(name.clone())));
+                swaps.push((*start, *end, name));
+            }
+            (Segment::Key(key), None) => return Err(format!("no key `{key}` at `{path}`")),
+        }
+    }
+
+    let mut swapped = source.to_string();
+    let mut originals = Vec::with_capacity(swaps.len());
+    for (start, end, name) in swaps.iter().rev() {
+        originals.push((name.clone(), source[*start..*end].to_string()));
+        swapped.replace_range(*start..*end, name);
+    }
+    let swapped_doc = yamlpath::Document::new(swapped)
+        .map_err(|e| format!("re-parse after key placeholders failed: {e}"))?;
+    let patched = yamlpatch::apply_yaml_patches(
+        &swapped_doc,
+        &[yamlpatch::Patch {
+            route: Route::from(route),
+            operation,
+        }],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut restored = patched.source().to_string();
+    for (name, original) in &originals {
+        match restored.match_indices(name.as_str()).count() {
+            0 => {}
+            1 => {
+                let at = restored.find(name.as_str()).unwrap_or_default();
+                restored.replace_range(at..at + name.len(), original);
+            }
+            _ => return Err(format!("key placeholder `{name}` was duplicated")),
+        }
+    }
+    yamlpath::Document::new(restored).map_err(|e| format!("re-parse after fix failed: {e}"))
+}
+
+/// Locating mapping keys by their decoded text.
+mod keys {
+    use tree_sitter::Node;
+
+    use super::Segment;
+
+    /// The byte span of the key node for every key segment of `segments`
+    /// (`None` for index segments), walking the syntax tree next to the parsed
+    /// value so each key compares by the string YAML reads, whatever its style.
+    pub(super) fn key_spans(
+        source: &str,
+        segments: &[Segment],
+    ) -> Result<Vec<Option<(usize, usize)>>, String> {
+        let value: yaml_serde::Value =
+            yaml_serde::from_str(source).map_err(|e| format!("YAML parse failed: {e}"))?;
+        let mut parser = tree_sitter::Parser::new();
+        let language: tree_sitter::Language = tree_sitter_yaml::LANGUAGE.into();
+        parser
+            .set_language(&language)
+            .map_err(|e| format!("YAML grammar failed to load: {e}"))?;
+        let tree = parser
+            .parse(source, None)
+            .ok_or_else(|| "YAML syntax tree failed to build".to_string())?;
+        let mut cursor = tree.root_node().walk();
+        let document = tree
+            .root_node()
+            .named_children(&mut cursor)
+            .find(|n| n.kind() == "document")
+            .ok_or_else(|| "no YAML document".to_string())?;
+
+        let mut node = content(document);
+        let mut value = &value;
+        let mut spans = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let current = node.ok_or_else(|| "path runs past the YAML tree".to_string())?;
+            value = untagged(value);
+            match (segment, value) {
+                (Segment::Key(key), yaml_serde::Value::Mapping(map)) => {
+                    let pairs = mapping_pairs(current)?;
+                    if pairs.len() != map.len() {
+                        return Err("YAML mapping does not line up with its syntax tree".into());
+                    }
+                    let (index, entry) = map
+                        .values()
+                        .zip(map.keys())
+                        .enumerate()
+                        .find(|(_, (_, k))| untagged(k).as_str() == Some(key.as_str()))
+                        .map(|(index, (entry, _))| (index, entry))
+                        .ok_or_else(|| format!("no key `{key}`"))?;
+                    let (key_node, value_node) = pairs[index];
+                    let key_node = key_node.ok_or_else(|| format!("key `{key}` has no node"))?;
+                    spans.push(Some((key_node.start_byte(), key_node.end_byte())));
+                    node = value_node.and_then(content);
+                    value = entry;
+                }
+                (Segment::Index(idx), yaml_serde::Value::Sequence(seq)) => {
+                    let items = sequence_items(current)?;
+                    if items.len() != seq.len() {
+                        return Err("YAML sequence does not line up with its syntax tree".into());
+                    }
+                    let item = seq.get(*idx).ok_or_else(|| format!("no item {idx}"))?;
+                    spans.push(None);
+                    node = items[*idx].and_then(content);
+                    value = item;
+                }
+                _ => return Err("path does not match the YAML structure".into()),
+            }
+        }
+        Ok(spans)
+    }
+
+    fn untagged(value: &yaml_serde::Value) -> &yaml_serde::Value {
+        match value {
+            yaml_serde::Value::Tagged(tagged) => untagged(&tagged.value),
+            other => other,
+        }
+    }
+
+    fn is_decoration(node: &Node<'_>) -> bool {
+        matches!(node.kind(), "comment" | "anchor" | "tag") || node.kind().ends_with("_directive")
+    }
+
+    /// The collection or scalar inside a document, node, or pair value.
+    fn content(node: Node<'_>) -> Option<Node<'_>> {
+        let mut node = node;
+        while matches!(node.kind(), "document" | "block_node" | "flow_node") {
+            let mut cursor = node.walk();
+            node = node
+                .named_children(&mut cursor)
+                .find(|child| !is_decoration(child))?;
+        }
+        Some(node)
+    }
+
+    type Pair<'a> = (Option<Node<'a>>, Option<Node<'a>>);
+
+    fn mapping_pairs(node: Node<'_>) -> Result<Vec<Pair<'_>>, String> {
+        let mut cursor = node.walk();
+        match node.kind() {
+            "block_mapping" | "flow_mapping" => Ok(node
+                .named_children(&mut cursor)
+                .filter_map(|child| match child.kind() {
+                    "block_mapping_pair" | "flow_pair" => Some((
+                        child.child_by_field_name("key"),
+                        child.child_by_field_name("value"),
+                    )),
+                    "flow_node" => Some((Some(child), None)),
+                    _ => None,
+                })
+                .collect()),
+            "flow_pair" => Ok(vec![(
+                node.child_by_field_name("key"),
+                node.child_by_field_name("value"),
+            )]),
+            other => Err(format!("expected a YAML mapping, found `{other}`")),
+        }
+    }
+
+    fn sequence_items(node: Node<'_>) -> Result<Vec<Option<Node<'_>>>, String> {
+        let mut cursor = node.walk();
+        match node.kind() {
+            "block_sequence" => Ok(node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "block_sequence_item")
+                .map(|item| {
+                    let mut cursor = item.walk();
+                    item.named_children(&mut cursor)
+                        .find(|child| child.kind() != "comment")
+                })
+                .collect()),
+            "flow_sequence" => Ok(node
+                .named_children(&mut cursor)
+                .filter(|child| matches!(child.kind(), "flow_node" | "flow_pair"))
+                .map(Some)
+                .collect()),
+            other => Err(format!("expected a YAML sequence, found `{other}`")),
+        }
+    }
 }
 
 /// Apply every safe fix from `warnings` to `source`, returning the rewritten
@@ -545,6 +747,113 @@ mod tests {
             assert_eq!(outcome.applied, 1, "{key:?}: {}", outcome.fixed_source);
             assert_eq!(field_names(&outcome.fixed_source), [format!("{key}|[]")]);
         }
+    }
+
+    /// Field keys in every YAML scalar style, with the text they decode to.
+    const KEY_STYLES: &[(&str, &str)] = &[
+        ("plain", "plain"),
+        ("'it''s'", "it's"),
+        ("'a''''b'", "a''b"),
+        ("'back\\slash'", "back\\slash"),
+        ("\"tab\\there\"", "tab\there"),
+        ("\"quote\\\"d\"", "quote\"d"),
+        ("\"uni\\u00e9\"", "uni\u{e9}"),
+        ("\"it's\"", "it's"),
+        ("\"sq''\"", "sq''"),
+    ];
+
+    fn with_modifier(written: &str, modifier: &str) -> String {
+        match written.chars().next() {
+            Some(q @ ('\'' | '"')) => {
+                format!("{}{modifier}{q}", &written[..written.len() - 1])
+            }
+            _ => format!("{written}{modifier}"),
+        }
+    }
+
+    #[test]
+    fn renames_preserve_keys_in_every_scalar_style() {
+        for (written, decoded) in KEY_STYLES {
+            let source = format!(
+                "title: Test\nlogsource:\n    category: test\ndetection:\n    sel:\n        {}: v\n    condition: sel\n",
+                with_modifier(written, "|all")
+            );
+            let outcome = fix_all(&source);
+            assert_eq!(outcome.applied, 1, "{written}: {}", outcome.fixed_source);
+            assert_eq!(
+                field_names(&outcome.fixed_source),
+                [format!("{decoded}|[]")],
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_then_replace_preserves_keys_in_every_scalar_style() {
+        for (written, decoded) in KEY_STYLES {
+            let source = format!(
+                "title: Test\nlogsource:\n    category: test\ndetection:\n    sel:\n        {written}: '*'\n    condition: sel\n"
+            );
+            let outcome = fix_all(&source);
+            assert_eq!(outcome.applied, 1, "{written}: {}", outcome.fixed_source);
+            assert_eq!(
+                field_names(&outcome.fixed_source),
+                [format!("{decoded}|[Exists]")],
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn renames_preserve_explicit_and_flow_keys() {
+        for (key_text, decoded) in [
+            ("? |-\n            blk|all\n        : v", "blk"),
+            ("? 'ex''pl|all'\n        : v", "ex'pl"),
+        ] {
+            let source = format!(
+                "title: Test\nlogsource:\n    category: test\ndetection:\n    sel:\n        {key_text}\n    condition: sel\n"
+            );
+            let outcome = fix_all(&source);
+            assert_eq!(outcome.applied, 1, "{key_text}: {}", outcome.fixed_source);
+            assert_eq!(
+                field_names(&outcome.fixed_source),
+                [format!("{decoded}|[]")]
+            );
+        }
+        let source = "title: Test\nlogsource:\n    category: test\ndetection:\n    sel: {'fl''ow|all': v, other: w}\n    condition: sel\n";
+        let outcome = fix_all(source);
+        assert_eq!(outcome.applied, 1, "{}", outcome.fixed_source);
+        let mut names = field_names(&outcome.fixed_source);
+        names.sort();
+        assert_eq!(names, ["fl'ow|[]", "other|[]"]);
+    }
+
+    #[test]
+    fn value_and_remove_fixes_follow_escaped_keys() {
+        let source = "title: Test\n\"t\\x61gs\":\n    - attack.t1\n    - attack.t1\n'log''source': x\n\"logsource\":\n    \"cat\\x65gory\": WinDows\ndetection:\n    sel:\n        a: b\n    condition: sel\n";
+        let outcome = fix_all(source);
+        assert_eq!(outcome.applied, 2, "{}", outcome.fixed_source);
+        assert_eq!(
+            outcome.fixed_source,
+            "title: Test\n\"t\\x61gs\":\n    - attack.t1\n'log''source': x\n\"logsource\":\n    \"cat\\x65gory\": windows\ndetection:\n    sel:\n        a: b\n    condition: sel\n"
+        );
+    }
+
+    #[test]
+    fn a_rename_never_touches_a_key_with_the_same_raw_text() {
+        // `'a\tb'` holds a backslash and a `t`; `"a\tb"` holds a tab. Both
+        // have the same text between their quotes.
+        let source = "title: Test\nlogsource:\n    category: test\ndetection:\n    sel:\n        'a\\tb|all': [x, y]\n        \"a\\tb|all\": v\n    condition: sel\n";
+        let outcome = fix_all(source);
+        assert_eq!(outcome.applied, 1, "{}", outcome.fixed_source);
+        assert!(
+            outcome.fixed_source.contains("'a\\tb|all': [x, y]"),
+            "{}",
+            outcome.fixed_source
+        );
+        let mut names = field_names(&outcome.fixed_source);
+        names.sort();
+        assert_eq!(names, ["a\tb|[]", "a\\tb|[All]"]);
     }
 
     #[test]

@@ -357,7 +357,7 @@ impl WebhookSink {
             RuntimeError::Permanent(format!(
                 "webhook {}: invalid request: {}",
                 self.id,
-                crate::egress::error_chain(&e)
+                crate::egress::request_error(&e)
             ))
         })?;
         let started = std::time::Instant::now();

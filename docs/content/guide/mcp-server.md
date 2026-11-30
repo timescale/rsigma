@@ -104,7 +104,21 @@ Three registration tiers:
 | `--daemon-url` set | Those 16 plus the six read tools. |
 | `--daemon-url` and `--allow-operate-writes` | Those 22 plus `create_silence` and `post_disposition`. |
 
-`--allow-operate-writes` mirrors `--allow-sigma-cli`: default off, flag beats config (`mcp.allow_operate_writes`). A daemon running API authentication needs `--daemon-token` (or `RSIGMA_MCP_DAEMON_TOKEN`); the token is flag/env-only. A `reader` token covers the six read tools; an `operator` token adds `silences:write` and `dispositions:write` (and `capture:write` when capture is enabled). 401/403 come back as `{ "ok": false }` with a hint naming the flag and the required permission.
+`--allow-operate-writes` mirrors `--allow-sigma-cli`: default off, flag beats config (`mcp.allow_operate_writes`). A daemon running API authentication needs `--daemon-token` (or `RSIGMA_MCP_DAEMON_TOKEN`); the token is flag/env-only. The six read tools need only `incidents:read`, `incident-bundles:read`, `risk:read`, `dispositions:read`, and `silences:read`, so give a read-only bridge a custom role with exactly those rather than the built-in `reader` (`*:read`), which also reads metrics, status, rules, the audit log, the tap, and the detection stream. The write tools add `silences:write` and `dispositions:write` (and `capture:write` when capture is enabled). {{ added "unreleased" }} 401/403 come back as `{ "ok": false }` with a hint naming the flag, the required permission, and the minimal read set.
+
+```yaml
+daemon:
+  api:
+    auth:
+      roles:
+        mcp-bridge: ["incidents:read", "incident-bundles:read", "risk:read", "dispositions:read", "silences:read"]
+      tokens:
+        - name: mcp
+          role: mcp-bridge
+          token_env: RSIGMA_MCP_BRIDGE_TOKEN
+```
+
+`get_incident` and `get_incident_bundle` accept only ids of 1 to 128 ASCII letters, digits, `_`, and `-`, as the daemon reports them; anything else is an input error. Every daemon URL is built from the base path and fixed route segments, so an argument cannot reach another route. A `--daemon-url` with a query or fragment is refused. {{ added "unreleased" }}
 
 `--daemon-ca <PATH>` adds a PEM root CA for a self-signed daemon TLS listener. Unix-socket daemon URLs are unsupported; use TCP loopback.
 
@@ -112,7 +126,7 @@ Three registration tiers:
 
 Against a daemon with tenancy enabled, both write tools take an optional `tenant`. {{ added "0.28.0" }} An `all_tenants` daemon token must send it, or the daemon returns `400`. A tenant-bound token may omit it or send its own tenant; naming another tenant comes back as `{ "ok": false }` with the daemon's `403`.
 
-A bridge acts with the reach of its daemon token, and incident content includes event fields that the monitored sources control, so treat it as untrusted input to the agent. Run one bridge per tenant with a tenant-bound token. A bridge that holds an `all_tenants` token should stay read-only (a `reader` token and no `--allow-operate-writes`), so text injected through one tenant's events cannot lead the agent to silence alerts or post verdicts for another tenant. See [Multi-tenancy](multi-tenancy.md#api-scoping).
+A bridge acts with the reach of its daemon token, and incident content includes event fields that the monitored sources control, so treat it as untrusted input to the agent. Run one bridge per tenant with a tenant-bound token. A bridge that holds an `all_tenants` token should stay read-only (a token with only the read permissions above and no `--allow-operate-writes`), so text injected through one tenant's events cannot lead the agent to silence alerts or post verdicts for another tenant. See [Multi-tenancy](multi-tenancy.md#api-scoping).
 
 A typical triage loop calls `list_incidents` (optionally with `min_level` or `limit`), then `get_incident` or `get_incident_bundle`, then `list_risk_entities` and `get_rule_quality`, then `create_silence` with a TTL and `post_disposition`, and finally `tune_rules` if the verdict is a false positive.
 

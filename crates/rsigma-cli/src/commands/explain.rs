@@ -17,7 +17,9 @@ use rsigma_eval::{
     RuleExplanation, SelectionBranch, apply_pipelines, compile_rule, explain_rule,
 };
 
-use crate::output::{DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, render_json};
+use crate::output::{
+    DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, escape_controls, render_json,
+};
 
 #[derive(Args, Debug)]
 pub(crate) struct ExplainArgs {
@@ -195,7 +197,11 @@ fn render_human(
             .as_deref()
             .map(|id| format!(" ({id})"))
             .unwrap_or_default();
-        println!("{}{}: {verdict}", p.bold(&exp.rule_title), p.dim(&id));
+        println!(
+            "{}{}: {verdict}",
+            p.bold(&escape_controls(&exp.rule_title)),
+            p.dim(&escape_controls(&id))
+        );
         if let Some(diffs) = summaries
             && let Some(d) = diffs.get(i)
         {
@@ -232,7 +238,11 @@ fn render_condition(cond: &ConditionTrace, level: usize, p: &Painter, in_member:
             matched,
             detection,
         } => {
-            println!("{pad}{} {}", marker(p, *matched), p.bold(name));
+            println!(
+                "{pad}{} {}",
+                marker(p, *matched),
+                p.bold(&escape_controls(name))
+            );
             render_detection(detection, level + 1, p, in_member);
         }
         ConditionTrace::And { matched, children } => {
@@ -274,7 +284,7 @@ fn render_branch(b: &SelectionBranch, level: usize, p: &Painter, in_member: bool
         "{}{} {}",
         indent(level),
         marker(p, b.matched),
-        p.bold(&b.name)
+        p.bold(&escape_controls(&b.name))
     );
     render_detection(&b.detection, level + 1, p, in_member);
 }
@@ -376,13 +386,16 @@ fn render_item(item: &ItemTrace, level: usize, p: &Painter, in_member: bool) {
         .unwrap_or_default();
     let reason = format!(" ({})", reason_str(item.reason));
     let actual = match &item.actual {
-        Some(v) if !item.matched => format!("  actual={}", truncate(&compact_json(v), 80)),
+        Some(v) if !item.matched => format!(
+            "  actual={}",
+            escape_controls(&truncate(&compact_json(v), 80))
+        ),
         _ => String::new(),
     };
     println!(
         "{pad}{} {}|{}{}{}{}",
         marker(p, item.matched),
-        field,
+        escape_controls(field),
         kind,
         pattern,
         actual,

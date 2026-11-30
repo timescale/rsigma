@@ -205,7 +205,7 @@ impl TailRenderer {
     fn emit(&mut self, raw_line: &str, value: &serde_json::Value) {
         match &mut self.state {
             RenderState::Json { pretty } => output::render_json(value, *pretty),
-            RenderState::Ndjson => println!("{raw_line}"),
+            RenderState::Ndjson => output::print_json_line(raw_line),
             RenderState::Delimited(writer) => writer.push(&TailRow::from_json(value).row()),
             RenderState::Table(rows) => rows.push(TailRow::from_json(value)),
         }

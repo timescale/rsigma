@@ -20,6 +20,8 @@ use rsigma_runtime::risk::RiskEntityView;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::output::markdown as md;
+
 /// The bundle wire-format version. Bumped when a field is removed or changes
 /// meaning; additive fields do not bump it.
 pub(super) const SCHEMA_VERSION: u32 = 1;
@@ -311,11 +313,17 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
     let mut out = String::new();
     let incident = &bundle.incident;
 
-    out.push_str(&format!("# Incident {}\n\n", incident.incident_id));
-    out.push_str(&format!("- Generated: {}\n", bundle.generated_at));
-    out.push_str(&format!("- State: {}\n", incident.state));
+    out.push_str(&format!(
+        "# Incident {}\n\n",
+        md::inline(&incident.incident_id)
+    ));
+    out.push_str(&format!(
+        "- Generated: {}\n",
+        md::inline(&bundle.generated_at)
+    ));
+    out.push_str(&format!("- State: {}\n", md::inline(incident.state)));
     if let Some(level) = &incident.max_level {
-        out.push_str(&format!("- Highest severity: {level}\n"));
+        out.push_str(&format!("- Highest severity: {}\n", md::inline(level)));
     }
     out.push_str(&format!(
         "- Window: {} to {}\n",
@@ -329,10 +337,12 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
     if let Some(mode) = incident.sample_mode {
         out.push_str(&format!(
             "- Retained samples: {}\n",
-            serde_json::to_value(mode)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default()
+            md::inline(
+                &serde_json::to_value(mode)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            )
         ));
     }
     if incident.bundle_ready == Some(false) {
@@ -343,7 +353,11 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
     if !incident.group_by.is_empty() {
         out.push_str("## Grouping\n\n");
         for (selector, value) in &incident.group_by {
-            out.push_str(&format!("- `{selector}`: {}\n", scalar(value)));
+            out.push_str(&format!(
+                "- {}: {}\n",
+                md::code(selector),
+                md::inline(&scalar(value))
+            ));
         }
         out.push('\n');
     }
@@ -355,9 +369,13 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(scalar)
+                .map(|value| md::inline(&scalar(value)).into_owned())
                 .collect();
-            out.push_str(&format!("- `{selector}`: {}\n", joined.join(", ")));
+            out.push_str(&format!(
+                "- {}: {}\n",
+                md::code(selector),
+                joined.join(", ")
+            ));
         }
         out.push('\n');
     }
@@ -380,7 +398,8 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
                 let entity = &entry.entity;
                 out.push_str(&format!(
                     "### {}: {}\n\n",
-                    entity.entity_type, entity.entity_value
+                    md::inline(&entity.entity_type),
+                    md::inline(&entity.entity_value)
                 ));
                 out.push_str(&format!("- Score: {}\n", entity.score));
                 out.push_str(&format!("- Distinct tactics: {}\n", entity.tactic_count));
@@ -409,8 +428,8 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
 
 fn render_rule(out: &mut String, rule: &BundleRule) {
     out.push_str(&format!(
-        "### `{}` ({} result{})\n\n",
-        rule.key,
+        "### {} ({} result{})\n\n",
+        md::code(&rule.key),
         rule.count,
         if rule.count == 1 { "" } else { "s" }
     ));
@@ -433,12 +452,17 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
     }
 
     for document in &rule.documents {
-        out.push_str(&format!("**{}**\n\n", document.identity.title));
+        out.push_str(&format!("**{}**\n\n", md::inline(&document.identity.title)));
         if let Some(level) = document.level {
             out.push_str(&format!("- Level: {}\n", level.as_str()));
         }
         if !document.tags.is_empty() {
-            out.push_str(&format!("- Tags: {}\n", document.tags.join(", ")));
+            let tags: Vec<String> = document
+                .tags
+                .iter()
+                .map(|tag| md::inline(tag).into_owned())
+                .collect();
+            out.push_str(&format!("- Tags: {}\n", tags.join(", ")));
         }
         out.push('\n');
 
@@ -452,10 +476,15 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
             };
             out.push_str(&format!("*{}*\n\n", heading(section.id)));
             match content {
-                AdsContent::Text(text) => out.push_str(&format!("{text}\n\n")),
+                AdsContent::Text(text) => {
+                    let paragraphs = md::text(text);
+                    if !paragraphs.is_empty() {
+                        out.push_str(&format!("{paragraphs}\n\n"));
+                    }
+                }
                 AdsContent::List(items) => {
                     for item in items {
-                        out.push_str(&format!("- {item}\n"));
+                        out.push_str(&format!("- {}\n", md::inline(item)));
                     }
                     out.push('\n');
                 }

@@ -45,7 +45,7 @@ impl RsigmaMcp {
                 ))
             })?),
         };
-        let mut value = self.daemon_get("/api/v1/incidents").await;
+        let mut value = self.daemon_get(&["api", "v1", "incidents"], &[]).await;
         if value.get("ok") != Some(&json!(true)) {
             return Ok(value);
         }

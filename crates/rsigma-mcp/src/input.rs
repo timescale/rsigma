@@ -1,6 +1,8 @@
 //! Shared input handling for tools that accept inline content xor a file path.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use crate::confine::Confined;
 
 use rmcp::ErrorData as McpError;
 
@@ -36,72 +38,27 @@ pub(crate) fn load_source(
     }
 }
 
-/// Join a possibly-relative tool path onto the optional server root, without
-/// any containment check. Tools must go through [`resolve_confined_path`].
-fn resolve_path(path: &str, root: Option<&Path>) -> PathBuf {
-    let p = Path::new(path);
-    match root {
-        Some(root) if p.is_relative() => root.join(p),
-        _ => p.to_path_buf(),
-    }
-}
-
-/// Resolve and canonicalize a path, confining it to `root` when configured.
-///
-/// Both the root and candidate are canonicalized before containment is checked,
-/// so absolute paths and symlink escapes fail closed.
+/// Resolve and canonicalize a path, confining it to `root` when configured
+/// (see [`confine`](crate::confine::confine)).
 pub(crate) fn resolve_confined_path(path: &str, root: Option<&Path>) -> Result<PathBuf, McpError> {
-    let resolved = resolve_path(path, root);
     let Some(root) = root else {
-        return Ok(resolved);
+        return Ok(PathBuf::from(path));
     };
-    let canonical_root = root.canonicalize().map_err(|error| {
-        McpError::invalid_params(
-            format!("cannot resolve rules dir '{}': {error}", root.display()),
-            None,
-        )
-    })?;
-    let escapes = || {
-        McpError::invalid_params(
+    match crate::confine::confine(path, root) {
+        Confined::Inside(canonical) => Ok(canonical),
+        Confined::Escapes => Err(McpError::invalid_params(
             format!("path '{path}' escapes the configured --rules-dir"),
             None,
-        )
-    };
-    // A missing file outside the root must fail the same way as an existing
-    // one, so callers cannot probe for files outside the root.
-    let lexically_inside = lexically_normalize(&resolved)
-        .zip(lexically_normalize(root))
-        .is_some_and(|(candidate, root)| candidate.starts_with(root));
-    let canonical = match resolved.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(_) if !lexically_inside => return Err(escapes()),
-        Err(error) => {
-            return Err(McpError::invalid_params(
-                format!("cannot read '{}': {error}", resolved.display()),
-                None,
-            ));
-        }
-    };
-    if !canonical.starts_with(&canonical_root) {
-        return Err(escapes());
+        )),
+        Confined::Missing => Err(McpError::invalid_params(
+            format!("cannot read '{path}': no such file or directory"),
+            None,
+        )),
+        Confined::RootUnreadable(error) => Err(McpError::invalid_params(
+            format!("cannot resolve rules dir '{}': {error}", root.display()),
+            None,
+        )),
     }
-    Ok(canonical)
-}
-
-/// Make `path` absolute and collapse `.` and `..` without touching the
-/// filesystem.
-fn lexically_normalize(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in std::path::absolute(path).ok()?.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    Some(out)
 }
 
 /// Reject a directory tree that contains symlinks when a root is configured.
@@ -137,4 +94,71 @@ pub(crate) fn ensure_no_symlinks(dir: &Path, root: Option<&Path>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(result: Result<PathBuf, McpError>) -> String {
+        result.unwrap_err().message.to_string()
+    }
+
+    #[test]
+    fn a_missing_path_inside_the_root_cannot_be_read_without_os_detail() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        for path in [
+            "missing.yml",
+            "sub/missing.yml",
+            "sub/../missing/deeper.yml",
+        ] {
+            assert_eq!(
+                message(resolve_confined_path(path, Some(root.path()))),
+                format!("cannot read '{path}': no such file or directory")
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_path_leaving_the_root_escapes_like_an_existing_one() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(parent.path().join("exists.yml"), "x").unwrap();
+        for name in ["exists.yml", "missing.yml"] {
+            for path in [
+                format!("../{name}"),
+                format!("missing/../../{name}"),
+                parent.path().join(name).display().to_string(),
+            ] {
+                assert_eq!(
+                    message(resolve_confined_path(&path, Some(&root))),
+                    format!("path '{path}' escapes the configured --rules-dir"),
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_root_hides_whether_the_target_exists() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("exists.yml"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        std::os::unix::fs::symlink(parent.path(), root.join("sub/up")).unwrap();
+        for prefix in ["out", "sub/up/outside"] {
+            let error = |name: &str| {
+                let path = format!("{prefix}/{name}");
+                message(resolve_confined_path(&path, Some(&root))).replace(&path, "PATH")
+            };
+            assert_eq!(error("exists.yml"), error("missing.yml"), "{prefix}");
+            assert_eq!(error("exists.yml"), error("missing/deeper.yml"), "{prefix}");
+            assert!(error("missing.yml").contains("escapes"), "{prefix}");
+        }
+    }
 }

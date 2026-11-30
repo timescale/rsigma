@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     body::{Body, Bytes},
@@ -11,6 +12,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use super::audit_limit::AuditRateLimit;
+use super::audit_limit::{RejectedWindow, WriteLimiter};
 use super::auth::AuthIdentity;
 use super::metrics::Metrics;
 use super::store::SqliteStateStore;
@@ -19,6 +22,15 @@ use rsigma_runtime::Sink;
 pub const DEFAULT_MAX_ENTRIES: u64 = 10_000;
 pub const DEFAULT_MAX_AGE: &str = "720h";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 65_536;
+pub const DEFAULT_RATE_LIMIT_REQUESTS: u32 = 600;
+pub const DEFAULT_RATE_LIMIT_PER: &str = "1m";
+
+/// Audit lines waiting for the optional sink. Past this, lines are dropped
+/// (and counted) rather than queued without bound behind a slow sink.
+const SINK_QUEUE: usize = 1024;
+
+/// Seconds between two warnings about dropped sink lines.
+const SINK_DROP_WARN_SECS: i64 = 10;
 
 /// Effective audit-trail settings resolved from config and `--state-db`.
 #[derive(Debug, Clone)]
@@ -27,6 +39,7 @@ pub struct AuditSettings {
     pub max_entries: u64,
     pub max_age: Duration,
     pub max_body_bytes: usize,
+    pub rate_limit: Option<AuditRateLimit>,
     pub sink: Option<String>,
 }
 
@@ -35,6 +48,7 @@ pub struct AuditConfig {
     pub max_entries: u64,
     pub max_age: Duration,
     pub max_body_bytes: usize,
+    pub rate_limit: Option<AuditRateLimit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +65,10 @@ pub struct AuditRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_digest: Option<String>,
     pub status: u16,
+    /// On a rate-limit summary row: how many writes by this token were
+    /// refused with `429` in the window the row closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -58,26 +76,119 @@ pub struct AuditLog {
     store: Arc<SqliteStateStore>,
     config: AuditConfig,
     metrics: Arc<Metrics>,
-    sink: Option<Arc<tokio::sync::Mutex<Sink>>>,
+    sink: Option<tokio::sync::mpsc::Sender<String>>,
+    limiter: Option<Arc<WriteLimiter>>,
+    last_drop_warning: Arc<AtomicI64>,
 }
 
 impl AuditLog {
+    /// Build the audit log. With a sink, lines reach it through a bounded
+    /// queue drained by one task, so a slow sink drops lines instead of
+    /// holding requests.
     pub fn new(
         store: Arc<SqliteStateStore>,
         config: AuditConfig,
         metrics: Arc<Metrics>,
-        sink: Option<Arc<tokio::sync::Mutex<Sink>>>,
+        sink: Option<Sink>,
     ) -> Self {
+        let sink = sink.map(|mut sink| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(SINK_QUEUE);
+            let metrics = metrics.clone();
+            tokio::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    if let Err(e) = sink.send_raw(&line).await {
+                        tracing::warn!(error = %e, "audit sink emission failed");
+                        metrics.audit_write_errors_total.inc();
+                    }
+                }
+            });
+            tx
+        });
+        let limiter = config
+            .rate_limit
+            .map(|limit| Arc::new(WriteLimiter::new(limit)));
         Self {
             store,
             config,
             metrics,
             sink,
+            limiter,
+            last_drop_warning: Arc::new(AtomicI64::new(i64::MIN)),
         }
     }
 
     pub fn max_body_bytes(&self) -> usize {
         self.config.max_body_bytes
+    }
+
+    /// Admit one audited write by `token`, or return how long until it would
+    /// be admitted. A refused write is not recorded on its own: the refusals
+    /// of one window are recorded as one summary row.
+    pub fn admit(&self, token: Option<&str>, tenant: Option<&str>) -> Result<(), Duration> {
+        let Some(limiter) = &self.limiter else {
+            return Ok(());
+        };
+        let (admission, finished) = limiter.admit(token, tenant, Instant::now(), now_ts());
+        if let Some(window) = finished {
+            self.record_rejections(window);
+        }
+        if admission.is_err() {
+            self.metrics.audit_rate_limited_total.inc();
+        }
+        admission
+    }
+
+    fn record_rejections(&self, window: RejectedWindow) {
+        self.record(Self::rejection_record(window));
+    }
+
+    fn rejection_record(window: RejectedWindow) -> AuditRecord {
+        tracing::warn!(
+            token = window.token.as_deref().unwrap_or("anonymous"),
+            tenant = window.tenant.as_deref().unwrap_or(""),
+            rejected = window.rejected,
+            "audited writes refused by the audit rate limit"
+        );
+        AuditRecord {
+            id: None,
+            ts: window.last_ts,
+            method: "*".to_string(),
+            endpoint: "*".to_string(),
+            token: window.token,
+            tenant: window.tenant,
+            payload_digest: None,
+            status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            rejected: Some(window.rejected),
+        }
+    }
+
+    /// Write a summary row for every open window of rate-limited writes and
+    /// wait for the rows to land, so a shutdown does not lose them.
+    pub async fn finish(&self) {
+        let Some(limiter) = &self.limiter else {
+            return;
+        };
+        for window in limiter.finished_windows(Instant::now(), true) {
+            let record = Self::rejection_record(window);
+            match self.store.insert_audit(&record).await {
+                Ok(()) => self.metrics.audit_records_total.inc(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "audit log insert failed");
+                    self.metrics.audit_write_errors_total.inc();
+                }
+            }
+        }
+    }
+
+    /// Write a summary row for every window of rate-limited writes that has
+    /// ended.
+    fn flush_rejections(&self) {
+        let Some(limiter) = &self.limiter else {
+            return;
+        };
+        for window in limiter.finished_windows(Instant::now(), false) {
+            self.record_rejections(window);
+        }
     }
 
     /// Persist (and optionally emit) an audit record without blocking the
@@ -88,17 +199,26 @@ impl AuditLog {
         let store = self.store.clone();
         let metrics = self.metrics.clone();
         let sink = self.sink.clone();
+        let last_drop_warning = self.last_drop_warning.clone();
         tokio::spawn(async move {
             match store.insert_audit(&rec).await {
                 Ok(()) => {
                     metrics.audit_records_total.inc();
                     if let Some(sink) = sink
                         && let Ok(json) = serde_json::to_string(&rec)
+                        && sink.try_send(json).is_err()
                     {
-                        let mut s = sink.lock().await;
-                        if let Err(e) = s.send_raw(&json).await {
-                            tracing::warn!(error = %e, "audit sink emission failed");
-                            metrics.audit_write_errors_total.inc();
+                        metrics.audit_sink_dropped_total.inc();
+                        let now = now_ts();
+                        let last = last_drop_warning.load(Ordering::Relaxed);
+                        if now.saturating_sub(last) >= SINK_DROP_WARN_SECS
+                            && last_drop_warning
+                                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            tracing::warn!(
+                                "audit sink queue full; dropping audit lines for the sink (the state database keeps them)"
+                            );
                         }
                     }
                 }
@@ -123,15 +243,39 @@ impl AuditLog {
             .await
     }
 
+    /// Record finished windows of rate-limited writes, then apply retention:
+    /// `max_age` for every row, and `max_entries` shared among the principals
+    /// (see [`SqliteStateStore::prune_audit`]).
     pub async fn prune(&self) {
+        self.flush_rejections();
         let age_cutoff = now_ts() - self.config.max_age.as_secs() as i64;
-        if let Err(e) = self
+        match self
             .store
             .prune_audit(self.config.max_entries, age_cutoff)
             .await
         {
-            tracing::warn!(error = %e, "audit log prune failed");
-            self.metrics.audit_write_errors_total.inc();
+            Ok(pruned) => {
+                self.metrics
+                    .audit_evicted_total
+                    .with_label_values(&["max_age"])
+                    .inc_by(pruned.by_age);
+                self.metrics
+                    .audit_evicted_total
+                    .with_label_values(&["max_entries"])
+                    .inc_by(pruned.by_count);
+                if pruned.by_count > 0 {
+                    tracing::warn!(
+                        evicted = pruned.by_count,
+                        principals = pruned.principals,
+                        max_entries = self.config.max_entries,
+                        "audit log over max_entries; evicted the oldest rows of the principals over their share"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "audit log prune failed");
+                self.metrics.audit_write_errors_total.inc();
+            }
         }
     }
 }
@@ -217,6 +361,20 @@ fn payload_too_large(max: usize) -> Response {
         .into_response()
 }
 
+fn rate_limited(wait: Duration) -> Response {
+    let retry_after = wait.as_secs().max(1);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after.to_string())],
+        axum::Json(serde_json::json!({
+            "error": "audited write rate limit exceeded",
+            "hint": "this token made more audited writes than daemon.api.audit.rate_limit allows",
+            "retry_after_secs": retry_after,
+        })),
+    )
+        .into_response()
+}
+
 /// The tenant a write affected, set by the handler as a response extension.
 /// The audit row records it when the caller's token has no tenant of its own,
 /// so an `all_tenants` write shows up in that tenant's audit reads.
@@ -265,6 +423,10 @@ pub async fn audit_middleware(
         .and_then(|id| id.tenant.clone())
         .map(|tenant| tenant.as_str().to_string());
 
+    if let Err(wait) = log.admit(token.as_deref(), tenant.as_deref()) {
+        return rate_limited(wait);
+    }
+
     // Records the outcome once we know the status. Digest is `None` for
     // bodyless or rejected requests.
     let emit =
@@ -278,6 +440,7 @@ pub async fn audit_middleware(
                 tenant: tenant.clone().or(target),
                 payload_digest,
                 status,
+                rejected: None,
             });
         };
 

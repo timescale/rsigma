@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, StatusCode, Url};
 use serde_json::{Value, json};
 
 /// Default per-request timeout for daemon calls.
@@ -80,22 +80,44 @@ impl std::error::Error for DaemonError {}
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     client: Client,
-    base: String,
+    base: Url,
+    shown: String,
     token: Option<String>,
 }
+
+/// The permissions the read-only operate tools need, the least a daemon token
+/// for a read-only bridge should carry.
+pub const READ_PERMISSIONS: &str =
+    "incidents:read, incident-bundles:read, risk:read, dispositions:read, silences:read";
 
 impl DaemonClient {
     /// Build a client from [`DaemonConnect`].
     ///
     /// Rejects an empty URL, a non-`http`/`https` scheme (including `unix://`),
+    /// a URL with a query or fragment (every route is built on the base path),
     /// and a CA PEM that `reqwest` cannot parse.
     pub fn connect(connect: &DaemonConnect) -> Result<Self, DaemonError> {
         let url = connect.url.trim();
         if url.is_empty() {
             return Err(DaemonError::Url("daemon URL must not be empty".into()));
         }
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|e| DaemonError::Url(format!("invalid daemon URL '{url}': {e}")))?;
+        let mut parsed = reqwest::Url::parse(url).map_err(|e| {
+            DaemonError::Url(format!(
+                "invalid daemon URL '{}': {e}",
+                rsigma_runtime::egress::display_url(url)
+            ))
+        })?;
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(DaemonError::Url(
+                "the daemon URL must not carry a query or fragment".into(),
+            ));
+        }
+        if parsed.cannot_be_a_base() {
+            return Err(DaemonError::Url("the daemon URL must be a base URL".into()));
+        }
+        if let Ok(mut segments) = parsed.path_segments_mut() {
+            segments.pop_if_empty();
+        }
         match parsed.scheme() {
             "http" | "https" => {}
             "unix" => {
@@ -122,31 +144,62 @@ impl DaemonClient {
             .build()
             .map_err(|e| DaemonError::Build(e.to_string()))?;
 
+        let shown = rsigma_runtime::egress::display_url(parsed.as_str())
+            .trim_end_matches('/')
+            .to_string();
         Ok(Self {
             client,
-            base: url.trim_end_matches('/').to_string(),
+            base: parsed,
+            shown,
             token: connect.token.clone(),
         })
     }
 
-    /// The configured base URL (trailing slash stripped).
+    /// The configured base URL (trailing slash stripped), without any user
+    /// name or password it carries.
     pub fn base_url(&self) -> &str {
-        &self.base
+        &self.shown
     }
 
-    /// `GET` `path` (must start with `/`).
-    pub async fn get(&self, path: &str) -> Value {
-        self.request(Method::GET, path, None).await
+    /// `GET` the route made of `segments` (each one path segment, so an id
+    /// cannot add segments or a query) with the query pairs `query`.
+    pub async fn get(&self, segments: &[&str], query: &[(&str, &str)]) -> Value {
+        self.request(Method::GET, segments, query, None).await
     }
 
-    /// `POST` `path` with a JSON body.
-    pub async fn post(&self, path: &str, body: &Value) -> Value {
-        self.request(Method::POST, path, Some(body)).await
+    /// `POST` a JSON body to the route made of `segments`.
+    pub async fn post(&self, segments: &[&str], body: &Value) -> Value {
+        self.request(Method::POST, segments, &[], Some(body)).await
     }
 
-    async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Value {
-        let url = format!("{}{path}", self.base);
-        let mut req = self.client.request(method.clone(), &url);
+    /// The URL for a route: the base path followed by `segments`, each
+    /// percent-encoded as one segment, then `query`. Parsed back and refused
+    /// unless it names exactly that route, so no segment can reach another
+    /// route.
+    pub fn route_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url, String> {
+        crate::route::route_url(&self.base, segments, query)
+            .ok_or_else(|| "refusing to call a daemon route the request does not name".to_string())
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Value {
+        let url = match self.route_url(segments, query) {
+            Ok(url) => url,
+            Err(error) => {
+                return json!({
+                    "ok": false,
+                    "status": Value::Null,
+                    "error": error,
+                    "hint": "pass the id exactly as the daemon reported it",
+                });
+            }
+        };
+        let mut req = self.client.request(method.clone(), url);
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -154,14 +207,14 @@ impl DaemonClient {
             req = req.json(body);
         }
         match req.send().await {
-            Ok(response) => encode_response(method, path, response).await,
-            Err(e) => transport_error(&self.base, e),
+            Ok(response) => encode_response(method, segments, response).await,
+            Err(e) => transport_error(&self.shown, e),
         }
     }
 }
 
 /// Shape a successful or failed HTTP response as a tool content value.
-async fn encode_response(method: Method, path: &str, response: reqwest::Response) -> Value {
+async fn encode_response(method: Method, segments: &[&str], response: reqwest::Response) -> Value {
     let status = response.status();
     let text = match response.text().await {
         Ok(text) => text,
@@ -191,7 +244,7 @@ async fn encode_response(method: Method, path: &str, response: reqwest::Response
         .and_then(|v| v.get("hint"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| failure_hint(status, &method, path));
+        .unwrap_or_else(|| failure_hint(status, &method, segments));
 
     let mut out = json!({
         "ok": false,
@@ -229,43 +282,33 @@ fn transport_error(base: &str, err: reqwest::Error) -> Value {
     })
 }
 
-fn failure_hint(status: StatusCode, method: &Method, path: &str) -> String {
+fn failure_hint(status: StatusCode, method: &Method, segments: &[&str]) -> String {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             format!(
-                "pass --daemon-token (or RSIGMA_MCP_DAEMON_TOKEN); this route requires {}",
-                required_permission(method, path)
+                "pass --daemon-token (or RSIGMA_MCP_DAEMON_TOKEN); this route requires {}. A read-only bridge needs only {READ_PERMISSIONS}",
+                required_permission(method, segments)
             )
         }
         _ => format!("the daemon returned HTTP {}", status.as_u16()),
     }
 }
 
-fn required_permission(method: &Method, path: &str) -> &'static str {
-    let path = path.split('?').next().unwrap_or(path);
-    match (method, path) {
-        (&Method::GET, "/api/v1/incidents") => "incidents:read",
-        (&Method::GET, p) if incident_detail_path(p) => "incidents:read",
-        (&Method::GET, p) if incident_bundle_path(p) => "incident-bundles:read",
-        (&Method::GET, "/api/v1/risk") => "risk:read",
-        (&Method::GET, "/api/v1/silences") => "silences:read",
-        (&Method::POST, "/api/v1/silences") => "silences:write",
-        (&Method::GET, "/api/v1/dispositions") => "dispositions:read",
-        (&Method::POST, "/api/v1/dispositions") => {
+fn required_permission(method: &Method, segments: &[&str]) -> &'static str {
+    match (method, segments) {
+        (&Method::GET, ["api", "v1", "incidents"] | ["api", "v1", "incidents", _]) => {
+            "incidents:read"
+        }
+        (&Method::GET, ["api", "v1", "incidents", _, "bundle"]) => "incident-bundles:read",
+        (&Method::GET, ["api", "v1", "risk"]) => "risk:read",
+        (&Method::GET, ["api", "v1", "silences"]) => "silences:read",
+        (&Method::POST, ["api", "v1", "silences"]) => "silences:write",
+        (&Method::GET, ["api", "v1", "dispositions"]) => "dispositions:read",
+        (&Method::POST, ["api", "v1", "dispositions"]) => {
             "dispositions:write (and capture:write when capture is enabled)"
         }
         _ => "the permission required by this route",
     }
-}
-
-fn incident_detail_path(path: &str) -> bool {
-    path.strip_prefix("/api/v1/incidents/")
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-}
-
-fn incident_bundle_path(path: &str) -> bool {
-    path.strip_prefix("/api/v1/incidents/")
-        .is_some_and(|rest| rest.ends_with("/bundle"))
 }
 
 /// Bind `router` on an ephemeral loopback port and return its base URL.
@@ -364,7 +407,7 @@ mod tests {
             let url =
                 spawn_stub(Router::new().route("/api/v1/incidents", get(canned_incidents))).await;
             let client = connect_for_test(&url);
-            let value = client.get("/api/v1/incidents").await;
+            let value = client.get(&["api", "v1", "incidents"], &[]).await;
             assert_eq!(value["ok"], true);
             assert_eq!(value["count"], 1);
             assert_eq!(value["incidents"][0]["incident_id"], "inc-1");
@@ -381,7 +424,7 @@ mod tests {
                 token: Some("s3cret".into()),
             })
             .unwrap();
-            let value = client.get("/api/v1/incidents").await;
+            let value = client.get(&["api", "v1", "incidents"], &[]).await;
             assert_eq!(value["ok"], true);
             assert_eq!(value["authorization"], "Bearer s3cret");
         });
@@ -394,7 +437,7 @@ mod tests {
                 spawn_stub(Router::new().route("/api/v1/dispositions", get(dispositions_off)))
                     .await;
             let client = connect_for_test(&url);
-            let value = client.get("/api/v1/dispositions").await;
+            let value = client.get(&["api", "v1", "dispositions"], &[]).await;
             assert_eq!(value["ok"], false);
             assert_eq!(value["status"], 503);
             assert_eq!(value["error"], "dispositions disabled");
@@ -412,12 +455,14 @@ mod tests {
         crate::tools::block_on(async {
             let url = spawn_stub(Router::new().route("/api/v1/incidents", get(unauthorized))).await;
             let client = connect_for_test(&url);
-            let value = client.get("/api/v1/incidents").await;
+            let value = client.get(&["api", "v1", "incidents"], &[]).await;
             assert_eq!(value["ok"], false);
             assert_eq!(value["status"], 401);
             let hint = value["hint"].as_str().unwrap();
             assert!(hint.contains("--daemon-token"));
             assert!(hint.contains("incidents:read"));
+            assert!(hint.contains(READ_PERMISSIONS), "{hint}");
+            assert!(!hint.contains("reader"), "{hint}");
         });
     }
 
@@ -430,7 +475,7 @@ mod tests {
             let url = spawn_stub(Router::new().route("/api/v1/silences", post(echo))).await;
             let client = connect_for_test(&url);
             let value = client
-                .post("/api/v1/silences", &json!({ "id": "sil-1" }))
+                .post(&["api", "v1", "silences"], &json!({ "id": "sil-1" }))
                 .await;
             assert_eq!(value["ok"], true);
             assert_eq!(value["id"], "sil-1");
@@ -441,7 +486,7 @@ mod tests {
     fn unreachable_daemon_is_content_error() {
         crate::tools::block_on(async {
             let client = connect_for_test("http://127.0.0.1:1");
-            let value = client.get("/api/v1/incidents").await;
+            let value = client.get(&["api", "v1", "incidents"], &[]).await;
             assert_eq!(value["ok"], false);
             assert!(value["status"].is_null());
             assert!(
@@ -454,17 +499,111 @@ mod tests {
     }
 
     #[test]
+    fn route_segments_never_reach_another_route() {
+        for base in ["http://127.0.0.1:9090", "http://127.0.0.1:9090/prefix/"] {
+            let client = connect_for_test(base);
+            let mut trimmed = client.base.clone();
+            trimmed.set_path(client.base.path().trim_end_matches('/'));
+            let prefix: Vec<String> = crate::route::decoded_segments(&trimmed);
+            for id in [
+                "a/b", "a\\b", "a?x=1", "a#f", "%2e%2e", "%2F", "a b", ".a", "ü",
+            ] {
+                let url = client
+                    .route_url(
+                        &["api", "v1", "incidents", id, "bundle"],
+                        &[("format", "markdown")],
+                    )
+                    .unwrap_or_else(|e| panic!("{id:?}: {e}"));
+                let mut want = prefix.clone();
+                want.extend(["api", "v1", "incidents", id, "bundle"].map(str::to_string));
+                assert_eq!(crate::route::decoded_segments(&url), want, "{id:?}: {url}");
+                assert_eq!(url.query(), Some("format=markdown"), "{id:?}: {url}");
+                assert!(url.fragment().is_none(), "{id:?}: {url}");
+            }
+            // The URL parser drops tabs and line breaks, so the parsed URL no
+            // longer names the route and is refused.
+            for id in ["..", ".", "", "a\tb", "a\nb", "a\rb"] {
+                assert!(
+                    client
+                        .route_url(&["api", "v1", "incidents", id], &[])
+                        .is_err(),
+                    "{id:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn base_urls_with_a_query_or_fragment_are_refused_and_credentials_hidden() {
+        for url in ["http://127.0.0.1:9090/?x=1", "http://127.0.0.1:9090/#f"] {
+            let err = DaemonClient::connect(&DaemonConnect {
+                url: url.into(),
+                ca_pem: None,
+                token: None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("query or fragment"),
+                "{url}: {err}"
+            );
+        }
+        let client = connect_for_test("http://user:pw@127.0.0.1:1/");
+        assert_eq!(client.base_url(), "http://127.0.0.1:1");
+        let value = crate::tools::block_on(client.get(&["api", "v1", "incidents"], &[]));
+        assert!(!value.to_string().contains("pw"), "{value}");
+    }
+
+    #[test]
+    fn only_the_named_route_is_requested() {
+        use std::sync::{Arc, Mutex};
+        crate::tools::block_on(async {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let record = seen.clone();
+            let router = Router::new().fallback(move |request: Request| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(
+                        request
+                            .uri()
+                            .path_and_query()
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_default(),
+                    );
+                    StatusCode::NOT_FOUND
+                }
+            });
+            let url = spawn_stub(router).await;
+            let client = connect_for_test(&url);
+            for id in ["a?b", "a#b", "a/b", "%2e%2e", "a\\b"] {
+                let value = client.get(&["api", "v1", "incidents", id], &[]).await;
+                assert_eq!(value["status"], 404, "{id:?}: {value}");
+            }
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                [
+                    "/api/v1/incidents/a%3Fb",
+                    "/api/v1/incidents/a%23b",
+                    "/api/v1/incidents/a%2Fb",
+                    "/api/v1/incidents/%252e%252e",
+                    "/api/v1/incidents/a%5Cb",
+                ]
+            );
+        });
+    }
+
+    #[test]
     fn permission_table_covers_operate_routes() {
         assert_eq!(
-            required_permission(&Method::GET, "/api/v1/incidents/abc"),
+            required_permission(&Method::GET, &["api", "v1", "incidents", "abc"]),
             "incidents:read"
         );
         assert_eq!(
-            required_permission(&Method::GET, "/api/v1/incidents/abc/bundle"),
+            required_permission(&Method::GET, &["api", "v1", "incidents", "abc", "bundle"]),
             "incident-bundles:read"
         );
         assert_eq!(
-            required_permission(&Method::POST, "/api/v1/dispositions"),
+            required_permission(&Method::POST, &["api", "v1", "dispositions"]),
             "dispositions:write (and capture:write when capture is enabled)"
         );
     }

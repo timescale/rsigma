@@ -141,7 +141,7 @@ mod http {
                     .ok_or_else(|| format!("HTTP {} redirect has no Location", status.as_u16()))?;
                 current = current
                     .join(location)
-                    .map_err(|error| format!("invalid redirect to {location}: {error}"))?;
+                    .map_err(|error| format!("invalid redirect location: {error}"))?;
                 continue;
             }
             if !status.is_success() {

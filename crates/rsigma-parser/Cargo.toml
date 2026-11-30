@@ -11,7 +11,7 @@ homepage.workspace = true
 
 [features]
 default = ["fix", "fmt"]
-fix = ["dep:yamlpatch", "dep:yamlpath"]
+fix = ["dep:tree-sitter", "dep:tree-sitter-yaml", "dep:yamlpatch", "dep:yamlpath"]
 fmt = ["dep:tree-sitter", "dep:tree-sitter-yaml"]
 schema = ["dep:schemars"]
 

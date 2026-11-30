@@ -201,7 +201,7 @@ Companion CLIs that talk to a running daemon differ in whether they send a beare
 
 ### Audit trail (config-file-only)
 
-When `--state-db` is set, the daemon records control-plane mutations (reload, silences, dispositions, observer resets, and similar) and serves them at `GET /api/v1/audit`. Data-plane ingest is never recorded. Tune or disable with the `daemon.api.audit` block (`enabled`, `max_entries`, `max_age`, `max_body_bytes`, optional `sink`); enabling audit without a state database fails startup. The optional `sink` is a detection-style sink URL that receives audit JSON lines with `on_full=drop` appended when absent; `?format=` is rejected on it. See [HTTP API: Audit trail](../../reference/http-api-state.md#audit-trail).
+When `--state-db` is set, the daemon records control-plane mutations (reload, silences, dispositions, observer resets, and similar) and serves them at `GET /api/v1/audit`. Data-plane ingest is never recorded. Tune or disable with the `daemon.api.audit` block (`enabled`, `max_entries`, `max_age`, `max_body_bytes`, `rate_limit`, optional `sink`); enabling audit without a state database fails startup. `max_entries` is a hard cap shared among principals (one token within one tenant), so one caller over its share evicts only its own rows. `rate_limit` (`requests`, default `600`, `0` turns it off; `per`, default `1m`) refuses a token's audited writes over the limit with `429` and records each window's refusals as one summary row. {{ added "unreleased" }} The optional `sink` is a detection-style sink URL that receives audit JSON lines with `on_full=drop` appended when absent; `?format=` is rejected on it. See [HTTP API: Audit trail](../../reference/http-api-state.md#audit-trail).
 
 ### TLS (requires the `daemon-tls` build feature)
 
@@ -428,7 +428,8 @@ The tuning keys are config-file-only under `daemon.dispositions`:
 | `daemon.dispositions.window` | `30d` | Rolling window over which dispositions are counted. |
 | `daemon.dispositions.numerator` | `fp_only` | Whether benign true positives count toward the ratio numerator: `fp_only` or `fp_and_btp`. |
 | `daemon.dispositions.min_sample` | `5` | Minimum dispositions a rule needs before its ratio is published. |
-| `daemon.dispositions.max_rules` | `10000` | Most `(tenant, rule)` pairs counted. A disposition that would start a new pair past it is rejected; pairs already counted keep counting. Must be at least 1. {{ added "unreleased" }} |
+| `daemon.dispositions.max_rules` | `10000` | Most rules each tenant counts. A disposition for a rule new to a tenant at the cap is rejected; rules already counted keep counting. Must be at least 1. {{ added "unreleased" }} |
+| `daemon.dispositions.max_rules_total` | `100000` | Most rules counted across all tenants. A disposition for a rule new to its tenant is rejected once the store counts this many; rules already counted keep counting. Must be at least `max_rules`. {{ added "unreleased" }} |
 
 See the [Triage Feedback Loop](../../guide/triage-feedback.md) guide.
 

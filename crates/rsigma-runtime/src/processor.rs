@@ -1182,6 +1182,26 @@ impl LogProcessor {
             .collect()
     }
 
+    /// Like [`rule_metadata_batch`](Self::rule_metadata_batch), resolving each
+    /// key only against the rulesets that evaluate events of `tenant`, so one
+    /// tenant's incident is documented from its own rules.
+    pub fn rule_metadata_batch_for_tenant<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+        tenant: Option<&rsigma_eval::TenantId>,
+    ) -> std::collections::BTreeMap<String, rsigma_eval::RuleMetadataLookup> {
+        let snapshot = self.engine.load();
+        let engine = snapshot.read();
+        keys.into_iter()
+            .map(|key| {
+                (
+                    key.to_string(),
+                    engine.rule_metadata_for_tenant(key, tenant),
+                )
+            })
+            .collect()
+    }
+
     /// Runtime placeholder matches that ran out of budget since the
     /// processor was created, across reloads.
     pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {

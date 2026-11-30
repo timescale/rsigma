@@ -234,7 +234,10 @@ Criterion benchmarks live under `crates/<crate>/benches/`. Run them manually:
 cargo bench -p rsigma-eval -- eval
 cargo bench -p rsigma-parser -- parse
 cargo bench -p rsigma-runtime -- runtime_throughput
+cargo bench -p rsigma --bench output_escape
 ```
+
+`output_escape` includes the CLI's std-only output escapers and audit write limiter by source path, because the `rsigma` crate has no library target. {{ added "unreleased" }}
 
 One bench target is not a Criterion suite: `correlation_memory` installs a counting global allocator and reports peak/settled heap for correlation window-state stress scenarios (high-cardinality group keys, long-lived chatty sessions), which Criterion cannot measure. It prints an aligned table and finishes in about half a minute:
 

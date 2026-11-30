@@ -178,7 +178,7 @@ pub use rule_tune::{
 };
 pub use rulesets::{
     CorrelationIntrospection, RouteCounts, RulesetEngines, RulesetEnginesError, RulesetStats,
-    RulesetUnit, UnitEngine,
+    RulesetUnit, UnitEngine, ruleset_admits_tenant, ruleset_visible_to,
 };
 pub use schema::{
     FieldValueConfig, OnUnknown, PredicateOutcome, RouteDecision, RoutingConfig, RoutingPlan,

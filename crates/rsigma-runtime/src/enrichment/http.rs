@@ -38,8 +38,7 @@ use super::{
     render_enricher_template_url, sanitize_header_value,
 };
 use crate::egress::{
-    EgressPolicy, ProxyRoutes, default_egress_policy, egress_client_builder, error_chain,
-    send_checked,
+    EgressPolicy, ProxyRoutes, default_egress_policy, egress_client_builder, send_checked,
 };
 use crate::metrics::{MetricsHook, NoopMetrics};
 use crate::sources::MAX_SOURCE_RESPONSE_BYTES;
@@ -414,7 +413,7 @@ impl Enricher for HttpEnricher {
         }
         let req = req.build().map_err(|e| EnrichError {
             enricher_id: self.id.clone(),
-            kind: EnrichErrorKind::Fetch(error_chain(&e)),
+            kind: EnrichErrorKind::Fetch(crate::egress::request_error(&e)),
         })?;
         let resp = self.client.send(req).await.map_err(|e| EnrichError {
             enricher_id: self.id.clone(),
@@ -481,7 +480,7 @@ async fn read_body_capped(
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| EnrichError {
         enricher_id: enricher_id.to_string(),
-        kind: EnrichErrorKind::Fetch(format!("body read: {e}")),
+        kind: EnrichErrorKind::Fetch(format!("body read: {}", crate::egress::request_error(&e))),
     })? {
         if buf.len() + chunk.len() > max_bytes {
             return Err(EnrichError {

@@ -42,7 +42,10 @@ pub async fn resolve_nats_initial(
 
     let client = connect.connect_to(url).await.map_err(|e| SourceError {
         source_id: String::new(),
-        kind: SourceErrorKind::Fetch(format!("failed to connect to NATS at {url}: {e}")),
+        kind: SourceErrorKind::Fetch(format!(
+            "failed to connect to NATS at {}: {e}",
+            crate::egress::display_url(url)
+        )),
     })?;
 
     let mut sub = client

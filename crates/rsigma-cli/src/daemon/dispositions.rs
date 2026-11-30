@@ -304,7 +304,26 @@ impl DispositionState {
                         source,
                         "rule_cap",
                         format!(
-                            "the disposition store already counts {max} (tenant, rule) pairs; raise daemon.dispositions.max_rules"
+                            "the disposition store already counts {max} rules for this tenant; raise daemon.dispositions.max_rules"
+                        ),
+                        summary,
+                    );
+                }
+                IngestOutcome::TotalRuleCapReached => {
+                    let max = self
+                        .store
+                        .read()
+                        .map(|s| s.config().max_rules_total)
+                        .unwrap_or_default();
+                    tracing::warn!(
+                        max_rules_total = max,
+                        "disposition store is at daemon.dispositions.max_rules_total; new rules are refused"
+                    );
+                    self.reject(
+                        source,
+                        "rule_cap_total",
+                        format!(
+                            "the disposition store already counts {max} rules across all tenants; raise daemon.dispositions.max_rules_total"
                         ),
                         summary,
                     );
@@ -787,6 +806,35 @@ mod tests {
             summary.errors
         );
         assert_eq!(state.metrics.disposition_tracked_rules.get(), 2);
+    }
+
+    #[test]
+    fn rules_past_max_rules_total_are_refused_with_their_own_reason() {
+        let metrics = Arc::new(Metrics::new());
+        let alert_state = Arc::new(RwLock::new(AlertPipelineState::default()));
+        let config = DispositionConfig {
+            min_sample: 1,
+            max_rules: 10,
+            max_rules_total: 2,
+            ..Default::default()
+        };
+        let state = DispositionState::new(config, metrics, alert_state);
+        let body = r#"[{"rule_id":"a","verdict":"true_positive"},{"rule_id":"b","verdict":"true_positive"},{"rule_id":"c","verdict":"true_positive"}]"#;
+        let summary = state.ingest(body, "api").unwrap();
+        assert_eq!((summary.accepted, summary.rejected), (2, 1));
+        assert!(
+            summary.errors[0].contains("max_rules_total"),
+            "{:?}",
+            summary.errors
+        );
+        assert_eq!(
+            state
+                .metrics
+                .disposition_ingest_errors_total
+                .with_label_values(&["rule_cap_total"])
+                .get(),
+            1
+        );
     }
 
     #[test]

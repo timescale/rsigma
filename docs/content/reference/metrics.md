@@ -39,6 +39,9 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_api_auth_failures_total` | counter | `reason` (`unauthorized`, `forbidden`) | API requests rejected by [bearer-token authentication](http-api.md#authentication): `unauthorized` is a missing or unrecognized token, `forbidden` a recognized token without the required permission. Each label value surfaces after its first rejection. Stays absent while authentication is disabled. |
 | `rsigma_audit_records_total` | counter | none | Control-plane API calls recorded in the [audit trail](http-api-state.md#audit-trail). Stays absent when audit is disabled (no `--state-db`). |
 | `rsigma_audit_write_errors_total` | counter | none | Audit trail SQLite insert or optional sink emission failures. |
+| `rsigma_audit_evicted_total` | counter | `reason` (`max_age`, `max_entries`) | Audit trail rows removed by retention: `max_age` for rows past the age limit, `max_entries` for rows past their principal's share of the row cap. Both label values are present from the first scrape. {{ added "unreleased" }} |
+| `rsigma_audit_rate_limited_total` | counter | none | Audited API writes refused with `429` by the per-token `daemon.api.audit.rate_limit`. {{ added "unreleased" }} |
+| `rsigma_audit_sink_dropped_total` | counter | none | Audit lines not sent to `daemon.api.audit.sink` because its queue was full. The state database still keeps them. {{ added "unreleased" }} |
 | `rsigma_uptime_seconds` | gauge | none | Daemon uptime in seconds. |
 | `rsigma_input_queue_depth` | gauge | none | Events currently buffered in the source→engine channel. Tracked for every input, including the HTTP and OTLP push receivers. |
 | `rsigma_output_queue_depth` | gauge | none | Results currently buffered in the engine→sink channel. |
@@ -262,8 +265,8 @@ Exposed when the triage feedback loop is enabled (`daemon.dispositions.enabled: 
 | `rsigma_rule_false_positive_ratio` | gauge | `rule_title` | Per-rule false-positive ratio over the rolling window. Absent until the rule reaches `min_sample` dispositions. With tenancy enabled, the ratio sums the rule's dispositions across tenants; per-tenant ratios are in `GET /api/v1/dispositions`. {{ added "0.28.0" }} |
 | `rsigma_dispositions_total` | counter | `rule_title`, `verdict` | Analyst dispositions counted, by rule and verdict (`true_positive`, `false_positive`, `benign_true_positive`). |
 | `rsigma_disposition_ingest_total` | counter | `source`, `result` | Ingest outcomes by source (`api`, `file`, `http`, `nats`) and result (`accepted`, `duplicate`, `rejected`). |
-| `rsigma_disposition_ingest_errors_total` | counter | `reason` | Ingest errors by reason (`parse`, `validation`). `unknown_rule` counts a record whose `rule_id` is not a loaded rule, `rule_cap` one refused at `daemon.dispositions.max_rules`, and `batch_size` a request over 1000 records. {{ added "unreleased" }} |
-| `rsigma_disposition_tracked_rules` | gauge | none | `(tenant, rule)` pairs the disposition store counts, against `daemon.dispositions.max_rules`. {{ added "unreleased" }} |
+| `rsigma_disposition_ingest_errors_total` | counter | `reason` | Ingest errors by reason (`parse`, `validation`). `unknown_rule` counts a record whose `rule_id` is not a loaded rule, `rule_cap` one refused at its tenant's `daemon.dispositions.max_rules`, `rule_cap_total` one refused at `daemon.dispositions.max_rules_total`, and `batch_size` a request over 1000 records. {{ added "unreleased" }} |
+| `rsigma_disposition_tracked_rules` | gauge | none | Rules the disposition store counts across all tenants, against `daemon.dispositions.max_rules_total`; each tenant counts at most `daemon.dispositions.max_rules`. {{ added "unreleased" }} |
 
 ## Verdict-driven capture (8 metrics)
 

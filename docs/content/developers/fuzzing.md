@@ -4,7 +4,7 @@ description: "How RSigma is fuzzed: the cargo-fuzz harness inventory, the weekly
 
 # Fuzzing
 
-The workspace ships 60 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 54 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
+The workspace ships 65 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 59 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
 
 ## Harness inventory
 
@@ -41,6 +41,11 @@ The workspace ships 60 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuz
 | `fuzz_template_expand` | The `${source.X}` template expander. Invariant: a string source value spliced into a variable parses back as Sigma text equal to the value with no wildcard, and a source with `wildcards: true` passes it through unchanged. {{ added "unreleased" }} | 4096 |
 | `fuzz_include_parse` | Include-directive resolution. | 8192 |
 | `fuzz_http_response` | The dynamic-pipeline HTTP-response parsing path. | 65536 |
+| `fuzz_fix_key_rename` | `rule lint --fix` key renames across YAML scalar styles: a field key written plain, single-quoted, double-quoted with escapes, or as an explicit `? ` key with a redundant `\|all` must be fixed and read back with the same field name. The first byte selects the style. Seeds in `fuzz/corpus/fuzz_fix_key_rename/` cover escaped quotes, tabs, non-ASCII names, and YAML syntax in keys. {{ added "unreleased" }} | 512 |
+| `fuzz_terminal_escape` | The terminal escapers behind `table`, `csv`, and `tsv` cells and JSON on a terminal: escaped text holds no character a terminal acts on, clean text is unchanged, the fast scan agrees with a char-by-char check, and escaped JSON reads back the same value. Seeds in `fuzz/corpus/fuzz_terminal_escape/` cover ANSI, OSC, C1, bidirectional, and separator characters. {{ added "unreleased" }} | 4096 |
+| `fuzz_markdown_escape` | The Markdown escaper behind incident bundles, `rule doc`, and the scorecard report: with every GitHub Flavored Markdown extension enabled, an escaped value parses back to one list item, labelled item, heading, bold span, or table cell holding one text run with the original text, a code span with that text, or plain paragraphs with the original lines. Seeds in `fuzz/corpus/fuzz_markdown_escape/` cover headings, links, images, HTML, backtick runs, autolinks, mentions, emoji shortcodes, math, footnotes, wikilinks, lists, tables, the other extension delimiters, a leading byte order mark, and controls. {{ added "unreleased" }} | 2048 |
+| `fuzz_mcp_confine` | MCP `--rules-dir` confinement over a fixed tree with a symlink out of the root and one back to its parent: a path that resolves inside stays inside, and behind any path, a file that exists only outside and a name that exists nowhere get the same answer. Unix only. {{ added "unreleased" }} | 512 |
+| `fuzz_incident_route` | The MCP daemon client's incident id check and route builder: an accepted id builds only its own incident and bundle routes, and any accepted segment comes back as exactly one path segment with the query unchanged on the base's origin. The input is `<base path>\n<segment>\n<query value>`. {{ added "unreleased" }} | 1024 |
 | `fuzz_lint_fix` | Linter auto-fix application and reparsing. Not in the weekly matrix; run manually. Seeds in `fuzz/seeds/fuzz_lint_fix/` cover `expand_without_placeholder` fixes and escaped percent signs. {{ added "unreleased" }} | (default) |
 | `fuzz_scorecard_promtext` | Detection scorecard Prometheus text parser. Not in the weekly matrix; run manually. | (default) |
 | `fuzz_disposition_record` | Disposition record parsing. Not in the weekly matrix; run manually. | (default) |

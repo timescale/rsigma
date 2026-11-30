@@ -34,16 +34,22 @@ impl RsigmaMcp {
         input: GetIncidentInput,
     ) -> Result<Value, McpError> {
         let id = validate_incident_id(&input.id)?;
-        Ok(self.daemon_get(&format!("/api/v1/incidents/{id}")).await)
+        Ok(self.daemon_get(&["api", "v1", "incidents", id], &[]).await)
     }
 }
 
+/// Accept only the characters a daemon incident id is made of (see
+/// [`is_incident_id`](crate::route::is_incident_id)), so an id can only ever
+/// name an incident.
 pub(crate) fn validate_incident_id(id: &str) -> Result<&str, McpError> {
+    use crate::route::{MAX_INCIDENT_ID_LEN, is_incident_id};
     if id.is_empty() {
         return Err(invalid("`id` must not be empty"));
     }
-    if id.contains('/') {
-        return Err(invalid("`id` must not contain '/'"));
+    if !is_incident_id(id) {
+        return Err(invalid(format!(
+            "`id` must be 1 to {MAX_INCIDENT_ID_LEN} ASCII letters, digits, '_', or '-', as the daemon reports it"
+        )));
     }
     Ok(id)
 }
@@ -115,6 +121,46 @@ mod tests {
             assert_eq!(value["status"], 404);
             assert_eq!(value["error"], "no such open incident");
         });
+    }
+
+    /// Ids that could reach another route if they were put into a URL as
+    /// written.
+    pub(crate) const HOSTILE_IDS: &[&str] = &[
+        "..",
+        ".",
+        "../risk",
+        "inc-1/bundle",
+        "a\\b",
+        "a?tenant=other",
+        "a#frag",
+        "%2e%2e",
+        "%2F",
+        "a%20b",
+        "a\tb",
+        "a\nb",
+        "a b",
+        "inc-1;x",
+        "ïnc",
+    ];
+
+    #[test]
+    fn ids_outside_the_incident_id_charset_are_input_errors() {
+        let handler = operate_handler("http://127.0.0.1:9", false);
+        for id in HOSTILE_IDS
+            .iter()
+            .copied()
+            .chain([&"x".repeat(129) as &str])
+        {
+            let err = block_on(handler.run_get_incident(GetIncidentInput { id: id.into() }))
+                .expect_err(id);
+            assert!(
+                format!("{err:?}").contains("ASCII letters"),
+                "{id:?}: {err:?}"
+            );
+        }
+        assert!(validate_incident_id(&"a".repeat(128)).is_ok());
+        assert!(validate_incident_id("f8bcd62a829b1126").is_ok());
+        assert!(validate_incident_id("inc_1-A").is_ok());
     }
 
     #[test]

@@ -1208,7 +1208,8 @@ fn resolve_audit_settings(
     has_state_db: bool,
 ) -> daemon::audit::AuditSettings {
     use daemon::audit::{
-        AuditSettings, DEFAULT_MAX_AGE, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ENTRIES,
+        AuditRateLimit, AuditSettings, DEFAULT_MAX_AGE, DEFAULT_MAX_BODY_BYTES,
+        DEFAULT_MAX_ENTRIES, DEFAULT_RATE_LIMIT_PER, DEFAULT_RATE_LIMIT_REQUESTS,
     };
 
     let partial = base
@@ -1238,12 +1239,29 @@ fn resolve_audit_settings(
         .and_then(|a| a.max_body_bytes)
         .unwrap_or(DEFAULT_MAX_BODY_BYTES as u64) as usize;
     let sink = partial.and_then(|a| a.sink.clone());
+    let rate_limit = partial.and_then(|a| a.rate_limit.as_ref());
+    let requests = rate_limit
+        .and_then(|r| r.requests)
+        .unwrap_or(DEFAULT_RATE_LIMIT_REQUESTS);
+    let per_str = rate_limit
+        .and_then(|r| r.per.clone())
+        .unwrap_or_else(|| DEFAULT_RATE_LIMIT_PER.to_string());
+    let per = humantime::parse_duration(&per_str).unwrap_or_else(|e| {
+        eprintln!("Invalid daemon.api.audit.rate_limit.per '{per_str}': {e}");
+        process::exit(exit_code::CONFIG_ERROR);
+    });
+    if requests > 0 && per.is_zero() {
+        eprintln!("daemon.api.audit.rate_limit.per must be greater than zero");
+        process::exit(exit_code::CONFIG_ERROR);
+    }
+    let rate_limit = (requests > 0).then_some(AuditRateLimit { requests, per });
 
     AuditSettings {
         enabled,
         max_entries,
         max_age,
         max_body_bytes,
+        rate_limit,
         sink,
     }
 }
@@ -1445,6 +1463,15 @@ fn resolve_disposition_settings(
         eprintln!("daemon.dispositions.max_rules must be greater than zero");
         process::exit(exit_code::CONFIG_ERROR);
     }
+    let max_rules_total = d
+        .and_then(|d| d.max_rules_total)
+        .unwrap_or(config::defaults::DISPOSITIONS_MAX_RULES_TOTAL);
+    if max_rules_total < max_rules {
+        eprintln!(
+            "daemon.dispositions.max_rules_total ({max_rules_total}) must be at least daemon.dispositions.max_rules ({max_rules})"
+        );
+        process::exit(exit_code::CONFIG_ERROR);
+    }
 
     daemon::server::DispositionSettings {
         enabled,
@@ -1454,6 +1481,7 @@ fn resolve_disposition_settings(
             numerator,
             min_sample,
             max_rules,
+            max_rules_total,
             ..Default::default()
         },
     }

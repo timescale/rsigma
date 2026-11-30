@@ -1587,7 +1587,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let sink = if let Some(ref spec) = config.audit.sink {
             let spec = super::audit::audit_sink_spec(spec);
             let (sink, _on_full) = build_sink(&spec, config.pretty, SinkRole::Audit, &config).await;
-            Some(Arc::new(tokio::sync::Mutex::new(sink)))
+            Some(sink)
         } else {
             None
         };
@@ -1597,6 +1597,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 max_entries: config.audit.max_entries,
                 max_age: config.audit.max_age,
                 max_body_bytes: config.audit.max_body_bytes,
+                rate_limit: config.audit.rate_limit,
             },
             metrics.clone(),
             sink,
@@ -2358,11 +2359,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>),
                         ),
                     };
-                    tracing::info!(url = url, subject = subject, "NATS source started");
+                    tracing::info!(
+                        url = %rsigma_runtime::egress::display_url(&url),
+                        subject = subject,
+                        "NATS source started"
+                    );
                     Some(h)
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, url = url, "Failed to connect NATS source");
+                    tracing::error!(
+                        error = %e,
+                        url = %rsigma_runtime::egress::display_url(&url),
+                        "Failed to connect NATS source"
+                    );
                     std::process::exit(crate::exit_code::CONFIG_ERROR);
                 }
             }
@@ -3520,6 +3529,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         tracing::debug!("Ack task finished");
     }
 
+    if let Some(audit) = audit_for_save.as_ref() {
+        audit.finish().await;
+    }
+
     // Save state on shutdown. After a drain timeout the ack task may still be
     // advancing the position; `capture` reads it before exporting, so the
     // saved position never runs ahead of the snapshots.
@@ -4145,7 +4158,11 @@ async fn build_sink(
         nats_cfg.url = url.clone();
         return match rsigma_runtime::NatsSink::connect(&nats_cfg, &subject).await {
             Ok(nats_sink) => {
-                tracing::info!(url = url, subject = subject, "NATS sink started");
+                tracing::info!(
+                    url = %rsigma_runtime::egress::display_url(&url),
+                    subject = subject,
+                    "NATS sink started"
+                );
                 (
                     Sink::Nats(Box::new(
                         nats_sink
@@ -4157,7 +4174,11 @@ async fn build_sink(
                 )
             }
             Err(e) => {
-                tracing::error!(error = %e, url = url, "Failed to connect NATS sink");
+                tracing::error!(
+                    error = %e,
+                    url = %rsigma_runtime::egress::display_url(&url),
+                    "Failed to connect NATS sink"
+                );
                 std::process::exit(crate::exit_code::CONFIG_ERROR);
             }
         };
@@ -4535,9 +4556,7 @@ async fn list_rules(
     if let Some(tenant) = &tenant
         && ruleset_mode
     {
-        rulesets.retain(|ruleset| {
-            ruleset.tenants.is_empty() || ruleset.tenants.iter().any(|t| t == tenant)
-        });
+        rulesets.retain(|ruleset| rsigma_eval::ruleset_visible_to(&ruleset.tenants, Some(tenant)));
         // Counts and bindings describe only what this tenant can see, so a
         // shared binding does not reveal the other tenants it names.
         for ruleset in &mut rulesets {
@@ -4739,7 +4758,9 @@ async fn get_incident_bundle(
     // Each component is read in turn and released before the next is taken, so
     // assembling a bundle can never hold two of the daemon's locks at once.
     let keys: Vec<&str> = incident.rule_counts.keys().map(String::as_str).collect();
-    let metadata = state.processor.rule_metadata_batch(keys);
+    let metadata = state
+        .processor
+        .rule_metadata_batch_for_tenant(keys, incident.tenant_id.as_ref());
 
     let risk_snapshot = state.risk_swap.load_full();
     let risk = risk_snapshot
@@ -4851,28 +4872,11 @@ async fn list_correlations(
         Ok(tenant) => tenant,
         Err(response) => return response,
     };
-    let mut correlations = state
+    let correlations = state
         .processor
         .introspect_correlations_for_tenant(None, None, tenant.as_ref())
         .map(|s| s.correlations)
         .unwrap_or_default();
-    if let Some(tenant) = &tenant {
-        let allowed: std::collections::HashSet<String> = state
-            .processor
-            .ruleset_stats()
-            .into_iter()
-            .filter(|ruleset| {
-                ruleset.tenants.is_empty() || ruleset.tenants.iter().any(|t| t == tenant)
-            })
-            .map(|ruleset| ruleset.name.to_string())
-            .collect();
-        correlations.retain(|correlation| {
-            correlation
-                .ruleset
-                .as_deref()
-                .is_none_or(|ruleset| allowed.contains(ruleset))
-        });
-    }
     let count = correlations.len();
     Json(serde_json::json!({ "correlations": correlations, "count": count })).into_response()
 }

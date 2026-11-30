@@ -140,7 +140,10 @@ where
 
     let request = request.build().map_err(|e| SourceError {
         source_id: String::new(),
-        kind: SourceErrorKind::Fetch(format!("invalid HTTP request: {e}")),
+        kind: SourceErrorKind::Fetch(format!(
+            "invalid HTTP request: {}",
+            crate::egress::request_error(&e)
+        )),
     })?;
     let response = send_checked(client, request, *policy, routes)
         .await
@@ -200,7 +203,10 @@ async fn read_body_capped(
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| SourceError {
         source_id: String::new(),
-        kind: SourceErrorKind::Fetch(format!("failed to read response chunk: {e}")),
+        kind: SourceErrorKind::Fetch(format!(
+            "failed to read response chunk: {}",
+            crate::egress::request_error(&e)
+        )),
     })? {
         if buf.len() + chunk.len() > max_bytes {
             return Err(SourceError {

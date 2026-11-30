@@ -17,7 +17,7 @@ impl RsigmaMcp {
     }
 
     pub(crate) async fn run_list_silences(&self) -> Value {
-        self.daemon_get("/api/v1/silences").await
+        self.daemon_get(&["api", "v1", "silences"], &[]).await
     }
 }
 

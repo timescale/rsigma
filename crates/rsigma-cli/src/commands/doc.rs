@@ -477,12 +477,13 @@ fn render_markdown(shown: &[&RuleDoc], ctx: &OutputCtx) {
 }
 
 fn markdown_for(doc: &RuleDoc) -> String {
+    use crate::output::markdown as md;
     use std::fmt::Write;
     let rule = &doc.rule;
     let mut s = String::new();
-    let _ = writeln!(s, "# {}\n", rule.title);
+    let _ = writeln!(s, "# {}\n", md::inline(&rule.title));
     if let Some(status) = &doc.status {
-        let _ = writeln!(s, "- **Status:** {status}");
+        let _ = writeln!(s, "- **Status:** {}", md::inline(status));
     }
     if let Some(level) = rule.level {
         let _ = writeln!(s, "- **Level:** {}", level.as_str());
@@ -510,13 +511,14 @@ fn markdown_for(doc: &RuleDoc) -> String {
 }
 
 fn render_content_md(content: &AdsContent) -> String {
+    use crate::output::markdown as md;
     use std::fmt::Write;
     match content {
-        AdsContent::Text(t) => format!("{t}\n"),
+        AdsContent::Text(t) => format!("{}\n", md::text(t)),
         AdsContent::List(items) => {
             let mut s = String::new();
             for item in items {
-                let _ = writeln!(s, "- {item}");
+                let _ = writeln!(s, "- {}", md::inline(item));
             }
             s
         }

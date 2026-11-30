@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS rsigma_audit_log (
     token TEXT,
     tenant TEXT,
     payload_digest TEXT,
-    status INTEGER NOT NULL
+    status INTEGER NOT NULL,
+    rejected INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_rsigma_audit_ts ON rsigma_audit_log(ts);
 CREATE TABLE IF NOT EXISTS rsigma_watchlist_indicators (
@@ -127,7 +128,12 @@ fn expected_definitions() -> std::collections::HashMap<String, Vec<String>> {
     }
     if let Some(forms) = expected.get_mut("rsigma_audit_log") {
         let old = normalize_sql(AUDIT_LOG_WITHOUT_TENANT);
-        forms.push(append(&old, "tenant text"));
+        let current = forms[0].clone();
+        let without_rejected = current.replace(",rejected integer", "");
+        let migrated = append(&old, "tenant text");
+        forms.push(without_rejected);
+        forms.push(append(&migrated, "rejected integer"));
+        forms.push(migrated);
         forms.push(old);
     }
     expected
@@ -215,6 +221,43 @@ fn refuse_linked_sidecars(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Rows an audit prune removed, and how many principals had records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuditPrune {
+    /// Rows older than `max_age`.
+    pub by_age: u64,
+    /// Rows past a principal's share of `max_entries`.
+    pub by_count: u64,
+    /// Principals (token within tenant) with records after the age prune.
+    pub principals: usize,
+}
+
+/// How `max_entries` rows are shared among principals with `counts` rows
+/// each: every principal keeps up to `cap` rows, and `extra` of those over the
+/// cap keep one more, or `None` when every principal fits as it is.
+///
+/// `cap` is the largest value at which the principals' capped counts fit in
+/// `max_entries`, so a principal with fewer rows keeps all of them and passes
+/// its unused share on, and every principal keeps at least
+/// `max_entries / principals` rows (or all of its own). `extra` is what the
+/// cap leaves over, so the total is exactly `max_entries`.
+pub(crate) fn audit_principal_cap(counts: &mut [u64], max_entries: u64) -> Option<(u64, u64)> {
+    if counts.iter().sum::<u64>() <= max_entries {
+        return None;
+    }
+    counts.sort_unstable();
+    let mut remaining = max_entries;
+    for (i, &count) in counts.iter().enumerate() {
+        let over = (counts.len() - i) as u64;
+        let share = remaining / over;
+        if count > share {
+            return Some((share, remaining - share * over));
+        }
+        remaining -= count;
+    }
+    None
+}
+
 /// SQLite-backed state store for persisting correlation state across restarts.
 ///
 /// Follows the same pattern as helr's `SqliteStateStore`: a single
@@ -299,6 +342,22 @@ impl SqliteStateStore {
             conn.execute_batch("ALTER TABLE rsigma_audit_log ADD COLUMN tenant TEXT;")
                 .map_err(|e| format!("migrate audit tenant column: {e}"))?;
             tracing::debug!(added_columns = "tenant", "Audit log schema migrated");
+        }
+        let audit_has_rejected = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(rsigma_audit_log)")
+                .map_err(|e| format!("pragma table_info audit: {e}"))?;
+            let names: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("query pragma audit: {e}"))?
+                .filter_map(|r| r.ok())
+                .collect();
+            names.iter().any(|name| name == "rejected")
+        };
+        if !audit_has_rejected {
+            conn.execute_batch("ALTER TABLE rsigma_audit_log ADD COLUMN rejected INTEGER;")
+                .map_err(|e| format!("migrate audit rejected column: {e}"))?;
+            tracing::debug!(added_columns = "rejected", "Audit log schema migrated");
         }
 
         Ok(())
@@ -474,14 +533,24 @@ impl SqliteStateStore {
         let payload_digest = rec.payload_digest.clone();
         let ts = rec.ts;
         let status = i64::from(rec.status);
+        let rejected = rec.rejected.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
         tokio::task::spawn_blocking(move || {
             let c = conn.lock().map_err(|_| "state store lock poisoned")?;
             let written = c
                 .execute(
                     "INSERT INTO rsigma_audit_log
-                    (ts, method, endpoint, token, tenant, payload_digest, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![ts, method, endpoint, token, tenant, payload_digest, status],
+                    (ts, method, endpoint, token, tenant, payload_digest, status, rejected)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        ts,
+                        method,
+                        endpoint,
+                        token,
+                        tenant,
+                        payload_digest,
+                        status,
+                        rejected
+                    ],
                 )
                 .map_err(|e| format!("insert audit record: {e}"))?;
             if written != 1 {
@@ -538,7 +607,7 @@ impl SqliteStateStore {
             };
             let count = count as u64;
             let select_sql = format!(
-                "SELECT id, ts, method, endpoint, token, tenant, payload_digest, status
+                "SELECT id, ts, method, endpoint, token, tenant, payload_digest, status, rejected
                  FROM rsigma_audit_log{where_sql}
                  ORDER BY id DESC
                  LIMIT ? OFFSET ?"
@@ -562,6 +631,9 @@ impl SqliteStateStore {
                         tenant: row.get(5)?,
                         payload_digest: row.get(6)?,
                         status: row.get::<_, i64>(7)? as u16,
+                        rejected: row
+                            .get::<_, Option<i64>>(8)?
+                            .map(|n| u64::try_from(n).unwrap_or_default()),
                     })
                 })
                 .map_err(|e| format!("query audit rows: {e}"))?;
@@ -575,33 +647,73 @@ impl SqliteStateStore {
         .map_err(|e| format!("spawn_blocking: {e}"))?
     }
 
-    /// Drop records older than `age_cutoff_ts`, then trim to the newest
-    /// `max_entries` rows by id.
-    pub async fn prune_audit(&self, max_entries: u64, age_cutoff_ts: i64) -> Result<(), String> {
+    /// Drop records older than `age_cutoff_ts`, then share `max_entries`
+    /// among the principals (one token within one tenant) that have records,
+    /// so the table never holds more than `max_entries` rows.
+    ///
+    /// Each principal keeps its newest records up to a common cap (see
+    /// [`audit_principal_cap`]). A principal with fewer records than the cap
+    /// keeps them all and its unused share goes to the others, so a caller
+    /// writing far more than `max_entries` evicts only its own records. The
+    /// rows the cap leaves over go, one each, to the principals over the cap
+    /// whose next row is the most recent.
+    pub async fn prune_audit(
+        &self,
+        max_entries: u64,
+        age_cutoff_ts: i64,
+    ) -> Result<AuditPrune, String> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
-            c.execute(
-                "DELETE FROM rsigma_audit_log WHERE ts < ?1",
-                rusqlite::params![age_cutoff_ts],
-            )
-            .map_err(|e| format!("prune audit by age: {e}"))?;
-            let count: i64 = c
-                .query_row("SELECT COUNT(*) FROM rsigma_audit_log", [], |row| {
-                    row.get(0)
-                })
-                .map_err(|e| format!("count audit rows: {e}"))?;
-            let excess = count - max_entries as i64;
-            if excess > 0 {
-                c.execute(
-                    "DELETE FROM rsigma_audit_log WHERE id IN (
-                        SELECT id FROM rsigma_audit_log ORDER BY id ASC LIMIT ?1
-                     )",
-                    rusqlite::params![excess],
+            let mut c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let tx = c
+                .transaction()
+                .map_err(|e| format!("begin audit prune: {e}"))?;
+            let by_age = tx
+                .execute(
+                    "DELETE FROM rsigma_audit_log WHERE ts < ?1",
+                    rusqlite::params![age_cutoff_ts],
                 )
-                .map_err(|e| format!("prune audit by count: {e}"))?;
+                .map_err(|e| format!("prune audit by age: {e}"))?;
+            let mut counts: Vec<u64> = {
+                let mut stmt = tx
+                    .prepare("SELECT COUNT(*) FROM rsigma_audit_log GROUP BY tenant, token")
+                    .map_err(|e| format!("count audit principals: {e}"))?;
+                stmt.query_map([], |row| row.get::<_, i64>(0))
+                    .map_err(|e| format!("count audit principals: {e}"))?
+                    .map(|count| count.map(|n| u64::try_from(n).unwrap_or_default()))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("count audit principals: {e}"))?
+            };
+            let principals = counts.len();
+            let mut by_count = 0;
+            if let Some((cap, extra)) = audit_principal_cap(&mut counts, max_entries) {
+                let to_sql = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+                by_count = tx
+                    .execute(
+                        "WITH ranked AS (
+                            SELECT id, ROW_NUMBER() OVER (
+                                PARTITION BY tenant, token ORDER BY id DESC
+                            ) AS newest
+                            FROM rsigma_audit_log
+                         ),
+                         extra AS (
+                            SELECT id FROM ranked WHERE newest = ?1 + 1
+                            ORDER BY id DESC LIMIT ?2
+                         )
+                         DELETE FROM rsigma_audit_log
+                         WHERE id IN (SELECT id FROM ranked WHERE newest > ?1)
+                           AND id NOT IN (SELECT id FROM extra)",
+                        rusqlite::params![to_sql(cap), to_sql(extra)],
+                    )
+                    .map_err(|e| format!("prune audit by count: {e}"))?;
             }
-            Ok(())
+            tx.commit()
+                .map_err(|e| format!("commit audit prune: {e}"))?;
+            Ok(AuditPrune {
+                by_age: by_age as u64,
+                by_count: by_count as u64,
+                principals,
+            })
         })
         .await
         .map_err(|e| format!("spawn_blocking: {e}"))?
@@ -953,6 +1065,7 @@ mod tests {
             tenant: None,
             payload_digest: None,
             status: 200,
+            rejected: None,
         };
         let error = store.insert_audit(&rec).await.unwrap_err();
         assert!(error.contains("0 rows were written"), "{error}");
@@ -1203,6 +1316,7 @@ mod tests {
             tenant: None,
             payload_digest: Some("abc123".into()),
             status: 201,
+            rejected: None,
         };
         store.insert_audit(&rec).await.unwrap();
 
@@ -1222,13 +1336,187 @@ mod tests {
             tenant: None,
             payload_digest: None,
             status: 200,
+            rejected: None,
         };
         store.insert_audit(&old).await.unwrap();
-        store.prune_audit(1, 500).await.unwrap();
+        let pruned = store.prune_audit(1, 500).await.unwrap();
+        assert_eq!(pruned.by_age, 1);
 
         let (count, entries) = store.query_audit(10, 0, None, None, None).await.unwrap();
         assert_eq!(count, 1);
         assert_eq!(entries[0].endpoint, "/api/v1/silences");
+    }
+
+    fn audit_row(
+        ts: i64,
+        token: Option<&str>,
+        tenant: Option<&str>,
+    ) -> super::super::audit::AuditRecord {
+        super::super::audit::AuditRecord {
+            id: None,
+            ts,
+            method: "POST".into(),
+            endpoint: "/api/v1/silences".into(),
+            token: token.map(str::to_string),
+            tenant: tenant.map(str::to_string),
+            payload_digest: None,
+            status: 201,
+            rejected: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn one_principal_over_max_entries_evicts_only_its_own_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        for ts in 0..10 {
+            store
+                .insert_audit(&audit_row(1_000 + ts, Some("b-op"), Some("tenant-b")))
+                .await
+                .unwrap();
+            store
+                .insert_audit(&audit_row(1_000 + ts, Some("admin"), Some("tenant-b")))
+                .await
+                .unwrap();
+        }
+        for ts in 0..500 {
+            store
+                .insert_audit(&audit_row(2_000 + ts, Some("a-op"), Some("tenant-a")))
+                .await
+                .unwrap();
+        }
+
+        let pruned = store.prune_audit(100, 0).await.unwrap();
+        assert_eq!(pruned.by_age, 0);
+        assert_eq!(pruned.principals, 3);
+        assert_eq!(pruned.by_count, 420);
+
+        let (kept_b, _) = store
+            .query_audit(1, 0, None, None, Some("tenant-b".into()))
+            .await
+            .unwrap();
+        assert_eq!(kept_b, 20);
+        let (kept, rows) = store
+            .query_audit(1, 0, None, None, Some("tenant-a".into()))
+            .await
+            .unwrap();
+        assert_eq!(kept, 80);
+        assert_eq!(rows[0].ts, 2_499, "the newest rows are kept");
+
+        // A second prune with nothing new changes nothing.
+        assert_eq!(store.prune_audit(100, 0).await.unwrap().by_count, 0);
+    }
+
+    #[tokio::test]
+    async fn the_table_never_holds_more_than_max_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        // 30 principals, 5 rows each, and a flood from one more: far more
+        // principals than 20 rows can give 100 each.
+        let mut ts = 1_000;
+        for round in 0..5 {
+            for principal in 0..30 {
+                ts += 1;
+                let token = format!("t{principal}");
+                store
+                    .insert_audit(&audit_row(ts, Some(&token), Some("tenant-x")))
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..(round * 40) {
+                ts += 1;
+                store
+                    .insert_audit(&audit_row(ts, Some("flood"), Some("tenant-f")))
+                    .await
+                    .unwrap();
+            }
+        }
+        let pruned = store.prune_audit(20, 0).await.unwrap();
+        assert_eq!(pruned.principals, 31);
+        let (total, rows) = store.query_audit(1000, 0, None, None, None).await.unwrap();
+        assert_eq!(total, 20);
+        let mut per_principal = std::collections::HashMap::new();
+        for row in &rows {
+            *per_principal.entry(row.token.clone().unwrap()).or_insert(0) += 1;
+        }
+        assert!(per_principal.values().all(|&n| n == 1), "{per_principal:?}");
+
+        // With room for every principal, each keeps its rows and the flood
+        // keeps what is left.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        for principal in 0..30 {
+            store
+                .insert_audit(&audit_row(10, Some(&format!("t{principal}")), None))
+                .await
+                .unwrap();
+        }
+        for ts in 0..500 {
+            store
+                .insert_audit(&audit_row(20 + ts, Some("flood"), None))
+                .await
+                .unwrap();
+        }
+        store.prune_audit(100, 0).await.unwrap();
+        let (total, _) = store.query_audit(1, 0, None, None, None).await.unwrap();
+        assert_eq!(total, 100);
+        let (_, rows) = store.query_audit(1000, 0, None, None, None).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.token.as_deref() == Some("flood"))
+                .count(),
+            70
+        );
+    }
+
+    #[test]
+    fn the_principal_cap_shares_max_entries_fairly() {
+        assert_eq!(audit_principal_cap(&mut [3, 4], 10), None);
+        assert_eq!(audit_principal_cap(&mut [1000, 10, 10], 100), Some((80, 0)));
+        assert_eq!(audit_principal_cap(&mut [60, 60], 100), Some((50, 0)));
+        assert_eq!(
+            audit_principal_cap(&mut [1000, 1000, 1000], 10),
+            Some((3, 1))
+        );
+        assert_eq!(audit_principal_cap(&mut [5; 30], 20), Some((0, 20)));
+        assert_eq!(audit_principal_cap(&mut [7], 0), Some((0, 0)));
+        for (counts, max) in [
+            (vec![9, 1, 4, 100, 3], 17),
+            (vec![2; 50], 7),
+            (vec![1, 50, 50], 60),
+        ] {
+            let mut sorted = counts.clone();
+            let (cap, extra) = audit_principal_cap(&mut sorted, max).unwrap();
+            let kept: u64 = counts.iter().map(|&n| n.min(cap)).sum::<u64>() + extra;
+            assert_eq!(kept, max, "{counts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_audit_table_from_an_earlier_build_gains_the_rejected_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        for table in [
+            AUDIT_LOG_WITHOUT_TENANT.to_string(),
+            AUDIT_LOG_WITHOUT_TENANT.replace(
+                "payload_digest TEXT,",
+                "tenant TEXT,\n    payload_digest TEXT,",
+            ),
+        ] {
+            let _ = std::fs::remove_file(&db);
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(&table)
+                .unwrap();
+            let store = SqliteStateStore::open(&db).unwrap();
+            let mut row = audit_row(5, Some("t"), None);
+            row.rejected = Some(3);
+            store.insert_audit(&row).await.unwrap();
+            let (_, rows) = store.query_audit(1, 0, None, None, None).await.unwrap();
+            assert_eq!(rows[0].rejected, Some(3));
+            drop(store);
+            SqliteStateStore::open(&db).unwrap();
+        }
     }
 
     fn indicator(

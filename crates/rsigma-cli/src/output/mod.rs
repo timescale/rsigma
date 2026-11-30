@@ -14,11 +14,17 @@
 //! Commands compose these knobs through [`OutputCtx`], built once in `main`
 //! after the existing flag + config resolution.
 
-use std::io::{self, Write};
+use std::borrow::Cow;
+use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
+mod escape;
 mod file;
+// Code spans are written only by the daemon's incident bundle.
+#[cfg_attr(not(feature = "daemon"), allow(dead_code))]
+pub(crate) mod markdown;
+pub(crate) use escape::{escape_controls, escape_json_for_terminal};
 pub(crate) use file::{OutputFile, ProjectOutput, output_path_is_inside, same_output_path};
 
 /// Selector for the wire format of structured CLI output.
@@ -308,6 +314,12 @@ impl OutputCtx {
     }
 }
 
+/// Whether stdout is a terminal, checked once per process.
+pub(crate) fn stdout_is_terminal() -> bool {
+    static IS_TERMINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_TERMINAL.get_or_init(|| io::stdout().is_terminal())
+}
+
 // ---------------------------------------------------------------------------
 // Tabular trait + renderers
 // ---------------------------------------------------------------------------
@@ -351,10 +363,22 @@ pub(crate) fn render_ocsf_finding(
     pretty: bool,
     version: rsigma_runtime::ocsf::OcsfVersion,
 ) {
-    let mut out = io::stdout().lock();
-    if let Err(e) = write_ocsf_finding(&mut out, result, pretty, version) {
+    let mut line = Vec::new();
+    if let Err(e) = write_ocsf_finding(&mut line, result, pretty, version) {
         eprintln!("OCSF serialization error: {e}");
         std::process::exit(crate::exit_code::CONFIG_ERROR);
+    }
+    print_json_line(&String::from_utf8_lossy(&line));
+}
+
+/// Print a serialized JSON document to stdout, escaping the characters JSON
+/// leaves raw that a terminal acts on when stdout is a terminal.
+pub(crate) fn print_json_line(json: &str) {
+    let json = json.strip_suffix('\n').unwrap_or(json);
+    if stdout_is_terminal() {
+        println!("{}", escape_json_for_terminal(json));
+    } else {
+        println!("{json}");
     }
 }
 
@@ -368,7 +392,7 @@ pub(crate) fn render_json<T: Serialize>(value: &T, pretty: bool) {
         serde_json::to_string(value)
     };
     match json {
-        Ok(j) => println!("{j}"),
+        Ok(j) => print_json_line(&j),
         Err(e) => {
             eprintln!("JSON serialization error: {e}");
             std::process::exit(crate::exit_code::CONFIG_ERROR);
@@ -458,18 +482,32 @@ pub(crate) fn render_table<T: Tabular>(rows: &[T]) {
 }
 
 /// Write a slice of `Tabular` rows as a width-aligned text table to `out`.
-/// Layout is identical to [`render_table`].
+/// Layout is identical to [`render_table`]. Every control character in a
+/// cell is written as a visible escape (see [`escape_controls`]), so each row
+/// takes exactly one line.
 pub(crate) fn write_table<T: Tabular, W: Write>(out: &mut W, rows: &[T]) -> io::Result<()> {
     let headers = T::headers();
     if headers.is_empty() {
         return Ok(());
     }
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-    let stringified: Vec<Vec<String>> = rows.iter().map(|r| r.row()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let stringified: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            r.row()
+                .into_iter()
+                .map(|cell| match escape_controls(&cell) {
+                    Cow::Borrowed(_) => cell,
+                    Cow::Owned(escaped) => escaped,
+                })
+                .collect()
+        })
+        .collect();
     for row in &stringified {
         for (i, cell) in row.iter().enumerate() {
-            if i < widths.len() && cell.len() > widths[i] {
-                widths[i] = cell.len();
+            let width = cell.chars().count();
+            if i < widths.len() && width > widths[i] {
+                widths[i] = width;
             }
         }
     }
@@ -528,19 +566,27 @@ where
 /// [`DelimitedWriter::push`] streams a row immediately, so the format scales
 /// to large match counts without buffering. Backed by the `csv` crate with an
 /// explicit LF terminator so CLI output stays platform-stable.
+///
+/// Values are written faithfully, quoted where the format needs it. When the
+/// destination is a terminal, control characters are written as visible
+/// escapes instead (see [`escape_controls`]).
 pub(crate) struct DelimitedWriter {
     inner: Option<csv::Writer<Box<dyn Write>>>,
     headers: &'static [&'static str],
     wrote_header: bool,
+    escape: bool,
 }
 
 impl DelimitedWriter {
+    /// Stream to stdout, escaping control characters when stdout is a
+    /// terminal.
     pub(crate) fn new(sep: char, headers: &'static [&'static str]) -> Self {
         Self::with_writer(sep, headers, Box::new(io::stdout()))
+            .escape_controls(stdout_is_terminal())
     }
 
     /// Like [`DelimitedWriter::new`], but streams rows to `out` instead of
-    /// stdout.
+    /// stdout, writing values unchanged.
     pub(crate) fn with_writer(
         sep: char,
         headers: &'static [&'static str],
@@ -554,7 +600,15 @@ impl DelimitedWriter {
             inner: Some(writer),
             headers,
             wrote_header: false,
+            escape: false,
         }
+    }
+
+    /// Write control characters as visible escapes (for a terminal) instead
+    /// of verbatim.
+    pub(crate) fn escape_controls(mut self, escape: bool) -> Self {
+        self.escape = escape;
+        self
     }
 
     /// Write the header row (if it has not been written) and one data row.
@@ -569,7 +623,17 @@ impl DelimitedWriter {
             }
             self.wrote_header = true;
         }
-        if let Err(e) = writer.write_record(cells.iter().map(String::as_str)) {
+        let escape = self.escape;
+        let written = writer.write_record(cells.iter().map(|cell| -> Cow<'_, [u8]> {
+            if !escape {
+                return Cow::Borrowed(cell.as_bytes());
+            }
+            match escape_controls(cell) {
+                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+            }
+        }));
+        if let Err(e) = written {
             eprintln!("CSV write error: {e}");
             std::process::exit(crate::exit_code::CONFIG_ERROR);
         }
@@ -674,6 +738,7 @@ impl Painter {
 
 #[cfg(test)]
 mod tests {
+    use super::escape::is_terminal_control;
     use super::*;
 
     #[test]
@@ -844,6 +909,115 @@ mod tests {
         fn row(&self) -> Vec<String> {
             vec![self.name.to_string(), self.n.to_string()]
         }
+    }
+
+    #[test]
+    fn escape_controls_makes_every_terminal_control_visible() {
+        assert!(matches!(escape_controls("plain café"), Cow::Borrowed(_)));
+        assert_eq!(
+            escape_controls("a\u{1b}[2Jb\nc\rd\te\u{0}\u{7f}"),
+            r"a\x1b[2Jb\nc\rd\te\x00\x7f"
+        );
+        assert_eq!(
+            escape_controls("\u{85}\u{9b}\u{2028}\u{2029}\u{202e}\u{2066}\u{200f}\u{61c}"),
+            r"\u{85}\u{9b}\u{2028}\u{2029}\u{202e}\u{2066}\u{200f}\u{61c}"
+        );
+        for c in (0u32..0x3000).filter_map(char::from_u32) {
+            let escaped = escape_controls(&c.to_string()).into_owned();
+            assert!(!escaped.contains(is_terminal_control), "{c:?}");
+            for text in [
+                c.to_string(),
+                format!("{}{c}", "a".repeat(40)),
+                format!("{}é{c}", "a".repeat(31)),
+            ] {
+                assert_eq!(
+                    super::escape::has_terminal_control(&text),
+                    text.contains(is_terminal_control),
+                    "{c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escape_json_for_terminal_keeps_the_value() {
+        let value = serde_json::json!({
+            "k\u{9b}": "a\u{1b}b\u{85}\u{2028}\u{202e}\u{7f}é",
+        });
+        for json in [
+            serde_json::to_string(&value).unwrap(),
+            serde_json::to_string_pretty(&value).unwrap(),
+        ] {
+            let escaped = escape_json_for_terminal(&json);
+            assert!(!escaped.contains(is_terminal_control) || escaped.contains('\n'));
+            assert!(!escaped.chars().any(|c| is_terminal_control(c) && c != '\n'));
+            let back: serde_json::Value = serde_json::from_str(&escaped).unwrap();
+            assert_eq!(back, value);
+        }
+    }
+
+    struct Cells(Vec<String>);
+
+    impl Tabular for Cells {
+        fn headers() -> &'static [&'static str] {
+            &["A", "B"]
+        }
+        fn row(&self) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn table_rows_take_one_line_each() {
+        let rows = [
+            Cells(vec!["x\ny\r\u{2028}z".into(), "\u{1b}]0;title\u{7}".into()]),
+            Cells(vec!["café".into(), "1".into()]),
+        ];
+        let mut buf = Vec::new();
+        write_table(&mut buf, &rows).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 4, "{text:?}");
+        assert!(!text.chars().any(|c| is_terminal_control(c) && c != '\n'));
+        assert!(
+            text.contains(r"x\ny\r\u{2028}z  \x1b]0;title\x07"),
+            "{text:?}"
+        );
+        let widths: Vec<usize> = text.lines().map(|l| l.trim_end().chars().count()).collect();
+        assert_eq!(widths[1], widths[2], "{text:?}");
+    }
+
+    fn delimited_bytes(escape: bool, cells: &[String]) -> String {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer =
+            DelimitedWriter::with_writer(',', &["A", "B"], Box::new(Shared(buf.clone())))
+                .escape_controls(escape);
+        writer.push(cells);
+        writer.finish();
+        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn delimited_values_are_exact_unless_escaping_for_a_terminal() {
+        let cells = vec!["a\u{1b}[31m\nb".to_string(), "c,\"d\"\u{2028}".to_string()];
+        let exact = delimited_bytes(false, &cells);
+        let (_, rows) = read_delimited(b',', &exact);
+        assert_eq!(rows, vec![cells.clone()]);
+
+        let escaped = delimited_bytes(true, &cells);
+        assert_eq!(escaped.lines().count(), 2, "{escaped:?}");
+        assert!(!escaped.chars().any(|c| is_terminal_control(c) && c != '\n'));
+        let (_, rows) = read_delimited(b',', &escaped);
+        assert_eq!(rows, vec![vec![r"a\x1b[31m\nb", "c,\"d\"\\u{2028}"]]);
     }
 
     #[test]

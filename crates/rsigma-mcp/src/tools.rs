@@ -205,10 +205,10 @@ impl RsigmaMcp {
         self.state.daemon.as_ref()
     }
 
-    /// `GET` a daemon path, or a content error when no daemon is configured.
-    pub(crate) async fn daemon_get(&self, path: &str) -> Value {
+    /// `GET` a daemon route, or a content error when no daemon is configured.
+    pub(crate) async fn daemon_get(&self, segments: &[&str], query: &[(&str, &str)]) -> Value {
         match self.daemon() {
-            Some(client) => client.get(path).await,
+            Some(client) => client.get(segments, query).await,
             None => json!({
                 "ok": false,
                 "error": "no daemon configured",
@@ -217,10 +217,11 @@ impl RsigmaMcp {
         }
     }
 
-    /// `POST` a daemon path, or a content error when no daemon is configured.
-    pub(crate) async fn daemon_post(&self, path: &str, body: &Value) -> Value {
+    /// `POST` to a daemon route, or a content error when no daemon is
+    /// configured.
+    pub(crate) async fn daemon_post(&self, segments: &[&str], body: &Value) -> Value {
         match self.daemon() {
-            Some(client) => client.post(path, body).await,
+            Some(client) => client.post(segments, body).await,
             None => json!({
                 "ok": false,
                 "error": "no daemon configured",
