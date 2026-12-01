@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Absence deadlines survive restarts, pending absence groups no longer force state sweeps, and numeric correlations skip NaN and infinity
+### Absence deadlines survive restarts, pending absence groups no longer force state sweeps, and numeric correlations skip NaN and infinity (#846)
 
 Restoring correlation state (from `--state-db`, on a rule reload, or through `import_state`) bounded absence obligations and armed deadmen by their deadline: one whose deadline lay more than `max_future_skew` (five minutes by default) past the wall clock was dropped, and the rest had their deadlines pulled back to the wall clock, so an absence correlation with a `timespan` over five minutes lost its pending alerts on every restart or reload, and shorter ones fired early. A group holding only pending obligations, after its positive hits had aged out, was dropped as if it were empty. Restored obligations and deadmen now keep their deadlines and cancel windows; only the hits that opened them are bounded, so one opened by a hit further ahead of the wall clock than `max_future_skew` is still dropped. A restored tenant clock ahead of the wall clock, as one written on a host whose clock ran ahead would be, is now clamped to it like every other restored time, so it no longer fires deadlines early.
 
