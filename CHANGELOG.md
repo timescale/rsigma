@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### OTLP intake bounds decoded memory, slow bodies, and each peer's share, record keys are always reserved, and a JSON syslog body cannot answer any header name
+### OTLP intake bounds decoded memory, slow bodies, and each peer's share, record keys are always reserved, and a JSON syslog body cannot answer any header name (#844)
 
 OTLP requests were decompressed and decoded as soon as their bodies arrived, with no limit on how many at once or on what decoding allocated. A 4 MiB request of empty `ResourceLogs`, attributes, or array items decodes into many times its size, because each item is its own allocation. Both transports now take one of 4 decode slots (`MAX_CONCURRENT_DECODES`) and 4 MiB of a shared 64 MiB decoded-bytes budget (`MAX_DECODED_IN_FLIGHT`) before a body is decompressed, give the slot back once it is decoded, and hold the bytes until its records are forwarded. A request with more than 200,000 repeated elements (`MAX_ELEMENTS_PER_REQUEST`: resources, scopes, records, attributes, entity references and their keys, and array and key-value list items at any depth) is refused before it is decoded and again from the decoded request, with HTTP `413` or gRPC `RESOURCE_EXHAUSTED`, and counted as `rsigma_otlp_errors_total{reason="too_many_elements"}`. Over gRPC, the request body withholds the frame that completes the message until those permits are taken, so tonic neither decompresses nor decodes outside them. `rsigma-runtime` adds `count_request`, `count_request_json`, `RequestCounts`, and `element_count`.
 
