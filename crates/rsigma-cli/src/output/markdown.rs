@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 /// True for the characters written as a line break in a report: a value is
 /// kept on one line, so these become spaces.
@@ -90,6 +91,21 @@ fn first_candidate(bytes: &[u8]) -> Option<usize> {
 /// Whether `b` may be (the first byte of) a space or line break.
 fn maybe_blank(b: u8) -> bool {
     b <= b' ' || b == 0xc2 || b == 0xe2
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOOKAHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Record `bytes` bytes read past the character being decided, so tests can
+/// check that escaping reads each byte of a value a bounded number of times.
+#[inline(always)]
+fn looked_ahead(bytes: usize) {
+    #[cfg(test)]
+    LOOKAHEAD.with(|n| n.set(n.get() + bytes));
+    #[cfg(not(test))]
+    let _ = bytes;
 }
 
 /// The character starting at byte `at`, decoding only when it is not ASCII.
@@ -204,19 +220,55 @@ fn mention_or_email(prev: Option<char>, rest: &[u8]) -> bool {
         .iter()
         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         .count();
+    looked_ahead(domain + 1);
     !prev.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
         || rest[..domain.saturating_sub(1)].contains(&b'.')
+}
+
+/// What [`decide`] reads about the whole value, worked out once per value so
+/// each decision takes constant time.
+struct Context {
+    /// Where the value starts and ends without the spaces and line breaks at
+    /// either end.
+    start: usize,
+    end: usize,
+    /// How many ASCII digits the value starts with.
+    leading_digits: usize,
+    /// The bytes where a `{` opens heading attributes (see
+    /// [`attribute_openers`]).
+    attributes: Range<usize>,
+}
+
+/// The bytes where a `{` opens heading attributes, a `{...}` group that ends
+/// the line: a `{` whose next `}` is followed only by spaces. That `}` is the
+/// last byte that is not a space, so the openers are the bytes before it and
+/// after the `}` that precedes it.
+fn attribute_openers(bytes: &[u8]) -> Range<usize> {
+    let Some(close) = bytes
+        .iter()
+        .rposition(|&b| b != b' ')
+        .filter(|&last| bytes[last] == b'}')
+    else {
+        return 0..0;
+    };
+    let from = bytes[..close]
+        .iter()
+        .rposition(|&b| b == b'}')
+        .map_or(0, |earlier| earlier + 1);
+    looked_ahead(bytes.len() - from);
+    from..close
 }
 
 /// Decide how the character `c` at byte `i` of `value` is written, and how
 /// many bytes the decision covers (a delimiter run is decided as a whole), or
 /// `None` to write it as it is.
-fn decide(
-    value: &str,
-    i: usize,
-    c: char,
-    (start, end, leading_digits): (usize, usize, usize),
-) -> (Option<Write>, usize) {
+fn decide(value: &str, i: usize, c: char, context: &Context) -> (Option<Write>, usize) {
+    let Context {
+        start,
+        end,
+        leading_digits,
+        ..
+    } = *context;
     let bytes = value.as_bytes();
     let width = c.len_utf8();
     // The flanking rules read the written text: a character written as a
@@ -269,13 +321,7 @@ fn decide(
         '[' if at_start || matches!(next, Some('[' | '^')) => one(Write::Text("&#91;")),
         ']' if matches!(next, Some('(' | '[' | ':')) => one(Write::Text("&#93;")),
         // Heading attributes: a `{...}` group that ends the line.
-        '{' if rest
-            .iter()
-            .position(|&b| b == b'}')
-            .is_some_and(|close| rest[close + 1..].iter().all(|&b| b == b' ')) =>
-        {
-            one(Write::Backslash)
-        }
+        '{' if context.attributes.contains(&i) => one(Write::Backslash),
         '@' if mention_or_email(prev, rest) => one(Write::Backslash),
         ':' if (at_start && (is_space(next) || next == Some(':')))
             || rest.starts_with(b"//")
@@ -443,7 +489,12 @@ pub(crate) fn inline(value: &str) -> Cow<'_, str> {
     } else {
         bytes.len()
     };
-    let leading_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let context = Context {
+        start,
+        end,
+        leading_digits: bytes.iter().take_while(|b| b.is_ascii_digit()).count(),
+        attributes: attribute_openers(bytes),
+    };
     let mut out: Option<String> = None;
     let mut copied = 0;
     let mut i = if edge_space { 0 } else { first.unwrap_or(0) };
@@ -464,7 +515,7 @@ pub(crate) fn inline(value: &str) -> Cow<'_, str> {
         let Some(c) = char_at(value, i) else {
             break;
         };
-        let (write, covered) = decide(value, i, c, (start, end, leading_digits));
+        let (write, covered) = decide(value, i, c, &context);
         if let Some(write) = write {
             let out = out.get_or_insert_with(|| String::with_capacity(value.len() + 16));
             out.push_str(&value[copied..i]);
@@ -998,6 +1049,60 @@ mod tests {
         let markers = format!("{}{}", "1".repeat(50_000), ") ".repeat(50_000));
         assert_eq!(inline(&markers).matches("&#41;").count(), 0);
         assert_eq!(inline("12) x").matches("&#41;").count(), 1);
+    }
+
+    /// Escape `value` and count the bytes read ahead while deciding.
+    fn escape_counting(value: &str) -> (Cow<'_, str>, usize) {
+        LOOKAHEAD.with(|n| n.set(0));
+        let escaped = inline(value);
+        (escaped, LOOKAHEAD.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn open_braces_are_read_a_bounded_number_of_times() {
+        let value = "{".repeat(500_000);
+        let (escaped, read) = escape_counting(&value);
+        assert!(read <= 2 * value.len(), "read {read} bytes ahead");
+        assert_eq!(escaped, value);
+    }
+
+    #[test]
+    fn braces_before_a_trailing_close_are_read_a_bounded_number_of_times() {
+        let value = format!("{}}}  ", "{".repeat(500_000));
+        let (escaped, read) = escape_counting(&value);
+        assert!(read <= 2 * value.len(), "read {read} bytes ahead");
+        assert_eq!(escaped, format!("{}}}&#x20;&#x20;", "\\{".repeat(500_000)));
+        let value = format!("{}}}x}}", "{a".repeat(250_000));
+        let (escaped, read) = escape_counting(&value);
+        assert!(read <= 2 * value.len(), "read {read} bytes ahead");
+        assert_eq!(escaped, value);
+    }
+
+    #[test]
+    fn mentions_are_read_a_bounded_number_of_times() {
+        let value = "@x.".repeat(200_000);
+        let (_, read) = escape_counting(&value);
+        assert!(read <= 2 * value.len(), "read {read} bytes ahead");
+    }
+
+    #[test]
+    fn only_the_group_that_ends_the_line_is_escaped() {
+        assert_eq!(inline("{a} {b}"), "{a} \\{b}");
+        assert_eq!(inline("{{x}"), "\\{\\{x}");
+        assert_eq!(inline("{a}}{b}"), "{a}}\\{b}");
+        assert_eq!(inline("{a} x"), "{a} x");
+        assert_eq!(inline("x}"), "x}");
+        for value in [
+            "{{{x}",
+            "{a}}{b}",
+            "x {y} {z}  ",
+            "{a} {b}",
+            "}{",
+            "{} ",
+            "{",
+        ] {
+            check(value).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+        }
     }
 
     #[test]

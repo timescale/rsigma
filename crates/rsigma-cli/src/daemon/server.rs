@@ -4775,22 +4775,26 @@ async fn get_incident_bundle(
         });
 
     let generated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let bundle = super::bundle::build(incident, &metadata, risk.as_deref(), generated_at);
-
-    let body = match format {
-        BundleFormat::Json => match serde_json::to_string_pretty(&bundle) {
-            Ok(json) => json,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("failed to render bundle: {e}") })),
-                )
-                    .into_response();
-            }
-        },
-        BundleFormat::Markdown => super::bundle::render_markdown(&bundle),
-    };
-    ([(header::CONTENT_TYPE, format.content_type())], body).into_response()
+    // Rendering is CPU-bound and grows with the incident's retained samples,
+    // so it runs off the async workers that serve every other request.
+    let rendered = tokio::task::spawn_blocking(move || {
+        let bundle = super::bundle::build(incident, &metadata, risk.as_deref(), generated_at);
+        match format {
+            BundleFormat::Json => serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string()),
+            BundleFormat::Markdown => Ok(super::bundle::render_markdown(&bundle)),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|rendered| rendered);
+    match rendered {
+        Ok(body) => ([(header::CONTENT_TYPE, format.content_type())], body).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to render bundle: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// Keep only the risk entities of `tenant`, so a bundle never joins an
