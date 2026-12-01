@@ -3410,6 +3410,13 @@ pub fn command_argv_render(argv: &[String], value: &str) -> (Vec<String>, bool) 
     (render(false), refused)
 }
 
+/// `argv` with its environment references expanded and its result
+/// references kept, as the analyzer reads it, for the argv fuzz target.
+#[doc(hidden)]
+pub fn command_argv_expand_env(argv: &[String]) -> Vec<String> {
+    argv.iter().map(|arg| resolve_env(arg)).collect()
+}
+
 /// The role names of every argument, for the argv fuzz target.
 #[doc(hidden)]
 pub fn command_argv_roles(argv: &[String]) -> (Vec<&'static str>, usize) {
@@ -3976,6 +3983,49 @@ mod tests {
     fn rejects_csh_double_dash_then_c() {
         rejected(&["csh", "--", "-c", X]);
         rejected(&["tcsh", "--", "-fc", X]);
+    }
+
+    /// An option word is read as the program receives it, with its
+    /// environment references expanded. One that expands to a lone `-` ends
+    /// the options of `csh` and `tcsh`, so it is the script and what follows
+    /// is the script's `argv`, while `sh` reads the argument after a lone
+    /// `-` as the script.
+    #[test]
+    fn reads_option_words_with_environment_references_expanded() {
+        for shell in ["csh", "tcsh"] {
+            accepted(&[shell, "-${\0h\0${d}", X]);
+            accepted(&[shell, "-${RSIGMA_TEST_UNSET_CSH}", X]);
+            accepted(&[shell, "-f${RSIGMA_TEST_UNSET_CSH}", "script.csh", X]);
+            rejected(&[shell, "-f${RSIGMA_TEST_UNSET_CSH}", X]);
+        }
+        for shell in ["sh", "bash", "dash", "zsh", "ksh"] {
+            rejected(&[shell, "-${RSIGMA_TEST_UNSET_CSH}", X]);
+        }
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var("RSIGMA_TEST_CSH_FLAGS", "fc") };
+        for shell in ["csh", "tcsh"] {
+            rejected(&[shell, "-${RSIGMA_TEST_CSH_FLAGS}", X]);
+            accepted(&[shell, "-${RSIGMA_TEST_CSH_FLAGS}", "lookup $1", X]);
+        }
+    }
+
+    /// An option word holding a result reference, a NUL, or a letter the
+    /// parser does not know is not read as options, so a reference in it or
+    /// after it is refused: BSD `csh` ignores letters it does not know, so
+    /// the argument after `-fz` is its script.
+    #[test]
+    fn refuses_option_words_it_cannot_read() {
+        for shell in ["csh", "tcsh", "sh", "bash", "dash", "zsh", "ksh", "perl"] {
+            rejected(&[shell, "-${detection.fields.x}", "script"]);
+            rejected(&[shell, "-f${detection.fields.x}", "script"]);
+            rejected(&[shell, "-\0", X]);
+            rejected(&[shell, "-f\0", X]);
+        }
+        for shell in ["csh", "tcsh"] {
+            rejected(&[shell, "-fz", X]);
+            rejected(&[shell, "-D", X]);
+            rejected(&[shell, "-f\u{e9}", X]);
+        }
     }
 
     #[test]

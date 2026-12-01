@@ -1,0 +1,3 @@
+csh
+-${RSIGMA_UNSET}
+${detection.fields.x}
