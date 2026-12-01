@@ -43,7 +43,9 @@ Event and rule data can hold characters a terminal acts on instead of showing: A
 | `csv`, `tsv` | Verbatim, quoted where the format needs it, when stdout is piped or redirected and in an `-o/--output` file, so a spreadsheet or parser gets the exact value. When stdout is a terminal, as visible escapes, like `table`. |
 | `json`, `ndjson` | JSON already escapes the C0 controls. When stdout is a terminal, the C1 controls, DEL, the separators, and the bidirectional controls are also written as `\uXXXX` escapes, which parse to the same value. Piped output is unchanged. |
 
-The human views of `rule lint` and `engine explain` write rule and event text with the same visible escapes.
+The human views of `rule lint` and `engine explain` write rule and event text with the same visible escapes. So do the per-rule reason lines of the `rule scorecard` table, and the file paths in `rule lint` headers, verbose `OK` lines, and `--fix` messages. {{ added "unreleased" }}
+
+`engine tap` writes the fixture unchanged to a file or pipe. When stdout is a terminal and `-o/--output` is unset, a JSON line gets the same `\uXXXX` escapes as `json`, with any control whitespace between its tokens written as a space, and any other line (from a `--stage raw` capture) gets visible escapes. {{ added "unreleased" }}
 
 ## Color
 

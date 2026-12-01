@@ -69,6 +69,8 @@ rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 \
   --output incident-f8bcd62a.md
 ```
 
+The report cuts any value longer than 4 KiB and ends it with `…(truncated)`; the JSON format carries every value in full. {{ added "unreleased" }}
+
 ### A remote TLS daemon
 
 ```bash
