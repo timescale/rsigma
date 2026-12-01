@@ -44,6 +44,10 @@ pub const MAX_REVERSE_QUERY_LEN: usize = 64 * 1024;
 /// counts as one level for the parser that reads its values.
 pub const MAX_REVERSE_QUERY_DEPTH: usize = 64;
 
+/// Longest field name, in bytes, a query may use. A longer name is not a
+/// realistic event field.
+pub const MAX_REVERSE_FIELD_NAME_LEN: usize = 256;
+
 // =============================================================================
 // Dialect
 // =============================================================================
@@ -269,7 +273,7 @@ fn convert_one(frontend: &dyn Frontend, query: &str, ctx: &ReverseCtx) -> Result
 /// that lowers to the same HIR: a field name holding `|`, for example, would
 /// read back as a field plus modifiers.
 fn verify_emitted_rule(rule: &SigmaRule, yaml: &str) -> std::result::Result<(), String> {
-    let documents = yaml_serde::Deserializer::from_str(yaml).count();
+    let documents = rsigma_parser::count_yaml_documents(yaml)?;
     if documents != 1 {
         return Err(format!("expected one YAML document, found {documents}"));
     }
@@ -1031,5 +1035,21 @@ mod tests {
         let yaml = rsigma_parser::emit_rule_yaml(&rule);
         assert!(verify_emitted_rule(&rule, &yaml).is_err(), "{yaml}");
         assert!(verify_emitted_rule(&rule, &format!("{yaml}---\n{yaml}")).is_err());
+    }
+
+    #[test]
+    fn verify_emitted_rule_stops_at_malformed_yaml() {
+        let rule = convert_one(&LuceneFrontend, "Image:whoami", &ctx())
+            .expect("converts")
+            .rule;
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(verify_emitted_rule(&rule, "a: [unclosed\n"));
+        });
+        let error = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+            .unwrap_err();
+        assert!(error.starts_with("YAML parse error"), "{error}");
     }
 }

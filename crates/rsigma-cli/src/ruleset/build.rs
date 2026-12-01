@@ -92,52 +92,14 @@ impl DocumentRef<'_> {
     /// document of the same kind with the same id, name, title, and custom
     /// attributes.
     fn verify(&self, yaml: &str) -> Result<(), String> {
-        let label = || format!("{} '{}'", self.kind().as_str(), self.title());
-        let documents = yaml_serde::Deserializer::from_str(yaml).count();
-        if documents != 1 {
-            return Err(format!(
-                "{} emits {documents} YAML documents instead of one",
-                label()
-            ));
-        }
-        let collection = rsigma_parser::parse_sigma_yaml(yaml)
-            .map_err(|error| format!("{} emits YAML that does not parse: {error}", label()))?;
-        if let Some(error) = collection.errors().next() {
-            return Err(format!(
-                "{} emits YAML that does not parse: {error}",
-                label()
-            ));
-        }
-        let reparsed = match (
-            collection.rules.as_slice(),
-            collection.correlations.as_slice(),
-            collection.filters.as_slice(),
-        ) {
-            ([rule], [], []) => DocumentRef::Detection(rule),
-            ([], [rule], []) => DocumentRef::Correlation(rule),
-            ([], [], [rule]) => DocumentRef::Filter(rule),
-            _ => {
-                return Err(format!("{} does not read back as one document", label()));
-            }
-        };
-        if reparsed.kind() != self.kind() {
-            return Err(format!(
-                "{} reads back as a {}",
-                label(),
-                reparsed.kind().as_str()
-            ));
-        }
-        if reparsed.id() != self.id()
-            || reparsed.name() != self.name()
-            || reparsed.title() != self.title()
-            || reparsed.custom_attributes() != self.custom_attributes()
-        {
-            return Err(format!(
-                "{} reads back with a different id, name, title, or custom attributes",
-                label()
-            ));
-        }
-        Ok(())
+        rsigma_parser::verify_emitted(
+            self.kind(),
+            self.id(),
+            self.name(),
+            self.title(),
+            self.custom_attributes(),
+            yaml,
+        )
     }
 }
 
@@ -795,5 +757,22 @@ mod tests {
             assert_ne!(tampered, yaml);
             assert!(document.verify(&tampered).is_err(), "{tampered}");
         }
+    }
+
+    #[test]
+    fn verify_stops_at_malformed_yaml() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_dir, resolved, _) = resolve_one(
+                "title: Whoami\nid: aaaaaaaa-0000-4000-8000-000000000003\nlogsource:\n    product: windows\ndetection:\n    selection:\n        Image: x\n    condition: selection\n",
+            );
+            let documents = kept_documents(&resolved);
+            let _ = done.send(documents[0].1.verify("a: [unclosed\n"));
+        });
+        let error = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+            .unwrap_err();
+        assert!(error.contains("YAML parse error"), "{error}");
     }
 }

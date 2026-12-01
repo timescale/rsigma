@@ -204,4 +204,25 @@ mod tests {
         let err = handler().run_reverse_convert(i).unwrap_err();
         assert!(format!("{err:?}").contains("invalid level"));
     }
+
+    #[test]
+    fn reverse_convert_long_field_returns_error_envelope() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let query = format!("{}:value", "f".repeat(2000));
+            let _ = done.send(handler().run_reverse_convert(input(&query)));
+        });
+        let v = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+            .unwrap();
+        assert_eq!(v["ok"], false, "envelope: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("longer than 256 bytes"),
+            "{v}"
+        );
+    }
 }

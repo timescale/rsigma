@@ -307,7 +307,9 @@ pub(crate) fn convert_delegated(
         })?;
         let path = dir.path().join("rules.yml");
         let kept = sigma_cli::without_rules(&collection, &titles);
-        std::fs::write(&path, sigma_cli::emit_collection(&kept))
+        let staged_yaml = sigma_cli::emit_collection(&kept)
+            .map_err(|e| ConvertFailure::Config(format!("cannot stage rules: {e}")))?;
+        std::fs::write(&path, staged_yaml)
             .map_err(|e| ConvertFailure::Config(format!("cannot stage rules: {e}")))?;
         rule_paths = vec![path];
         staged = Some(dir);

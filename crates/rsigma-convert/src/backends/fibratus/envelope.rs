@@ -256,7 +256,7 @@ fn write_labels(out: &mut String, labels: &BTreeMap<String, String>) {
     }
     out.push_str("labels:\n");
     for (k, v) in labels {
-        let _ = writeln!(out, "  {}: {}", yaml_inline_str(k), yaml_inline_str(v));
+        rsigma_parser::push_yaml_key_value(out, "  ", &yaml_inline_str(k), &yaml_inline_str(v));
     }
 }
 
@@ -555,6 +555,23 @@ detection:
                 "{out}"
             );
         }
+    }
+
+    #[test]
+    fn long_tag_label_reads_back_exactly() {
+        let mut r = rule(
+            "title: T\nlogsource:\n  category: test\ndetection:\n  s:\n    ps.name: x\n  condition: s\n",
+        );
+        let tag = "t".repeat(1500);
+        r.tags = vec![tag.clone()];
+        let out = render_rule_yaml(&r, "ps.name = 'x'", &cfg());
+        let doc = load(&out);
+        let labels = doc["labels"].as_mapping().unwrap();
+        assert_eq!(
+            labels[format!("tag.{tag}").as_str()].as_str(),
+            Some(tag.as_str()),
+            "{out}"
+        );
     }
 
     #[test]
