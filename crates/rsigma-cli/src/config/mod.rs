@@ -73,6 +73,36 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
     }
 }
 
+/// Exit with `CONFIG_ERROR` when discovery skipped the system or user config
+/// file because another account could have written it, unless `allowed`
+/// (`--allow-skipped-config`). A long-running server started without the
+/// operator's own settings, such as its API guards, would otherwise run on
+/// defaults with only a warning nobody reads. `command` names the server
+/// in the message.
+pub(crate) fn refuse_skipped_operator_config(
+    explicit: Option<&Path>,
+    allowed: bool,
+    command: &str,
+) {
+    if allowed || explicit.is_some() {
+        return;
+    }
+    let Ok(loaded) = load_layered(None) else {
+        return;
+    };
+    if loaded.skipped_operator_files.is_empty() {
+        return;
+    }
+    for (layer, path, reason) in &loaded.skipped_operator_files {
+        eprintln!(
+            "error: refusing to start {command}: the {} config {} was skipped: {reason}; fix who owns and may write it, pass it with --config, or pass --allow-skipped-config to start without it",
+            layer.name(),
+            path.display()
+        );
+    }
+    std::process::exit(crate::exit_code::CONFIG_ERROR);
+}
+
 /// Print a config warning to stderr unless this process already printed it.
 /// A command can read the layered config more than once.
 fn warn_once(message: String) {
@@ -177,6 +207,9 @@ pub(crate) enum ConfigError {
     },
     /// The file did not parse as a valid rsigma config document.
     Parse { path: PathBuf, message: String },
+    /// Discovery found two candidate files for one layer and could not
+    /// tell which one the operator meant (see [`LocationStatus::Conflict`]).
+    Conflict(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -188,6 +221,7 @@ impl fmt::Display for ConfigError {
             ConfigError::Parse { path, message } => {
                 write!(f, "could not parse config {}: {message}", path.display())
             }
+            ConfigError::Conflict(message) => f.write_str(message),
         }
     }
 }
@@ -213,6 +247,9 @@ pub(crate) struct LoadedConfig {
     /// Discovered files that were not read because another account could
     /// have written them, each with the reason.
     pub skipped_files: Vec<(PathBuf, String)>,
+    /// The entries of [`Self::skipped_files`] from the system or user layer,
+    /// with that layer. Long-running servers refuse to start without them.
+    pub skipped_operator_files: Vec<(Layer, PathBuf, String)>,
 }
 
 /// Return the user config directory (`$XDG_CONFIG_HOME/rsigma` or
@@ -228,15 +265,13 @@ fn user_config_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("rsigma"))
 }
 
-/// Find the first existing `<stem>.yaml` / `<stem>.yml` in `dir`.
-fn first_existing(dir: &Path, stem: &str) -> Option<PathBuf> {
-    for ext in ["yaml", "yml"] {
-        let candidate = dir.join(format!("{stem}.{ext}"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+/// The existing `<stem>.yaml` and `<stem>.yml` in `dir`, in that order.
+fn existing_candidates(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    ["yaml", "yml"]
+        .iter()
+        .map(|ext| dir.join(format!("{stem}.{ext}")))
+        .filter(|candidate| candidate.is_file())
+        .collect()
 }
 
 /// Walk up from `start` looking for a project `.rsigmarc`. The walk ends
@@ -426,6 +461,10 @@ pub(crate) enum LocationStatus {
     Missing,
     /// Present, but not read because another account could have written it.
     Skipped(String),
+    /// Both `<stem>.yaml` and `<stem>.yml` exist and one of them could have
+    /// been written by another account, so neither is read and loading
+    /// fails: which file applies would be up to that account.
+    Conflict(String),
 }
 
 /// The directories config discovery looks in.
@@ -485,14 +524,35 @@ fn search_in(roots: &SearchRoots, probe: &dyn trust::Probe) -> Vec<Location> {
             }
         }
     };
+    let stem_located = |layer: Layer, dir: &Path, stem: &str| {
+        let candidates = existing_candidates(dir, stem);
+        if let [yaml, yml] = candidates.as_slice() {
+            let untrusted = [yaml, yml].into_iter().find(|candidate| {
+                trust::untrusted_reason(candidate, !layer.is_project(), probe).is_some()
+            });
+            if let Some(untrusted) = untrusted {
+                return Location {
+                    layer,
+                    path: yaml.clone(),
+                    status: LocationStatus::Conflict(format!(
+                        "both {} and {} exist and {} is not trusted; remove one",
+                        yaml.display(),
+                        yml.display(),
+                        untrusted.display()
+                    )),
+                };
+            }
+        }
+        located(
+            layer,
+            candidates.into_iter().next(),
+            dir.join(format!("{stem}.yaml")),
+        )
+    };
     let mut locations = Vec::new();
     for (layer, dir) in [(Layer::System, &roots.system), (Layer::User, &roots.user)] {
         if let Some(dir) = dir {
-            locations.push(located(
-                layer,
-                first_existing(dir, "config"),
-                dir.join("config.yaml"),
-            ));
+            locations.push(stem_located(layer, dir, "config"));
         }
     }
     if let Some(cwd) = &roots.cwd {
@@ -502,11 +562,7 @@ fn search_in(roots: &SearchRoots, probe: &dyn trust::Probe) -> Vec<Location> {
             cwd.clone(),
         ));
     }
-    locations.push(located(
-        Layer::ProjectYaml,
-        first_existing(&roots.project, "rsigma"),
-        roots.project.join("rsigma.yaml"),
-    ));
+    locations.push(stem_located(Layer::ProjectYaml, &roots.project, "rsigma"));
     locations
 }
 
@@ -1297,15 +1353,23 @@ pub(crate) fn load_layered(explicit: Option<&Path>) -> Result<LoadedConfig, Conf
 fn load_locations(locations: Vec<Location>) -> Result<LoadedConfig, ConfigError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let mut skipped_operator = Vec::new();
     for location in locations {
         match location.status {
             LocationStatus::Loaded => files.push((location.path, location.layer)),
-            LocationStatus::Skipped(reason) => skipped.push((location.path, reason)),
+            LocationStatus::Skipped(reason) => {
+                if matches!(location.layer, Layer::System | Layer::User) {
+                    skipped_operator.push((location.layer, location.path.clone(), reason.clone()));
+                }
+                skipped.push((location.path, reason));
+            }
+            LocationStatus::Conflict(message) => return Err(ConfigError::Conflict(message)),
             LocationStatus::Missing => {}
         }
     }
     let mut loaded = load_files(files)?;
     loaded.skipped_files = skipped;
+    loaded.skipped_operator_files = skipped_operator;
     Ok(loaded)
 }
 
@@ -2525,6 +2589,65 @@ daemon:
         assert_eq!(skipped, [system.as_path(), project.as_path()]);
         let warning = skipped_file_warning(&system, &reason);
         assert!(warning.contains("pass it with --config"), "{warning}");
+    }
+
+    #[test]
+    fn untrusted_yaml_trusted_yml_fails_closed() {
+        for (stem_dir, stem) in [
+            ("user", "config"),
+            ("system", "config"),
+            ("project", "rsigma"),
+        ] {
+            for untrusted in ["yaml", "yml"] {
+                let dir = tempfile::tempdir().unwrap();
+                for sub in ["system", "user", "project"] {
+                    std::fs::create_dir(dir.path().join(sub)).unwrap();
+                }
+                let sub = dir.path().join(stem_dir);
+                let yaml = write_config(&sub, &format!("{stem}.yaml"), "version: 1\n");
+                let yml = write_config(&sub, &format!("{stem}.yml"), "version: 1\n");
+                let bad = if untrusted == "yaml" { &yaml } else { &yml };
+                let mut probe = trust::FakeProbe::default();
+                probe
+                    .facts
+                    .insert(std::fs::canonicalize(bad).unwrap(), other_owner());
+
+                let locations = search_in(&roots(dir.path()), &probe);
+                let error = load_locations(locations).unwrap_err().to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "both {} and {} exist and {} is not trusted; remove one",
+                        yaml.display(),
+                        yml.display(),
+                        bad.display()
+                    ),
+                    "{stem_dir}/{untrusted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_trusted_prefers_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["system", "user", "project"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        let user = dir.path().join("user");
+        let yaml = write_config(&user, "config.yaml", "global:\n  color: never\n");
+        write_config(&user, "config.yml", "global:\n  color: always\n");
+        let project = dir.path().join("project");
+        let rsigma = write_config(&project, "rsigma.yaml", "version: 1\n");
+        write_config(&project, "rsigma.yml", "version: 2\n");
+        let locations = search_in(&roots(dir.path()), &trust::FakeProbe::default());
+        let loaded = load_locations(locations).unwrap();
+        assert_eq!(loaded.sources, [yaml, rsigma]);
+        assert_eq!(
+            loaded.config.global.unwrap().color.as_deref(),
+            Some("never")
+        );
+        assert_eq!(loaded.config.version, Some(1));
     }
 
     #[test]

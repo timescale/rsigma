@@ -33,6 +33,12 @@ pub(crate) struct McpServeArgs {
     #[arg(long = "config", value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Start even when config discovery skipped the system or user config
+    /// file because another account could have written it. Without this
+    /// flag the server refuses to run without the operator's own settings.
+    #[arg(long = "allow-skipped-config")]
+    pub allow_skipped_config: bool,
+
     /// Lint config file (`.rsigma-lint.yml`) applied by the `lint_rules` tool.
     /// When omitted, lint defaults are used.
     #[arg(long = "lint-config", value_name = "PATH")]
@@ -169,6 +175,11 @@ fn apply_mcp_config(
     args: &mut McpServeArgs,
 ) -> std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec> {
     let base = crate::config::load_and_merge(args.config.as_deref());
+    crate::config::refuse_skipped_operator_config(
+        args.config.as_deref(),
+        args.allow_skipped_config,
+        "mcp serve",
+    );
     let rulesets = base.rulesets.clone().unwrap_or_default();
     let Some(mcp) = base.mcp else {
         return rulesets;

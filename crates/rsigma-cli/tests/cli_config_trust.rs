@@ -185,6 +185,141 @@ fn a_user_config_in_a_world_writable_directory_is_skipped() {
     assert_eq!(searched(&envelope, "user")["status"], "loaded");
 }
 
+/// A home whose user config directory every account may write, so
+/// discovery skips `config.yaml` there.
+#[cfg(unix)]
+fn home_with_skipped_user_config() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/rsigma");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "version: 1\n").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    home
+}
+
+#[cfg(unix)]
+fn server_command(home: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
+    common::rsigma_isolated()
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .write_stdin("")
+        .output()
+        .unwrap()
+}
+
+#[cfg(all(unix, feature = "daemon"))]
+const DAEMON_ARGS: [&str; 7] = [
+    "engine",
+    "daemon",
+    "-r",
+    "rule.yml",
+    "--api-addr",
+    "127.0.0.1:0",
+    "--no-detections",
+];
+
+#[cfg(all(unix, feature = "daemon"))]
+#[test]
+fn daemon_refuses_skipped_stem_config() {
+    let home = home_with_skipped_user_config();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("rule.yml"), common::SIMPLE_RULE).unwrap();
+    let output = server_command(home.path(), cwd.path(), &DAEMON_ARGS);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("error: refusing to start engine daemon: the user config ")
+            && stderr.contains("config.yaml was skipped: its directory ")
+            && stderr.contains("--allow-skipped-config"),
+        "{stderr}"
+    );
+}
+
+#[cfg(all(unix, feature = "daemon"))]
+#[test]
+fn daemon_starts_with_allow_flag() {
+    let home = home_with_skipped_user_config();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("rule.yml"), common::SIMPLE_RULE).unwrap();
+    let mut args = DAEMON_ARGS.to_vec();
+    args.push("--allow-skipped-config");
+    let output = server_command(home.path(), cwd.path(), &args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("warning: skipping config"), "{stderr}");
+
+    let explicit = cwd.path().join("operator.yaml");
+    std::fs::write(&explicit, "version: 1\n").unwrap();
+    let mut args = DAEMON_ARGS.to_vec();
+    args.extend(["--config", explicit.to_str().unwrap()]);
+    let output = server_command(home.path(), cwd.path(), &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_serve_refuses_skipped_stem_config_unless_allowed() {
+    let home = home_with_skipped_user_config();
+    let cwd = tempfile::tempdir().unwrap();
+    let output = server_command(home.path(), cwd.path(), &["mcp", "serve"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("error: refusing to start mcp serve: the user config "),
+        "{stderr}"
+    );
+
+    let output = server_command(
+        home.path(),
+        cwd.path(),
+        &["mcp", "serve", "--allow-skipped-config"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(3), "{stderr}");
+    assert!(!stderr.contains("refusing to start"), "{stderr}");
+    assert!(stderr.contains("warning: skipping config"), "{stderr}");
+}
+
+#[test]
+fn both_config_extensions_with_one_untrusted_fail_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("rsigma.yaml"), "version: 1\n").unwrap();
+    let yml = project.path().join("rsigma.yml");
+    std::fs::write(&yml, "eval:\n  rules: ./planted\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&yml, std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    let output = common::rsigma_isolated()
+        .args(["config", "show", "--for", "eval"])
+        .current_dir(project.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if cfg!(unix) {
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(
+            stderr.contains(
+                "error: both ./rsigma.yaml and ./rsigma.yml exist and ./rsigma.yml is not trusted; remove one"
+            ),
+            "{stderr}"
+        );
+    } else {
+        assert!(output.status.success(), "{stderr}");
+    }
+}
+
 #[test]
 fn an_explicit_config_is_read_even_when_discovery_would_skip_it() {
     let project = tempfile::tempdir().unwrap();
