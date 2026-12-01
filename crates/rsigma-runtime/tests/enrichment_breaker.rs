@@ -240,13 +240,15 @@ enrichers:
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn servfail_majority_opens_breaker() {
+    async fn servfail_majority_does_not_open_breaker() {
         let stub = StubDnsServer::start().await;
         let (pipeline, metrics) = dns_pipeline(&stub);
         let delivered = run_names(&pipeline, "broken.example.com").await;
-        assert_eq!(metrics.opened.load(Ordering::SeqCst), 1);
-        assert_eq!(owner(&delivered[0][0]), Some(&Value::Null));
-        assert!(skipped(&delivered[39][0]));
+        assert_eq!(metrics.opened.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics.short_circuits.load(Ordering::SeqCst), 0);
+        for results in &delivered {
+            assert_eq!(owner(&results[0]), Some(&Value::Null));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

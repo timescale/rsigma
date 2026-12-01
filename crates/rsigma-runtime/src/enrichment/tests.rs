@@ -2125,14 +2125,20 @@ fn call_health_classes() {
     };
     let fast = Duration::from_secs(1);
     let slow = Duration::from_secs(3);
-    assert_eq!(CallHealth::of(&Ok(()), fast, timeout), CallHealth::Ok);
-    assert_eq!(CallHealth::of(&Ok(()), slow, timeout), CallHealth::Slow);
+    assert_eq!(
+        CallHealth::of(&Ok(()), fast, timeout, false),
+        CallHealth::Ok
+    );
+    assert_eq!(
+        CallHealth::of(&Ok(()), slow, timeout, false),
+        CallHealth::Slow
+    );
     for kind in [
         EnrichErrorKind::Timeout,
         EnrichErrorKind::Fetch("HTTP 503".into()),
     ] {
         assert_eq!(
-            CallHealth::of(&err(kind), fast, timeout),
+            CallHealth::of(&err(kind), fast, timeout, false),
             CallHealth::UpstreamFailure
         );
     }
@@ -2142,10 +2148,31 @@ fn call_health_classes() {
         EnrichErrorKind::Parse("JSON".into()),
     ] {
         assert_eq!(
-            CallHealth::of(&err(kind), slow, timeout),
+            CallHealth::of(&err(kind), slow, timeout, false),
             CallHealth::RequestFailure
         );
     }
+
+    // When the request controls how long a call takes, only a fetch failure
+    // is the upstream's.
+    assert_eq!(CallHealth::of(&Ok(()), fast, timeout, true), CallHealth::Ok);
+    assert_eq!(
+        CallHealth::of(&Ok(()), slow, timeout, true),
+        CallHealth::RequestFailure
+    );
+    assert_eq!(
+        CallHealth::of(&err(EnrichErrorKind::Timeout), timeout, timeout, true),
+        CallHealth::RequestFailure
+    );
+    assert_eq!(
+        CallHealth::of(
+            &err(EnrichErrorKind::Fetch("io".into())),
+            fast,
+            timeout,
+            true
+        ),
+        CallHealth::UpstreamFailure
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2636,4 +2663,161 @@ fn the_default_share_divides_the_pool_among_enrichers_that_call_out() {
     let pipeline =
         EnrichmentPipeline::new(vec![dead("a")], 16).with_max_concurrent_per_enricher(64);
     assert_eq!(pipeline.max_concurrent_per_enricher(), 16);
+}
+
+fn http_owner_enricher(url: String) -> Box<dyn Enricher> {
+    Box::new(super::HttpEnricher::new(
+        "cmdb".to_string(),
+        EnricherKind::Detection,
+        "owner".to_string(),
+        "GET".to_string(),
+        url,
+        Vec::new(),
+        None,
+        Duration::from_secs(5),
+        OnError::Null,
+        Scope::default(),
+        None,
+        crate::build_default_http_client().unwrap(),
+        crate::HttpResponseCache::new(Duration::ZERO),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_oversize_url_never_opens_breaker() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // An upstream that fails requests with a long URL as a server error.
+    let server = MockServer::start().await;
+    Mock::given(|request: &wiremock::Request| request.url.as_str().len() > 8 * 1024)
+        .respond_with(ResponseTemplate::new(502))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!("owner")))
+        .mount(&server)
+        .await;
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(
+        vec![http_owner_enricher(format!(
+            "{}/owner?user=${{detection.event.User}}",
+            server.uri()
+        ))],
+        4,
+    )
+    .with_metrics(metrics.clone());
+    for i in 0..30 {
+        for j in 0..2 {
+            let mut results = vec![detection_for(&format!("{i}-{j}-{}", "a".repeat(9000)))];
+            pipeline.run(&mut results).await;
+            assert_eq!(results.len(), 1);
+        }
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+        assert_eq!(
+            owner_of(&results[0]),
+            Some(&serde_json::json!("owner")),
+            "user-{i} was not enriched"
+        );
+    }
+    assert!(metrics.changes.lock().is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 30, "no oversize request was sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_5xx_still_opens_breaker() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(
+        vec![http_owner_enricher(format!(
+            "{}/owner?user=${{detection.event.User}}",
+            server.uri()
+        ))],
+        4,
+    )
+    .with_metrics(metrics.clone());
+    for i in 0..30 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    assert_eq!(
+        metrics.changes.lock().clone(),
+        vec![("cmdb".to_string(), true)]
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 20);
+}
+
+#[cfg(unix)]
+fn echo_user_enricher(program: &str) -> Box<dyn Enricher> {
+    Box::new(super::CommandEnricher::new(
+        "echo".to_string(),
+        EnricherKind::Detection,
+        "owner".to_string(),
+        vec![program.to_string(), "${detection.event.User}".to_string()],
+        HashMap::from([(
+            "USER_NAME".to_string(),
+            "${detection.event.User}".to_string(),
+        )]),
+        Duration::from_secs(5),
+        OnError::Null,
+        Scope::default(),
+        super::OutputFormat::Raw,
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn command_nul_or_oversize_arg_never_opens_breaker() {
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(vec![echo_user_enricher("/bin/echo")], 4)
+        .with_metrics(metrics.clone());
+    for i in 0..30 {
+        for bad in [
+            format!("nul-{i}\0x"),
+            format!("{i}-{}", "a".repeat(2 << 20)),
+        ] {
+            let mut results = vec![detection_for(&bad)];
+            pipeline.run(&mut results).await;
+            assert_eq!(owner_of(&results[0]), Some(&serde_json::Value::Null));
+        }
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+        assert_eq!(
+            owner_of(&results[0]),
+            Some(&serde_json::json!(format!("user-{i}"))),
+            "user-{i} was not enriched"
+        );
+    }
+    assert!(metrics.changes.lock().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn command_missing_binary_opens_breaker() {
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline =
+        EnrichmentPipeline::new(vec![echo_user_enricher("/nonexistent/rsigma-enricher")], 4)
+            .with_metrics(metrics.clone());
+    for i in 0..30 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    assert_eq!(
+        metrics.changes.lock().clone(),
+        vec![("echo".to_string(), true)]
+    );
+    assert_eq!(
+        metrics
+            .short_circuits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        10
+    );
 }

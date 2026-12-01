@@ -42,22 +42,28 @@
 //! Each enricher that calls out has a circuit breaker that does not depend
 //! on the request. It sorts each finished call into a health class: a
 //! timeout or an [`EnrichErrorKind::Fetch`] failure (a connection error, an
-//! HTTP 5xx, 408, or 429, a DNS SERVFAIL or REFUSED) is an upstream failure,
-//! a success that took more than half the enricher's timeout is slow, and
-//! everything else, a refused request ([`EnrichErrorKind::Rejected`]: an
-//! HTTP 4xx, a command's non-zero exit), a miss, or a parse error included,
-//! is healthy, because it says nothing about the upstream. The breaker opens
-//! when, among the last 100 calls within [`CircuitBreakerConfig::window`],
-//! there are at least 20 calls, at least [`CircuitBreakerConfig::failures`]
-//! of them unhealthy, and at least half of them unhealthy. For
+//! HTTP 5xx, 408, or 429, a resolver that cannot be reached, a command that
+//! cannot be found or started) is an upstream failure, a success that took
+//! more than half the enricher's timeout is slow, and everything else, a
+//! refused request ([`EnrichErrorKind::Rejected`]: an HTTP 4xx, a request
+//! over the size limits, a DNS error response, a command's non-zero exit), a
+//! miss, or a parse error included, is healthy, because it says nothing
+//! about the upstream. For an enricher whose
+//! [`request_controls_latency`](Enricher::request_controls_latency) is true
+//! (`dns`, `command`), a timeout and a slow success are healthy too. The
+//! breaker opens when, among the last 100 calls within
+//! [`CircuitBreakerConfig::window`], there are at least 20 calls, at least
+//! [`CircuitBreakerConfig::failures`] of them unhealthy, and at least half
+//! of them unhealthy. For
 //! [`CircuitBreakerConfig::cooldown`] it then skips every call of that
 //! enricher: the result records status `skipped` and is delivered, or
 //! dropped under [`OnBreakerOpen::Drop`], without the enricher's `on_error`
-//! policy. Then one call goes through as a probe: if it is healthy the
-//! breaker closes, otherwise it stays open for another cooldown. A stream of
-//! distinct requests to a dead upstream therefore costs a few timeouts, not
-//! one per request, while requests that fail on their own merits cannot
-//! open it.
+//! policy. Then the enricher's [`probe`](Enricher::probe) checks the
+//! upstream, or, for an enricher without one, one call goes through as a
+//! probe: if it is healthy the breaker closes, otherwise it stays open for
+//! another cooldown. A stream of distinct requests to a dead upstream
+//! therefore costs a few timeouts, not one per request, while requests that
+//! fail on their own merits cannot open it.
 //!
 //! # Skipped and shed results
 //!
@@ -238,13 +244,14 @@ pub enum EnrichErrorKind {
     /// The per-enricher timeout elapsed before [`Enricher::enrich`] returned.
     Timeout,
     /// The upstream did not answer properly: a connection or transport
-    /// error, an HTTP 5xx, 408, or 429, a DNS SERVFAIL or REFUSED, a command
-    /// that could not run or was killed by a signal. Counts against the
-    /// circuit breaker.
+    /// error, an HTTP 5xx, 408, or 429, a DNS resolver that cannot be
+    /// reached, a command that could not run or was killed by a signal.
+    /// Counts against the circuit breaker.
     Fetch(String),
     /// The request itself was refused or could not be made: an HTTP 4xx or
-    /// other unlisted status, a command's non-zero exit, a key or header
-    /// that renders empty or invalid, a destination the egress policy
+    /// other unlisted status, a DNS error response, a command's non-zero
+    /// exit, a key or header that renders empty or invalid, a rendered
+    /// request over the size limits, a destination the egress policy
     /// denies. Says nothing about the upstream, so the circuit breaker
     /// counts it as a healthy call.
     Rejected(String),
@@ -342,6 +349,27 @@ pub trait Enricher: Send + Sync {
     /// memory runs without either. Defaults to `true`.
     fn calls_out(&self) -> bool {
         true
+    }
+
+    /// Whether how long a call takes is up to the request rather than the
+    /// upstream: a DNS name whose zone the event picks, a command whose run
+    /// time follows its input. When true, a timeout or a slow success is a
+    /// request failure for the circuit breaker, so only
+    /// [`EnrichErrorKind::Fetch`] failures count against it. Defaults to
+    /// `false`.
+    fn request_controls_latency(&self) -> bool {
+        false
+    }
+
+    /// Check the upstream with a fixed request that no result shapes. When
+    /// this returns `Some`, a half-open circuit breaker runs it instead of
+    /// letting a result's call through as the probe: `Some(true)` closes the
+    /// breaker and the result's call goes ahead, `Some(false)` keeps it open
+    /// for another cooldown and the result is skipped. It runs under
+    /// [`Self::timeout`], and running past it counts as `Some(false)`.
+    /// Defaults to `None`, which makes the next call the probe.
+    async fn probe(&self) -> Option<bool> {
+        None
     }
 
     /// Run the enrichment.
@@ -467,14 +495,25 @@ enum CallHealth {
 }
 
 impl CallHealth {
-    fn of(outcome: &Result<(), EnrichError>, elapsed: Duration, timeout: Duration) -> Self {
+    /// `request_latency` is [`Enricher::request_controls_latency`].
+    fn of(
+        outcome: &Result<(), EnrichError>,
+        elapsed: Duration,
+        timeout: Duration,
+        request_latency: bool,
+    ) -> Self {
         match outcome {
+            Ok(()) if elapsed > timeout / 2 && request_latency => CallHealth::RequestFailure,
             Ok(()) if elapsed > timeout / 2 => CallHealth::Slow,
             Ok(()) => CallHealth::Ok,
             Err(EnrichError {
-                kind: EnrichErrorKind::Timeout | EnrichErrorKind::Fetch(_),
+                kind: EnrichErrorKind::Fetch(_),
                 ..
             }) => CallHealth::UpstreamFailure,
+            Err(EnrichError {
+                kind: EnrichErrorKind::Timeout,
+                ..
+            }) if !request_latency => CallHealth::UpstreamFailure,
             Err(_) => CallHealth::RequestFailure,
         }
     }
@@ -1240,10 +1279,47 @@ impl EnrichmentPipeline {
                         );
                     }
                     Some(Admission::Probe) => {
-                        probe = breaker.map(|breaker| ProbeGuard {
-                            breaker,
-                            recorded: false,
-                        });
+                        if let Some(breaker) = breaker {
+                            let mut guard = ProbeGuard {
+                                breaker,
+                                recorded: false,
+                            };
+                            let checked =
+                                tokio::time::timeout(enricher.timeout(), enricher.probe())
+                                    .await
+                                    .unwrap_or(Some(false));
+                            match checked {
+                                None => probe = Some(guard),
+                                Some(healthy) => {
+                                    guard.recorded = true;
+                                    let health = if healthy {
+                                        CallHealth::Ok
+                                    } else {
+                                        CallHealth::UpstreamFailure
+                                    };
+                                    let open =
+                                        breaker.record(health, true, tokio::time::Instant::now())
+                                            == Some(true);
+                                    self.circuit_changed(&id, breaker, open);
+                                    if open {
+                                        metrics.on_enrichment_short_circuit(&id);
+                                        if let Some(leader) = leader {
+                                            leader.publish(SharedOutcome::Unenriched(
+                                                Unenriched::Skipped,
+                                            ));
+                                        }
+                                        let elapsed = started.elapsed().as_secs_f64();
+                                        return self.unenriched(
+                                            index,
+                                            enricher,
+                                            result,
+                                            Unenriched::Skipped,
+                                            elapsed,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(Admission::Call) | None => {}
                 }
@@ -1306,19 +1382,15 @@ impl EnrichmentPipeline {
                     if let Some(guard) = probe.as_mut() {
                         guard.recorded = true;
                     }
-                    let health = CallHealth::of(&outcome, call_elapsed, enricher.timeout());
+                    let health = CallHealth::of(
+                        &outcome,
+                        call_elapsed,
+                        enricher.timeout(),
+                        enricher.request_controls_latency(),
+                    );
                     if let Some(open) = breaker.record(health, probing, tokio::time::Instant::now())
                     {
-                        metrics.on_enrichment_circuit(&id, open);
-                        if open {
-                            tracing::warn!(
-                                enricher_id = %id,
-                                cooldown_secs = breaker.config.cooldown.as_secs_f64(),
-                                "Enricher circuit opened after repeated upstream failures or slow calls; skipping its calls"
-                            );
-                        } else {
-                            tracing::info!(enricher_id = %id, "Enricher circuit closed");
-                        }
+                        self.circuit_changed(&id, breaker, open);
                     }
                 }
 
@@ -1355,6 +1427,21 @@ impl EnrichmentPipeline {
             }
         };
         self.apply_policy(enricher, result, err, elapsed)
+    }
+
+    /// Report that an enricher's circuit breaker opened, or a failed probe
+    /// kept it open, or that it closed.
+    fn circuit_changed(&self, id: &str, breaker: &CircuitBreaker, open: bool) {
+        self.metrics.on_enrichment_circuit(id, open);
+        if open {
+            tracing::warn!(
+                enricher_id = %id,
+                cooldown_secs = breaker.config.cooldown.as_secs_f64(),
+                "Enricher circuit opened after repeated upstream failures or slow calls; skipping its calls"
+            );
+        } else {
+            tracing::info!(enricher_id = %id, "Enricher circuit closed");
+        }
     }
 
     /// Finish a result whose enricher was not called: record the status in

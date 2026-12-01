@@ -21,10 +21,14 @@
 //! non-2xx status, timeout, transport error, body over the cap, invalid
 //! JSON) apply `on_error`, even when a `default` is set.
 //!
+//! A rendered URL or header value over 8 KiB, or a rendered body over 1 MiB,
+//! is not sent.
+//!
 //! A timeout, a transport error, and a 5xx, 408, or 429 status are
 //! [`EnrichErrorKind::Fetch`], which counts against the circuit breaker;
 //! another unlisted status, a body over the cap, an invalid rendered header,
-//! and a destination the egress policy refuses are
+//! a rendered request over the size limits, a request the client cannot
+//! build, and a destination the egress policy refuses are
 //! [`EnrichErrorKind::Rejected`], which does not.
 
 use std::sync::Arc;
@@ -52,6 +56,13 @@ use crate::sources::MAX_SOURCE_RESPONSE_BYTES;
 /// that streams an unbounded body cannot OOM the daemon: the chunked
 /// reader bails out once the cap is reached.
 pub const DEFAULT_ENRICHER_MAX_RESPONSE_BYTES: usize = MAX_SOURCE_RESPONSE_BYTES;
+
+/// Longest rendered URL an enricher sends.
+const MAX_RENDERED_URL_BYTES: usize = 8 * 1024;
+/// Longest rendered header value an enricher sends.
+const MAX_RENDERED_HEADER_VALUE_BYTES: usize = 8 * 1024;
+/// Largest rendered request body an enricher sends.
+const MAX_RENDERED_BODY_BYTES: usize = 1024 * 1024;
 
 /// One HTTP enricher instance.
 ///
@@ -349,6 +360,12 @@ impl Enricher for HttpEnricher {
                 )
             })
             .collect();
+        if let Some(problem) = oversize_problem(&url, &headers, body.as_deref()) {
+            return Err(EnrichError {
+                enricher_id: self.id.clone(),
+                kind: EnrichErrorKind::Rejected(problem),
+            });
+        }
 
         let cache_key = CacheKey::new(&self.method, &url, body.as_deref().map(str::as_bytes))
             .with_headers(&headers);
@@ -415,7 +432,9 @@ impl Enricher for HttpEnricher {
             enricher_id: self.id.clone(),
             kind: match &e {
                 _ if e.is_timeout() => EnrichErrorKind::Timeout,
-                SendError::Request(_) if !e.is_denied() => EnrichErrorKind::Fetch(e.to_string()),
+                SendError::Request(request) if !e.is_denied() && !request.is_builder() => {
+                    EnrichErrorKind::Fetch(e.to_string())
+                }
                 _ => EnrichErrorKind::Rejected(e.to_string()),
             },
         })?;
@@ -468,6 +487,34 @@ impl Enricher for HttpEnricher {
         self.inject_result(result, extracted);
         Ok(())
     }
+}
+
+/// Why a rendered request is too large to send, if it is. An upstream may
+/// fail such a request as a server or connection error, which would count
+/// against the circuit breaker though the event chose its size.
+fn oversize_problem(url: &str, headers: &[(String, String)], body: Option<&str>) -> Option<String> {
+    if url.len() > MAX_RENDERED_URL_BYTES {
+        return Some(format!(
+            "rendered URL is {} bytes, over the {MAX_RENDERED_URL_BYTES} byte limit",
+            url.len()
+        ));
+    }
+    if let Some((name, value)) = headers
+        .iter()
+        .find(|(_, value)| value.len() > MAX_RENDERED_HEADER_VALUE_BYTES)
+    {
+        return Some(format!(
+            "rendered header '{name}' is {} bytes, over the {MAX_RENDERED_HEADER_VALUE_BYTES} byte limit",
+            value.len()
+        ));
+    }
+    body.filter(|body| body.len() > MAX_RENDERED_BODY_BYTES)
+        .map(|body| {
+            format!(
+                "rendered body is {} bytes, over the {MAX_RENDERED_BODY_BYTES} byte limit",
+                body.len()
+            )
+        })
 }
 
 /// Whether a status says the upstream is unwell rather than that it refused
@@ -567,6 +614,94 @@ mod tests {
                 reqwest::StatusCode::from_u16(code).unwrap()
             ));
         }
+    }
+
+    fn result_for(user: &str) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: "r".into(),
+                rule_id: None,
+                tenant_id: None,
+                level: None,
+                tags: vec![],
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Detection(DetectionBody {
+                matched_selections: vec![],
+                matched_fields: vec![],
+                event: Some(serde_json::json!({ "User": user })),
+                evaluation: None,
+            }),
+            enrichment_status: Default::default(),
+        }
+    }
+
+    fn enricher_for(
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+        client: HttpEnricherClient,
+    ) -> HttpEnricher {
+        HttpEnricher::new(
+            "owner".into(),
+            EnricherKind::Detection,
+            "owner".into(),
+            "POST".into(),
+            url,
+            headers,
+            body,
+            Duration::from_secs(5),
+            OnError::Skip,
+            Scope::default(),
+            None,
+            client,
+            HttpResponseCache::new(Duration::ZERO),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversize_rendered_requests_are_rejected_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let user = "${detection.event.User}".to_string();
+        let cases = [
+            (
+                format!("{}/x?u={user}", server.uri()),
+                Vec::new(),
+                None,
+                "a".repeat(8 * 1024),
+            ),
+            (
+                server.uri(),
+                vec![("X-User".to_string(), user.clone())],
+                None,
+                "a".repeat(8 * 1024 + 1),
+            ),
+            (
+                server.uri(),
+                Vec::new(),
+                Some(format!("{{\"u\": \"{user}\"}}")),
+                "a".repeat(1024 * 1024),
+            ),
+        ];
+        for (url, headers, body, value) in cases {
+            let enricher = enricher_for(url, headers, body, build_default_http_client().unwrap());
+            let err = enricher.enrich(&mut result_for(&value)).await.unwrap_err();
+            assert!(
+                matches!(&err.kind, EnrichErrorKind::Rejected(m) if m.contains("byte limit")),
+                "{err}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_the_client_cannot_make_is_rejected_not_a_fetch_failure() {
+        let client = HttpEnricherClient::from_reqwest(Arc::new(reqwest::Client::new()));
+        let enricher = enricher_for("ftp://example.com/x".into(), Vec::new(), None, client);
+        let err = enricher.enrich(&mut result_for("u")).await.unwrap_err();
+        assert!(matches!(&err.kind, EnrichErrorKind::Rejected(_)), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::op::{Message, Query, ResponseCode};
+use hickory_resolver::proto::op::{Message, Query};
 use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::{ResponseCache, TokioResolver, TtlConfig};
 use rsigma_eval::EvaluationResult;
@@ -592,16 +592,13 @@ impl DnsEnricher {
             }
             Err(NetError::Dns(DnsError::NoRecordsFound(_))) => QueryOutcome::Miss,
             Err(NetError::Timeout) => QueryOutcome::Error(EnrichErrorKind::Timeout),
-            // The nameserver answered; only SERVFAIL and REFUSED say it is
-            // unwell rather than that this query was wrong.
-            Err(NetError::Dns(DnsError::ResponseCode(code)))
-                if !matches!(code, ResponseCode::ServFail | ResponseCode::Refused) =>
-            {
-                QueryOutcome::Error(EnrichErrorKind::Rejected(
-                    NetError::Dns(DnsError::ResponseCode(code)).to_string(),
-                ))
+            // A recursive resolver's answer, SERVFAIL or a late one included,
+            // is up to whoever runs the queried zone. Only a resolver that
+            // cannot be reached says it is unwell.
+            Err(e @ (NetError::Io(_) | NetError::NoConnections)) => {
+                QueryOutcome::Error(EnrichErrorKind::Fetch(e.to_string()))
             }
-            Err(e) => QueryOutcome::Error(EnrichErrorKind::Fetch(e.to_string())),
+            Err(e) => QueryOutcome::Error(EnrichErrorKind::Rejected(e.to_string())),
         }
     }
 
@@ -644,6 +641,15 @@ impl Enricher for DnsEnricher {
     fn request_key(&self, result: &EvaluationResult) -> Option<String> {
         let rendered = render_enricher_template(&self.key_template, result);
         Some(format!("{:?} {}", self.record_type, rendered.trim()))
+    }
+
+    fn request_controls_latency(&self) -> bool {
+        true
+    }
+
+    async fn probe(&self) -> Option<bool> {
+        let query = Query::query(Name::root(), RecordType::NS);
+        Some(self.backend.query(&query).await.is_ok())
     }
 
     async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
@@ -1296,7 +1302,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn servfail_maps_to_fetch() {
+    async fn servfail_maps_to_rejected() {
         let backend = Arc::new(FakeBackend::new(responses(vec![(
             (name("host.example.com."), RecordType::A),
             Err(NetError::Dns(DnsError::ResponseCode(
@@ -1313,7 +1319,7 @@ mod tests {
         let mut result = detection_result("Host", serde_json::json!("host.example.com"));
         let err = e.enrich(&mut result).await.unwrap_err();
         assert!(
-            matches!(&err.kind, EnrichErrorKind::Fetch(m) if m.contains("error response")),
+            matches!(&err.kind, EnrichErrorKind::Rejected(m) if m.contains("error response")),
             "got {err}"
         );
     }
@@ -1802,6 +1808,218 @@ mod tests {
                 .iter()
                 .all(|(id, result)| id == "dns" && *result == "answer"),
             "got {queries:?}"
+        );
+    }
+
+    enum Reply {
+        Now(Result<Message, NetError>),
+        After(Duration, Result<Message, NetError>),
+        Never,
+    }
+
+    type Script = Box<dyn Fn(&Query) -> Reply + Send + Sync>;
+
+    /// Answers each query as its script says, and logs every query.
+    struct ScriptedBackend {
+        script: Mutex<Script>,
+        queries: Mutex<Vec<(Name, RecordType)>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(script: impl Fn(&Query) -> Reply + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                script: Mutex::new(Box::new(script)),
+                queries: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set(&self, script: impl Fn(&Query) -> Reply + Send + Sync + 'static) {
+            *self.script.lock().unwrap() = Box::new(script);
+        }
+
+        fn queried(&self) -> Vec<(Name, RecordType)> {
+            self.queries.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DnsBackend for ScriptedBackend {
+        async fn query(&self, query: &Query) -> Result<Message, NetError> {
+            self.queries
+                .lock()
+                .unwrap()
+                .push((query.name().clone(), query.query_type()));
+            let reply = (self.script.lock().unwrap())(query);
+            match reply {
+                Reply::Now(result) => result,
+                Reply::After(delay, result) => {
+                    tokio::time::sleep(delay).await;
+                    result
+                }
+                Reply::Never => std::future::pending().await,
+            }
+        }
+    }
+
+    fn unreachable() -> Reply {
+        Reply::Now(Err(NetError::Io(Arc::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )))))
+    }
+
+    fn answer_message(query: &Query) -> Result<Message, NetError> {
+        let query_name = query.name().to_ascii();
+        Ok(match query.query_type() {
+            RecordType::NS => message_with(
+                &query_name,
+                RecordType::NS,
+                vec![(
+                    query.name().clone(),
+                    RData::NS(hickory_resolver::proto::rr::rdata::NS(name(
+                        "a.root-servers.net.",
+                    ))),
+                )],
+            ),
+            _ => a_message(&query_name, &["192.0.2.10"]),
+        })
+    }
+
+    fn answer(query: &Query) -> Reply {
+        Reply::Now(answer_message(query))
+    }
+
+    fn host_result(host: &str) -> EvaluationResult {
+        detection_result("Host", serde_json::json!(host))
+    }
+
+    fn injected(result: &EvaluationResult) -> Option<&Value> {
+        result.header.enrichments.as_ref()?.get("out")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_distinct_names_under_failing_zone_do_not_open_breaker() {
+        let backend = ScriptedBackend::new(|query| {
+            let name = query.name().to_ascii();
+            if !name.ends_with(".evil.test.") {
+                return answer(query);
+            }
+            let code = |code| Err(NetError::Dns(DnsError::ResponseCode(code)));
+            match name.split('-').next().unwrap() {
+                "servfail" => Reply::Now(code(hickory_resolver::proto::op::ResponseCode::ServFail)),
+                "refused" => Reply::Now(code(hickory_resolver::proto::op::ResponseCode::Refused)),
+                "timeout" => Reply::Now(Err(NetError::Timeout)),
+                "slow" => Reply::After(Duration::from_secs(4), answer_message(query)),
+                _ => Reply::Never,
+            }
+        });
+        let pipeline = crate::EnrichmentPipeline::new(
+            vec![Box::new(enricher(
+                DnsRecordType::parse("A").unwrap(),
+                "${detection.fields.Host}",
+                None,
+                None,
+                backend.clone(),
+            ))],
+            4,
+        );
+        let kinds = ["servfail", "refused", "timeout", "slow", "hang"];
+        let mut evil = 0;
+        for i in 0..30 {
+            for j in 0..2 {
+                let kind = kinds[(i * 2 + j) % kinds.len()];
+                let mut batch = vec![host_result(&format!("{kind}-{i}-{j}.evil.test"))];
+                pipeline.run(&mut batch).await;
+                evil += 1;
+            }
+            let mut batch = vec![host_result(&format!("host-{i}.example.com"))];
+            pipeline.run(&mut batch).await;
+            assert_eq!(
+                injected(&batch[0]),
+                Some(&serde_json::json!(["192.0.2.10"])),
+                "host-{i} was not enriched"
+            );
+        }
+        let evil_queries = backend
+            .queried()
+            .iter()
+            .filter(|(name, _)| name.to_ascii().ends_with(".evil.test."))
+            .count();
+        assert_eq!(evil_queries, evil, "every name under the zone was queried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_unreachable_resolver_opens_breaker() {
+        let backend = ScriptedBackend::new(|query| {
+            if query.name().to_ascii().starts_with("down-") {
+                Reply::Now(Err(NetError::NoConnections))
+            } else {
+                unreachable()
+            }
+        });
+        let pipeline = crate::EnrichmentPipeline::new(
+            vec![Box::new(enricher(
+                DnsRecordType::parse("A").unwrap(),
+                "${detection.fields.Host}",
+                None,
+                None,
+                backend.clone(),
+            ))],
+            4,
+        );
+        for i in 0..30 {
+            let prefix = if i % 2 == 0 { "down" } else { "refused" };
+            let mut batch = vec![host_result(&format!("{prefix}-{i}.example.com"))];
+            pipeline.run(&mut batch).await;
+        }
+        assert_eq!(
+            backend.queried().len(),
+            20,
+            "the open breaker stops queries to the unreachable resolver"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_half_open_uses_probe_not_user_request() {
+        let backend = ScriptedBackend::new(|_| unreachable());
+        let pipeline = crate::EnrichmentPipeline::new(
+            vec![Box::new(enricher(
+                DnsRecordType::parse("A").unwrap(),
+                "${detection.fields.Host}",
+                None,
+                None,
+                backend.clone(),
+            ))],
+            4,
+        );
+        for i in 0..20 {
+            let mut batch = vec![host_result(&format!("host-{i}.example.com"))];
+            pipeline.run(&mut batch).await;
+        }
+        assert_eq!(backend.queried().len(), 20);
+        let probe = (Name::root(), RecordType::NS);
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let mut batch = vec![host_result("user-a.example.com")];
+        pipeline.run(&mut batch).await;
+        assert_eq!(
+            backend.queried()[20..],
+            *std::slice::from_ref(&probe),
+            "the probe failed, so the detection's own name is not queried"
+        );
+        assert_eq!(injected(&batch[0]).and_then(Value::as_array), None);
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        backend.set(answer);
+        let mut batch = vec![host_result("user-b.example.com")];
+        pipeline.run(&mut batch).await;
+        assert_eq!(
+            backend.queried()[21..],
+            [probe, (name("user-b.example.com."), RecordType::A)],
+            "the probe closed the breaker, then the detection's query ran"
+        );
+        assert_eq!(
+            injected(&batch[0]),
+            Some(&serde_json::json!(["192.0.2.10"]))
         );
     }
 
