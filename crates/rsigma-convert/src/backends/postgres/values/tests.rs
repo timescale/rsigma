@@ -295,16 +295,29 @@ fn field_ref_compares_single_strings_directly() {
 }
 
 #[test]
-fn field_ref_substrings_compare_a_bounded_number_of_candidates() {
+fn field_ref_substrings_match_past_the_candidate_cap() {
     let sql = field_ref(&key("A"), &key("B"), IrStrOp::Contains, true);
     assert!(!sql.contains("INTERSECT"), "{sql}");
-    assert_eq!(sql.matches(" LIMIT 1024) AS __sigma_").count(), 2, "{sql}");
+    assert!(!sql.contains("LIMIT 1024"), "{sql}");
+    assert_eq!(sql.matches(" LIMIT 1025) AS __sigma_").count(), 2, "{sql}");
     assert!(sql.contains(
-        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') LIMIT 1024) AS __sigma_a_l, \
+        "SELECT 1 WHERE CASE WHEN (SELECT count(*) FROM (SELECT 1 FROM __sigma_a_c AS __sigma_a_r CROSS JOIN LATERAL"
+    ));
+    assert!(sql.contains(
+        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_a_n) > 1024 \
+         OR (SELECT count(*) FROM (SELECT 1 FROM __sigma_b_c AS __sigma_b_r CROSS JOIN LATERAL"
+    ));
+    assert!(sql.contains(
+        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_b_n) > 1024 \
+         THEN true ELSE EXISTS (SELECT 1 FROM (SELECT __sigma_a_s.t AS t FROM __sigma_a_c AS __sigma_a_r"
+    ));
+    assert!(sql.contains(
+        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean')) AS __sigma_a_l, \
          (SELECT __sigma_b_s.t AS t FROM __sigma_b_c AS __sigma_b_r"
     ));
     assert!(sql.ends_with(
-        "LIMIT 1024) AS __sigma_b_l WHERE COALESCE(strpos(__sigma_a_l.t, __sigma_b_l.t) > 0, false)) END)"
+        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) AS __sigma_b_l \
+         WHERE COALESCE(strpos(__sigma_a_l.t, __sigma_b_l.t) > 0, false)) END) END)"
     ));
 }
 

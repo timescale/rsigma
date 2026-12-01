@@ -721,9 +721,9 @@ pub(super) const FIELD_REF_SUBSTRING_CANDIDATES: usize = 1024;
 /// of `b`, as text, with a direct comparison when both are single strings.
 /// Equality intersects the two sets of texts, which PostgreSQL does by
 /// hashing or sorting, so its work grows with the number of candidates
-/// rather than of pairs. A substring operator has to test pairs, so it
-/// compares only the first [`FIELD_REF_SUBSTRING_CANDIDATES`] candidates of
-/// each field.
+/// rather than of pairs. A substring operator has to test pairs, so a row
+/// where either field has more than [`FIELD_REF_SUBSTRING_CANDIDATES`]
+/// candidates matches without comparing them.
 pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: bool) -> String {
     let lower = |x: String| {
         if case_insensitive {
@@ -759,11 +759,21 @@ pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: b
         ),
         _ => {
             let n = FIELD_REF_SUBSTRING_CANDIDATES;
+            let over = |p: &str, from: &str, typed: &str| {
+                format!(
+                    "(SELECT count(*) FROM (SELECT 1 FROM {from} WHERE {typed} LIMIT {}) AS {p}_n) > {n}",
+                    n + 1
+                )
+            };
             format!(
-                "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 FROM \
-                 (SELECT {t_a} AS t FROM {from_a} WHERE {typed_a} LIMIT {n}) AS __sigma_a_l, \
-                 (SELECT {t_b} AS t FROM {from_b} WHERE {typed_b} LIMIT {n}) AS __sigma_b_l \
-                 WHERE COALESCE({}, false))",
+                "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 WHERE CASE \
+                 WHEN {} OR {} THEN true \
+                 ELSE EXISTS (SELECT 1 FROM \
+                 (SELECT {t_a} AS t FROM {from_a} WHERE {typed_a}) AS __sigma_a_l, \
+                 (SELECT {t_b} AS t FROM {from_b} WHERE {typed_b}) AS __sigma_b_l \
+                 WHERE COALESCE({}, false)) END)",
+                over("__sigma_a", &from_a, &typed_a),
+                over("__sigma_b", &from_b, &typed_b),
                 cmp("__sigma_a_l.t", "__sigma_b_l.t")
             )
         }

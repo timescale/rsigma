@@ -934,7 +934,8 @@ fn plan_rows(node: &serde_json::Value) -> f64 {
 /// A field reference compares every value of one array field with every
 /// value of another: equality through a set intersection, whose work grows
 /// with the number of values rather than the number of pairs, and a
-/// substring operator over at most 1024 values of each side.
+/// substring operator pair by pair up to 1024 values of each side, matching
+/// a row with more without comparing them.
 #[tokio::test]
 #[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
 async fn fieldref_work_does_not_grow_with_value_pairs() {
@@ -953,6 +954,11 @@ async fn fieldref_work_does_not_grow_with_value_pairs() {
         serde_json::json!({"N": side("a"), "M": side("b")}),
         serde_json::json!({"N": side("a"), "M": [[format!("a{}", VALUES - 1)]]}),
         serde_json::json!({"N": [7, "x"], "M": "7"}),
+        serde_json::json!({"P": [side("a")], "Q": format!("a{}", VALUES - 1)}),
+        serde_json::json!({
+            "X": side("a").into_iter().map(|y| serde_json::json!({"Y": y})).collect::<Vec<_>>(),
+            "Z": format!("a{}", VALUES - 1),
+        }),
     ];
     for (i, row) in rows.iter().enumerate() {
         client
@@ -968,20 +974,30 @@ async fn fieldref_work_does_not_grow_with_value_pairs() {
         ("table".to_string(), "refs".to_string()),
         ("json_field".to_string(), "data".to_string()),
     ]));
-    let cases: [(&str, usize, &[usize]); 4] = [
+    let cases: [(&str, usize, &[usize]); 6] = [
         ("N|fieldref: M", 20 * 2 * VALUES * rows.len(), &[1, 2]),
         ("N|fieldref|cased: M", 20 * 2 * VALUES * rows.len(), &[1, 2]),
-        // Only the first 1024 values of N are compared, so the match on the
-        // last one is not found.
+        // N has more than 1024 values in rows 0 and 1, so they match without
+        // their pairs being compared.
         (
             "N|fieldref|endswith: M",
             2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
-            &[2],
+            &[0, 1, 2],
         ),
         (
             "N|fieldref|contains: M",
             2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
-            &[2],
+            &[0, 1, 2],
+        ),
+        (
+            "P|fieldref|endswith: Q",
+            2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
+            &[3],
+        ),
+        (
+            "X.Y|fieldref|contains: Z",
+            2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
+            &[4],
         ),
     ];
     for (detection, budget, expected) in cases {

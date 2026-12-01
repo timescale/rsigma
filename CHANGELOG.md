@@ -4,6 +4,8 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+- PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches (#859)
+
 ### A new state database is created with one commit (#858)
 
 `engine daemon --state-db` created each table of a new state database, and added each migrated column, in a statement of its own, so a new database took nine commits before the daemon started listening. Every commit flushes to disk, which is slow on Windows and slower still on a busy disk: on a loaded Windows CI runner, a daemon with a new state database did not finish startup within 10 seconds. The schema is now created or migrated, and then checked, in one transaction, so a new or earlier database takes one commit and a current one takes none. On the Windows runner, opening a new state database now takes about 40 ms instead of about 100 ms, and at most 50 ms under load instead of 500 ms.

@@ -3566,7 +3566,8 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                         "{modifiers}: {q}"
                     );
                     // Equality intersects the two sides' texts; a substring
-                    // operator compares pairs of a bounded number of them.
+                    // operator compares their pairs, or matches when either
+                    // side has more than 1024 of them.
                     let tail = if modifier.is_empty() {
                         assert!(
                             q.contains(
@@ -3577,7 +3578,24 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                         "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) END)"
                             .to_string()
                     } else {
-                        format!("LIMIT 1024) AS __sigma_b_l WHERE COALESCE({slow}, false)) END)")
+                        for side in ["a", "b"] {
+                            assert!(
+                                q.contains(&format!(
+                                    "(SELECT count(*) FROM (SELECT 1 FROM __sigma_{side}_c AS __sigma_{side}_r CROSS JOIN LATERAL"
+                                )),
+                                "{modifiers}: {q}"
+                            );
+                            assert!(
+                                q.contains(&format!(
+                                    "WHERE jsonb_typeof(__sigma_{side}_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_{side}_n) > 1024"
+                                )),
+                                "{modifiers}: {q}"
+                            );
+                        }
+                        assert!(!q.contains("LIMIT 1024"), "{modifiers}: {q}");
+                        format!(
+                            "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) AS __sigma_b_l WHERE COALESCE({slow}, false)) END) END)"
+                        )
                     };
                     if neq {
                         assert!(
