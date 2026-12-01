@@ -8,17 +8,22 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime};
 
 use crate::core::error::TimestampError;
 
-fn parse_fraction_digits(input: &str) -> u8 {
-    let Some((_, tail)) = input.split_once('T') else {
-        return 0;
-    };
-    let Some((time_part, _)) = tail.rsplit_once('Z') else {
-        return 0;
-    };
-    let Some((_, frac)) = time_part.split_once('.') else {
-        return 0;
-    };
-    u8::try_from(frac.len()).unwrap_or(u8::MAX)
+/// The fractional digits of `input`, a timestamp [`parse_utc`] accepted,
+/// and so never fewer than `nanos` needs: a leap second is held as the
+/// nanosecond before it. RFC 3339 allows any one-byte separator between
+/// the date and the time, so the seconds always end at byte 19.
+fn fraction_digits(input: &str, nanos: u32) -> u8 {
+    let written = input
+        .get(19..input.len() - 1)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .map_or(0, |frac| u8::try_from(frac.len()).unwrap_or(u8::MAX));
+    let mut needed = 9;
+    let mut rest = nanos;
+    while needed > 0 && rest.is_multiple_of(10) {
+        needed -= 1;
+        rest /= 10;
+    }
+    written.max(needed)
 }
 
 fn parse_utc(input: &str) -> Result<OffsetDateTime, TimestampError> {
@@ -84,7 +89,7 @@ impl StixTimestamp {
         let inner = parse_utc(s)?;
         Ok(Self {
             inner,
-            subsec_digits: parse_fraction_digits(s),
+            subsec_digits: fraction_digits(s, inner.nanosecond()),
         })
     }
 
@@ -316,6 +321,29 @@ mod tests {
             let parsed = StixTimestamp::parse(input).expect("valid timestamp");
             assert_eq!(parsed.to_rfc3339(), expected);
         }
+    }
+
+    #[test]
+    fn stix_timestamp_keeps_its_fraction_with_any_separator() {
+        for (input, expected) in [
+            ("4894-11-21P15:55:06.010Z", "4894-11-21T15:55:06.010Z"),
+            ("2024-01-01t00:00:00.5Z", "2024-01-01T00:00:00.5Z"),
+            ("2024-01-01 00:00:00.123456Z", "2024-01-01T00:00:00.123456Z"),
+            ("2024-01-01 00:00:00Z", "2024-01-01T00:00:00Z"),
+        ] {
+            let parsed = StixTimestamp::parse(input).expect("valid timestamp");
+            assert_eq!(parsed.to_rfc3339(), expected);
+            assert_eq!(StixTimestamp::parse(&parsed.to_rfc3339()).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn stix_timestamp_writes_a_leap_second_as_the_instant_it_holds() {
+        let parsed = StixTimestamp::parse("2016-12-31T23:59:60Z").expect("valid leap second");
+        assert_eq!(parsed.to_rfc3339(), "2016-12-31T23:59:59.999999999Z");
+        assert_eq!(StixTimestamp::parse(&parsed.to_rfc3339()).unwrap(), parsed);
+        let parsed = StixTimestamp::parse("2016-12-31T23:59:60.5Z").expect("valid leap second");
+        assert_eq!(StixTimestamp::parse(&parsed.to_rfc3339()).unwrap(), parsed);
     }
 
     #[test]
