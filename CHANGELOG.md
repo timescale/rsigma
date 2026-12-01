@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### A new state database is created with one commit (#858)
+
+`engine daemon --state-db` created each table of a new state database, and added each migrated column, in a statement of its own, so a new database took nine commits before the daemon started listening. Every commit flushes to disk, which is slow on Windows and slower still on a busy disk: on a loaded Windows CI runner, a daemon with a new state database did not finish startup within 10 seconds. The schema is now created or migrated, and then checked, in one transaction, so a new or earlier database takes one commit and a current one takes none. On the Windows runner, opening a new state database now takes about 40 ms instead of about 100 ms, and at most 50 ms under load instead of 500 ms.
+
 ### STIX timestamps keep their instant when written back (#857)
 
 `StixTimestamp::parse` found the fractional seconds by looking for a `T` between the date and the time, but RFC 3339, and the parser rstix uses, allow any one-byte separator there, such as a space or a lowercase `t`. A timestamp like `2024-01-01 00:00:00.5Z` therefore kept its half second but was written back as `2024-01-01T00:00:00Z`, so an object saved to a store and loaded again no longer equaled the one parsed. A leap second (`23:59:60Z`) is held as the nanosecond before it and was written back as `23:59:59Z`, a second earlier. A timestamp now records the fractional digits that follow its seconds whatever the separator, and never fewer than its instant needs, so a leap second is written as `23:59:59.999999999Z`. Timestamps written with a `T` are written back exactly as before.
