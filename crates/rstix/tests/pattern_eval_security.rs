@@ -318,3 +318,64 @@ fn dereference_reaching_too_many_objects_is_rejected() {
         })
     );
 }
+
+/// A large `MATCHES` regex the lazy DFA gives up on is searched in time
+/// proportional to the haystack times the regex. Each search is charged by
+/// the regex's compiled size, so 256 long observations, each ending in a
+/// different run of `a` and `b` so no search reuses another's DFA states,
+/// stop at the step limit after a bounded amount of that work.
+#[test]
+fn large_matches_regex_over_many_observations_stops_at_the_step_limit() {
+    use rstix::model::sco::ScoObject;
+    use rstix::pattern::MAX_EVAL_STEPS;
+
+    let positions = 2_000;
+    let regex = format!("[ab]*a{}", "[ab]".repeat(positions));
+    let pattern = Pattern::parse(&format!("[mutex:name MATCHES '{regex}']")).expect("parse");
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let scos: Vec<ScoObject> = (0..MAX_OBSERVATIONS)
+        .map(|n| {
+            let tail: String = (0..positions)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if state & 1 == 1 { 'a' } else { 'b' }
+                })
+                .collect();
+            let name = format!("{}{tail}", "b".repeat(2 * positions));
+            parse_sco_json(&format!(
+                r#"{{"type":"mutex","spec_version":"2.1","id":"mutex--00000000-0000-4000-8000-{n:012x}","name":"{name}"}}"#
+            ))
+        })
+        .collect();
+    let observations: Vec<TimestampedObservation<'_>> = scos
+        .iter()
+        .map(|sco| TimestampedObservation { sco, at: None })
+        .collect();
+    let ctx = ObservationContext::from_scos(&observations);
+
+    let start = Instant::now();
+    assert_eq!(
+        pattern.evaluate(&ctx),
+        Err(PatternMatchError::StepLimitExceeded {
+            max: MAX_EVAL_STEPS
+        })
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "the step limit bounds the search work ({elapsed:?})"
+    );
+
+    let short = &scos[0];
+    let one = [TimestampedObservation {
+        sco: short,
+        at: None,
+    }];
+    assert_eq!(
+        pattern.evaluate(&ObservationContext::from_scos(&one)),
+        Ok(false),
+        "one observation fits within the limit"
+    );
+}
