@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-- PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches
+- PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches (#859)
 
 ### A new state database is created with one commit (#858)
 
