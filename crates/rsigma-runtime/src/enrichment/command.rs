@@ -7,11 +7,19 @@
 //! and parsed as either a JSON value or a raw string (the [`OutputFormat`]
 //! knob).
 //!
-//! A non-zero exit code, a refused argv, and stdout over the cap map to
-//! [`EnrichErrorKind::Rejected`]; a command that cannot be spawned or is
-//! killed by a signal maps to [`EnrichErrorKind::Fetch`]. Stderr is read
-//! into the error message (truncated at 4 KB) so operators can see what
-//! went wrong without grepping the daemon's tracing output.
+//! A rendered argv or environment value with a NUL byte, or more than 128 KiB
+//! of rendered argv and environment in all, is refused before the command
+//! is spawned.
+//!
+//! A non-zero exit code, a refused argv, an argv the system will not take
+//! (invalid or too long), and stdout over the cap map to
+//! [`EnrichErrorKind::Rejected`]; a command whose program is missing or not
+//! executable, that cannot be spawned for another reason, or that is killed
+//! by a signal maps to [`EnrichErrorKind::Fetch`]. A timeout does not count
+//! against the circuit breaker, since the event controls how long the
+//! command runs. Stderr is read into the error message (truncated at 4 KB)
+//! so operators can see what went wrong without grepping the daemon's
+//! tracing output.
 //!
 //! The argv runs without a shell, so each rendered element is one argument.
 //! An argv that would hand an event value to a program as code (a shell
@@ -41,6 +49,10 @@ use super::{
 const MAX_COMMAND_STDOUT: usize = 10 * 1024 * 1024;
 /// Maximum stderr bytes attached to error messages.
 const MAX_COMMAND_STDERR_IN_ERROR: usize = 4 * 1024;
+/// Most bytes of rendered argv and environment handed to a process.
+const MAX_RENDERED_ARGV_ENV_BYTES: usize = 128 * 1024;
+/// The `errno` of a spawn whose argv and environment are too long.
+const E2BIG: i32 = 7;
 
 /// How to interpret captured stdout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -141,6 +153,26 @@ async fn read_capped<R: AsyncRead + Unpin>(
     }
 }
 
+/// Why the rendered argv and environment cannot be handed to a process, if
+/// they cannot: a value with a NUL byte, or more than
+/// [`MAX_RENDERED_ARGV_ENV_BYTES`] in all.
+fn spawn_problem(argv: &[String], env: &[(&String, String)]) -> Option<String> {
+    if argv
+        .iter()
+        .chain(env.iter().map(|(_, v)| v))
+        .any(|value| value.contains('\0'))
+    {
+        return Some("a rendered argument or environment value contains a NUL byte".to_string());
+    }
+    let total = argv.iter().map(String::len).sum::<usize>()
+        + env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    (total > MAX_RENDERED_ARGV_ENV_BYTES).then(|| {
+        format!(
+            "rendered argv and environment are {total} bytes, over the {MAX_RENDERED_ARGV_ENV_BYTES} byte limit"
+        )
+    })
+}
+
 #[async_trait]
 impl Enricher for CommandEnricher {
     fn kind(&self) -> EnricherKind {
@@ -176,6 +208,10 @@ impl Enricher for CommandEnricher {
         Some(parts.join("\0"))
     }
 
+    fn request_controls_latency(&self) -> bool {
+        true
+    }
+
     async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
         if self.argv.is_empty() {
             return Err(self.rejected("empty argv".to_string()));
@@ -193,22 +229,38 @@ impl Enricher for CommandEnricher {
             return Err(self.rejected(problem));
         }
 
+        let env: Vec<(&String, String)> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k, render_enricher_template(v, result)))
+            .collect();
+        if let Some(problem) = spawn_problem(&rendered, &env) {
+            return Err(self.rejected(problem));
+        }
+
         let mut cmd = Command::new(&rendered[0]);
         cmd.args(&rendered[1..]);
         // Replace the inherited env wholesale with the configured env
         // when the operator supplies any entries; otherwise inherit the
         // daemon's env (so e.g. `PATH` resolves binary names normally).
-        if !self.env.is_empty() {
-            for (k, v) in &self.env {
-                cmd.env(k, render_enricher_template(v, result));
-            }
+        for (k, v) in &env {
+            cmd.env(k, v);
         }
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| self.error(format!("spawn: {e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            let message = format!("spawn: {e}");
+            if e.kind() == std::io::ErrorKind::InvalidInput
+                || (cfg!(unix) && e.raw_os_error() == Some(E2BIG))
+            {
+                self.rejected(message)
+            } else {
+                self.error(message)
+            }
+        })?;
         let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take())
         else {
             return Err(self.error("spawn: no output pipes".to_string()));
