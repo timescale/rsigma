@@ -33,12 +33,24 @@ fn number_text_prints_integers_exactly_and_floats_without_an_exponent() {
 }
 
 #[test]
+fn number_text_names_infinities_without_a_numeric_cast() {
+    let t = text_of("v");
+    let infinity = "WHEN abs((v)::numeric) >= 2::numeric ^ 1024 - 2::numeric ^ 970 \
+                    THEN (CASE WHEN (v)::numeric > 0 THEN 'Infinity' ELSE '-Infinity' END) \
+                    ELSE ((CASE WHEN";
+    let at = t.find(infinity).expect(&t);
+    assert!(at < t.find("::text::numeric::text").unwrap(), "{t}");
+}
+
+#[test]
 fn float8_conversion_saturates_outside_the_float8_range() {
-    let f = float8_of("n");
-    assert!(f.contains("abs(n) * 2::numeric ^ 1075 <= 1 THEN 0::float8"));
-    assert!(f.contains(
-        "abs(n) >= 2::numeric ^ 1024 - 2::numeric ^ 970 THEN sign(n)::float8 * 'Infinity'::float8"
-    ));
+    assert_eq!(
+        float8_of("n"),
+        "(CASE WHEN n = 0 OR abs(n) BETWEEN 1e-300 AND 1e300 THEN (n)::float8 \
+         WHEN abs(n) >= 2::numeric ^ 1024 - 2::numeric ^ 970 THEN sign(n)::float8 * 'Infinity'::float8 \
+         WHEN abs(n) * 2::numeric ^ 1075 <= 1 THEN 0::float8 * sign(n)::float8 \
+         ELSE (n)::float8 END)"
+    );
 }
 
 #[test]

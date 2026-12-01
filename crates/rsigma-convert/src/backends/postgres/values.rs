@@ -20,15 +20,21 @@ pub(super) const SCALAR_TYPES: &str = "('string','number','boolean')";
 /// The `i64` range, as a `BETWEEN` operand.
 const I64_RANGE: &str = "-9223372036854775808 AND 9223372036854775807";
 
+/// The midpoint between `f64::MAX` and 2^1024, from which Rust's `f64`
+/// parsing rounds a magnitude to an infinity.
+const FLOAT8_OVERFLOW: &str = "2::numeric ^ 1024 - 2::numeric ^ 970";
+
 /// The `numeric` `n` as the nearest `float8`, as Rust's `f64` parsing rounds
 /// it. A plain cast fails past the `float8` range, where Rust saturates to an
-/// infinity or to zero: at or above the midpoint between `f64::MAX` and
-/// 2^1024, and at or below half the smallest subnormal, 2^-1075.
+/// infinity or to a zero of the same sign: at or above the midpoint between
+/// `f64::MAX` and 2^1024, and at or below half the smallest subnormal,
+/// 2^-1075. The infinity test comes first: `numeric` holds magnitudes up to
+/// 10^131072, so scaling a larger one by 2^1075 would overflow it.
 fn float8_of(n: &str) -> String {
     format!(
         "(CASE WHEN {n} = 0 OR abs({n}) BETWEEN 1e-300 AND 1e300 THEN ({n})::float8 \
-         WHEN abs({n}) * 2::numeric ^ 1075 <= 1 THEN 0::float8 \
-         WHEN abs({n}) >= 2::numeric ^ 1024 - 2::numeric ^ 970 THEN sign({n})::float8 * 'Infinity'::float8 \
+         WHEN abs({n}) >= {FLOAT8_OVERFLOW} THEN sign({n})::float8 * 'Infinity'::float8 \
+         WHEN abs({n}) * 2::numeric ^ 1075 <= 1 THEN 0::float8 * sign({n})::float8 \
          ELSE ({n})::float8 END)"
     )
 }
@@ -45,11 +51,14 @@ fn is_i64(n: &str) -> String {
 /// an exponent (`1.0` is `1`, `1e300` is `1` and 300 zeros). The `float8`
 /// text is those digits, with no trailing zeros, from PostgreSQL 12 on while
 /// `extra_float_digits` is positive, as it is by default; reading it as
-/// `numeric` drops the exponent.
+/// `numeric` drops the exponent. A number past the `float8` range is
+/// `Infinity` or `-Infinity`, which `numeric` cannot read before
+/// PostgreSQL 14.
 pub(super) fn text_of(v: &str) -> String {
     let n = format!("({v})::numeric");
     format!(
         "(CASE jsonb_typeof({v}) WHEN 'number' THEN (CASE WHEN {} THEN {n}::text \
+         WHEN abs({n}) >= {FLOAT8_OVERFLOW} THEN (CASE WHEN {n} > 0 THEN 'Infinity' ELSE '-Infinity' END) \
          ELSE ({})::text::numeric::text END) ELSE ({v}) #>> '{{}}' END)",
         is_i64(&n),
         float8_of(&n)
