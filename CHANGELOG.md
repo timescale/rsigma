@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### STIX regex, store search, version history, and TAXII sync are bounded, and marking definitions cannot be replaced
+### STIX regex, store search, version history, and TAXII sync are bounded, and marking definitions cannot be replaced (#852)
 
 Every `Pattern` kept its own cache of up to 16 MiB of compiled `MATCHES` regexes, so a daemon holding thousands of indicator patterns could hold gigabytes of compiled regexes. The regexes are now kept in one process-wide cache of `MATCHES_REGEX_CACHE_BYTES_GLOBAL` (64 MiB, replacing `MATCHES_REGEX_CACHE_BYTES`), measured by each compiled regex's heap bytes, which drops the least recently used past it. Each search also ran on a clone of the cached regex, which starts with empty search caches, and was charged at most 16 times a small regex's cost, while a large regex the lazy DFA gives up on is searched in time proportional to the string times the regex: an indicator with a 20 KB `[ab]*a[ab]...` regex took 9.5 s in a release build to evaluate over 256 observations of 15 KB. A search is now charged one step per 64 bytes of the string for every 64 bytes of compiled regex, so `MAX_EVAL_STEPS` stops that evaluation in under a second, and each search reuses a search cache that no other search holds.
 
