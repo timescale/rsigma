@@ -74,18 +74,20 @@ Each `http`, `dns`, `command`, and bespoke enricher has a circuit breaker that d
 
 {{ added "unreleased" }}
 
-The breaker judges the upstream, not the requests, so it sorts each finished call into one of four health classes and counts only the first two against the upstream:
+The breaker judges the upstream, not the requests, so it sorts each finished call into one of four health classes and counts only the first two, upstream failures and slow calls, against the upstream. The other two are request failures and healthy calls (any other success). An event chooses what an enricher asks for, so outcomes that follow from the request do not count, and which outcomes those are depends on the enricher type: {{ added "unreleased" }}
 
-| Class | Calls |
-|---|---|
-| Upstream failure | A timeout, a connection or transport error, an HTTP 5xx, 408, or 429, a DNS SERVFAIL or REFUSED, a command that cannot be started or is killed by a signal |
-| Slow | A success that took more than half the enricher's `timeout` |
-| Request failure | An HTTP 4xx (other than 408 and 429) or other unlisted status, a response body over the cap, a DNS NXDOMAIN, NODATA, or other response code, a command's non-zero exit, a key or header that renders empty or invalid, a destination the egress policy refuses, a parse or extract error, a miss |
-| Healthy | Any other success |
+| Enricher | Upstream failure | Slow | Request failure |
+|---|---|---|---|
+| `http` | A timeout, a connection or transport error, an HTTP 5xx, 408, or 429 | A success that took more than half the `timeout` | An HTTP 4xx (other than 408 and 429) or other unlisted status, a response body over the cap, a rendered URL or header value over 8 KiB or a rendered body over 1 MiB (not sent), a request the client cannot build, a destination the egress policy refuses |
+| `dns` | A resolver that cannot be reached: no connection to it, connection refused, network unreachable | Never | Every answer, SERVFAIL, REFUSED, NXDOMAIN, NODATA, and other response codes included, a resolver timeout, a call that runs past `timeout`, a slow answer |
+| `command` | A program that is missing or may not be run, a command that cannot be started for another reason, a command killed by a signal | Never | A non-zero exit, a timeout, a slow run, a rendered argument or environment value with a NUL byte or more than 128 KiB of rendered argv and environment in all (not started), an argv the system refuses as invalid or too long |
+| Bespoke | A timeout or an `EnrichErrorKind::Fetch` failure | A success that took more than half the `timeout` | Any other failure |
+
+For every type, a key or header that renders empty or invalid, a parse or extract error, and a miss are request failures. A recursive resolver's answer, and how long it takes, depend on whoever runs the queried zone, which an event can pick; so a resolver that drops queries rather than refusing them shows up as timeouts and does not open a `dns` breaker. {{ added "unreleased" }}
 
 The breaker remembers the last 100 calls made within `circuit_breaker.window`. It opens when that window holds at least 20 calls, at least `circuit_breaker.failures` of them (10 by default) are upstream failures or slow, and at least half of them are. A burst of detections built to fail on their own (unknown hashes that answer 404, names that do not exist, arguments a command rejects) therefore never opens it, and neither does a minority of slow or failing calls. Calls that wait out `queue_timeout` without a slot, rather than reaching the upstream, do not count. Give each enricher a `timeout` of at least twice its upstream's normal latency, so an ordinary answer is not counted as slow.
 
-Once open, the breaker skips every call of that enricher for `circuit_breaker.cooldown` (30 seconds by default). Then one call goes through as a probe: an upstream failure or a slow success keeps the breaker open for another cooldown, and any other outcome closes it and clears the window.
+Once open, the breaker skips every call of that enricher for `circuit_breaker.cooldown` (30 seconds by default). Then one call goes through as a probe: an upstream failure or a slow success keeps the breaker open for another cooldown, and any other outcome closes it and clears the window. A `dns` enricher does not use a detection's query as the probe. It asks the resolver for the root zone's `NS` records instead: an answer closes the breaker and the detection's query goes ahead, and anything else keeps the breaker open for another cooldown and skips the detection. {{ added "unreleased" }}
 
 ### Skipped and shed detections
 
@@ -546,11 +548,11 @@ Event and correlation values are escaped for where they land. In `url`, each `${
 
 When the `body` is a JSON object or array, a placeholder outside a string literal receives one JSON value: the value itself when it is a JSON number, `true`, `false`, or `null`, and a quoted JSON string otherwise, so it cannot add keys or elements either. A placeholder right after a backslash inside a string literal keeps that backslash as a literal character. {{ added "unreleased" }}
 
-Each enricher instance owns its own response cache: two enrichers hitting the same URL with different `Authorization` headers do not share entries. Response bodies are capped at 10 MiB (same default as HTTP dynamic sources). Outbound URLs follow the daemon [`--egress-policy`](../reference/security.md#http-egress-policy-ssrf-defense) (SSRF / cloud-metadata defense at DNS resolution time, on IP-literal URLs, and on every redirect hop). {{ added "0.27.0" }}
+Each enricher instance owns its own response cache: two enrichers hitting the same URL with different `Authorization` headers do not share entries. Response bodies are capped at 10 MiB (same default as HTTP dynamic sources). A request whose rendered URL or any rendered header value is over 8 KiB, or whose rendered body is over 1 MiB, is not sent, and `on_error` applies. {{ added "unreleased" }} Outbound URLs follow the daemon [`--egress-policy`](../reference/security.md#http-egress-policy-ssrf-defense) (SSRF / cloud-metadata defense at DNS resolution time, on IP-literal URLs, and on every redirect hop). {{ added "0.27.0" }}
 
 ### `command`: per-result local-process execution
 
-Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB; a command that writes more is stopped and the call fails) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached.
+Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB; a command that writes more is stopped and the call fails) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached. A command whose rendered arguments or environment values contain a NUL byte, or add up to more than 128 KiB, is not started, and `on_error` applies. {{ added "unreleased" }}
 
 ```yaml
 - id: ip_reputation
