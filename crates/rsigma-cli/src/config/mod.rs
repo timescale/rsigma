@@ -918,6 +918,151 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
     },
 ];
 
+/// Every path-typed key a project file may set, as dotted paths where `*`
+/// matches any map key or list index. A value here, any string in a list
+/// here, or the `file` or `dir` of an overlay entry, that is a network path
+/// ([`crate::fetch::is_network_path`]) makes [`strip_network_paths`] drop
+/// the whole key. `unix://` addresses are judged by their path.
+const PROJECT_PATH_KEYS: &[&str] = &[
+    "daemon.rules",
+    "daemon.pipelines",
+    "daemon.sources",
+    "daemon.enrichers",
+    "daemon.stix_store",
+    "daemon.alert_pipeline",
+    "daemon.risk",
+    "daemon.schema.config",
+    "daemon.input.source",
+    "daemon.input.nats_tenants.*.credentials_file",
+    "daemon.api.addr",
+    "daemon.api.tls.cert",
+    "daemon.api.tls.key",
+    "daemon.api.tls.client_ca",
+    "daemon.state.db",
+    "daemon.dispositions.source",
+    "daemon.capture.spool_dir",
+    "eval.rules",
+    "eval.pipelines",
+    "eval.schema.config",
+    "eval.output",
+    "backtest.rules",
+    "backtest.corpus",
+    "backtest.expectations",
+    "backtest.pipelines",
+    "backtest.findings",
+    "coverage.rules",
+    "coverage.atomics",
+    "coverage.baseline",
+    "coverage.targets",
+    "scorecard.backtest",
+    "scorecard.coverage",
+    "scorecard.metrics",
+    "scorecard.triage",
+    "scorecard.report",
+    "visibility.mapping",
+    "hygiene.rules",
+    "hygiene.metrics",
+    "hygiene.fields",
+    "mcp.lint_config",
+    "mcp.rules_dir",
+    "mcp.daemon_ca",
+    "rulesets.*.sources",
+    "rulesets.*.pipelines",
+    "rulesets.*.overlays",
+    "rulesets.*.output",
+    "convert.defaults.pipelines",
+    "convert.defaults.output",
+    "convert.groups.*.pipelines",
+    "convert.groups.*.output",
+];
+
+/// Remove every [`PROJECT_PATH_KEYS`] entry that names a network path from a
+/// project file's partial, before anything resolves those paths, and return
+/// the dotted keys that were set. Windows resolves a UNC path by connecting
+/// to the host it names, so a checkout could otherwise make rsigma reach out
+/// just by being loaded.
+fn strip_network_paths(
+    config: &mut RsigmaConfigPartial,
+    path: &Path,
+) -> Result<Vec<String>, ConfigError> {
+    fn names_network_path(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => {
+                crate::fetch::is_network_path(text.strip_prefix("unix://").unwrap_or(text))
+            }
+            serde_json::Value::Array(items) => items.iter().any(names_network_path),
+            serde_json::Value::Object(overlay) => ["file", "dir"]
+                .iter()
+                .any(|key| overlay.get(*key).is_some_and(names_network_path)),
+            _ => false,
+        }
+    }
+
+    fn strip(
+        value: &mut serde_json::Value,
+        pattern: &[&str],
+        dotted: &mut Vec<String>,
+        found: &mut Vec<String>,
+    ) {
+        let Some((head, rest)) = pattern.split_first() else {
+            return;
+        };
+        // A ruleset must list its sources, so an emptied list stands in for
+        // the dropped one and the ruleset fails to resolve.
+        let required =
+            dotted.first().is_some_and(|section| section == "rulesets") && *head == "sources";
+        let children: Vec<(String, &mut serde_json::Value)> = match (value, *head) {
+            (serde_json::Value::Object(fields), "*") => fields
+                .iter_mut()
+                .map(|(key, child)| (key.clone(), child))
+                .collect(),
+            (serde_json::Value::Array(items), "*") => items
+                .iter_mut()
+                .enumerate()
+                .map(|(index, child)| (index.to_string(), child))
+                .collect(),
+            (serde_json::Value::Object(fields), key) if rest.is_empty() => {
+                if fields.get(key).is_some_and(names_network_path) {
+                    if required {
+                        fields.insert(key.to_string(), serde_json::Value::Array(Vec::new()));
+                    } else {
+                        fields.remove(key);
+                    }
+                    dotted.push(key.to_string());
+                    found.push(dotted.join("."));
+                    dotted.pop();
+                }
+                return;
+            }
+            (serde_json::Value::Object(fields), key) => fields
+                .get_mut(key)
+                .map(|child| (key.to_string(), child))
+                .into_iter()
+                .collect(),
+            _ => return,
+        };
+        for (key, child) in children {
+            dotted.push(key);
+            strip(child, rest, dotted, found);
+            dotted.pop();
+        }
+    }
+
+    let mut value = resolve::to_value(config);
+    let mut found = Vec::new();
+    for pattern in PROJECT_PATH_KEYS {
+        let pattern: Vec<&str> = pattern.split('.').collect();
+        strip(&mut value, &pattern, &mut Vec::new(), &mut found);
+    }
+    if !found.is_empty() {
+        *config = serde_json::from_value(value).map_err(|error| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: format!("cannot drop the network paths it names: {error}"),
+        })?;
+    }
+    Ok(found)
+}
+
 /// Clear `slot` when it holds a URL rather than a local path.
 fn take_url(slot: Option<&mut Option<String>>) -> bool {
     slot.is_some_and(|value| {
@@ -1178,6 +1323,9 @@ fn load_files(files: Vec<(PathBuf, Layer)>) -> Result<LoadedConfig, ConfigError>
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
+            for key in strip_network_paths(&mut partial, &path)? {
+                loaded.ignored_keys.push((path.clone(), key));
+            }
             for key in strip_untrusted(&mut partial, project_dir) {
                 loaded.ignored_keys.push((path.clone(), key));
             }
@@ -2142,6 +2290,150 @@ daemon:
                 remote_input_values(&loaded.config),
                 std::array::from_fn(|_| Some(local.to_string()))
             );
+        }
+    }
+
+    const NETWORK_PATHS: [&str; 4] = [
+        r"\\host\share\x",
+        "//host/share/x",
+        r"\\?\UNC\host\x",
+        r"\\.\pipe\x",
+    ];
+
+    /// Every path-typed key a project file may set, with a body setting it
+    /// to `{p}`.
+    const PROJECT_PATH_KEYS: &[(&str, &str)] = &[
+        ("coverage.atomics", "coverage:\n  atomics: '{p}'\n"),
+        ("coverage.baseline", "coverage:\n  baseline: '{p}'\n"),
+        ("visibility.mapping", "visibility:\n  mapping: '{p}'\n"),
+        ("scorecard.metrics", "scorecard:\n  metrics: '{p}'\n"),
+        ("hygiene.metrics", "hygiene:\n  metrics: '{p}'\n"),
+        ("daemon.rules", "daemon:\n  rules: '{p}'\n"),
+        (
+            "daemon.pipelines",
+            "daemon:\n  pipelines: [ecs_windows, '{p}']\n",
+        ),
+        (
+            "daemon.schema.config",
+            "daemon:\n  schema:\n    config: '{p}'\n",
+        ),
+        (
+            "daemon.input.source",
+            "daemon:\n  input:\n    source: 'unix://{p}'\n",
+        ),
+        (
+            "daemon.api.addr",
+            "daemon:\n  api:\n    addr: 'unix://{p}'\n",
+        ),
+        ("eval.rules", "eval:\n  rules: '{p}'\n"),
+        ("eval.pipelines", "eval:\n  pipelines: ['{p}']\n"),
+        (
+            "eval.schema.config",
+            "eval:\n  schema:\n    config: '{p}'\n",
+        ),
+        ("eval.output", "eval:\n  output: '{p}'\n"),
+        ("backtest.rules", "backtest:\n  rules: '{p}'\n"),
+        ("backtest.corpus", "backtest:\n  corpus: ['{p}']\n"),
+        (
+            "backtest.expectations",
+            "backtest:\n  expectations: '{p}'\n",
+        ),
+        ("backtest.pipelines", "backtest:\n  pipelines: ['{p}']\n"),
+        ("backtest.findings", "backtest:\n  findings: '{p}'\n"),
+        ("coverage.rules", "coverage:\n  rules: ['{p}']\n"),
+        ("coverage.targets", "coverage:\n  targets: '{p}'\n"),
+        ("scorecard.backtest", "scorecard:\n  backtest: '{p}'\n"),
+        ("scorecard.coverage", "scorecard:\n  coverage: '{p}'\n"),
+        ("scorecard.triage", "scorecard:\n  triage: '{p}'\n"),
+        ("scorecard.report", "scorecard:\n  report: '{p}'\n"),
+        ("hygiene.rules", "hygiene:\n  rules: ['{p}']\n"),
+        ("hygiene.fields", "hygiene:\n  fields: '{p}'\n"),
+        ("mcp.rules_dir", "mcp:\n  rules_dir: '{p}'\n"),
+        ("mcp.lint_config", "mcp:\n  lint_config: '{p}'\n"),
+        (
+            "rulesets.r.sources",
+            "rulesets:\n  r:\n    sources: [rules, '{p}']\n",
+        ),
+        (
+            "rulesets.r.pipelines",
+            "rulesets:\n  r:\n    sources: [rules]\n    pipelines: ['{p}']\n",
+        ),
+        (
+            "rulesets.r.overlays",
+            "rulesets:\n  r:\n    sources: [rules]\n    overlays:\n      - file: '{p}'\n",
+        ),
+        (
+            "rulesets.r.overlays",
+            "rulesets:\n  r:\n    sources: [rules]\n    overlays:\n      - dir: '{p}'\n",
+        ),
+        (
+            "rulesets.r.output",
+            "rulesets:\n  r:\n    sources: [rules]\n    output: '{p}'\n",
+        ),
+        (
+            "convert.defaults.pipelines",
+            "convert:\n  defaults:\n    pipelines: ['{p}']\n",
+        ),
+        (
+            "convert.defaults.output",
+            "convert:\n  defaults:\n    output: '{p}'\n",
+        ),
+        (
+            "convert.groups.g.pipelines",
+            "convert:\n  groups:\n    g:\n      ruleset: r\n      pipelines: ['{p}']\n",
+        ),
+        (
+            "convert.groups.g.output",
+            "convert:\n  groups:\n    g:\n      ruleset: r\n      output: '{p}'\n",
+        ),
+    ];
+
+    #[test]
+    fn project_unc_paths_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, template) in PROJECT_PATH_KEYS {
+            for network in NETWORK_PATHS {
+                let body = template.replace("{p}", network);
+                let path = write_config(dir.path(), "rsigma.yaml", &body);
+                let loaded = load_files(vec![(path.clone(), Layer::ProjectYaml)]).unwrap();
+                assert_eq!(
+                    loaded.ignored_keys,
+                    [(path.clone(), key.to_string())],
+                    "{body}"
+                );
+                let value = resolve::to_value(&loaded.config).to_string();
+                assert!(
+                    !value.contains("host") && !value.contains(r"pipe\\x"),
+                    "{body} kept {value}"
+                );
+                for layer in [Layer::User, Layer::Explicit] {
+                    let loaded = load_files(vec![(path.clone(), layer)]).unwrap();
+                    assert!(loaded.ignored_keys.is_empty(), "{layer:?}: {body}");
+                }
+            }
+            let inside = dir.path().join("local").join("x");
+            let local = template.replace("{p}", &inside.display().to_string());
+            let path = write_config(dir.path(), "rsigma.yaml", &local);
+            let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
+            assert!(loaded.ignored_keys.is_empty(), "{local}");
+        }
+    }
+
+    #[test]
+    fn network_paths_are_recognized_in_either_slash_form() {
+        for network in NETWORK_PATHS {
+            assert!(crate::fetch::is_network_path(network), "{network}");
+        }
+        for local in [
+            "local/x",
+            "/srv/x",
+            r"C:\x",
+            "C:/x",
+            r"\rooted",
+            "./x",
+            "unix:///x",
+        ] {
+            assert!(!crate::fetch::is_network_path(local), "{local}");
         }
     }
 

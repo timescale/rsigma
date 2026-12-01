@@ -746,6 +746,28 @@ fn lint_config_discovery_keeps_shared_configs_and_relative_starts() {
     );
 }
 
+#[test]
+fn a_discovered_lint_config_cannot_name_a_network_pipeline() {
+    let layout = layout();
+    fs::write(
+        layout.project.join(".rsigma-lint.yml"),
+        "pipelines: ['\\\\host\\share\\p.yml', '//host/share/q.yml', ecs_windows]\n",
+    )
+    .unwrap();
+    let output = layout.run(&["rule", "lint", "rules"]);
+    let err = stderr(&output);
+    for spec in [r"\\host\share\p.yml", "//host/share/q.yml"] {
+        assert!(
+            err.contains(&format!(
+                "warning: ignoring pipeline '{spec}' from lint config"
+            )),
+            "{err}"
+        );
+    }
+    assert!(!err.contains("Error loading pipeline"), "{err}");
+    assert!(output.status.success(), "{err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_lint_config_other_users_may_write_is_skipped_outside_the_checkout() {

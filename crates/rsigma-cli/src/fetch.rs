@@ -19,6 +19,14 @@ pub(crate) fn is_remote(spec: &str) -> bool {
     })
 }
 
+/// Whether `spec` is a Windows network or device path: a UNC share
+/// (`\\host\share`), or a `\\?\` or `\\.\` path, with either slash. Opening
+/// one, or only resolving it, can reach another machine, so the string form
+/// is what counts on every platform.
+pub(crate) fn is_network_path(spec: &str) -> bool {
+    spec.replace('/', "\\").starts_with("\\\\")
+}
+
 /// Download `url` as text under the default egress policy. The error does
 /// not repeat the URL.
 pub(crate) fn get_text(url: &str) -> Result<String, String> {

@@ -651,10 +651,20 @@ fn build_lint_config(
         }
     } else if let Some(found) = crate::config::discovered_lint_config(path) {
         match LintConfig::load(&found) {
-            Ok(c) => {
+            Ok(mut c) => {
                 if ctx.show_progress() {
                     eprintln!("Loaded lint config: {}", found.display());
                 }
+                c.pipelines.retain(|spec| {
+                    let network = crate::fetch::is_network_path(spec);
+                    if network {
+                        eprintln!(
+                            "warning: ignoring pipeline '{spec}' from lint config {}; a network path is read only from --lint-config or --pipeline",
+                            found.display()
+                        );
+                    }
+                    !network
+                });
                 c
             }
             Err(e) => {
