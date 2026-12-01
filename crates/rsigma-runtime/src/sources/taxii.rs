@@ -24,11 +24,6 @@ use crate::EgressPolicy;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
-/// How long past its deadline a value build may run before the poll gives
-/// up on it. The build checks the deadline itself and hands the indicator
-/// set back, so the pages it applied are kept.
-const BUILD_GRACE: Duration = Duration::from_secs(5);
-
 #[derive(Clone)]
 pub(crate) struct Prepared {
     source_id: String,
@@ -230,14 +225,10 @@ pub(crate) async fn poll(
     };
     let options = prepared.options.clone();
     let now = now.clone();
-    let deadline = super::parse_deadline(prepared.parse_timeout);
-    let built = super::run_blocking(
-        prepared.parse_timeout.saturating_add(BUILD_GRACE),
-        move || {
-            let built = set.build_until(&options, &now, Some(&received_ids), deadline);
-            Ok((set, built))
-        },
-    )
+    let built = super::run_blocking(prepared.parse_timeout, move |deadline| {
+        let built = set.build_until(&options, &now, Some(&received_ids), deadline);
+        Ok((set, built))
+    })
     .await;
     match built {
         Ok((set, Ok((value, skips, active)))) => (

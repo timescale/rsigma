@@ -554,6 +554,9 @@ Dynamic pipelines can run external commands and reach out over HTTP, so the daem
 | HTTP fetch timeout | 30s | Per source via `timeout`. |
 | Refresh interval minimum | 1s (clamped silently with a warning) | Cannot be lowered. |
 | NATS message size cap | 10 MB | Cannot be raised. |
+| CSV payload shape | 100,000 rows, 256 columns, 256-byte column names | Cannot be raised. {{ added "unreleased" }} |
+| YAML values after alias expansion | 1,000,000 | Cannot be raised. {{ added "unreleased" }} |
+| Parsed CSV or YAML text | 4 times the payload size cap | Through `max_body_size` or `max_stdout`. {{ added "unreleased" }} |
 | Remote `include` directives | Disabled by default | `--allow-remote-include` on the daemon. |
 
 See [Security Hardening reference](../reference/security.md) for the full picture.

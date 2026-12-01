@@ -297,8 +297,7 @@ impl DefaultSourceResolver {
                 .cloned()
                 .unwrap_or_else(rsigma_eval::pipeline::sources::StixOptions::all);
             let now = self.stix_now();
-            let deadline = parse_deadline(parse_timeout);
-            let built = run_blocking(parse_timeout, move || {
+            let built = run_blocking(parse_timeout, move |deadline| {
                 stix::build_until(&contents, &options, &now, deadline)
             })
             .await?;
@@ -363,7 +362,13 @@ impl DefaultSourceResolver {
             extract,
             timeout,
             max_body_size,
-            move |text, _| file::parse_data(text, format),
+            move |text, deadline| {
+                file::parse_data_with(
+                    text,
+                    format,
+                    &file::ParseLimits::new(max_body_size, deadline),
+                )
+            },
         )
         .await
     }
@@ -615,15 +620,38 @@ pub const MAX_CONCURRENT_RESOLVES: usize = 8;
 /// when the source sets no `timeout`.
 pub(crate) const DEFAULT_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long past its deadline a blocking job may run before the caller stops
+/// waiting for it. Every parser checks the deadline itself and returns, so
+/// this only bounds a job that does not.
+pub(crate) const PARSE_GRACE: Duration = Duration::from_secs(5);
+
 /// Run `job` on the blocking pool, so parsing a large payload does not stall
-/// the async runtime, and fail with [`SourceErrorKind::Timeout`] once
-/// `timeout` passes. A panic in `job` resumes in the caller, where
-/// [`catch_resolver_panic`] reports it.
+/// the async runtime.
+///
+/// `job` gets the instant `timeout` from now, by which it must stop with
+/// [`SourceErrorKind::Timeout`]. The caller waits [`PARSE_GRACE`] longer
+/// for it to do so, then fails with a timeout itself. A panic in `job`
+/// resumes in the caller, where [`catch_resolver_panic`] reports it.
 pub(crate) async fn run_blocking<T: Send + 'static>(
     timeout: Duration,
-    job: impl FnOnce() -> Result<T, SourceError> + Send + 'static,
+    job: impl FnOnce(Option<Instant>) -> Result<T, SourceError> + Send + 'static,
 ) -> Result<T, SourceError> {
-    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(job)).await {
+    #[cfg(test)]
+    let (timeout, finished) = match parse_probe::PROBE.try_with(Clone::clone) {
+        Ok(probe) => (probe.timeout, Some(probe.finished)),
+        Err(_) => (timeout, None),
+    };
+    let deadline = parse_deadline(timeout);
+    let job = move || {
+        let result = job(deadline);
+        #[cfg(test)]
+        if let Some(finished) = finished {
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
+    };
+    let wait = timeout.saturating_add(PARSE_GRACE);
+    match tokio::time::timeout(wait, tokio::task::spawn_blocking(job)).await {
         Ok(Ok(result)) => result,
         Ok(Err(err)) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Ok(Err(err)) => Err(SourceError {
@@ -641,6 +669,111 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
 /// away to represent.
 pub(crate) fn parse_deadline(timeout: Duration) -> Option<Instant> {
     Instant::now().checked_add(timeout)
+}
+
+/// Checks a parse deadline every [`ParseClock::EVERY`] steps of a parse loop.
+pub(crate) struct ParseClock {
+    deadline: Option<Instant>,
+    steps: usize,
+}
+
+impl ParseClock {
+    /// Steps between two reads of the clock.
+    const EVERY: usize = 1024;
+
+    pub(crate) fn new(deadline: Option<Instant>) -> Self {
+        Self { deadline, steps: 0 }
+    }
+
+    /// Count one step, failing with [`SourceErrorKind::Timeout`] when this
+    /// step reads the clock and the deadline has passed.
+    pub(crate) fn tick(&mut self) -> Result<(), SourceError> {
+        let check = self.steps.is_multiple_of(Self::EVERY);
+        self.steps = self.steps.wrapping_add(1);
+        match self.deadline {
+            Some(deadline) if check && Instant::now() >= deadline => Err(SourceError {
+                source_id: String::new(),
+                kind: SourceErrorKind::Timeout,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A test hook that replaces the timeout every [`run_blocking`] call in its
+/// scope gets, and records when the blocking job has returned.
+#[cfg(test)]
+pub(crate) mod parse_probe {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    pub(crate) struct Probe {
+        pub(crate) timeout: Duration,
+        pub(crate) finished: Arc<AtomicBool>,
+    }
+
+    tokio::task_local! {
+        pub(crate) static PROBE: Probe;
+    }
+
+    /// Run `fut` with every parse given no time, returning its output and
+    /// whether the blocking parse had returned by the time `fut` did.
+    pub(crate) async fn with_no_parse_time<T>(
+        fut: impl std::future::Future<Output = T>,
+    ) -> (T, bool) {
+        let finished = Arc::new(AtomicBool::new(false));
+        let probe = Probe {
+            timeout: Duration::ZERO,
+            finished: finished.clone(),
+        };
+        let output = PROBE.scope(probe, fut).await;
+        (output, finished.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// Payloads that are small to send but large once parsed.
+#[cfg(test)]
+pub(crate) mod test_payloads {
+    /// A CSV with 200 columns, each named in 200 bytes, and `rows` empty rows:
+    /// every row repeats 40,000 bytes of column names.
+    pub(crate) fn wide_csv(rows: usize) -> String {
+        let header: Vec<String> = (0..200).map(|i| format!("{i:0>200}")).collect();
+        let mut csv = header.join(",");
+        csv.push('\n');
+        for _ in 0..rows {
+            csv.push_str(&",".repeat(199));
+            csv.push('\n');
+        }
+        csv
+    }
+
+    /// Rows of [`wide_csv`] that hold more than 40 MiB of names, four times
+    /// the default payload cap.
+    pub(crate) const WIDE_CSV_ROWS: usize = 1100;
+
+    /// A YAML document of about 6 KB whose aliases expand to more than
+    /// [`MAX_YAML_NODES`](super::file::MAX_YAML_NODES) values.
+    pub(crate) fn yaml_alias_bomb() -> String {
+        format!(
+            "a: &a [{}]\nb: [{}]\n",
+            vec!["x"; 1000].join(","),
+            vec!["*a"; 1001].join(",")
+        )
+    }
+
+    /// Whether `err` is the limit [`wide_csv`] hits.
+    pub(crate) fn is_csv_output_limit(err: &super::SourceError) -> bool {
+        matches!(&err.kind, super::SourceErrorKind::ResourceLimit(message)
+            if message.starts_with("CSV rows hold more than"))
+    }
+
+    /// Whether `err` is the limit [`yaml_alias_bomb`] hits.
+    pub(crate) fn is_yaml_node_limit(err: &super::SourceError) -> bool {
+        matches!(&err.kind, super::SourceErrorKind::ResourceLimit(message)
+            if message.starts_with("YAML expands to more than 1000000 values"))
+    }
 }
 
 /// Run `resolve`, turning a panic into a [`SourceErrorKind::Panic`] error for `source`.
@@ -861,7 +994,7 @@ mod blocking {
     #[tokio::test(flavor = "current_thread")]
     async fn blocking_job_result_and_panic_reach_the_caller() {
         assert_eq!(
-            run_blocking(DEFAULT_SOURCE_TIMEOUT, || Ok(7))
+            run_blocking(DEFAULT_SOURCE_TIMEOUT, |_| Ok(7))
                 .await
                 .expect("value"),
             7
@@ -870,7 +1003,7 @@ mod blocking {
         let err = catch_resolver_panic(&source, async {
             run_blocking(
                 DEFAULT_SOURCE_TIMEOUT,
-                || -> Result<ResolvedValue, SourceError> { panic!("parser bug") },
+                |_| -> Result<ResolvedValue, SourceError> { panic!("parser bug") },
             )
             .await
         })
@@ -886,7 +1019,7 @@ mod blocking {
     async fn a_slow_job_fails_with_a_timeout_when_its_time_is_up() {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let started = Instant::now();
-        let err = run_blocking(Duration::from_millis(50), move || {
+        let err = run_blocking(Duration::from_millis(50), move |_| {
             let _ = released.recv_timeout(Duration::from_secs(60));
             Ok(())
         })
@@ -895,7 +1028,7 @@ mod blocking {
         assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err:?}");
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "the caller returns at the timeout, not when the job ends"
+            "the caller returns once the grace after the timeout ends, not when the job ends"
         );
         let _ = release.send(());
     }

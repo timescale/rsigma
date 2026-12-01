@@ -293,18 +293,30 @@ The client follows the daemon egress policy, including for absolute URLs the ser
 | Format | Library | Notes |
 |--------|---------|-------|
 | `json` | `serde_json` | Standard JSON. |
-| `yaml` | `yaml_serde` 0.10 | Multi-document files concatenate into an array. |
+| `yaml` | `yaml_serde` 0.10 | One document. A payload with more than one document fails to parse. Aliases may expand the document to at most 1,000,000 values; see [Parsed size limits](#parsed-size-limits). |
 | `lines` | (internal) | One value per non-blank line; the resolved value is a JSON array of strings. |
-| `csv` | `csv` crate | Header row required; each subsequent row becomes an object keyed by the header. |
+| `csv` | `csv` crate | Header row required; each subsequent row becomes an object keyed by the header. At most 100,000 rows and 256 columns, each named in at most 256 bytes; see [Parsed size limits](#parsed-size-limits). |
 | `stix` | `rstix` | A STIX 2.1 bundle. File and HTTP only. Requires `stix-source`. `extract` is rejected. See [format: stix](#format-stix). {{ added "0.28.0" }} |
 
 Every format is parsed on the blocking thread pool, so a large payload or STIX bundle does not stall the daemon's other work; a TAXII poll builds its value there as well. {{ added "unreleased" }}
+
+### Parsed size limits
+
+{{ added "unreleased" }}
+
+A CSV row repeats every column name, and a YAML alias repeats the value it names, so a small payload can parse into a far larger value. The parse fails with `SourceErrorKind::ResourceLimit`, and `on_error` applies, when:
+
+- a CSV payload has more than 100,000 rows (`MAX_CSV_ROWS`), more than 256 columns (`MAX_CSV_COLUMNS`), or a column name longer than 256 bytes (`MAX_CSV_HEADER_BYTES`);
+- the column names and values of all CSV rows, counted once per cell, take more than four times the payload's size cap (`PARSE_OUTPUT_FACTOR`);
+- a YAML payload, with its aliases expanded, holds more than 1,000,000 values (`MAX_YAML_NODES`), or its strings take more than four times the payload's size cap.
+
+The size cap is `max_body_size` for an `http` source, `max_stdout` for a `command` source, and 10 MiB for a `nats` message, so with the defaults the limit is 40 MiB. A `file` source has no read cap, so its cap is the larger of the file's size and 10 MiB. A YAML payload is checked before its value is built, so an alias bomb fails without allocating its expansion.
 
 ### Parse timeout
 
 {{ added "unreleased" }}
 
-A source's `timeout` (default `30s`) also bounds parsing what it fetched, counted from when the parse starts: the file a `file` source read, the response an `http` source received, a `command` source's stdout, and, for a TAXII source, building the value after the poll. A `nats` source's messages parse under the 30-second default. A parse past it fails that source with a timeout, `on_error` applies, and the other sources are not held up. A STIX bundle and the value built from it stop working at that point rather than finishing in the background, and a TAXII poll whose value build runs out of time keeps the pages it applied and its cursor, as a failed poll does. Each TAXII objects page must also parse within `timeout`.
+A source's `timeout` (default `30s`) also bounds parsing what it fetched, counted from when the parse starts: the file a `file` source read, the response an `http` source received, a `command` source's stdout, and, for a TAXII source, building the value after the poll. A `nats` source's messages parse under the 30-second default. A parse past it fails that source with a timeout, `on_error` applies, and the other sources are not held up. Every format's parser checks the time itself, so a JSON, YAML, CSV, lines, or STIX parse and the value built from it stop at that point rather than finishing in the background, and a TAXII poll whose value build runs out of time keeps the pages it applied and its cursor, as a failed poll does. A parse that does not stop within five seconds after its timeout is abandoned with a timeout. Each TAXII objects page must also parse within `timeout`.
 
 ### `format: stix`
 
@@ -509,6 +521,11 @@ Every dynamic source path enforces hard limits to bound resource consumption. Pe
 | HTTP request timeout | (hard-coded default) | 30 s | `timeout` |
 | TAXII poll duration | `DEFAULT_TAXII_POLL_TIMEOUT` | 5 min | `poll_timeout` {{ added "unreleased" }} |
 | Payload parse duration | (hard-coded default) | 30 s | `timeout` ([Parse timeout](#parse-timeout)) {{ added "unreleased" }} |
+| CSV rows | `MAX_CSV_ROWS` | 100,000 | not configurable {{ added "unreleased" }} |
+| CSV columns | `MAX_CSV_COLUMNS` | 256 | not configurable {{ added "unreleased" }} |
+| CSV column name length | `MAX_CSV_HEADER_BYTES` | 256 bytes | not configurable {{ added "unreleased" }} |
+| YAML values after alias expansion | `MAX_YAML_NODES` | 1,000,000 | not configurable {{ added "unreleased" }} |
+| Parsed CSV or YAML text | `PARSE_OUTPUT_FACTOR` | 4 times the payload size cap | through `max_body_size` or `max_stdout` ([Parsed size limits](#parsed-size-limits)) {{ added "unreleased" }} |
 | Concurrent source resolves | `MAX_CONCURRENT_RESOLVES` | 8 (watchlists take no slot) | not configurable {{ added "unreleased" }} |
 | Refresh interval minimum | `MIN_REFRESH_INTERVAL` | 1 s | not configurable (lower values clamp with a warning) |
 | NATS message size cap | `MAX_SOURCE_RESPONSE_BYTES` | 10 MiB | not configurable |
