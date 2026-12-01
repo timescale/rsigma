@@ -1,5 +1,6 @@
 //! Filesystem helpers shared by commands that rewrite files in place.
 
+pub(crate) mod artifacts;
 mod confined;
 // The state database check is the only user of the SQL helper.
 #[cfg_attr(not(feature = "daemon"), allow(dead_code))]
@@ -304,14 +305,15 @@ impl ProjectTarget {
 
     /// Refuse to replace a regular file at the target unless it holds an
     /// earlier rsigma run's output or the operator allowed it. `prior`
-    /// recognizes that output from the open file or the files around it,
-    /// such as its content or a manifest next to it; the [`artifacts`]
-    /// registry recognizes a file whose contents are unchanged since rsigma
-    /// wrote them. A missing file or a symlink is always replaced.
+    /// recognizes that output from the content of the open file itself; the
+    /// [`artifacts`] registry recognizes a file whose contents are unchanged
+    /// since rsigma wrote them. A missing file or a symlink is always
+    /// replaced. `flag` names the command's own opt-in, when it has one.
     pub(crate) fn check_replace(
         &self,
         allow_overwrite: bool,
-        prior: impl FnOnce(&Self, &mut fs::File) -> bool,
+        flag: Option<&str>,
+        prior: impl FnOnce(&mut fs::File) -> bool,
     ) -> Result<(), String> {
         let display = self.real_path();
         let mut file = match self.existing() {
@@ -322,13 +324,10 @@ impl ProjectTarget {
         if allow_overwrite || artifacts::holds_recorded(&display, &mut file) {
             return Ok(());
         }
-        if std::io::Seek::rewind(&mut file).is_ok() && prior(self, &mut file) {
+        if std::io::Seek::rewind(&mut file).is_ok() && prior(&mut file) {
             return Ok(());
         }
-        Err(format!(
-            "refusing to replace {}: it exists and was not written by rsigma; remove it, or set global.allow_project_overwrite: true in --config, the user or system config, or RSIGMA_GLOBAL__ALLOW_PROJECT_OVERWRITE",
-            display.display()
-        ))
+        Err(untracked_refusal("replace", &display, flag))
     }
 
     /// Read the regular file `name` in the target's directory, up to
@@ -340,6 +339,19 @@ impl ProjectTarget {
             .ok()?;
         (contents.len() as u64 <= limit).then_some(contents)
     }
+}
+
+/// The refusal to `action` (replace or remove) `path`, a file at a path a
+/// project config chose that rsigma has no record of writing. `flag` names
+/// the command's own opt-in, when it has one.
+pub(crate) fn untracked_refusal(action: &str, path: &Path, flag: Option<&str>) -> String {
+    let flag = flag
+        .map(|flag| format!("pass {flag}, "))
+        .unwrap_or_default();
+    format!(
+        "refusing to {action} {}: it exists and was not written by rsigma; remove it, {flag}or set global.allow_project_overwrite: true in --config, the user or system config, or RSIGMA_GLOBAL__ALLOW_PROJECT_OVERWRITE",
+        path.display()
+    )
 }
 
 /// Replace the entry `name` in `dir` with `contents`: write a temporary file
@@ -412,110 +424,6 @@ pub(crate) fn open_output_dir(dir: &Path, root: Option<&Path>) -> std::io::Resul
     ConfinedDir::open(&real_root)?.descend(rel, true)
 }
 
-/// Files rsigma wrote at paths a project config chose, keyed by path and
-/// recorded with a SHA-256 of their contents. A later run may replace such a
-/// file while its contents are unchanged. The registry lives in the user's
-/// state directory, which a checkout cannot write.
-pub(crate) mod artifacts {
-    use std::io::Read;
-    use std::path::{Path, PathBuf};
-
-    use sha2::{Digest, Sha256};
-
-    fn hex(digest: impl AsRef<[u8]>) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = digest.as_ref();
-        let mut out = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        out
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        pub(crate) static TEST_REGISTRY: std::cell::RefCell<Option<PathBuf>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    /// `$XDG_STATE_HOME/rsigma/artifacts`, or `~/.local/state/rsigma/artifacts`
-    /// (the local application data directory on Windows).
-    fn registry_dir() -> Option<PathBuf> {
-        #[cfg(test)]
-        if let Some(dir) = TEST_REGISTRY.with(|dir| dir.borrow().clone()) {
-            return Some(dir);
-        }
-        if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(state).join("rsigma").join("artifacts"));
-        }
-        #[cfg(windows)]
-        {
-            dirs::data_local_dir().map(|dir| dir.join("rsigma").join("artifacts"))
-        }
-        #[cfg(not(windows))]
-        {
-            dirs::home_dir().map(|home| home.join(".local/state/rsigma/artifacts"))
-        }
-    }
-
-    fn record_path(real: &Path) -> Option<PathBuf> {
-        let key = hex(Sha256::digest(real.as_os_str().as_encoded_bytes()));
-        registry_dir().map(|dir| dir.join(key))
-    }
-
-    /// A running SHA-256 of what was written to an output.
-    #[derive(Default, Clone)]
-    pub(crate) struct Hasher(Sha256);
-
-    impl Hasher {
-        pub(crate) fn update(&mut self, bytes: &[u8]) {
-            self.0.update(bytes);
-        }
-
-        pub(crate) fn finish(self) -> String {
-            hex(self.0.finalize())
-        }
-    }
-
-    /// The SHA-256 of `contents`.
-    pub(crate) fn digest(contents: &[u8]) -> String {
-        hex(Sha256::digest(contents))
-    }
-
-    /// Record that rsigma wrote `digest` at `real`. Best effort: without a
-    /// state directory a later run refuses to replace the file instead.
-    pub(crate) fn record(real: &Path, digest: &str) {
-        let Some(path) = record_path(real) else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = super::atomic_write(&path, &format!("{digest}\n{}\n", real.display()));
-    }
-
-    /// Whether `file`, open at `real`, still holds what rsigma recorded
-    /// writing there.
-    pub(crate) fn holds_recorded(real: &Path, file: &mut std::fs::File) -> bool {
-        let Some(recorded) = record_path(real)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| text.lines().next().map(str::to_string))
-        else {
-            return false;
-        };
-        let mut hasher = Hasher::default();
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            match file.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => hasher.update(&buffer[..read]),
-                Err(_) => return false,
-            }
-        }
-        hasher.finish() == recorded
-    }
-}
 /// `path` with `suffix` appended to its final component, such as the
 /// `<output>.manifest.json` written next to a conversion output.
 pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -799,24 +707,24 @@ mod tests {
     fn project_targets_refuse_to_replace_files_rsigma_did_not_write() {
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
-        artifacts::TEST_REGISTRY.with(|dir| *dir.borrow_mut() = Some(state.path().to_path_buf()));
+        artifacts::use_test_registry(state.path());
         let root = dir.path();
         let path = root.join("notes.txt");
         fs::write(&path, "mine").unwrap();
         let target = ProjectTarget::open(&path, root).unwrap();
-        let error = target.check_replace(false, |_, _| false).unwrap_err();
+        let error = target.check_replace(false, None, |_| false).unwrap_err();
         assert!(error.starts_with("refusing to replace"), "{error}");
-        assert!(target.check_replace(true, |_, _| false).is_ok());
-        assert!(target.check_replace(false, |_, _| true).is_ok());
+        assert!(target.check_replace(true, None, |_| false).is_ok());
+        assert!(target.check_replace(false, None, |_| true).is_ok());
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
 
         let fresh = ProjectTarget::open(&root.join("new/out.txt"), root).unwrap();
-        assert!(fresh.check_replace(false, |_, _| false).is_ok());
+        assert!(fresh.check_replace(false, None, |_| false).is_ok());
         fresh.replace(b"generated").unwrap();
         artifacts::record(&fresh.real_path(), &artifacts::digest(b"generated"));
-        assert!(fresh.check_replace(false, |_, _| false).is_ok());
+        assert!(fresh.check_replace(false, None, |_| false).is_ok());
         fs::write(root.join("new/out.txt"), "edited").unwrap();
-        assert!(fresh.check_replace(false, |_, _| false).is_err());
+        assert!(fresh.check_replace(false, None, |_| false).is_err());
     }
 
     #[cfg(unix)]

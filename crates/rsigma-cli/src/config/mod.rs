@@ -30,8 +30,8 @@ use crate::fsutil::{path_within, project_write_refusal, with_suffix};
 #[cfg(feature = "daemon")]
 pub(crate) use schema::TenantQuotasPartial;
 pub(crate) use schema::{
-    ConvertGroupPartial, GlobalPartial, MANIFEST_SUFFIX, Merge, RsigmaConfigPartial,
-    RulesetEntryPartial, WhenPartial, manifest_path,
+    ConvertGroupPartial, GlobalPartial, Merge, RsigmaConfigPartial, RulesetEntryPartial,
+    WhenPartial, manifest_path,
 };
 
 /// Load the config files and fold them with the compiled defaults and the

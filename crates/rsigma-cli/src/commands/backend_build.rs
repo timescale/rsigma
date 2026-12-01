@@ -18,8 +18,7 @@ use serde_json::{Value, json};
 
 use crate::config::{ConvertGroupPartial, manifest_path};
 use crate::exit_code::{CONFIG_ERROR, FINDINGS, RULE_ERROR};
-use crate::fsutil::project_files::is_manifest;
-use crate::fsutil::{ProjectTarget, atomic_write};
+use crate::fsutil::{ProjectTarget, artifacts, atomic_write};
 use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{ManifestDocument, manifest_documents};
 
@@ -48,6 +47,13 @@ pub(crate) struct BackendBuildArgs {
     /// or option set by a project config file (`./rsigma.yaml`, `.rsigmarc`).
     #[arg(long)]
     pub allow_delegation: bool,
+
+    /// Let an output or manifest path a project config file names replace
+    /// an existing file that rsigma has no record of writing, such as one
+    /// committed to the checkout. Config key (operator layers only):
+    /// `global.allow_project_overwrite`.
+    #[arg(long)]
+    pub overwrite_untracked: bool,
 }
 
 /// What the operator allowed, from flags and operator config layers.
@@ -175,11 +181,12 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
     let specs = config.rulesets.clone().unwrap_or_default();
     let policy = BuildPolicy {
         allow_delegation: args.allow_delegation || convert.allow_delegation.unwrap_or(false),
-        allow_overwrite: config
-            .global
-            .as_ref()
-            .and_then(|g| g.allow_project_overwrite)
-            .unwrap_or(false),
+        allow_overwrite: args.overwrite_untracked
+            || config
+                .global
+                .as_ref()
+                .and_then(|g| g.allow_project_overwrite)
+                .unwrap_or(false),
     };
 
     let selected: BTreeSet<String> = if args.groups.is_empty() {
@@ -684,80 +691,72 @@ fn check_group(output: &GroupOutput) -> Vec<String> {
 fn write_group(output: &GroupOutput, policy: &BuildPolicy) -> Result<bool, String> {
     let manifest = manifest_path(&output.output);
     let contents = manifest_contents(&output.manifest);
-    let mut changed = false;
-    for (path, text) in [
-        (&output.output, output.query_text.as_str()),
-        (&manifest, contents.as_str()),
-    ] {
-        if write_if_changed(
-            path,
-            text,
-            output.output_root.as_deref(),
-            policy.allow_overwrite,
-        )? {
-            changed = true;
-        }
-    }
-    Ok(changed)
+    write_files(
+        &[
+            (&output.output, output.query_text.as_str()),
+            (&manifest, contents.as_str()),
+        ],
+        output.output_root.as_deref(),
+        policy.allow_overwrite,
+    )
 }
 
-/// Largest manifest read back to recognize an earlier build's files.
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Write `text` to `path` unless it already holds it. A path from a project
-/// file goes through a [`ProjectTarget`]: it cannot leave `root` or reach
-/// version-control metadata, a symlink at the path itself is replaced rather
-/// than followed, and an existing file is replaced only when it is an
-/// earlier build's output (it is a manifest, or a manifest sits next to it)
-/// or `allow_overwrite` is set. Any group's manifest counts, so renaming a
-/// group or its output path keeps working.
-fn write_if_changed(
-    path: &Path,
-    text: &str,
+/// Write each `(path, text)` whose file does not already hold it. Returns
+/// whether anything changed.
+///
+/// Paths from a project file (with `root`) go through a [`ProjectTarget`]:
+/// they cannot leave `root` or reach version-control metadata, and a
+/// symlink at the path itself is replaced rather than followed. An existing
+/// file is replaced only when the [`artifacts`] registry shows rsigma wrote
+/// it and it is unchanged since, or `allow_overwrite` is set; a manifest in
+/// the checkout proves nothing, since the checkout can hold any file. Every
+/// file is checked before any is written, so a refusal leaves the group's
+/// files as they were. Each file written, or found already holding its
+/// text, is recorded.
+fn write_files(
+    files: &[(&Path, &str)],
     root: Option<&Path>,
     allow_overwrite: bool,
 ) -> Result<bool, String> {
     let Some(root) = root else {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        let mut changed = false;
+        for (path, text) in files {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            }
+            if fs::read(path).is_ok_and(|existing| existing == text.as_bytes()) {
+                continue;
+            }
+            atomic_write(path, text)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            changed = true;
         }
-        if fs::read(path).is_ok_and(|existing| existing == text.as_bytes()) {
-            return Ok(false);
-        }
-        atomic_write(path, text)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-        return Ok(true);
+        return Ok(changed);
     };
-    let target = ProjectTarget::open(path, root)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    if target
-        .read_sibling(target.name(), text.len() as u64)
-        .is_some_and(|existing| existing == text.as_bytes())
-    {
-        return Ok(false);
+    let mut pending = Vec::new();
+    for (path, text) in files {
+        let target = ProjectTarget::open(path, root)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        if target
+            .read_sibling(target.name(), text.len() as u64)
+            .is_some_and(|existing| existing == text.as_bytes())
+        {
+            artifacts::record(&target.real_path(), &artifacts::digest(text.as_bytes()));
+            continue;
+        }
+        target.check_replace(allow_overwrite, Some("--overwrite-untracked"), |_| false)?;
+        pending.push((path, target, text));
     }
-    target.check_replace(allow_overwrite, |target, file| {
-        let mut own = Vec::new();
-        let own_is_manifest = std::io::Read::read_to_end(
-            &mut std::io::Read::take(file, MAX_MANIFEST_BYTES),
-            &mut own,
-        )
-        .is_ok()
-            && is_manifest(&own);
-        let mut manifest = target.name().to_os_string();
-        manifest.push(crate::config::MANIFEST_SUFFIX);
-        own_is_manifest
-            || target
-                .read_sibling(&manifest, MAX_MANIFEST_BYTES)
-                .is_some_and(|contents| is_manifest(&contents))
-    })?;
-    target
-        .replace(text.as_bytes())
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    Ok(true)
+    for (path, target, text) in &pending {
+        target
+            .replace(text.as_bytes())
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        artifacts::record(&target.real_path(), &artifacts::digest(text.as_bytes()));
+    }
+    Ok(!pending.is_empty())
 }
 
 #[cfg(test)]
@@ -765,16 +764,21 @@ mod tests {
     use super::*;
     use crate::config::Merge;
 
+    fn write_if_changed(
+        path: &Path,
+        text: &str,
+        root: Option<&Path>,
+        allow_overwrite: bool,
+    ) -> Result<bool, String> {
+        write_files(&[(path, text)], root, allow_overwrite)
+    }
+
     #[test]
     fn a_rooted_write_creates_missing_directories_and_skips_unchanged_files() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("build/deep/q.txt");
-        fs::create_dir_all(dir.path().join("build/deep")).unwrap();
-        fs::write(
-            manifest_path(&path),
-            r#"{"manifest_version":1,"group":"g","output":"build/q.txt","rules":[]}"#,
-        )
-        .unwrap();
         assert!(write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
         assert!(!write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
         assert!(write_if_changed(&path, "q2", Some(dir.path()), false).unwrap());
@@ -793,30 +797,54 @@ mod tests {
 
     #[test]
     fn a_rooted_write_refuses_to_replace_a_file_no_build_wrote() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
         fs::write(&path, "mine").unwrap();
         let error = write_if_changed(&path, "q", Some(dir.path()), false).unwrap_err();
         assert!(error.starts_with("refusing to replace"), "{error}");
+        assert!(error.contains("pass --overwrite-untracked"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
-
-        fs::write(
-            manifest_path(&path),
-            r#"{"group":"g","output":"notes.txt"}"#,
-        )
-        .unwrap();
-        assert!(write_if_changed(&path, "q", Some(dir.path()), false).is_err());
         assert!(write_if_changed(&path, "q", Some(dir.path()), true).unwrap());
+        assert!(write_if_changed(&path, "q2", Some(dir.path()), false).unwrap());
+    }
 
-        let renamed = dir.path().join("renamed.txt");
-        fs::write(&renamed, "old query").unwrap();
+    #[test]
+    fn handwritten_manifest_does_not_unlock_replace() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.rs");
+        fs::write(&source, "fn main() {}\n").unwrap();
         fs::write(
-            manifest_path(&renamed),
-            r#"{"manifest_version":1,"group":"old_name","output":"elsewhere.txt","rules":[]}"#,
+            manifest_path(&source),
+            r#"{"manifest_version":1,"group":"old_name","output":"main.rs","rules":[]}"#,
         )
         .unwrap();
-        assert!(write_if_changed(&renamed, "q", Some(dir.path()), false).unwrap());
-        assert!(write_if_changed(&manifest_path(&renamed), "{}", Some(dir.path()), false).unwrap());
+        let notes = dir.path().join("notes.manifest.json");
+        fs::write(
+            &notes,
+            r#"{"manifest_version":1,"group":"g","output":"x","rules":[]}"#,
+        )
+        .unwrap();
+        for path in [&source, &manifest_path(&source), &notes] {
+            let error = write_if_changed(path, "q", Some(dir.path()), false).unwrap_err();
+            assert!(error.starts_with("refusing to replace"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(&source).unwrap(), "fn main() {}\n");
+
+        let error = write_files(
+            &[(&dir.path().join("fresh.txt"), "q"), (&source, "q")],
+            Some(dir.path()),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("main.rs"), "{error}");
+        assert!(
+            !dir.path().join("fresh.txt").exists(),
+            "a refused group writes none of its files"
+        );
     }
 
     #[test]

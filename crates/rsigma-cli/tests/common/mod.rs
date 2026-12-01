@@ -10,9 +10,16 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use tempfile::NamedTempFile;
 
+/// The `rsigma` binary, recording the files it writes at project-chosen
+/// paths in a scratch state directory instead of the developer's own.
 #[allow(deprecated)]
 pub fn rsigma() -> Command {
-    Command::cargo_bin("rsigma").expect("binary not found")
+    let mut command = Command::cargo_bin("rsigma").expect("binary not found");
+    command.env(
+        "XDG_STATE_HOME",
+        std::env::temp_dir().join("rsigma-test-state"),
+    );
+    command
 }
 
 /// `rsigma()` isolated from the developer's user config and `RSIGMA_*`

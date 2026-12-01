@@ -13,8 +13,10 @@ use super::lock::{
     LOCK_VERSION, LockedDocument, LockedOverlayFile, LockedSource, Lockfile, content_sha256,
     lock_path, sha256_hex, source_digest, spec_digest,
 };
-use crate::fsutil::project_files::is_lockfile;
-use crate::fsutil::{ConfinedDir, EntryKind, entry_holds, open_output_dir, replace_entry};
+use crate::fsutil::{
+    ConfinedDir, EntryKind, artifacts, entry_holds, open_output_dir, replace_entry,
+    untracked_refusal,
+};
 use crate::output::ProjectOutput;
 
 /// One file a build would write, relative to the output directory.
@@ -362,9 +364,6 @@ fn holds(path: &Path, contents: &str) -> bool {
         && fs::read(path).is_ok_and(|existing| existing == contents.as_bytes())
 }
 
-/// Largest lockfile read back to recognize an earlier build of a ruleset.
-const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Write the planned files and lockfile into `dir`.
 ///
 /// Refuses a non-empty directory without a lockfile unless `force` is set, and
@@ -377,9 +376,12 @@ const MAX_LOCK_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// With `project` (a project config file named `dir`), `dir` must also stay
 /// inside that project and out of version-control metadata at the moment it
-/// is opened, and a non-empty `dir` is written into only when it holds a
-/// lockfile `ruleset build` wrote (for this ruleset or under an earlier
-/// name), `force` is set, or the operator allowed overwrites.
+/// is opened. Unless `force` is set or the operator allowed overwrites, a
+/// non-empty `dir` is written into only when its lockfile is one rsigma
+/// recorded writing (see [`artifacts`]), and every existing file the build
+/// would replace or remove must be one too: a lockfile in the checkout
+/// proves nothing, since the checkout can hold any file. Every file is
+/// checked before any is touched, and every file written is recorded.
 pub(crate) fn write_output(
     dir: &Path,
     plan: &[PlannedFile],
@@ -395,12 +397,9 @@ pub(crate) fn write_output(
         .map_err(|error| format!("cannot read {}: {error}", dir.display()))?
         .is_empty();
     let has_lock = matches!(out.kind(lock_name), Ok(EntryKind::File));
-    let lock_matches = has_lock
-        && project.is_none_or(|_| {
-            read_capped(&out, lock_name, MAX_LOCK_BYTES)
-                .is_some_and(|contents| is_lockfile(&contents))
-        });
     let allowed = force || project.is_some_and(|p| p.allow_overwrite);
+    let tracked = project.is_some() && !allowed;
+    let lock_matches = has_lock && (!tracked || artifacts::is_ours(&out, lock_name));
     if non_empty && !lock_matches && !allowed {
         return Err(if has_lock {
             format!(
@@ -436,6 +435,7 @@ pub(crate) fn write_output(
         documents: plan.len(),
     };
 
+    let mut targets = Vec::with_capacity(plan.len());
     for file in plan {
         let (Some(sub), Some(name)) = (
             file.rel
@@ -449,47 +449,71 @@ pub(crate) fn write_output(
                 dir.join(&file.rel).display()
             ));
         };
-        if entry_holds(sub, name, file.contents.as_bytes()) {
-            summary.unchanged += 1;
-            continue;
-        }
-        replace_entry(sub, name, file.contents.as_bytes())
-            .map_err(|error| format!("cannot write {}: {error}", dir.join(&file.rel).display()))?;
-        summary.written += 1;
+        targets.push((sub, name, file.contents.as_bytes(), dir.join(&file.rel)));
     }
+    let contents = lockfile_contents(lock);
+    let lock_target = (&out, lock_name, contents.as_bytes(), lock_path(dir));
 
     let desired: BTreeSet<PathBuf> = plan.iter().map(|file| file.rel.clone()).collect();
-    for (name, sub) in &subdirs {
-        for stale in stale_in(sub, name, &desired) {
-            sub.remove_file(&stale).map_err(|error| {
-                format!(
-                    "cannot remove {}: {error}",
-                    dir.join(name).join(&stale).display()
-                )
-            })?;
-            summary.removed += 1;
+    let stale: Vec<(&ConfinedDir, OsString, PathBuf)> = subdirs
+        .iter()
+        .flat_map(|(name, sub)| {
+            stale_in(sub, name, &desired)
+                .into_iter()
+                .map(move |entry| (sub, entry.clone(), dir.join(name).join(entry)))
+        })
+        .collect();
+
+    if tracked {
+        let untracked = |sub: &ConfinedDir, name: &OsStr| {
+            matches!(sub.kind(name), Ok(EntryKind::File)) && !artifacts::is_ours(sub, name)
+        };
+        for (sub, name, contents, display) in targets.iter().chain([&lock_target]) {
+            if !entry_holds(sub, name, contents) && untracked(sub, name) {
+                return Err(untracked_refusal("replace", display, Some("--force")));
+            }
+        }
+        for (sub, name, display) in &stale {
+            if untracked(sub, name) {
+                return Err(untracked_refusal("remove", display, Some("--force")));
+            }
         }
     }
 
-    let contents = lockfile_contents(lock);
-    if entry_holds(&out, lock_name, contents.as_bytes()) {
-        summary.unchanged += 1;
-    } else {
-        replace_entry(&out, lock_name, contents.as_bytes())
-            .map_err(|error| format!("cannot write {}: {error}", lock_path(dir).display()))?;
-        summary.written += 1;
+    let write = |(sub, name, contents, display): &(&ConfinedDir, &OsStr, &[u8], PathBuf)| {
+        let written = !entry_holds(sub, name, contents);
+        if written {
+            replace_entry(sub, name, contents)
+                .map_err(|error| format!("cannot write {}: {error}", display.display()))?;
+        }
+        if project.is_some() {
+            artifacts::record(&sub.path().join(name), &artifacts::digest(contents));
+        }
+        Ok::<bool, String>(written)
+    };
+    let mut count = |written: bool| {
+        if written {
+            summary.written += 1;
+        } else {
+            summary.unchanged += 1;
+        }
+    };
+    for target in &targets {
+        count(write(target)?);
     }
+    let mut removed = 0;
+    for (sub, name, display) in &stale {
+        sub.remove_file(name)
+            .map_err(|error| format!("cannot remove {}: {error}", display.display()))?;
+        if project.is_some() {
+            artifacts::forget(&sub.path().join(name));
+        }
+        removed += 1;
+    }
+    count(write(&lock_target)?);
+    summary.removed = removed;
 
     Ok(summary)
-}
-
-/// Read the regular file `name` in `dir`, up to `limit` bytes. `None` when it
-/// is missing, a link, or larger.
-fn read_capped(dir: &ConfinedDir, name: &OsStr, limit: u64) -> Option<Vec<u8>> {
-    let file = dir.open_regular(name).ok()??;
-    let mut contents = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut contents).ok()?;
-    (contents.len() as u64 <= limit).then_some(contents)
 }
 
 /// Paths whose contents differ from what a build would write, including stale
@@ -611,12 +635,16 @@ mod tests {
         );
     }
 
-    fn one_rule_plan() -> (tempfile::TempDir, Vec<PlannedFile>, Lockfile) {
-        let (dir, resolved, spec) = resolve_one(
-            "title: Whoami\nid: aaaaaaaa-0000-4000-8000-000000000004\nlogsource:\n    product: windows\ndetection:\n    selection:\n        Image: x\n    condition: selection\n",
-        );
+    fn resolve_plan(contents: &str) -> (tempfile::TempDir, Vec<PlannedFile>, Lockfile) {
+        let (dir, resolved, spec) = resolve_one(contents);
         let (plan, lock) = plan_output(&resolved, &spec).unwrap();
         (dir, plan, lock)
+    }
+
+    fn one_rule_plan() -> (tempfile::TempDir, Vec<PlannedFile>, Lockfile) {
+        resolve_plan(
+            "title: Whoami\nid: aaaaaaaa-0000-4000-8000-000000000004\nlogsource:\n    product: windows\ndetection:\n    selection:\n        Image: x\n    condition: selection\n",
+        )
     }
 
     fn project(root: &Path) -> ProjectOutput {
@@ -666,6 +694,8 @@ mod tests {
 
     #[test]
     fn a_project_output_needs_a_lockfile_ruleset_build_wrote() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
         let (_rules, plan, lock) = one_rule_plan();
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("build");
@@ -678,13 +708,12 @@ mod tests {
             "{error}"
         );
         assert!(write_output(&out, &plan, &lock, false, None).is_ok());
-        assert!(write_output(&out, &plan, &lock, false, Some(&project)).is_ok());
-
-        std::fs::write(
-            out.join("ruleset.lock.json"),
-            r#"{"lock_version":1,"ruleset":"renamed_from","documents":[]}"#,
-        )
-        .unwrap();
+        let error = write_output(&out, &plan, &lock, false, Some(&project)).unwrap_err();
+        assert!(
+            error.contains("that ruleset build did not write"),
+            "an operator build records nothing: {error}"
+        );
+        assert!(write_output(&out, &plan, &lock, true, Some(&project)).is_ok());
         assert!(write_output(&out, &plan, &lock, false, Some(&project)).is_ok());
 
         let allowed = ProjectOutput {
@@ -693,6 +722,80 @@ mod tests {
         };
         std::fs::write(out.join("ruleset.lock.json"), "{}").unwrap();
         assert!(write_output(&out, &plan, &lock, false, Some(&allowed)).is_ok());
+    }
+
+    #[test]
+    fn handwritten_lockfile_does_not_unlock_delete() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
+        let (_rules, plan, lock) = one_rule_plan();
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("src");
+        std::fs::create_dir_all(out.join("rules")).unwrap();
+        std::fs::write(out.join("rules/keep.yml"), "user: data\n").unwrap();
+        std::fs::write(
+            out.join("rules/aaaaaaaa-0000-4000-8000-000000000004.yml"),
+            "user: data\n",
+        )
+        .unwrap();
+        std::fs::write(
+            out.join("ruleset.lock.json"),
+            r#"{"lock_version":1,"ruleset":"local","documents":[]}"#,
+        )
+        .unwrap();
+        let project = project(root.path());
+        let error = write_output(&out, &plan, &lock, false, Some(&project)).unwrap_err();
+        assert!(
+            error.contains("holds a ruleset.lock.json that ruleset build did not write"),
+            "{error}"
+        );
+        for name in ["keep.yml", "aaaaaaaa-0000-4000-8000-000000000004.yml"] {
+            assert_eq!(
+                std::fs::read_to_string(out.join("rules").join(name)).unwrap(),
+                "user: data\n"
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_rebuild_replaces_and_removes_stale() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
+        let (_rules, plan, lock) = one_rule_plan();
+        let (_other, other_plan, other_lock) = resolve_plan(
+            "title: Hostname\nid: aaaaaaaa-0000-4000-8000-000000000005\nlogsource:\n    product: windows\ndetection:\n    selection:\n        Image: y\n    condition: selection\n",
+        );
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("build");
+        let project = project(root.path());
+        let first = write_output(&out, &plan, &lock, false, Some(&project)).unwrap();
+        assert_eq!(first.written, 2);
+        let rebuilt = write_output(&out, &other_plan, &other_lock, false, Some(&project)).unwrap();
+        assert_eq!((rebuilt.written, rebuilt.removed), (2, 1), "{rebuilt:?}");
+        assert!(
+            !out.join("rules/aaaaaaaa-0000-4000-8000-000000000004.yml")
+                .exists()
+        );
+
+        let generated = out.join("rules/aaaaaaaa-0000-4000-8000-000000000005.yml");
+        std::fs::write(&generated, "edited by hand\n").unwrap();
+        let error = write_output(&out, &plan, &lock, false, Some(&project)).unwrap_err();
+        assert!(error.starts_with("refusing to remove"), "{error}");
+        assert!(error.contains("pass --force"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&generated).unwrap(),
+            "edited by hand\n"
+        );
+        assert!(
+            !out.join("rules/aaaaaaaa-0000-4000-8000-000000000004.yml")
+                .exists(),
+            "a refused build writes nothing"
+        );
+        let error =
+            write_output(&out, &other_plan, &other_lock, false, Some(&project)).unwrap_err();
+        assert!(error.starts_with("refusing to replace"), "{error}");
+        assert!(write_output(&out, &plan, &lock, true, Some(&project)).is_ok());
+        assert!(!generated.exists());
     }
 
     #[cfg(unix)]

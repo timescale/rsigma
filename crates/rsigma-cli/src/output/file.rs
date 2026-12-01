@@ -109,7 +109,7 @@ impl OutputFile {
             std::process::exit(crate::exit_code::CONFIG_ERROR);
         };
         let target = ProjectTarget::open(&path, root).unwrap_or_else(|e| fail(e.to_string()));
-        if let Err(message) = target.check_replace(allow_overwrite, |_, file| {
+        if let Err(message) = target.check_replace(allow_overwrite, None, |file| {
             crate::fsutil::project_files::holds_rsigma_results(file)
         }) {
             fail(message);

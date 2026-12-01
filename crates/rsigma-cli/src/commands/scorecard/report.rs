@@ -511,7 +511,7 @@ fn write_string_file(
     };
     let target = ProjectTarget::open(path, &project.root)?;
     target
-        .check_replace(project.allow_overwrite, |_, file| {
+        .check_replace(project.allow_overwrite, None, |file| {
             let mut existing = Vec::new();
             io::Read::read_to_end(
                 &mut io::Read::take(file, MAX_REPORT_BYTES + 1),

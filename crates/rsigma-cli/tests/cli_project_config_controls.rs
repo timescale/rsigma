@@ -40,6 +40,7 @@ struct Layout {
     #[cfg_attr(not(unix), allow(dead_code))]
     outside: PathBuf,
     xdg: PathBuf,
+    state: PathBuf,
 }
 
 fn layout() -> Layout {
@@ -47,6 +48,7 @@ fn layout() -> Layout {
     let project = root.path().join("project");
     let outside = root.path().join("outside");
     let xdg = root.path().join("xdg");
+    let state = root.path().join("state");
     for dir in [&project, &outside, &xdg.join("rsigma")] {
         fs::create_dir_all(dir).unwrap();
     }
@@ -57,6 +59,7 @@ fn layout() -> Layout {
         project,
         outside,
         xdg,
+        state,
     }
 }
 
@@ -65,7 +68,8 @@ impl Layout {
         let mut command = rsigma();
         command
             .current_dir(&self.project)
-            .env("XDG_CONFIG_HOME", &self.xdg);
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("XDG_STATE_HOME", &self.state);
         command
     }
 
@@ -344,6 +348,96 @@ fn a_project_output_replaces_what_an_earlier_build_wrote() {
     )
     .unwrap();
     assert_eq!(manifest["rules"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn handwritten_manifest_does_not_unlock_replace() {
+    let layout = layout();
+    fs::create_dir_all(layout.project.join("src")).unwrap();
+    let source = layout.project.join("src/lib.rs");
+    fs::write(&source, USER_DATA).unwrap();
+    fs::write(
+        layout.project.join("src/lib.rs.manifest.json"),
+        r#"{"manifest_version":1,"group":"g","output":"src/lib.rs","rules":[]}"#,
+    )
+    .unwrap();
+    layout.project_config(&convert_group("src/lib.rs"));
+
+    let output = layout.run(&["backend", "build"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("refusing to replace")
+            && stderr(&output).contains("pass --overwrite-untracked"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), USER_DATA);
+
+    let output = layout.run(&["backend", "build", "--overwrite-untracked"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_ne!(fs::read_to_string(&source).unwrap(), USER_DATA);
+    assert!(
+        fs::read_dir(layout.state.join("rsigma/artifacts"))
+            .unwrap()
+            .count()
+            >= 2,
+        "the output and manifest are recorded"
+    );
+}
+
+#[test]
+fn a_committed_build_output_needs_a_record_or_an_opt_in() {
+    let layout = layout();
+    layout.project_config(&convert_group("build/q.txt"));
+    let first = layout.run(&["backend", "build"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    fs::write(
+        layout.project.join("rules/second.yml"),
+        RULE.replace(
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            "aaaaaaaa-0000-4000-8000-000000000002",
+        )
+        .replace("whoami", "hostname"),
+    )
+    .unwrap();
+
+    fs::remove_dir_all(&layout.state).unwrap();
+    let fresh = layout.run(&["backend", "build"]);
+    assert_eq!(fresh.status.code(), Some(3), "{}", stderr(&fresh));
+    assert!(
+        stderr(&fresh).contains("refusing to replace"),
+        "{}",
+        stderr(&fresh)
+    );
+    let allowed = layout.run(&["backend", "build", "--overwrite-untracked"]);
+    assert!(allowed.status.success(), "{}", stderr(&allowed));
+}
+
+#[test]
+fn handwritten_lockfile_does_not_unlock_delete() {
+    let layout = layout();
+    fs::create_dir_all(layout.project.join("src/rules")).unwrap();
+    let kept = layout.project.join("src/rules/detection.yml");
+    fs::write(&kept, USER_DATA).unwrap();
+    fs::write(
+        layout.project.join("src/ruleset.lock.json"),
+        r#"{"lock_version":1,"ruleset":"local","documents":[]}"#,
+    )
+    .unwrap();
+    layout.project_config("rulesets:\n  local:\n    sources: [rules]\n    output: src\n");
+
+    let refused = layout.run(&["ruleset", "build", "local"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("holds a ruleset.lock.json that ruleset build did not write"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(fs::read_to_string(&kept).unwrap(), USER_DATA);
+
+    let forced = layout.run(&["ruleset", "build", "local", "--force"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert!(!kept.exists());
 }
 
 #[test]

@@ -448,6 +448,13 @@ fn ruleset_build_refuses_a_linked_subdirectory() {
     let output = run(&layout, &["ruleset", "build", "local"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(
+        stderr(&output).contains("holds a ruleset.lock.json that ruleset build did not write"),
+        "{}",
+        stderr(&output)
+    );
+    let output = run(&layout, &["ruleset", "build", "local", "--force"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
         stderr(&output).contains("refusing to write through"),
         "{}",
         stderr(&output)
