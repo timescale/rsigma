@@ -286,6 +286,11 @@ path = "fuzz_targets/fuzz_syslog_header_lookup.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_command_strict"
+path = "fuzz_targets/fuzz_command_strict.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_line_framer"
 path = "fuzz_targets/fuzz_line_framer.rs"
 doc = false
