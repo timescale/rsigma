@@ -1,0 +1,5 @@
+zsh
+--emulate
+sh
+-c
+${detection.fields.x}

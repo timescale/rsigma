@@ -1,0 +1,5 @@
+bash
+-c
+echo "$1"
+sh
+${detection.fields.x}

@@ -1,0 +1,4 @@
+sh
+-oc
+errexit
+${detection.fields.x}

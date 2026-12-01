@@ -1,0 +1,4 @@
+sh
+-c
+-
+${detection.fields.x}

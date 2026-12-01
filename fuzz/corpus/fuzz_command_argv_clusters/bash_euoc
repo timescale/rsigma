@@ -1,0 +1,4 @@
+bash
+-euoc
+pipefail
+echo ${detection.fields.x}

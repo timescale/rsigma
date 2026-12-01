@@ -1,0 +1,4 @@
+perl
+-0x41
+-e
+${detection.fields.x}
