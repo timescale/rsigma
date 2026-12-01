@@ -969,12 +969,18 @@ const PS_PARAMS: &[(&str, &[&str], PsParam)] = &[
 
 /// The parameter `arg` names, with a `:value` attached to it, `Some(None)`
 /// for a parameter PowerShell does not have, or `None` for an operand.
-/// PowerShell accepts any unambiguous prefix of a name; an ambiguous one
-/// counts as the candidate that turns the most into code.
+/// PowerShell trims the argument, reads any dash (doubled or not) or `/` as
+/// the start of a name, and accepts any unambiguous prefix of a name; an
+/// ambiguous one counts as the candidate that turns the most into code.
 fn ps_param(arg: &str) -> Option<Option<(PsParam, bool)>> {
-    let (body, slash) = match arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) {
-        Some(body) => (body, false),
-        None => (arg.strip_prefix('/')?, true),
+    let mut chars = arg.trim().chars();
+    let (body, slash) = match chars.next()? {
+        '/' => (chars.as_str(), true),
+        dash if is_dash(dash) => {
+            let body = chars.as_str();
+            (body.strip_prefix(dash).unwrap_or(body), false)
+        }
+        _ => return None,
     };
     if body.is_empty() {
         return None;
@@ -1004,12 +1010,19 @@ fn ps_param(arg: &str) -> Option<Option<(PsParam, bool)>> {
 
 /// Windows PowerShell joins its operands into a command; `pwsh` runs the
 /// first operand as a script file and binds the rest as its parameters.
+/// A script of `-` reads commands from stdin, and the parameters after it
+/// are still PowerShell's own.
 fn parse_powershell(args: &[String], at: usize, a: &mut ArgvAnalysis, pwsh: bool) -> Next {
     let n = args.len();
     let mut i = at + 1;
     while i < n {
         match ps_param(&args[i]) {
             None => {
+                if pwsh && args[i] == "-" {
+                    a.set(i, Role::Own, at);
+                    i += 1;
+                    continue;
+                }
                 if pwsh {
                     a.set(i, Role::Code, at);
                     a.rest(i + 1, Role::Data, at);
@@ -1032,6 +1045,10 @@ fn parse_powershell(args: &[String], at: usize, a: &mut ArgvAnalysis, pwsh: bool
                         if !attached {
                             a.mark_option_value(value);
                         }
+                        i = value + 1;
+                    }
+                    PsParam::File if !attached && args.get(value).is_some_and(|v| v == "-") => {
+                        a.set(value, Role::Own, at);
                         i = value + 1;
                     }
                     PsParam::File | PsParam::CommandWithArgs => {
@@ -3345,11 +3362,14 @@ fn first_char_from_result(template: &str) -> bool {
     false
 }
 
-/// Whether `value` starts with a dash a program may read as the start of an
-/// option: `-`, or the en dash, em dash, or horizontal bar PowerShell also
-/// accepts.
+/// Whether `c` is a dash a program may read as the start of an option: `-`,
+/// or the en dash, em dash, or horizontal bar PowerShell also accepts.
+fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2013}' | '\u{2014}' | '\u{2015}')
+}
+
 fn starts_with_dash(value: &str) -> bool {
-    value.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2015}'])
+    value.starts_with(is_dash)
 }
 
 /// Why a rendered argv would hand an option to the program that receives
@@ -4302,5 +4322,34 @@ mod tests {
     #[test]
     fn refuses_pwsh_horizontal_bar() {
         assert!(guard(&["pwsh", "-File", "s.ps1", X], "\u{2015}c").is_some());
+    }
+
+    #[test]
+    fn powershell_reads_unicode_dash_parameters() {
+        rejected(&["pwsh", "\u{2013}Command", V]);
+        rejected(&["pwsh", "\u{2014}\u{2014}Command", V]);
+        rejected(&["pwsh", "\u{2015}c", V]);
+        rejected(&["pwsh", "\u{2013}EncodedCommand", V]);
+        rejected(&["pwsh", "\u{2013}-c", V]);
+        accepted(&["pwsh", "\u{2013}File", "/opt/lookup.ps1", V]);
+        accepted(&["pwsh", "\u{2014}NoProfile", "/opt/lookup.ps1", V]);
+    }
+
+    #[test]
+    fn powershell_trims_parameters() {
+        rejected(&["pwsh", " -Command", V]);
+        rejected(&["pwsh", "\u{a0}-c", V]);
+        rejected(&["pwsh", "-NoProfile\t", "-c", V]);
+        accepted(&["pwsh", " -File ", "/opt/lookup.ps1", V]);
+    }
+
+    #[test]
+    fn powershell_reads_parameters_after_a_stdin_script() {
+        rejected(&["pwsh", "-File", "-", "-c", V]);
+        rejected(&["pwsh", "-", "-c", V]);
+        rejected(&["pwsh", "-", V]);
+        rejected(&["powershell", "-File", "-", "-c", V]);
+        accepted(&["pwsh", "-File", "-", "-File", "/opt/lookup.ps1", V]);
+        accepted(&["pwsh", " -", V]);
     }
 }
