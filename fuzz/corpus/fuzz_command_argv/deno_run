@@ -1,5 +1,0 @@
-deno
-run
---allow-net
-/opt/lookup.ts
-${detection.fields.Host}

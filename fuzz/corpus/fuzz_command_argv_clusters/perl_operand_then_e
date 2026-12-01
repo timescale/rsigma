@@ -1,6 +1,0 @@
-perl
--e
-print @ARGV
-foo
--e
-${detection.fields.x}

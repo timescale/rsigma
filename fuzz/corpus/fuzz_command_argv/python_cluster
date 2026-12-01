@@ -1,4 +1,0 @@
-python3
--Bc
-import sys; print(sys.argv[1])
-${detection.fields.Host}

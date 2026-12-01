@@ -21,13 +21,10 @@
 //! so operators can see what went wrong without grepping the daemon's
 //! tracing output.
 //!
-//! The argv runs without a shell, so each rendered element is one argument.
-//! An argv that would hand an event value to a program as code (a shell
-//! script, an interpreter's inline code, the program path itself, an
-//! option of a wrapper) fails every call, and the config loader rejects
-//! it. An argument whose template starts with an event value is refused
-//! when the value starts with `-`, unless a `--` of the program that
-//! receives it comes earlier, so a value cannot pose as an option.
+//! The argv runs without a shell, and no argv entry may take an event
+//! value: event values reach the command only through `env`. A command
+//! that breaks the rules in [`super::command_rules`] fails every call, and
+//! the config loader rejects it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -37,7 +34,7 @@ use rsigma_eval::EvaluationResult;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use super::command_argv::{ArgvAnalysis, analyze, argv_problem, leading_dash_problem};
+use super::command_rules::{command_problem, has_result_ref};
 use super::{
     EnrichError, EnrichErrorKind, Enricher, EnricherKind, OnError, Scope, inject_enrichment,
     render_enricher_template,
@@ -77,7 +74,6 @@ pub struct CommandEnricher {
     on_error: OnError,
     scope: Scope,
     output: OutputFormat,
-    analysis: ArgvAnalysis,
     argv_problem: Option<String>,
 }
 
@@ -94,8 +90,7 @@ impl CommandEnricher {
         scope: Scope,
         output: OutputFormat,
     ) -> Self {
-        let analysis = analyze(&argv);
-        let argv_problem = argv_problem(&argv, &env, &analysis);
+        let argv_problem = command_problem(&argv, &env).map(|(_, message)| message);
         Self {
             id,
             kind,
@@ -106,7 +101,6 @@ impl CommandEnricher {
             on_error,
             scope,
             output,
-            analysis,
             argv_problem,
         }
     }
@@ -217,6 +211,10 @@ impl Enricher for CommandEnricher {
             return Err(self.rejected("empty argv".to_string()));
         }
         if let Some(problem) = &self.argv_problem {
+            debug_assert!(
+                !self.argv.iter().any(|arg| has_result_ref(arg)),
+                "the config loader refuses this argv: {problem}"
+            );
             return Err(self.rejected(problem.clone()));
         }
 
@@ -225,9 +223,6 @@ impl Enricher for CommandEnricher {
             .iter()
             .map(|a| render_enricher_template(a, result))
             .collect();
-        if let Some(problem) = leading_dash_problem(&self.argv, &rendered, &self.analysis) {
-            return Err(self.rejected(problem));
-        }
 
         let env: Vec<(&String, String)> = self
             .env

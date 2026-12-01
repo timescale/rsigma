@@ -1014,11 +1014,12 @@ fn validate_values(cfg: &EnricherConfig) -> Result<(), EnrichersConfigError> {
         )?;
     }
     if cfg.type_name == "command"
-        && let Some(message) = super::command_argv::command_argv_problem(&cfg.command, &cfg.env)
+        && let Some((field, message)) =
+            super::command_rules::command_problem(&cfg.command, &cfg.env)
     {
         return Err(EnrichersConfigError::InvalidValue {
             enricher_id: cfg.id.clone(),
-            field: "command",
+            field,
             message,
         });
     }
@@ -2538,7 +2539,7 @@ enrichers:
             ),
             (
                 "command",
-                "command: [\"echo\", \"${detection.rule.id}\"]\nenv: { A: b }\noutput: raw",
+                "command: [\"echo\"]\nenv: { A: \"${detection.rule.id}\" }\noutput: raw",
             ),
             (
                 "stix",
@@ -3070,5 +3071,181 @@ enrichers:
         validate_keys(&cfg).unwrap();
         assert_eq!(cfg.extra.len(), 1);
         assert_eq!(cfg.extra["api_key_env"], "KEY");
+    }
+
+    /// A `command` entry of `kind` with `argv` and `env`.
+    fn command_yaml(kind: &str, argv: &[&str], env: &[(&str, &str)]) -> String {
+        let env: serde_json::Map<String, serde_json::Value> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect();
+        serde_json::json!({
+            "enrichers": [{
+                "id": "e",
+                "kind": kind,
+                "type": "command",
+                "inject_field": "out",
+                "command": argv,
+                "env": env,
+            }]
+        })
+        .to_string()
+    }
+
+    /// Kind, argv, env, and the expected load error (`None` to load).
+    type CommandCase<'a> = (
+        &'a str,
+        &'a [&'a str],
+        &'a [(&'a str, &'a str)],
+        Option<&'a str>,
+    );
+
+    /// Load each case and panic listing every one that does not fail with
+    /// its expected message, or that fails when it should load (`None`).
+    fn assert_command_loads(cases: &[CommandCase]) {
+        let mut wrong = Vec::new();
+        for (kind, argv, env, expected) in cases {
+            let got = parse_enrichers_config(&command_yaml(kind, argv, env))
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let ok = match (expected, &got) {
+                (None, Ok(())) => true,
+                (Some(message), Err(err)) => err.contains(message),
+                _ => false,
+            };
+            if !ok {
+                wrong.push(format!(
+                    "{argv:?} env {env:?}: expected {expected:?}, got {got:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    const HOST_FROM_EVENT: &[(&str, &str)] = &[("HOST", "${detection.fields.Host}")];
+
+    #[test]
+    fn command_argv_cannot_use_event_values() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["sh", "-c", "echo ${detection.fields.x}"],
+                &[],
+                Some("command[2] uses an event value; pass it through env instead"),
+            ),
+            (
+                "detection",
+                &["printf", "%s", "${detection.fields.x}"],
+                &[],
+                Some("command[2] uses an event value; pass it through env instead"),
+            ),
+            (
+                "detection",
+                &["dig", "${detection.fields.x}"],
+                &[],
+                Some("command[1] uses an event value; pass it through env instead"),
+            ),
+            (
+                "correlation",
+                &["tool", "${correlation.group_key}"],
+                &[],
+                Some("command[1] uses an event value; pass it through env instead"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn command_env_keys_must_be_literal() {
+        assert_command_loads(&[(
+            "detection",
+            &["tool"],
+            &[("${detection.fields.k}", "v")],
+            Some("env key must be literal"),
+        )]);
+    }
+
+    #[test]
+    fn command_loader_variables_cannot_take_event_values() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["tool"],
+                &[("LD_PRELOAD", "${detection.fields.x}")],
+                Some("env LD_PRELOAD loads code; it cannot take an event value"),
+            ),
+            (
+                "detection",
+                &["tool"],
+                &[("NODE_OPTIONS", "${detection.fields.x}")],
+                Some("env NODE_OPTIONS loads code; it cannot take an event value"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn cmd_cannot_expand_event_values_early() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["cmd", "/c", "tool %HOST%"],
+                HOST_FROM_EVENT,
+                Some("command[2] expands %HOST%"),
+            ),
+            (
+                "detection",
+                &["cmd", "/c", "tool %host:~0,5%"],
+                HOST_FROM_EVENT,
+                Some("command[2] expands %HOST%"),
+            ),
+            (
+                "detection",
+                &["CMD.EXE", "/c", "tool %HOST:a=b%"],
+                HOST_FROM_EVENT,
+                Some("command[2] expands %HOST%"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn command_event_values_in_env_load() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["sh", "-c", "printf '%s' \"$HOST\""],
+                HOST_FROM_EVENT,
+                None,
+            ),
+            (
+                "detection",
+                &["pwsh", "-NoProfile", "-Command", "Write-Output $env:HOST"],
+                HOST_FROM_EVENT,
+                None,
+            ),
+            (
+                "detection",
+                &["tool", "--flag", "${ENV_OPERATOR_VAR}"],
+                &[],
+                None,
+            ),
+            (
+                "detection",
+                &["cmd", "/V:ON", "/c", "tool !HOST!"],
+                HOST_FROM_EVENT,
+                None,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn doc_examples_load() {
+        for example in [
+            "command: [\"sh\", \"-c\", \"exec dig +short -- \\\"$DOMAIN\\\"\"]\nenv: { DOMAIN: \"${detection.fields.Domain}\" }",
+            "command: [\"sh\", \"-c\", \"case \\\"$HOST\\\" in -*) exit 1;; esac; exec whois \\\"$HOST\\\"\"]\nenv: { HOST: \"${detection.fields.Host}\" }",
+            "command: [\"pwsh\", \"-NoProfile\", \"-Command\", \"Resolve-DnsName -Name $env:DOMAIN | ConvertTo-Json\"]\nenv: { DOMAIN: \"${detection.fields.Domain}\" }",
+            "command: [\"python3\", \"-c\", \"import os,sys,json; print(json.dumps({'len': len(os.environ['VALUE'])}))\"]\nenv: { VALUE: \"${detection.fields.CommandLine}\" }",
+        ] {
+            parse_enrichers_config(&entry_yaml("command", example))
+                .unwrap_or_else(|e| panic!("{example}: {e}"));
+        }
     }
 }

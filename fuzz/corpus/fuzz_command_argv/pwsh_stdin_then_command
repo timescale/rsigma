@@ -1,5 +1,0 @@
-pwsh
--File
--
--c
-${detection.fields.Host}

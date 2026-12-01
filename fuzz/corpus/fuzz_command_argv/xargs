@@ -1,6 +1,0 @@
-xargs
--I
-{}
-sh
--c
-${detection.fields.Host}

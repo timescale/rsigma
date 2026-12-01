@@ -1,3 +1,0 @@
-jq
---args
-${detection.fields.Host}

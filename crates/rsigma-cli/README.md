@@ -1608,8 +1608,8 @@ Per-result `tokio::process::Command` invocation with template-expanded argv and 
   inject_field: ip_reputation
   command:
     - "/usr/local/bin/check-ip-rep"
-    - "${detection.fields.SourceIp}"
   env:
+    SOURCE_IP: "${detection.fields.SourceIp}"
     REP_LOCAL_DB: "/var/lib/iprep.db"
   output: json                     # json (default) | raw
   timeout: 3s

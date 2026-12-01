@@ -1,2 +1,0 @@
-sed
---expression=s/${detection.fields.Host}//

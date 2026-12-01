@@ -1,6 +1,0 @@
-jq
--n
---argfile
-a
-/tmp/a.json
-${detection.fields.Host}

@@ -12,6 +12,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 - An enricher skipped by its open circuit breaker or shed for want of capacity now leaves its `inject_field` absent and records `skipped` or `shed` under its id in the result's top-level `enrichment_status`, so no selector, matcher, or entity graph reads the status as an enriched value, and an `entity_graph` selector that resolves to an object or array no longer forms a join edge (#860)
 - PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches (#859)
 
+### Command enrichers take event values only through `env`
+
+**Breaking changes:** command enrichers can no longer place event values in argv; use env instead.
+
+Migration: move each event value from argv into env and read it as `"$NAME"` (sh) or `$env:NAME` (pwsh). Put `--` before it where the tool supports it. See docs: [Passing event values safely](https://rsigma.io/guide/enrichers/#passing-event-values-safely).
+
 ### A new state database is created with one commit (#858)
 
 `engine daemon --state-db` created each table of a new state database, and added each migrated column, in a statement of its own, so a new database took nine commits before the daemon started listening. Every commit flushes to disk, which is slow on Windows and slower still on a busy disk: on a loaded Windows CI runner, a daemon with a new state database did not finish startup within 10 seconds. The schema is now created or migrated, and then checked, in one transaction, so a new or earlier database takes one commit and a current one takes none. On the Windows runner, opening a new state database now takes about 40 ms instead of about 100 ms, and at most 50 ms under load instead of 500 ms.

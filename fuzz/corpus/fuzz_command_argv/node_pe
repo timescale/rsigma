@@ -1,3 +1,0 @@
-node
--pe
-${detection.fields.Host}

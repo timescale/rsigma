@@ -1,4 +1,0 @@
-env
--i
-HOST=${detection.fields.Host}
-lookup
