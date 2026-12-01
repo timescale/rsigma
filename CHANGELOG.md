@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### The runtime placeholder budget covers a whole rule evaluation, a run-out no longer hides a detection, and filters are compiled once
+### The runtime placeholder budget covers a whole rule evaluation, a run-out no longer hides a detection, and filters are compiled once (#845)
 
 The runtime placeholder budget applied to each `expand` match separately, so an array block over an event array of thousands of members gave every member a fresh budget, and `fieldref` comparisons were not charged at all: an array block comparing 10,000 members with a 10,000-value referenced field took 1.5 s per event in a release build. The budget now covers the whole evaluation of a rule against an event, every item, array member, and searched value included. An `expand` or `fieldref` item reads its placeholder or referenced field once per evaluation and every member reuses it (that event now takes about 30,000 steps), `fieldref` comparisons count against the budget, and a field-less item spends at most 4,096 steps on each event value it searches, so values that cannot match no longer use up the budget before the one that does. A value that no combination of the placeholder values can fit is rejected without spending a step, and `startswith` and `endswith` read only as much of the value as the longest combination, so a long tail or head no longer makes them run out.
 
