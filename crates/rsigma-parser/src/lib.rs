@@ -79,6 +79,7 @@ pub mod validate;
 pub mod value;
 pub mod version;
 pub mod walk;
+mod yaml_docs;
 
 // Re-export the most commonly used types and functions at crate root
 pub use absence::{
@@ -98,7 +99,7 @@ pub use condition::parse_condition;
 pub use diagnostic::{CollectionDiagnostic, DiagnosticKind, DiagnosticSeverity};
 pub use emit::{
     emit_collection_yaml, emit_correlation_yaml, emit_filter_yaml, emit_rule_yaml,
-    quote_yaml_string, sanitize_single_line,
+    push_yaml_key_value, quote_yaml_string, sanitize_single_line, verify_emitted,
 };
 pub use error::{Result, SigmaParserError, SigmaParserErrorKind, SourceLocation};
 pub use exemplar::{
@@ -129,3 +130,4 @@ pub use version::{
     SPEC_VERSION_ARRAY_MATCHING, SPEC_VERSION_FLOOR, SPEC_VERSION_SUPPORTED,
     array_matching_enabled, is_unsupported, resolve_major,
 };
+pub use yaml_docs::count_yaml_documents;

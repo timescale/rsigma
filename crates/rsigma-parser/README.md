@@ -42,8 +42,13 @@ The parser runs these checks on every detection item, and `rsigma-ir` reruns the
 | `emit_correlation_yaml(rule: &CorrelationRule)` | Emit a correlation rule as canonical Sigma YAML |
 | `emit_filter_yaml(rule: &FilterRule)` | Emit a filter rule as canonical Sigma YAML |
 | `emit_collection_yaml(collection: &SigmaCollection)` | Emit every detection rule in a collection, separated by `---` |
+| `verify_emitted(kind, id, name, title, custom_attributes, yaml)` | Check that one emitted document parses back as one document of `kind` with the same id, name, title, and custom attributes |
+| `count_yaml_documents(yaml: &str)` | Count the documents in a YAML stream, returning the first parse error (more than 1024 documents is an error) |
+| `push_yaml_key_value(out, indent, key, value)` | Write one `key: value` mapping entry from already-written YAML text, in the explicit `? key` form for a key of 1024 bytes or more |
 
-The emitter is a deterministic canonical form: named detections, logsource custom fields, and custom attributes are emitted in sorted order, `field|modifier` keys are reconstructed from the `FieldSpec`, and literal wildcards in values are escaped so a re-parse reproduces the same `SigmaString` (while `re`/`cidr`/`fieldref` values stay raw). It powers `rsigma-convert`'s reverse conversion (query to Sigma YAML). Sequences of mappings, including `rsigma.exemplars`, round-trip through emit.
+The emitter is a deterministic canonical form: named detections, logsource custom fields, and custom attributes are emitted in sorted order, `field|modifier` keys are reconstructed from the `FieldSpec`, and literal wildcards in values are escaped so a re-parse reproduces the same `SigmaString` (while `re`/`cidr`/`fieldref` values stay raw). It powers `rsigma-convert`'s reverse conversion (query to Sigma YAML). Sequences of mappings, including `rsigma.exemplars`, round-trip through emit. A key of 1024 bytes or more, which YAML readers do not read as an implicit key, is written in the explicit `? key` form; YAML tags on custom attribute values are percent-encoded outside the characters a tag carries raw; and a mapping key that is a collection or a tagged value is written in flow style.
+
+Iterating `yaml_serde::Deserializer::from_str` does not end after a syntax error, so count documents with `count_yaml_documents` rather than counting the iterator.
 
 ### Rulesets
 
