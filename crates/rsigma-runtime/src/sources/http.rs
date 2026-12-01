@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rsigma_eval::pipeline::sources::{DataFormat, ExtractExpr};
 
 use super::extract::apply_extract;
-use super::file::parse_data;
+use super::file::{ParseLimits, parse_data_with};
 use super::{
     DEFAULT_SOURCE_TIMEOUT, MAX_SOURCE_RESPONSE_BYTES, ResolvedValue, SourceError, SourceErrorKind,
 };
@@ -80,7 +80,13 @@ pub async fn resolve_http(
         extract_expr,
         timeout,
         MAX_SOURCE_RESPONSE_BYTES,
-        move |text, _| parse_data(text, format),
+        move |text, deadline| {
+            parse_data_with(
+                text,
+                format,
+                &ParseLimits::new(MAX_SOURCE_RESPONSE_BYTES, deadline),
+            )
+        },
     )
     .await
 }
@@ -170,8 +176,7 @@ where
 
     let body = read_body_capped(response, max_bytes).await?;
 
-    let deadline = super::parse_deadline(timeout);
-    let parsed = super::run_blocking(timeout, move || parse(&body, deadline)).await?;
+    let parsed = super::run_blocking(timeout, move |deadline| parse(&body, deadline)).await?;
 
     let data = if let Some(expr) = extract_expr {
         apply_extract(&parsed, expr)?
@@ -299,6 +304,76 @@ mod tests {
         .expect("request should succeed");
 
         assert_eq!(result.data, serde_json::json!([]));
+    }
+
+    /// Serve `body` and resolve it through [`DefaultSourceResolver`](super::super::DefaultSourceResolver)
+    /// as an HTTP source read under a 1 MiB cap.
+    async fn resolve_served(
+        body: String,
+        format: DataFormat,
+    ) -> Result<ResolvedValue, SourceError> {
+        use super::super::SourceResolver;
+        use rsigma_eval::pipeline::sources::{
+            DynamicSource, ErrorPolicy, RefreshPolicy, SourceType,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method_matcher("GET"))
+            .and(path("/feed"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let source = DynamicSource {
+            id: "feed".into(),
+            source_type: SourceType::Http {
+                url: format!("{}/feed", server.uri()),
+                method: None,
+                headers: HashMap::new(),
+                body: None,
+                format,
+                extract: None,
+                stix: None,
+                max_body_size: Some(1024 * 1024),
+            },
+            refresh: RefreshPolicy::OnDemand,
+            timeout: Some(Duration::from_secs(30)),
+            on_error: ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        };
+        super::super::DefaultSourceResolver::new()
+            .resolve(&source)
+            .await
+    }
+
+    #[tokio::test]
+    async fn long_headers_many_rows_rejected() {
+        use super::super::test_payloads::{WIDE_CSV_ROWS, is_csv_output_limit, wide_csv};
+        let err = resolve_served(wide_csv(WIDE_CSV_ROWS), DataFormat::Csv)
+            .await
+            .expect_err("the rows repeat more names than the cap allows");
+        assert!(is_csv_output_limit(&err), "{err}");
+        assert!(err.to_string().contains("4194304 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn yaml_alias_bomb_rejected() {
+        use super::super::test_payloads::{is_yaml_node_limit, yaml_alias_bomb};
+        let err = resolve_served(yaml_alias_bomb(), DataFormat::Yaml)
+            .await
+            .expect_err("the aliases expand past the value limit");
+        assert!(is_yaml_node_limit(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn timed_parse_stops() {
+        use super::super::parse_probe::with_no_parse_time;
+        use super::super::test_payloads::wide_csv;
+        let (result, finished) =
+            with_no_parse_time(resolve_served(wide_csv(10), DataFormat::Csv)).await;
+        let err = result.expect_err("no time to parse");
+        assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err}");
+        assert!(finished, "the parse returned before the resolve did");
     }
 
     #[tokio::test]

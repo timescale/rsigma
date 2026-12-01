@@ -12,7 +12,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rsigma_eval::Pipeline;
-use rsigma_eval::pipeline::sources::{DynamicSource, SourceTemplate, scan_source_templates};
+use rsigma_eval::pipeline::sources::{
+    DynamicSource, SourceTemplate, push_sigma_text, scan_source_templates,
+};
 
 /// Expands `${source.*}` template references in a pipeline using resolved source data.
 pub struct TemplateExpander;
@@ -104,18 +106,21 @@ impl TemplateExpander {
             });
         }
 
-        // Otherwise, do substring replacement (inline templates within larger strings)
+        // Otherwise, do substring replacement (inline templates within larger
+        // strings). The author text around a template and the spliced value
+        // are separate Sigma text, so a backslash ending one must not escape
+        // the start of the next. An unresolved template stays in the author
+        // text around it.
         let mut result = String::with_capacity(value.len());
         let mut copied = 0;
         for template in scan_source_templates(value) {
-            result.push_str(&value[copied..template.start]);
-            match resolve(&template, resolved) {
-                Some(val) => result.push_str(&splice(&template, json_to_single_string(val))),
-                None => result.push_str(template.raw),
+            if let Some(val) = resolve(&template, resolved) {
+                push_sigma_text(&mut result, &value[copied..template.start]);
+                push_sigma_text(&mut result, &splice(&template, json_to_single_string(val)));
+                copied = template.start + template.raw.len();
             }
-            copied = template.start + template.raw.len();
         }
-        result.push_str(&value[copied..]);
+        push_sigma_text(&mut result, &value[copied..]);
 
         Some(vec![result])
     }
@@ -457,6 +462,96 @@ mod tests {
         assert!(feed.escapes_values());
         let expanded = TemplateExpander::expand_with_sources(&pipeline, &resolved, &[feed]);
         assert_eq!(expanded.vars["urls"], [r"http://bad.example/a.php\?id=1"]);
+    }
+
+    /// Merge adjacent plain parts, so two parsings of the same text compare equal.
+    fn merged(parts: Vec<rsigma_parser::StringPart>) -> Vec<rsigma_parser::StringPart> {
+        use rsigma_parser::StringPart;
+        let mut out: Vec<StringPart> = Vec::new();
+        for part in parts {
+            match (out.last_mut(), part) {
+                (Some(StringPart::Plain(last)), StringPart::Plain(text)) => last.push_str(&text),
+                (_, part) => out.push(part),
+            }
+        }
+        out
+    }
+
+    fn parts(text: &str) -> Vec<rsigma_parser::StringPart> {
+        rsigma_parser::SigmaString::new(text).parts
+    }
+
+    #[test]
+    fn author_backslashes_before_a_value_stay_literal() {
+        use rsigma_parser::StringPart;
+        for backslashes in 1..=4 {
+            for value in ["*", "?", r"\", r"*x", r"?x", r"\x", r"\*", r"\\"] {
+                let author = format!(r"C:\Temp{}", r"\".repeat(backslashes));
+                let pipeline = Pipeline {
+                    name: "test".to_string(),
+                    priority: 0,
+                    vars: HashMap::from([(
+                        "v".to_string(),
+                        vec![format!("{author}${{source.feed}}*")],
+                    )]),
+                    apply_modifiers: Default::default(),
+                    transformations: vec![],
+                    finalizers: vec![],
+                    source_refs: vec![],
+                };
+                let resolved = HashMap::from([("feed".to_string(), serde_json::json!(value))]);
+                let expanded = TemplateExpander::expand(&pipeline, &resolved);
+                let text = &expanded.vars["v"][0];
+                let mut expected = parts(&author);
+                expected.push(StringPart::Plain(value.to_string()));
+                expected.push(StringPart::Special(
+                    rsigma_parser::SpecialChar::WildcardMulti,
+                ));
+                assert_eq!(
+                    merged(parts(text)),
+                    merged(expected),
+                    "{author:?} + {value:?} expanded to {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_value_ending_in_a_backslash_leaves_the_author_wildcard() {
+        let pipeline = Pipeline {
+            name: "test".to_string(),
+            priority: 0,
+            vars: HashMap::from([("v".to_string(), vec!["${source.dir}*".to_string()])]),
+            apply_modifiers: Default::default(),
+            transformations: vec![],
+            finalizers: vec![],
+            source_refs: vec![],
+        };
+        let resolved = HashMap::from([("dir".to_string(), serde_json::json!(r"C:\Windows\"))]);
+        let expanded =
+            TemplateExpander::expand_with_sources(&pipeline, &resolved, &[source("dir", true)]);
+        let text = &expanded.vars["v"][0];
+        assert_eq!(text, r"C:\Windows\\*");
+        assert!(rsigma_parser::SigmaString::new(text).contains_wildcards());
+    }
+
+    #[test]
+    fn an_unresolved_template_keeps_the_author_text_around_it() {
+        let pipeline = Pipeline {
+            name: "test".to_string(),
+            priority: 0,
+            vars: HashMap::from([(
+                "v".to_string(),
+                vec![r"a\${source.missing}\${source.feed}".to_string()],
+            )]),
+            apply_modifiers: Default::default(),
+            transformations: vec![],
+            finalizers: vec![],
+            source_refs: vec![],
+        };
+        let resolved = HashMap::from([("feed".to_string(), serde_json::json!("*"))]);
+        let expanded = TemplateExpander::expand(&pipeline, &resolved);
+        assert_eq!(expanded.vars["v"], [r"a\${source.missing}\\\*"]);
     }
 
     #[test]

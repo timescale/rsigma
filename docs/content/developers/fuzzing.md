@@ -4,7 +4,7 @@ description: "How RSigma is fuzzed: the cargo-fuzz harness inventory, the weekly
 
 # Fuzzing
 
-The workspace ships 71 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 65 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
+The workspace ships 72 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 66 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
 
 ## Harness inventory
 
@@ -44,7 +44,8 @@ The workspace ships 71 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuz
 | `fuzz_extract_cel` | CEL extract language. | 4096 |
 | `fuzz_template_expand` | The `${source.X}` template expander. Invariant: a string source value spliced into a variable parses back as Sigma text equal to the value with no wildcard, and a source with `wildcards: true` passes it through unchanged. {{ added "unreleased" }} | 4096 |
 | `fuzz_include_parse` | Include-directive resolution. | 8192 |
-| `fuzz_http_response` | The dynamic-pipeline HTTP-response parsing path. | 65536 |
+| `fuzz_http_response` | The dynamic-pipeline HTTP-response parsing path, under the CSV and YAML parsed size limits. | 65536 |
+| `fuzz_source_template_escaping` | Source values spliced after pipeline text that ends in one to four backslashes. A value that starts with `*`, `?`, or `\` must read, through `SigmaString::new`, as the pipeline text followed by the value as literal text (or as its own pattern for a `wildcards: true` source); the `\|expand` value a `%name%` placeholder then fills must read as the rule text around it plus that variable, and must match an event built from it. Seeds in `fuzz/corpus/fuzz_source_template_escaping/` cover UNC paths, trailing backslash runs, and non-ASCII text. {{ added "unreleased" }} | 1024 |
 | `fuzz_fix_key_rename` | `rule lint --fix` key renames across YAML scalar styles: a field key written plain, single-quoted, double-quoted with escapes, or as an explicit `? ` key with a redundant `\|all` must be fixed and read back with the same field name. The first byte selects the style. Seeds in `fuzz/corpus/fuzz_fix_key_rename/` cover escaped quotes, tabs, non-ASCII names, and YAML syntax in keys. {{ added "unreleased" }} | 512 |
 | `fuzz_terminal_escape` | The terminal escapers behind `table`, `csv`, and `tsv` cells and JSON on a terminal: escaped text holds no character a terminal acts on, clean text is unchanged, the fast scan agrees with a char-by-char check, and escaped JSON reads back the same value. Seeds in `fuzz/corpus/fuzz_terminal_escape/` cover ANSI, OSC, C1, bidirectional, and separator characters. {{ added "unreleased" }} | 4096 |
 | `fuzz_markdown_escape` | The Markdown escaper behind incident bundles, `rule doc`, and the scorecard report: with every GitHub Flavored Markdown extension enabled, an escaped value parses back to one list item, labelled item, heading, bold span, or table cell holding one text run with the original text, a code span with that text, or plain paragraphs with the original lines. Seeds in `fuzz/corpus/fuzz_markdown_escape/` cover headings, links, images, HTML, backtick runs, autolinks, mentions, emoji shortcodes, math, footnotes, wikilinks, lists, tables, the other extension delimiters, a leading byte order mark, and controls. {{ added "unreleased" }} | 2048 |

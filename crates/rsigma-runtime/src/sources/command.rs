@@ -6,7 +6,7 @@ use rsigma_eval::pipeline::sources::{DataFormat, ExtractExpr};
 use tokio::io::AsyncReadExt;
 
 use super::extract::apply_extract;
-use super::file::parse_data;
+use super::file::{ParseLimits, parse_data_with};
 use super::{MAX_SOURCE_RESPONSE_BYTES, ResolvedValue, SourceError, SourceErrorKind};
 
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -134,7 +134,14 @@ pub async fn resolve_command_with_limit(
         kind: SourceErrorKind::Parse(format!("command output is not valid UTF-8: {e}")),
     })?;
 
-    let parsed = super::run_blocking(deadline, move || parse_data(&stdout, format)).await?;
+    let parsed = super::run_blocking(deadline, move |parse_deadline| {
+        parse_data_with(
+            &stdout,
+            format,
+            &ParseLimits::new(max_stdout_bytes, parse_deadline),
+        )
+    })
+    .await?;
 
     let data = if let Some(expr) = extract_expr {
         apply_extract(&parsed, expr)?
@@ -147,4 +154,61 @@ pub async fn resolve_command_with_limit(
         resolved_at: Instant::now(),
         from_cache: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_payloads::{
+        WIDE_CSV_ROWS, is_csv_output_limit, is_yaml_node_limit, wide_csv, yaml_alias_bomb,
+    };
+    use super::*;
+
+    /// Print `text` from a command and resolve its stdout under a 1 MiB cap.
+    async fn resolve_printed(text: &str, format: DataFormat) -> Result<ResolvedValue, SourceError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload");
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        #[cfg(unix)]
+        let command = vec!["cat".to_owned(), path];
+        #[cfg(windows)]
+        let command = vec!["cmd".to_owned(), "/C".to_owned(), format!("type {path}")];
+        resolve_command_with_limit(
+            &command,
+            format,
+            None,
+            Some(Duration::from_secs(30)),
+            1024 * 1024,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn long_headers_many_rows_rejected() {
+        let err = resolve_printed(&wide_csv(WIDE_CSV_ROWS), DataFormat::Csv)
+            .await
+            .expect_err("the rows repeat more names than the cap allows");
+        assert!(is_csv_output_limit(&err), "{err}");
+        assert!(err.to_string().contains("4194304 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn yaml_alias_bomb_rejected() {
+        let err = resolve_printed(&yaml_alias_bomb(), DataFormat::Yaml)
+            .await
+            .expect_err("the aliases expand past the value limit");
+        assert!(is_yaml_node_limit(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn timed_parse_stops() {
+        let (result, finished) = super::super::parse_probe::with_no_parse_time(resolve_printed(
+            &wide_csv(10),
+            DataFormat::Csv,
+        ))
+        .await;
+        let err = result.expect_err("no time to parse");
+        assert!(matches!(err.kind, SourceErrorKind::Timeout), "{err}");
+        assert!(finished, "the parse returned before the resolve did");
+    }
 }

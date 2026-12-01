@@ -329,6 +329,61 @@ sources:
 }
 
 #[test]
+fn clearing_the_cache_of_a_watchlist_keeps_its_indicators_matching() {
+    let rule = temp_file(".yml", RULE);
+    let pipeline = temp_file(".yml", PIPELINE);
+    let sources = temp_file(
+        ".yml",
+        "sources:\n  - id: c2_ips\n    type: watchlist\n    required: false\n",
+    );
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.path().to_str().unwrap(),
+        "-p",
+        pipeline.path().to_str().unwrap(),
+        "--source",
+        sources.path().to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ]);
+    let (status, body) = push(&daemon, r#"{"indicators":["198.51.100.7"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let mut events = Events::new(&daemon);
+    wait_for_match(&mut events, r#"{"DestinationIp":"198.51.100.7"}"#);
+
+    let (status, body) = common::http_delete(&daemon.url("/api/v1/sources/cache/c2_ips"));
+    assert_eq!(status, 200, "{body}");
+    let applied = poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get(&daemon.url("/api/v1/sources/c2_ips/indicators"));
+        let listed: serde_json::Value = serde_json::from_str(&body).ok()?;
+        (listed["pending"] == false && listed["applied_revision"] == listed["revision"])
+            .then_some(())
+    });
+    assert!(applied.is_some(), "the watchlist was not stored again");
+
+    let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");
+    assert!(status == 200 || status == 429, "{status}");
+    let reloads = poll_until(Duration::from_secs(10), || {
+        let metrics = http_get(&daemon.url("/metrics")).1;
+        (metric(&metrics, "rsigma_reloads_total") >= 1).then_some(())
+    });
+    assert!(reloads.is_some(), "the reload did not run");
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        let before = events.detections();
+        assert!(
+            events.send(r#"{"DestinationIp":"198.51.100.7"}"#) > before,
+            "the indicator stopped matching after its cache was cleared"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
 fn lookup_enricher_reads_a_pushed_indicator() {
     let rule = temp_file(".yml", STATIC_RULE);
     let sources = temp_file(".yml", SOURCES);

@@ -538,7 +538,7 @@ The daemon's hot-reload mechanism extends to dynamic sources. The triggers:
 | `POST /api/v1/reload` | Same as a full reload. |
 | `POST /api/v1/sources/resolve` | Re-resolves every dynamic source. The body is ignored. Rules reload only when a referenced value changes. |
 | `POST /api/v1/sources/resolve/{source_id}` | Re-resolves that source. |
-| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates one source's cache so the next read fetches fresh. |
+| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates one source's cache and re-resolves it. A rebuild in between keeps the value the running rules use. {{ added "unreleased" }} |
 | NATS message on `rsigma.control.resolve` | Same as `POST /api/v1/sources/resolve`. The daemon subscribes on the server of a `nats://` input, with its `--nats-*` settings. {{ added "unreleased" }} |
 
 ### Security model
@@ -554,6 +554,9 @@ Dynamic pipelines can run external commands and reach out over HTTP, so the daem
 | HTTP fetch timeout | 30s | Per source via `timeout`. |
 | Refresh interval minimum | 1s (clamped silently with a warning) | Cannot be lowered. |
 | NATS message size cap | 10 MB | Cannot be raised. |
+| CSV payload shape | 100,000 rows, 256 columns, 256-byte column names | Cannot be raised. {{ added "unreleased" }} |
+| YAML values after alias expansion | 1,000,000 | Cannot be raised. {{ added "unreleased" }} |
+| Parsed CSV or YAML text | 4 times the payload size cap | Through `max_body_size` or `max_stdout`. {{ added "unreleased" }} |
 | Remote `include` directives | Disabled by default | `--allow-remote-include` on the daemon. |
 
 See [Security Hardening reference](../reference/security.md) for the full picture.

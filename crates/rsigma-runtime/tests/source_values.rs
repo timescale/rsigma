@@ -142,6 +142,47 @@ async fn wildcards_true_keeps_pattern_semantics() {
     assert!(!matches(&proc, "evil.com.example"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn values_after_an_author_backslash_match_literally() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("names.txt"), "*\n?x\n").unwrap();
+    let sources = sources_file(
+        &dir,
+        &format!(
+            "sources:\n  - id: names\n    type: file\n    path: {}\n    format: lines\n",
+            dir.path().join("names.txt").display()
+        ),
+    );
+    let rule_path = dir.path().join("rule.yml");
+    std::fs::write(&rule_path, RULE).unwrap();
+    let pipeline = parse_pipeline(
+        "name: feed\nvars:\n  feed:\n    - 'C:\\Temp\\${source.names.0}'\n    - 'C:\\Temp\\${source.names.1}'\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    assert_eq!(pipeline.vars["feed"][0], r"C:\Temp\${source.names.0}");
+    let mut engine = RuntimeEngine::new(
+        rule_path,
+        vec![pipeline],
+        CorrelationConfig::default(),
+        false,
+    );
+    engine.set_source_resolver(Arc::new(DefaultSourceResolver::new()));
+    engine.set_external_sources(sources);
+    engine.load_rules().unwrap();
+    let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+    for value in [r"C:\Temp\*", r"C:\Temp\?x"] {
+        assert!(matches(&proc, value), "{value:?} matches itself");
+    }
+    for other in [
+        r"C:\Temp\anything",
+        r"C:\Temp\",
+        r"C:\Temp\ax",
+        r"C:\Temp\\*",
+    ] {
+        assert!(!matches(&proc, other), "{other:?} must not match");
+    }
+}
+
 #[cfg(feature = "stix-source")]
 #[tokio::test(flavor = "multi_thread")]
 async fn stix_indicator_values_match_literally() {

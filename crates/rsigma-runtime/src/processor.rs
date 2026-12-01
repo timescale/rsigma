@@ -996,9 +996,11 @@ impl LogProcessor {
 
     /// Rebuild rules from cached source values.
     ///
-    /// Sources with a cached value are not fetched. A failure leaves the
-    /// current engine in place. The replacement engine stays on a fresh fetch
-    /// for the next full reload.
+    /// Sources with a cached value are not fetched, and an optional source
+    /// with none keeps the value the running rules use (see
+    /// [`resolve_all_cache_first_with_previous`](crate::sources::resolve_all_cache_first_with_previous)).
+    /// A failure leaves the current engine in place. The replacement engine
+    /// stays on a fresh fetch for the next full reload.
     pub fn rebuild_from_sources(&self) -> Result<crate::engine::EngineStats, String> {
         let (new_engine, stats) =
             self.prepare_reload_with(crate::engine::SourceFetch::CacheFirst)?;
@@ -1034,12 +1036,13 @@ impl LogProcessor {
         let snapshot = self.engine.load();
         let old = snapshot.read();
         let rules_path = old.rules_path().to_path_buf();
-        let pipelines = old.pipelines().to_vec();
+        let pipelines = old.configured_pipelines().to_vec();
         let pipeline_paths = old.pipeline_paths().to_vec();
         let corr_config = old.corr_config().clone();
         let include_event = old.include_event();
         let resolver = old.source_resolver().cloned();
         let external_sources = old.external_sources().to_vec();
+        let resolved_sources = old.resolved_sources();
         let allow_remote_include = old.allow_remote_include();
         let strict_rules = old.strict_rules();
         let runtime_placeholders = old.runtime_placeholder_policy();
@@ -1084,6 +1087,7 @@ impl LogProcessor {
         }
         new_engine.set_source_fetch(fetch);
         new_engine.set_external_sources(external_sources);
+        new_engine.set_resolved_sources(resolved_sources);
         // Carry the schema-routing spec so hot-reload rebuilds the router
         // instead of silently dropping back to a single engine.
         new_engine.set_routing(routing);

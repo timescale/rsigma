@@ -44,9 +44,10 @@ impl InstrumentedResolver {
         self.inner.prepare_taxii(sources)
     }
 
-    /// Access the underlying cache for invalidation operations.
-    pub fn cache(&self) -> &rsigma_runtime::sources::cache::SourceCache {
-        self.inner.cache()
+    /// Drop the cached value of `source_id` (see
+    /// [`rsigma_runtime::DefaultSourceResolver::invalidate`]).
+    pub fn invalidate(&self, source_id: &str) {
+        self.inner.invalidate(source_id);
     }
 
     /// Borrow the shared `Arc<SourceCache>` so other consumers (the

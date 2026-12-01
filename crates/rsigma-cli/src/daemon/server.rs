@@ -5458,7 +5458,22 @@ async fn invalidate_source_cache(
         );
     };
 
-    resolver.cache().invalidate(&source_id);
+    resolver.invalidate(&source_id);
+    if state.source_registry.get(&source_id).is_some_and(|entry| {
+        matches!(
+            entry.source.source_type,
+            rsigma_eval::pipeline::sources::SourceType::Watchlist { .. }
+        )
+    }) {
+        state
+            .metrics
+            .watchlist_refresh_pending
+            .with_label_values(&[source_id.as_str()])
+            .set(1);
+    }
+    if let Some(requests) = &state.source_requests {
+        requests.request_source(&source_id);
+    }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "status": "invalidated", "source_id": source_id })),

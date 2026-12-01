@@ -506,11 +506,7 @@ async fn nats_push_loop(
     );
 
     while let Some(msg) = subscriber.next().await {
-        let extract_expr = extract_expr.cloned();
-        let parsed = super::run_blocking(super::DEFAULT_SOURCE_TIMEOUT, move || {
-            super::nats::parse_nats_message(&msg.payload, format, extract_expr.as_ref())
-        })
-        .await;
+        let parsed = super::nats::parse_pushed(msg.payload, format, extract_expr.cloned()).await;
         match parsed {
             Ok(data) => {
                 let trigger = RefreshTrigger::NatsPush {
@@ -888,9 +884,15 @@ mod tests {
         let sources = vec![http_source("hung"), watchlist_source("wl")];
         let registry = Arc::new(WatchlistRegistry::from_sources(&sources));
         let resolver = hanging(&registry);
+        // The running rules were built while `hung` failed, so they hold null.
+        let running = HashMap::from([("hung".to_string(), serde_json::Value::Null)]);
         let resolved = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            crate::sources::resolve_all_cache_first(resolver.as_ref(), &sources),
+            crate::sources::resolve_all_cache_first_with_previous(
+                resolver.as_ref(),
+                &sources,
+                &running,
+            ),
         )
         .await
         .expect("the rebuild must not fetch the optional source")
