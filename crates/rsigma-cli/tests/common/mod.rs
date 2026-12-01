@@ -4,6 +4,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -276,7 +277,10 @@ impl DaemonProcess {
 
         let mut api_addr = String::new();
         let mut sink_started = false;
-        let handshake_deadline = Instant::now() + Duration::from_secs(10);
+        // Loaded Windows runners have taken more than 10s to start a daemon
+        // with a state database while other daemon tests run.
+        let handshake_timeout = Duration::from_secs(30);
+        let handshake_deadline = Instant::now() + handshake_timeout;
         while !sink_started || api_addr.is_empty() {
             let remaining = handshake_deadline
                 .checked_duration_since(Instant::now())
@@ -284,9 +288,18 @@ impl DaemonProcess {
             match rx.recv_timeout(remaining) {
                 Ok(StartupEvent::ApiAddr(addr)) => api_addr = addr,
                 Ok(StartupEvent::SinkStarted) => sink_started = true,
-                Err(_) => panic!(
-                    "daemon did not finish startup within 10s (api_addr={api_addr:?}, sink_started={sink_started})"
-                ),
+                Err(error) => {
+                    let outcome = match error {
+                        RecvTimeoutError::Timeout => {
+                            format!("did not finish startup within {handshake_timeout:?}")
+                        }
+                        RecvTimeoutError::Disconnected => "exited during startup".to_owned(),
+                    };
+                    let stderr = stderr_lines.lock().unwrap().join("\n");
+                    panic!(
+                        "daemon {outcome} (api_addr={api_addr:?}, sink_started={sink_started}); stderr:\n{stderr}"
+                    );
+                }
             }
         }
 
