@@ -4,9 +4,9 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-- A `dns` enricher's circuit breaker now opens only when its resolver cannot be reached, since an event picks the zone whose owner decides SERVFAIL, REFUSED, timeouts, and slow answers, and when its cooldown ends it asks the resolver for the root zone's `NS` records instead of using a detection's query as the probe
-- An `http` enricher no longer sends a request whose rendered URL or header value is over 8 KiB or whose rendered body is over 1 MiB, and such a request, or one the client cannot build, applies `on_error` without counting against the circuit breaker
-- A `command` enricher no longer starts a command whose rendered arguments or environment values contain a NUL byte or add up to more than 128 KiB, and its timeouts, slow runs, and argv the system refuses as invalid or too long no longer count against the circuit breaker
+- A `dns` enricher's circuit breaker now opens only when its resolver cannot be reached, since an event picks the zone whose owner decides SERVFAIL, REFUSED, timeouts, and slow answers, and when its cooldown ends it asks the resolver for the root zone's `NS` records instead of using a detection's query as the probe (#861)
+- An `http` enricher no longer sends a request whose rendered URL or header value is over 8 KiB or whose rendered body is over 1 MiB, and such a request, or one the client cannot build, applies `on_error` without counting against the circuit breaker (#861)
+- A `command` enricher no longer starts a command whose rendered arguments or environment values contain a NUL byte or add up to more than 128 KiB, and its timeouts, slow runs, and argv the system refuses as invalid or too long no longer count against the circuit breaker (#861)
 - An enricher skipped by its open circuit breaker or shed for want of capacity now leaves its `inject_field` absent and records `skipped` or `shed` under its id in the result's top-level `enrichment_status`, so no selector, matcher, or entity graph reads the status as an enriched value, and an `entity_graph` selector that resolves to an object or array no longer forms a join edge (#860)
 - PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches (#859)
 
