@@ -253,6 +253,9 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     /// Each pending group's `fire_at` in `deadlines`, so its entry is found
     /// without a scan.
     deadline_of: HashMap<StateKey, i64>,
+    /// Newest tenant clock at the last `last_alert` reclaim from the deadline
+    /// path, which scans every entry and so runs at most once per second.
+    last_alert_reclaimed_at: Option<i64>,
 }
 
 impl CorrelationEngine {
@@ -303,6 +306,7 @@ impl<L> CorrelationEngine<L> {
             wall_clock_tenants: std::collections::HashSet::new(),
             deadlines: HashMap::new(),
             deadline_of: HashMap::new(),
+            last_alert_reclaimed_at: None,
         }
     }
 
@@ -2115,14 +2119,23 @@ impl<L> CorrelationEngine<L> {
         }
     }
 
-    /// Drop an absence group after its deadman fired. Its `last_alert` entry
-    /// stays so suppression survives until the next heartbeat re-arms it.
+    /// Drop an absence group after its deadman fired. When the correlation
+    /// suppresses, its `last_alert` entry stays so suppression survives until
+    /// the next heartbeat re-arms it.
     fn drop_absence_group(&mut self, key: &StateKey) {
         self.state.remove(key);
         self.note_tenant_removal(key);
         self.event_buffers.remove(key);
         self.event_ref_buffers.remove(key);
         self.index_clear(key);
+        let suppress = self
+            .correlations
+            .get(key.corr_idx)
+            .and_then(|correlation| correlation.suppress_secs)
+            .or(self.config.suppress);
+        if suppress.is_none() {
+            self.last_alert.remove(key);
+        }
     }
 
     /// Fire one due obligation and chain its result into parent correlations.
@@ -2309,6 +2322,10 @@ impl<L> CorrelationEngine<L> {
                 }
             }
             self.refresh_absence_index(&key);
+        }
+        if self.last_alert_reclaimed_at.is_none_or(|at| before > at) {
+            self.last_alert_reclaimed_at = Some(before);
+            self.reclaim_last_alert(self.high_water);
         }
         out
     }
@@ -3169,8 +3186,17 @@ impl<L> CorrelationEngine<L> {
         }
 
         // Phase 3: Evict last_alert entries whose suppress window has passed.
-        // An alert after `now_secs` counts as expired, as in the suppression
-        // check, so it cannot outlive its window.
+        self.reclaim_last_alert(now_secs);
+    }
+
+    /// Drop `last_alert` entries whose suppress window has passed.
+    ///
+    /// Each entry is measured against its own tenant's clock, so a tenant
+    /// running ahead neither ends another tenant's suppression early nor makes
+    /// its alerts look like they lie in the future. `now_secs` stands in for a
+    /// tenant without a clock. An alert after the reference counts as expired,
+    /// as in the suppression check, so it cannot outlive its window.
+    fn reclaim_last_alert(&mut self, now_secs: i64) {
         self.last_alert.retain(|key, &mut alert_ts| {
             let suppress = if key.corr_idx < self.correlations.len() {
                 self.correlations[key.corr_idx]
@@ -3180,7 +3206,8 @@ impl<L> CorrelationEngine<L> {
             } else {
                 0
             };
-            suppression_active(alert_ts, now_secs, suppress)
+            let reference = self.clocks.get(&key.tenant).copied().unwrap_or(now_secs);
+            suppression_active(alert_ts, reference, suppress)
         });
     }
 
