@@ -42,11 +42,12 @@ pub use identity::IdentityKey;
 pub use matcher::{MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec, RegexLimits};
 pub use silence::{
     DEFAULT_MAX_SILENCE_DURATION, MAX_SILENCE_COMMENT_BYTES, MAX_SILENCE_MATCHERS,
-    MAX_SILENCE_NAME_BYTES, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_PER_TENANT,
-    MAX_SILENCE_REGEX_SUBJECT_BYTES, MAX_SILENCE_REQUEST_BYTES, MAX_SILENCE_SELECTOR_BYTES,
-    MAX_SILENCE_VALUE_BYTES, SILENCE_REGEX_LIMITS, Silence, SilenceError, SilenceLimits,
-    SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec, SilenceState, SilenceStore,
-    SilenceView,
+    MAX_SILENCE_NAME_BYTES, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS,
+    MAX_SILENCE_REGEX_MEMORY_PER_TENANT, MAX_SILENCE_REGEX_SUBJECT_BYTES,
+    MAX_SILENCE_REQUEST_BYTES, MAX_SILENCE_SELECTOR_BYTES, MAX_SILENCE_VALUE_BYTES,
+    SILENCE_REGEX_LIMITS, SILENCE_REGEX_MEMORY_OPERATOR_RESERVE, Silence, SilenceError,
+    SilenceLimits, SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec, SilenceState,
+    SilenceStore, SilenceView,
 };
 pub use snapshot::{AlertPipelineSnapshot, SNAPSHOT_VERSION, SnapshotSkips};
 pub use state::AlertPipelineState;

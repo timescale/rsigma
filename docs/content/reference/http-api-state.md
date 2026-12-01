@@ -278,7 +278,7 @@ Size limits are checked before any regex is compiled. A body over 64 KiB returns
 - an `id` or `created_by` over 256 bytes, or a `comment` over 4096 bytes;
 - a regex whose compiled form exceeds 64 KiB, or a `value` that is not a regex on its own (such as `x)|(.*`, which would otherwise escape the full-match anchors).
 
-The regexes of all API silences may hold 64 MiB together, each counting its compiled size plus a 64 KiB search cache. A silence that would pass that returns `429`; delete silences or use `=` matchers. Silences restored from the state database go through the same checks; one that fails is left out, logged, and counted in `rsigma_alert_pipeline_restore_skipped_total{kind="silence",reason="over_limit"}`, as is one over `max_silences` or the tenant's silence quota. {{ added "unreleased" }}
+The regexes of all API silences may hold 64 MiB together, each counting its compiled size plus a 64 KiB search cache. A silence that would pass that returns `429`; delete silences or use `=` matchers. {{ added "unreleased" }} With tenancy, one tenant's silences may hold 8 MiB of it and all tenants' silences together 48 MiB, keeping 16 MiB for untenanted (operator) silences, which may use the whole 64 MiB; the `429` error names the budget a silence would pass. A regex runs only against values of at most 4096 bytes, and a longer value never mutes. Silences restored from the state database go through the same checks; one that fails is left out, logged, and counted in `rsigma_alert_pipeline_restore_skipped_total{kind="silence",reason="over_limit"}`, as is one over `max_silences` or the tenant's silence quota. {{ added "unreleased" }}
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9090/api/v1/silences \

@@ -49,9 +49,16 @@ pub const SILENCE_REGEX_LIMITS: RegexLimits = RegexLimits {
 /// regex counts its compiled size plus its search cache capacity.
 pub const MAX_SILENCE_REGEX_MEMORY: usize = 64 * 1024 * 1024;
 /// Memory the regexes of one tenant's API silences may hold together, in
-/// bytes, counted the same way. Untenanted silences count only against
-/// [`MAX_SILENCE_REGEX_MEMORY`].
+/// bytes, counted the same way.
 pub const MAX_SILENCE_REGEX_MEMORY_PER_TENANT: usize = 8 * 1024 * 1024;
+/// Part of [`MAX_SILENCE_REGEX_MEMORY`] that only untenanted (operator) API
+/// silences may use, so tenants at their caps cannot block them.
+pub const SILENCE_REGEX_MEMORY_OPERATOR_RESERVE: usize = 16 * 1024 * 1024;
+/// Memory the regexes of every tenant's API silences may hold together, in
+/// bytes: the global budget less the operator reserve. Untenanted silences
+/// count only against [`MAX_SILENCE_REGEX_MEMORY`].
+pub const MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS: usize =
+    MAX_SILENCE_REGEX_MEMORY - SILENCE_REGEX_MEMORY_OPERATOR_RESERVE;
 
 /// Check an API silence's sizes before anything is compiled.
 fn check_shape(
@@ -493,6 +500,9 @@ pub enum SilenceRejection {
     /// Adding the silence's regexes would take its tenant's API silences
     /// past [`MAX_SILENCE_REGEX_MEMORY_PER_TENANT`].
     TenantRegexMemory,
+    /// Adding the silence's regexes would take the API silences of all
+    /// tenants past [`MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS`].
+    TenantsRegexMemory,
 }
 
 /// The outcome of [`SilenceStore::remove_scoped`].
@@ -594,6 +604,12 @@ impl SilenceStore {
         {
             return Err(SilenceRejection::TenantRegexMemory);
         }
+        if silence.tenant.is_some()
+            && self.tenants_regex_memory().saturating_add(memory)
+                > MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS
+        {
+            return Err(SilenceRejection::TenantsRegexMemory);
+        }
         if self.api_regex_memory().saturating_add(memory) > MAX_SILENCE_REGEX_MEMORY {
             return Err(SilenceRejection::RegexMemory);
         }
@@ -612,6 +628,15 @@ impl SilenceStore {
                 .map(Silence::regex_memory)
                 .sum()
         })
+    }
+
+    /// Memory the regexes of every tenant's API silences count against
+    /// [`MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS`].
+    pub fn tenants_regex_memory(&self) -> usize {
+        self.by_tenant
+            .keys()
+            .map(|tenant| self.tenant_regex_memory(tenant))
+            .sum()
     }
 
     /// Memory the regexes of the API silences count against
@@ -767,7 +792,7 @@ impl SilenceStore {
 
     /// Restore API silences from persisted form, skipping any already expired
     /// at `now`, any over the API's size and regex limits, and any the
-    /// dynamic-silence cap, the tenant quota, or the regex memory budget
+    /// dynamic-silence cap, the tenant quota, or the regex memory budgets
     /// would refuse. Returns how many were skipped for a reason other than
     /// expiry.
     pub(crate) fn restore_api(
@@ -1602,5 +1627,56 @@ mod tests {
             1,
             "restore applies the tenant cap"
         );
+    }
+
+    #[test]
+    fn tenants_at_their_caps_cannot_block_an_operator_regex_silence() {
+        let mut store = SilenceStore::default();
+        let mut i = 0;
+        let mut refusal = None;
+        'tenants: for t in 0.. {
+            let tenant = TenantId::new(&format!("tenant-{t}")).unwrap();
+            loop {
+                match store.insert_api(regex_silence(Some(&tenant), i), usize::MAX, None) {
+                    Ok(()) => i += 1,
+                    Err(SilenceRejection::TenantRegexMemory) => break,
+                    Err(other) => {
+                        refusal = Some(other);
+                        break 'tenants;
+                    }
+                }
+            }
+        }
+        assert_eq!(refusal, Some(SilenceRejection::TenantsRegexMemory));
+        assert!(store.tenants_regex_memory() <= MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS);
+
+        let mut operator = 0;
+        while store
+            .insert_api(regex_silence(None, i + operator), usize::MAX, None)
+            .is_ok()
+        {
+            operator += 1;
+        }
+        let operator_memory = store.api_regex_memory() - store.tenants_regex_memory();
+        let refused = regex_silence(None, i + operator).regex_memory();
+        assert!(
+            operator_memory + refused > SILENCE_REGEX_MEMORY_OPERATOR_RESERVE,
+            "operator silences get at least the reserve: {operator} fit in {operator_memory} bytes"
+        );
+        assert!(store.api_regex_memory() <= MAX_SILENCE_REGEX_MEMORY);
+
+        let mut restored = SilenceStore::default();
+        let mut snaps = store.api_snapshot();
+        let tenant_snaps = snaps.len() - operator;
+        snaps.rotate_left(tenant_snaps);
+        let extra = TenantId::new("late").unwrap();
+        snaps.push(regex_silence(Some(&extra), i + operator).to_snap());
+        let skipped = restored.restore_api(snaps, NOW, usize::MAX, None);
+        assert_eq!(
+            skipped, 1,
+            "restore refuses the tenant silence past the tenant total"
+        );
+        assert!(restored.tenants_regex_memory() <= MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS);
+        assert_eq!(restored.api_regex_memory(), store.api_regex_memory());
     }
 }

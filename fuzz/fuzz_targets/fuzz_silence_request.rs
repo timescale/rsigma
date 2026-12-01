@@ -2,9 +2,9 @@
 //!
 //! Sizes are checked before anything compiles, every regex compiles within
 //! the API regex limits, and a stored silence never takes the store past its
-//! regex memory budget or its tenant's share of it. The stored silence is
-//! then matched against results built from its own matcher values, both
-//! within and past the regex subject limit.
+//! regex memory budget, its tenant's share of it, or the share of all
+//! tenants. The stored silence is then matched against results built from
+//! its own matcher values, both within and past the regex subject limit.
 
 #![no_main]
 
@@ -14,9 +14,9 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 use rsigma_eval::{DetectionBody, EvaluationResult, FieldMatch, ResultBody, RuleHeader};
 use rsigma_runtime::{
-    MAX_SILENCE_MATCHERS, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_PER_TENANT,
-    MAX_SILENCE_REGEX_SUBJECT_BYTES, MAX_SILENCE_REQUEST_BYTES, MatchOp, Silence, SilenceLimits,
-    SilenceSpec, SilenceStore,
+    MAX_SILENCE_MATCHERS, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS,
+    MAX_SILENCE_REGEX_MEMORY_PER_TENANT, MAX_SILENCE_REGEX_SUBJECT_BYTES,
+    MAX_SILENCE_REQUEST_BYTES, MatchOp, Silence, SilenceLimits, SilenceSpec, SilenceStore,
 };
 
 const NOW: i64 = 1_767_225_600;
@@ -74,6 +74,7 @@ fuzz_target!(|data: &[u8]| {
     if let Some(tenant) = &probe.tenant {
         assert!(store.tenant_regex_memory(tenant) <= MAX_SILENCE_REGEX_MEMORY_PER_TENANT);
     }
+    assert!(store.tenants_regex_memory() <= MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS);
 
     let value = probe.matchers.first().map_or("", |m| m.value.as_str());
     let _ = store.active_match(&result(&probe, value), NOW);
