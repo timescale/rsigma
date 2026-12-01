@@ -388,6 +388,7 @@ mod tests {
                 matched_selections: vec!["selection".to_string()],
                 matched_fields: Vec::new(),
                 event: None,
+                evaluation: None,
             }),
         }
     }

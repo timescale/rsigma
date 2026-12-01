@@ -650,13 +650,14 @@ fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 const MANY_FILTERS: usize = 10_000;
 
 #[test]
-fn thousands_of_filters_on_one_rule_evaluate_on_small_stack() {
-    let collection = rule_with_filters(MANY_FILTERS);
+fn the_most_filters_on_one_rule_evaluate_on_small_stack() {
+    let most = rsigma_eval::MAX_FILTERS_PER_RULE;
+    let collection = rule_with_filters(most);
     let (kept, filtered) = on_small_stack(move || {
         let mut engine = Engine::new();
         engine.add_collection(&collection).unwrap();
         let kept = json!({"EventID": 1, "User": "admin"});
-        let filtered = json!({"EventID": 1, "User": format!("user-{}", MANY_FILTERS - 1)});
+        let filtered = json!({"EventID": 1, "User": format!("user-{}", most - 1)});
         (
             engine.evaluate(&JsonEvent::borrow(&kept)).len(),
             engine.evaluate(&JsonEvent::borrow(&filtered)).len(),
@@ -664,6 +665,18 @@ fn thousands_of_filters_on_one_rule_evaluate_on_small_stack() {
     });
     assert_eq!(kept, 1);
     assert_eq!(filtered, 0);
+}
+
+#[test]
+fn thousands_of_filters_on_one_rule_are_rejected_on_small_stack() {
+    let collection = rule_with_filters(MANY_FILTERS);
+    let error = on_small_stack(move || {
+        Engine::new()
+            .add_collection(&collection)
+            .unwrap_err()
+            .to_string()
+    });
+    assert!(error.contains("has more than 64 filters"), "{error}");
 }
 
 #[test]

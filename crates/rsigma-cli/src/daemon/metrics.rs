@@ -20,6 +20,7 @@ pub struct Metrics {
     pub runtime_placeholder_budget_exceeded: IntCounter,
     /// The engine total last folded into `runtime_placeholder_budget_exceeded`.
     runtime_placeholder_budget_exceeded_seen: Arc<AtomicU64>,
+    pub eval_undecided_total: IntCounterVec,
     pub correlation_state_entries: IntGauge,
     pub correlation_future_events_skipped: IntCounter,
     pub correlation_absence_pending: IntGauge,
@@ -242,8 +243,16 @@ impl Metrics {
         .unwrap();
         let runtime_placeholder_budget_exceeded = IntCounter::with_opts(Opts::new(
             "rsigma_runtime_placeholder_budget_exceeded_total",
-            "Runtime placeholder matches that ran out of their step budget and did not match",
+            "Rule evaluations in which a runtime placeholder or fieldref comparison ran out of its step budget",
         ))
+        .unwrap();
+        let eval_undecided_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_eval_undecided_total",
+                "Detections fired with evaluation undecided_budget because the step budget left the rule or a filter undecided, by rule title",
+            ),
+            &["rule"],
+        )
         .unwrap();
         let correlation_state_entries = IntGauge::with_opts(Opts::new(
             "rsigma_correlation_state_entries",
@@ -560,6 +569,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(runtime_placeholder_budget_exceeded.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(eval_undecided_total.clone()))
             .unwrap();
         registry
             .register(Box::new(correlation_state_entries.clone()))
@@ -1894,6 +1906,7 @@ impl Metrics {
             runtime_placeholder_rules,
             runtime_placeholder_budget_exceeded,
             runtime_placeholder_budget_exceeded_seen: Arc::new(AtomicU64::new(0)),
+            eval_undecided_total,
             correlation_state_entries,
             correlation_future_events_skipped,
             correlation_absence_pending,
@@ -2500,6 +2513,12 @@ impl MetricsHook for Metrics {
             .inc();
     }
 
+    fn on_undecided_detection(&self, rule_title: &str) {
+        self.eval_undecided_total
+            .with_label_values(&[rule_title])
+            .inc();
+    }
+
     fn on_correlation_match_detail(&self, rule_title: &str, level: &str, correlation_type: &str) {
         self.correlation_matches_by_rule
             .with_label_values(&[rule_title, level, correlation_type])
@@ -2819,6 +2838,23 @@ mod tests {
             "# HELP rsigma_pipeline_latency_seconds Latency from event dequeue to dispatch, \
              before enrichment and sink delivery\n"
         ));
+    }
+
+    #[test]
+    fn undecided_detections_by_rule_label() {
+        let m = Metrics::new();
+        m.on_undecided_detection("Known Pair Used");
+        m.on_undecided_detection("Known Pair Used");
+        assert_eq!(
+            m.eval_undecided_total
+                .with_label_values(&["Known Pair Used"])
+                .get(),
+            2
+        );
+        assert!(
+            m.encode()
+                .contains("rsigma_eval_undecided_total{rule=\"Known Pair Used\"} 2")
+        );
     }
 
     #[test]

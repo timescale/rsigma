@@ -49,6 +49,7 @@ fn detection() -> EvaluationResult {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
     }
 }

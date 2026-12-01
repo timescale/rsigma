@@ -12,10 +12,15 @@
 //! the real reason). It is a parallel, read-only path: the optimized hot path
 //! is untouched.
 //!
-//! The verdict can never disagree with the production engine: every per-node
+//! The verdict can never disagree with the production engine: it is the
+//! verdict of [`evaluate_rule`](crate::evaluate_rule), so
+//! `explain_rule(rule, event).matched == evaluate_rule(rule,
+//! event).is_some()` holds (pinned by a property test). Every per-node
 //! `matched` boolean is computed from the same eval primitives the engine
-//! uses, so `explain_rule(rule, event).matched == evaluate_rule(rule,
-//! event).is_some()` holds (pinned by a property test).
+//! uses; because the walk does not short-circuit, it can spend the
+//! runtime placeholder budget sooner than the engine and report a node
+//! undecided ([`MatchReason::BudgetExhausted`]) that the engine never
+//! reached.
 
 use std::collections::HashMap;
 
@@ -30,8 +35,9 @@ use crate::compiler::{
     eval_detection_item_no_bloom, select_recorded_member_indices,
 };
 use crate::event::{Event, EventValue};
-use crate::matcher::CompiledMatcher;
-use crate::result::MatcherKind;
+use crate::matcher::budget::EvalCx;
+use crate::matcher::{CompiledMatcher, DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, Outcome};
+use crate::result::{Evaluation, MatcherKind};
 
 /// A structured explanation of why a rule did or did not match an event.
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +49,10 @@ pub struct RuleExplanation {
     pub rule_id: Option<String>,
     /// The overall verdict: `true` iff the production engine would match.
     pub matched: bool,
+    /// Set when the rule fires without a decided verdict, as in the
+    /// detection the engine emits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<Evaluation>,
     /// One trace per condition expression on the rule (a rule matches if any
     /// condition matches).
     pub conditions: Vec<ConditionTrace>,
@@ -232,73 +242,138 @@ pub enum MatchReason {
     Existence,
     /// A keyword item found no matching string anywhere in the event.
     NoKeywordMatch,
+    /// The comparison ran out of its step budget before it decided.
+    BudgetExhausted,
 }
 
 /// Explain why `rule` did or did not match `event`.
 ///
 /// Visits every branch of the condition tree (no short-circuit, no bloom) and
 /// returns a [`RuleExplanation`] whose `matched` field equals the production
-/// verdict for the same rule and event.
+/// verdict for the same rule and event. Each filter applied to the rule
+/// appears as an extra `and` operand of every condition.
 pub fn explain_rule(rule: &CompiledRule, event: &impl Event) -> RuleExplanation {
+    let verdict = crate::compiler::evaluate_rule(rule, event);
+    let evaluation = verdict
+        .as_ref()
+        .and_then(|result| result.as_detection())
+        .and_then(|detection| detection.evaluation);
+
+    let filters: Vec<(ConditionTrace, Outcome)> = rule
+        .filters
+        .iter()
+        .map(|filter| {
+            let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+            explain_condition(&filter.condition, &filter.detections, event, &cx)
+        })
+        .collect();
+    let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
     let conditions: Vec<ConditionTrace> = rule
         .conditions
         .iter()
-        .map(|c| explain_condition(c, &rule.detections, event))
+        .map(|c| {
+            let (trace, outcome) = explain_condition(c, &rule.detections, event, &cx);
+            if filters.is_empty() {
+                return trace;
+            }
+            let mut children = vec![trace];
+            let mut outcome = outcome;
+            for (filter, filter_outcome) in &filters {
+                children.push(filter.clone());
+                outcome = outcome.and(*filter_outcome);
+            }
+            ConditionTrace::And {
+                matched: outcome.is_match(),
+                children,
+            }
+        })
         .collect();
-    let matched = conditions.iter().any(ConditionTrace::matched);
     RuleExplanation {
         rule_title: rule.title.clone(),
         rule_id: rule.id.clone(),
-        matched,
+        matched: verdict.is_some(),
+        evaluation,
         conditions,
     }
 }
 
-fn explain_condition(
-    expr: &ConditionExpr,
-    detections: &HashMap<String, CompiledDetection>,
-    event: &impl Event,
-) -> ConditionTrace {
+/// The reason a leaf that did not match reports: the budget when its
+/// comparison ran out, `otherwise` when it was decided.
+fn miss_reason(outcome: Outcome, otherwise: MatchReason) -> MatchReason {
+    match outcome {
+        Outcome::Match => MatchReason::Matched,
+        Outcome::Undecided => MatchReason::BudgetExhausted,
+        Outcome::NoMatch => otherwise,
+    }
+}
+
+fn explain_condition<'a>(
+    expr: &'a ConditionExpr,
+    detections: &'a HashMap<String, CompiledDetection>,
+    event: &'a impl Event,
+    cx: &EvalCx<'a>,
+) -> (ConditionTrace, Outcome) {
     match expr {
         ConditionExpr::Identifier(name) => {
-            let detection = match detections.get(name) {
-                Some(det) => explain_detection(det, event),
+            let (detection, outcome) = match detections.get(name) {
+                Some(det) => explain_detection(det, event, cx),
                 // `compile_rule` validates identifier references, so this arm
                 // is unreachable for a compiled rule; recorded as a non-match.
-                None => DetectionTrace::Other {
-                    kind: "unknown selection".to_string(),
-                    matched: false,
-                },
+                None => (
+                    DetectionTrace::Other {
+                        kind: "unknown selection".to_string(),
+                        matched: false,
+                    },
+                    Outcome::NoMatch,
+                ),
             };
-            ConditionTrace::Selection {
-                name: name.clone(),
-                matched: detection.matched(),
-                detection,
-            }
+            (
+                ConditionTrace::Selection {
+                    name: name.clone(),
+                    matched: outcome.is_match(),
+                    detection,
+                },
+                outcome,
+            )
         }
         ConditionExpr::And(exprs) => {
-            let children: Vec<ConditionTrace> = exprs
+            let (children, outcomes): (Vec<_>, Vec<_>) = exprs
                 .iter()
-                .map(|e| explain_condition(e, detections, event))
-                .collect();
-            let matched = children.iter().all(ConditionTrace::matched);
-            ConditionTrace::And { matched, children }
+                .map(|e| explain_condition(e, detections, event, cx))
+                .unzip();
+            let outcome = Outcome::all(outcomes, |o| o);
+            (
+                ConditionTrace::And {
+                    matched: outcome.is_match(),
+                    children,
+                },
+                outcome,
+            )
         }
         ConditionExpr::Or(exprs) => {
-            let children: Vec<ConditionTrace> = exprs
+            let (children, outcomes): (Vec<_>, Vec<_>) = exprs
                 .iter()
-                .map(|e| explain_condition(e, detections, event))
-                .collect();
-            let matched = children.iter().any(ConditionTrace::matched);
-            ConditionTrace::Or { matched, children }
+                .map(|e| explain_condition(e, detections, event, cx))
+                .unzip();
+            let outcome = Outcome::any(outcomes, |o| o);
+            (
+                ConditionTrace::Or {
+                    matched: outcome.is_match(),
+                    children,
+                },
+                outcome,
+            )
         }
         ConditionExpr::Not(inner) => {
-            let child = explain_condition(inner, detections, event);
-            let matched = !child.matched();
-            ConditionTrace::Not {
-                matched,
-                child: Box::new(child),
-            }
+            let (child, inner_outcome) = explain_condition(inner, detections, event, cx);
+            let outcome = !inner_outcome;
+            (
+                ConditionTrace::Not {
+                    matched: outcome.is_match(),
+                    child: Box::new(child),
+                },
+                outcome,
+            )
         }
         ConditionExpr::Selector {
             quantifier,
@@ -310,78 +385,111 @@ fn explain_condition(
                 .filter(|n| pattern.matches_detection_name(n))
                 .collect();
             names.sort();
-
-            let branches: Vec<SelectionBranch> = names
+            let (branches, outcomes): (Vec<SelectionBranch>, Vec<Outcome>) = names
                 .iter()
                 .map(|name| {
-                    let detection = detections
-                        .get(*name)
-                        .map(|det| explain_detection(det, event))
-                        .unwrap_or(DetectionTrace::Other {
-                            kind: "unknown selection".to_string(),
-                            matched: false,
-                        });
-                    SelectionBranch {
-                        name: (*name).clone(),
-                        matched: detection.matched(),
-                        detection,
-                    }
+                    let (detection, outcome) = explain_detection(&detections[*name], event, cx);
+                    (
+                        SelectionBranch {
+                            name: (*name).clone(),
+                            matched: outcome.is_match(),
+                            detection,
+                        },
+                        outcome,
+                    )
                 })
-                .collect();
-
-            let got = branches.iter().filter(|b| b.matched).count() as u64;
-            let total = branches.len() as u64;
-            let (quant_str, need, matched) = match quantifier {
-                Quantifier::Any => ("any".to_string(), 1, got >= 1),
-                Quantifier::All => ("all".to_string(), total, got == total),
-                Quantifier::Count(n) => (n.to_string(), n.get(), got >= n.get()),
-            };
-            ConditionTrace::Quantified {
-                quantifier: quant_str,
-                matched,
-                need,
-                got,
-                branches,
-            }
+                .unzip();
+            quantified_trace(quantifier, branches, outcomes)
         }
     }
 }
 
-fn explain_detection(detection: &CompiledDetection, event: &impl Event) -> DetectionTrace {
+/// The trace of a selector quantifier over its explained branches.
+fn quantified_trace(
+    quantifier: &Quantifier,
+    branches: Vec<SelectionBranch>,
+    outcomes: Vec<Outcome>,
+) -> (ConditionTrace, Outcome) {
+    let got = branches.iter().filter(|b| b.matched).count() as u64;
+    let total = branches.len() as u64;
+    let (quant_str, need) = match quantifier {
+        Quantifier::Any => ("any".to_string(), 1),
+        Quantifier::All => ("all".to_string(), total),
+        Quantifier::Count(n) => (n.to_string(), n.get()),
+    };
+    let outcome = crate::compiler::quantified(quantifier, outcomes);
+    (
+        ConditionTrace::Quantified {
+            quantifier: quant_str,
+            matched: outcome.is_match(),
+            need,
+            got,
+            branches,
+        },
+        outcome,
+    )
+}
+
+fn explain_detection<'a>(
+    detection: &'a CompiledDetection,
+    event: &'a impl Event,
+    cx: &EvalCx<'a>,
+) -> (DetectionTrace, Outcome) {
     match detection {
         CompiledDetection::AllOf(items) => {
-            let items: Vec<ItemTrace> = items.iter().map(|i| explain_item(i, event)).collect();
-            let matched = items.iter().all(|i| i.matched);
-            DetectionTrace::AllOf { matched, items }
+            let (items, outcomes): (Vec<ItemTrace>, Vec<Outcome>) =
+                items.iter().map(|i| explain_item(i, event, cx)).unzip();
+            let outcome = Outcome::all(outcomes, |o| o);
+            (
+                DetectionTrace::AllOf {
+                    matched: outcome.is_match(),
+                    items,
+                },
+                outcome,
+            )
         }
         CompiledDetection::AnyOf(dets) => {
-            let branches: Vec<DetectionTrace> =
-                dets.iter().map(|d| explain_detection(d, event)).collect();
-            let matched = branches.iter().any(DetectionTrace::matched);
-            DetectionTrace::AnyOf { matched, branches }
+            let (branches, outcomes): (Vec<_>, Vec<_>) =
+                dets.iter().map(|d| explain_detection(d, event, cx)).unzip();
+            let outcome = Outcome::any(outcomes, |o| o);
+            (
+                DetectionTrace::AnyOf {
+                    matched: outcome.is_match(),
+                    branches,
+                },
+                outcome,
+            )
         }
         CompiledDetection::And(dets) => {
-            let branches: Vec<DetectionTrace> =
-                dets.iter().map(|d| explain_detection(d, event)).collect();
-            let matched = branches.iter().all(DetectionTrace::matched);
-            DetectionTrace::And { matched, branches }
+            let (branches, outcomes): (Vec<_>, Vec<_>) =
+                dets.iter().map(|d| explain_detection(d, event, cx)).unzip();
+            let outcome = Outcome::all(outcomes, |o| o);
+            (
+                DetectionTrace::And {
+                    matched: outcome.is_match(),
+                    branches,
+                },
+                outcome,
+            )
         }
         CompiledDetection::Keywords(matcher) => {
-            let matched = matcher.matches_keyword(event);
+            let outcome = matcher.matches_keyword_cx(event, cx);
             let desc = matcher.describe();
             let item = ItemTrace {
                 field: None,
                 matcher: desc.kind,
                 pattern: desc.pattern,
                 actual: None,
-                matched,
-                reason: if matched {
-                    MatchReason::Matched
-                } else {
-                    MatchReason::NoKeywordMatch
-                },
+                matched: outcome.is_match(),
+                reason: miss_reason(outcome, MatchReason::NoKeywordMatch),
             };
-            DetectionTrace::Keywords { matched, item }
+            (
+                DetectionTrace::Keywords {
+                    matched: outcome.is_match(),
+                    item,
+                },
+                outcome,
+            )
         }
         CompiledDetection::ArrayMatch {
             field,
@@ -389,25 +497,29 @@ fn explain_detection(detection: &CompiledDetection, event: &impl Event) -> Detec
             body,
         } => {
             let value = event.get_field(field);
-            explain_array_match(field, *quantifier, body, value.as_ref(), event)
+            explain_array_match(field, *quantifier, body, value.as_ref(), event, cx)
         }
         CompiledDetection::Conditional { named, condition } => {
-            let condition = explain_condition(condition, named, event);
-            DetectionTrace::Conditional {
-                matched: condition.matched(),
-                condition: Box::new(condition),
-            }
+            let (condition, outcome) = explain_condition(condition, named, event, cx);
+            (
+                DetectionTrace::Conditional {
+                    matched: outcome.is_match(),
+                    condition: Box::new(condition),
+                },
+                outcome,
+            )
         }
     }
 }
 
-fn explain_array_match<E: Event>(
+fn explain_array_match<'a, E: Event>(
     field: &str,
     quantifier: ArrayQuantifier,
-    body: &CompiledDetection,
+    body: &'a CompiledDetection,
     value: Option<&EventValue>,
-    outer: &E,
-) -> DetectionTrace {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> (DetectionTrace, Outcome) {
     let (scalar, empty_reason, members): (bool, Option<ArrayEmptyReason>, Vec<&EventValue>) =
         match value {
             None | Some(EventValue::Null) => {
@@ -420,11 +532,12 @@ fn explain_array_match<E: Event>(
             Some(single) => (true, None, vec![single]),
         };
 
-    let member_matched: Vec<bool> = members
+    let member_outcomes: Vec<Outcome> = members
         .iter()
-        .map(|m| eval_array_body(body, m, outer))
+        .map(|m| eval_array_body(body, m, outer, cx))
         .collect();
-    let matched = array_quantifier_from_member_matches(quantifier, &member_matched);
+    let member_matched: Vec<bool> = member_outcomes.iter().map(|o| o.is_match()).collect();
+    let outcome = array_quantifier_from_member_matches(quantifier, &member_outcomes);
     let matched_count = member_matched.iter().filter(|&&m| m).count();
     let recorded: Vec<ArrayMemberTrace> =
         select_recorded_member_indices(&member_matched, decisive_member_verdict(quantifier))
@@ -432,53 +545,75 @@ fn explain_array_match<E: Event>(
             .map(|index| ArrayMemberTrace {
                 index,
                 matched: member_matched[index],
-                detection: explain_array_body(body, members[index], outer),
+                detection: explain_array_body(body, members[index], outer, cx).0,
             })
             .collect();
     let omitted = members.len().saturating_sub(recorded.len());
-    DetectionTrace::ArrayMatch {
-        field: field.to_string(),
-        quantifier: quantifier.to_string(),
-        matched,
-        member_count: members.len(),
-        matched_count,
-        scalar,
-        empty_reason,
-        truncated: omitted > 0,
-        omitted,
-        members: recorded,
-    }
+    (
+        DetectionTrace::ArrayMatch {
+            field: field.to_string(),
+            quantifier: quantifier.to_string(),
+            matched: outcome.is_match(),
+            member_count: members.len(),
+            matched_count,
+            scalar,
+            empty_reason,
+            truncated: omitted > 0,
+            omitted,
+            members: recorded,
+        },
+        outcome,
+    )
 }
 
-fn explain_array_body<E: Event>(
-    body: &CompiledDetection,
+fn explain_array_body<'a, E: Event>(
+    body: &'a CompiledDetection,
     member: &EventValue,
-    outer: &E,
-) -> DetectionTrace {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> (DetectionTrace, Outcome) {
     match body {
         CompiledDetection::AllOf(items) => {
-            let items: Vec<ItemTrace> = items
+            let (items, outcomes): (Vec<ItemTrace>, Vec<Outcome>) = items
                 .iter()
-                .map(|i| explain_array_item(i, member, outer))
-                .collect();
-            let matched = items.iter().all(|i| i.matched);
-            DetectionTrace::AllOf { matched, items }
+                .map(|i| explain_array_item(i, member, outer, cx))
+                .unzip();
+            let outcome = Outcome::all(outcomes, |o| o);
+            (
+                DetectionTrace::AllOf {
+                    matched: outcome.is_match(),
+                    items,
+                },
+                outcome,
+            )
         }
         CompiledDetection::AnyOf(dets) => {
-            let branches: Vec<DetectionTrace> = dets
+            let (branches, outcomes): (Vec<_>, Vec<_>) = dets
                 .iter()
-                .map(|d| explain_array_body(d, member, outer))
-                .collect();
-            let matched = branches.iter().any(DetectionTrace::matched);
-            DetectionTrace::AnyOf { matched, branches }
+                .map(|d| explain_array_body(d, member, outer, cx))
+                .unzip();
+            let outcome = Outcome::any(outcomes, |o| o);
+            (
+                DetectionTrace::AnyOf {
+                    matched: outcome.is_match(),
+                    branches,
+                },
+                outcome,
+            )
         }
         CompiledDetection::And(dets) => {
-            let branches: Vec<DetectionTrace> = dets
+            let (branches, outcomes): (Vec<_>, Vec<_>) = dets
                 .iter()
-                .map(|d| explain_array_body(d, member, outer))
-                .collect();
-            let matched = branches.iter().all(DetectionTrace::matched);
-            DetectionTrace::And { matched, branches }
+                .map(|d| explain_array_body(d, member, outer, cx))
+                .unzip();
+            let outcome = Outcome::all(outcomes, |o| o);
+            (
+                DetectionTrace::And {
+                    matched: outcome.is_match(),
+                    branches,
+                },
+                outcome,
+            )
         }
         CompiledDetection::ArrayMatch {
             field,
@@ -490,80 +625,105 @@ fn explain_array_body<E: Event>(
             inner,
             element_field(member, field),
             outer,
+            cx,
         ),
         CompiledDetection::Keywords(matcher) => {
-            let matched = matcher.matches(member, outer);
+            let outcome = matcher.matches_cx(member, outer, cx);
             let desc = matcher.describe();
-            DetectionTrace::Keywords {
-                matched,
-                item: ItemTrace {
-                    field: None,
-                    matcher: desc.kind,
-                    pattern: desc.pattern,
-                    actual: Some(member.to_json()),
-                    matched,
-                    reason: if matched {
-                        MatchReason::Matched
-                    } else {
-                        MatchReason::ValueMismatch
+            (
+                DetectionTrace::Keywords {
+                    matched: outcome.is_match(),
+                    item: ItemTrace {
+                        field: None,
+                        matcher: desc.kind,
+                        pattern: desc.pattern,
+                        actual: Some(member.to_json()),
+                        matched: outcome.is_match(),
+                        reason: miss_reason(outcome, MatchReason::ValueMismatch),
                     },
                 },
-            }
+                outcome,
+            )
         }
         CompiledDetection::Conditional { named, condition } => {
-            let condition = explain_array_condition(condition, named, member, outer);
-            DetectionTrace::Conditional {
-                matched: condition.matched(),
-                condition: Box::new(condition),
-            }
+            let (condition, outcome) = explain_array_condition(condition, named, member, outer, cx);
+            (
+                DetectionTrace::Conditional {
+                    matched: outcome.is_match(),
+                    condition: Box::new(condition),
+                },
+                outcome,
+            )
         }
     }
 }
 
-fn explain_array_condition<E: Event>(
-    expr: &ConditionExpr,
-    named: &HashMap<String, CompiledDetection>,
+fn explain_array_condition<'a, E: Event>(
+    expr: &'a ConditionExpr,
+    named: &'a HashMap<String, CompiledDetection>,
     member: &EventValue,
-    outer: &E,
-) -> ConditionTrace {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> (ConditionTrace, Outcome) {
     match expr {
         ConditionExpr::Identifier(name) => {
-            let detection = match named.get(name) {
-                Some(det) => explain_array_body(det, member, outer),
-                None => DetectionTrace::Other {
-                    kind: "unknown selection".to_string(),
-                    matched: false,
-                },
+            let (detection, outcome) = match named.get(name) {
+                Some(det) => explain_array_body(det, member, outer, cx),
+                None => (
+                    DetectionTrace::Other {
+                        kind: "unknown selection".to_string(),
+                        matched: false,
+                    },
+                    Outcome::NoMatch,
+                ),
             };
-            ConditionTrace::Selection {
-                name: name.clone(),
-                matched: detection.matched(),
-                detection,
-            }
+            (
+                ConditionTrace::Selection {
+                    name: name.clone(),
+                    matched: outcome.is_match(),
+                    detection,
+                },
+                outcome,
+            )
         }
         ConditionExpr::And(exprs) => {
-            let children: Vec<ConditionTrace> = exprs
+            let (children, outcomes): (Vec<_>, Vec<_>) = exprs
                 .iter()
-                .map(|e| explain_array_condition(e, named, member, outer))
-                .collect();
-            let matched = children.iter().all(ConditionTrace::matched);
-            ConditionTrace::And { matched, children }
+                .map(|e| explain_array_condition(e, named, member, outer, cx))
+                .unzip();
+            let outcome = Outcome::all(outcomes, |o| o);
+            (
+                ConditionTrace::And {
+                    matched: outcome.is_match(),
+                    children,
+                },
+                outcome,
+            )
         }
         ConditionExpr::Or(exprs) => {
-            let children: Vec<ConditionTrace> = exprs
+            let (children, outcomes): (Vec<_>, Vec<_>) = exprs
                 .iter()
-                .map(|e| explain_array_condition(e, named, member, outer))
-                .collect();
-            let matched = children.iter().any(ConditionTrace::matched);
-            ConditionTrace::Or { matched, children }
+                .map(|e| explain_array_condition(e, named, member, outer, cx))
+                .unzip();
+            let outcome = Outcome::any(outcomes, |o| o);
+            (
+                ConditionTrace::Or {
+                    matched: outcome.is_match(),
+                    children,
+                },
+                outcome,
+            )
         }
         ConditionExpr::Not(inner) => {
-            let child = explain_array_condition(inner, named, member, outer);
-            let matched = !child.matched();
-            ConditionTrace::Not {
-                matched,
-                child: Box::new(child),
-            }
+            let (child, inner_outcome) = explain_array_condition(inner, named, member, outer, cx);
+            let outcome = !inner_outcome;
+            (
+                ConditionTrace::Not {
+                    matched: outcome.is_match(),
+                    child: Box::new(child),
+                },
+                outcome,
+            )
         }
         ConditionExpr::Selector {
             quantifier,
@@ -574,86 +734,60 @@ fn explain_array_condition<E: Event>(
                 .filter(|n| pattern.matches_detection_name(n))
                 .collect();
             names.sort();
-
-            let branches: Vec<SelectionBranch> = names
+            let (branches, outcomes): (Vec<SelectionBranch>, Vec<Outcome>) = names
                 .iter()
                 .map(|name| {
-                    let detection = named
-                        .get(*name)
-                        .map(|det| explain_array_body(det, member, outer))
-                        .unwrap_or(DetectionTrace::Other {
-                            kind: "unknown selection".to_string(),
-                            matched: false,
-                        });
-                    SelectionBranch {
-                        name: (*name).clone(),
-                        matched: detection.matched(),
-                        detection,
-                    }
+                    let (detection, outcome) = explain_array_body(&named[*name], member, outer, cx);
+                    (
+                        SelectionBranch {
+                            name: (*name).clone(),
+                            matched: outcome.is_match(),
+                            detection,
+                        },
+                        outcome,
+                    )
                 })
-                .collect();
-
-            let got = branches.iter().filter(|b| b.matched).count() as u64;
-            let total = branches.len() as u64;
-            let (quant_str, need, matched) = match quantifier {
-                Quantifier::Any => ("any".to_string(), 1, got >= 1),
-                Quantifier::All => ("all".to_string(), total, got == total),
-                Quantifier::Count(n) => (n.to_string(), n.get(), got >= n.get()),
-            };
-            ConditionTrace::Quantified {
-                quantifier: quant_str,
-                matched,
-                need,
-                got,
-                branches,
-            }
+                .unzip();
+            quantified_trace(quantifier, branches, outcomes)
         }
     }
 }
 
-fn explain_array_item<E: Event>(
-    item: &CompiledDetectionItem,
+fn explain_array_item<'a, E: Event>(
+    item: &'a CompiledDetectionItem,
     member: &EventValue,
-    outer: &E,
-) -> ItemTrace {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> (ItemTrace, Outcome) {
     let desc = item.matcher.describe();
-    let matched = eval_array_item(item, member, outer);
+    let outcome = eval_array_item(item, member, outer, cx);
+    let matched = outcome.is_match();
 
     if item.exists.is_some() {
         let actual = match &item.field {
             Some(name) => element_field(member, name).map(|v| v.to_json()),
             None => Some(member.to_json()),
         };
-        return ItemTrace {
-            field: item.field.clone(),
-            matcher: MatcherKind::Exists,
-            pattern: desc.pattern,
-            actual,
-            matched,
-            reason: if matched {
-                MatchReason::Matched
-            } else {
-                MatchReason::Existence
+        return (
+            ItemTrace {
+                field: item.field.clone(),
+                matcher: MatcherKind::Exists,
+                pattern: desc.pattern,
+                actual,
+                matched,
+                reason: miss_reason(outcome, MatchReason::Existence),
             },
-        };
+            outcome,
+        );
     }
 
-    match &item.field {
+    let trace = match &item.field {
         Some(field) => {
             let value = element_field(member, field);
-            let reason = if matched {
-                MatchReason::Matched
-            } else {
-                match value {
-                    None => MatchReason::FieldAbsent,
-                    Some(v) => {
-                        if case_only_mismatch(&item.matcher, v) {
-                            MatchReason::CaseMismatch
-                        } else {
-                            MatchReason::ValueMismatch
-                        }
-                    }
-                }
+            let otherwise = match value {
+                None => MatchReason::FieldAbsent,
+                Some(v) if case_only_mismatch(&item.matcher, v) => MatchReason::CaseMismatch,
+                Some(_) => MatchReason::ValueMismatch,
             };
             ItemTrace {
                 field: Some(field.clone()),
@@ -661,13 +795,11 @@ fn explain_array_item<E: Event>(
                 pattern: desc.pattern,
                 actual: value.map(|v| v.to_json()),
                 matched,
-                reason,
+                reason: miss_reason(outcome, otherwise),
             }
         }
         None => {
-            let reason = if matched {
-                MatchReason::Matched
-            } else if case_only_mismatch(&item.matcher, member) {
+            let otherwise = if case_only_mismatch(&item.matcher, member) {
                 MatchReason::CaseMismatch
             } else {
                 MatchReason::ValueMismatch
@@ -678,15 +810,21 @@ fn explain_array_item<E: Event>(
                 pattern: desc.pattern,
                 actual: Some(member.to_json()),
                 matched,
-                reason,
+                reason: miss_reason(outcome, otherwise),
             }
         }
-    }
+    };
+    (trace, outcome)
 }
 
-fn explain_item(item: &CompiledDetectionItem, event: &impl Event) -> ItemTrace {
+fn explain_item<'a>(
+    item: &'a CompiledDetectionItem,
+    event: &'a impl Event,
+    cx: &EvalCx<'a>,
+) -> (ItemTrace, Outcome) {
     let desc = item.matcher.describe();
-    let matched = eval_detection_item_no_bloom(item, event);
+    let outcome = eval_detection_item_no_bloom(item, event, cx);
+    let matched = outcome.is_match();
 
     // Existence assertion (`|exists`): the matcher is structural.
     if item.exists.is_some() {
@@ -695,36 +833,26 @@ fn explain_item(item: &CompiledDetectionItem, event: &impl Event) -> ItemTrace {
             .as_deref()
             .and_then(|f| event.get_field(f))
             .map(|v| v.to_json());
-        return ItemTrace {
-            field: item.field.clone(),
-            matcher: MatcherKind::Exists,
-            pattern: desc.pattern,
-            actual,
-            matched,
-            reason: if matched {
-                MatchReason::Matched
-            } else {
-                MatchReason::Existence
+        return (
+            ItemTrace {
+                field: item.field.clone(),
+                matcher: MatcherKind::Exists,
+                pattern: desc.pattern,
+                actual,
+                matched,
+                reason: miss_reason(outcome, MatchReason::Existence),
             },
-        };
+            outcome,
+        );
     }
 
-    match &item.field {
+    let trace = match &item.field {
         Some(field) => {
             let value = event.get_field(field);
-            let reason = if matched {
-                MatchReason::Matched
-            } else {
-                match &value {
-                    None => MatchReason::FieldAbsent,
-                    Some(v) => {
-                        if case_only_mismatch(&item.matcher, v) {
-                            MatchReason::CaseMismatch
-                        } else {
-                            MatchReason::ValueMismatch
-                        }
-                    }
-                }
+            let otherwise = match &value {
+                None => MatchReason::FieldAbsent,
+                Some(v) if case_only_mismatch(&item.matcher, v) => MatchReason::CaseMismatch,
+                Some(_) => MatchReason::ValueMismatch,
             };
             ItemTrace {
                 field: Some(field.clone()),
@@ -732,7 +860,7 @@ fn explain_item(item: &CompiledDetectionItem, event: &impl Event) -> ItemTrace {
                 pattern: desc.pattern,
                 actual: value.map(|v| v.to_json()),
                 matched,
-                reason,
+                reason: miss_reason(outcome, otherwise),
             }
         }
         // A keyword item embedded inside an `AllOf` mapping.
@@ -742,13 +870,10 @@ fn explain_item(item: &CompiledDetectionItem, event: &impl Event) -> ItemTrace {
             pattern: desc.pattern,
             actual: None,
             matched,
-            reason: if matched {
-                MatchReason::Matched
-            } else {
-                MatchReason::NoKeywordMatch
-            },
+            reason: miss_reason(outcome, MatchReason::NoKeywordMatch),
         },
-    }
+    };
+    (trace, outcome)
 }
 
 /// Heuristic: would a case-sensitive string matcher have matched if case were

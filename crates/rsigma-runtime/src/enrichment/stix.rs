@@ -305,6 +305,7 @@ mod tests {
                 matched_selections: vec!["sel".into()],
                 matched_fields: vec![FieldMatch::new(field, Value::String(value.to_string()))],
                 event: None,
+                evaluation: None,
             }),
         }
     }

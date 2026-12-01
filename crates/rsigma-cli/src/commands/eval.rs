@@ -219,10 +219,11 @@ pub(crate) struct EvalArgs {
     #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = crate::runtime_placeholders::POLICIES, default_value = "warn")]
     pub runtime_placeholders: String,
 
-    /// Steps one runtime placeholder match may take. A match that runs out
-    /// stops and does not match, and neither does its `neq` form, so a
-    /// filter cannot suppress a detection that way; each run-out is logged,
-    /// naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons. A comparison that runs out is undecided: a
+    /// rule left undecided fires with `evaluation: undecided_budget`, and a
+    /// filter left undecided does not suppress the detection; each rule that
+    /// ran out is named when the input ends.
     #[arg(long = "runtime-placeholder-budget", value_name = "STEPS", default_value_t = rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, value_parser = clap::value_parser!(u64).range(1..))]
     pub runtime_placeholder_budget: u64,
 
@@ -1661,8 +1662,9 @@ impl EngineOptions {
             };
             eprintln!(
                 "warning: rule '{}'{id} ran out of its runtime placeholder budget of {} steps on \
-                 {events}; the items that ran out did not match there, so a filter on them did not \
-                 suppress the rule. Raise --runtime-placeholder-budget to let them finish.",
+                 {events}; a rule left undecided fired with evaluation undecided_budget and a \
+                 filter left undecided did not suppress it. Raise --runtime-placeholder-budget to \
+                 let them finish.",
                 run_out.title, self.runtime_placeholder_budget
             );
         }

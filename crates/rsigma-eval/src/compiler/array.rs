@@ -9,10 +9,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
-use rsigma_parser::{ArrayQuantifier, ConditionExpr, Quantifier};
+use rsigma_parser::{ArrayQuantifier, ConditionExpr};
 
 use super::{CompiledDetection, CompiledDetectionItem};
 use crate::event::{Event, EventValue};
+use crate::matcher::Outcome;
+use crate::matcher::budget::EvalCx;
 
 /// Cap on recorded array members in explain traces and `matched_fields`.
 ///
@@ -27,29 +29,34 @@ pub(crate) const ARRAY_MEMBER_CAP: usize = 32;
 ///
 /// A scalar (non-array, non-null) value is treated as a single-member array,
 /// so `any`/`all` both reduce to "the value satisfies the body". `all`
-/// requires a non-empty array; a missing/null value never matches.
-pub(crate) fn eval_array_quantified<E: Event>(
+/// requires a non-empty array; a missing/null value never matches. A member
+/// whose body is undecided leaves the quantifier undecided unless the other
+/// members decide it.
+pub(crate) fn eval_array_quantified<'a, E: Event>(
     value: &EventValue,
     quantifier: ArrayQuantifier,
-    body: &CompiledDetection,
-    outer: &E,
-) -> bool {
+    body: &'a CompiledDetection,
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> Outcome {
     match value {
         EventValue::Array(members) => match quantifier {
-            ArrayQuantifier::Any => members.iter().any(|m| eval_array_body(body, m, outer)),
-            ArrayQuantifier::All => {
-                !members.is_empty() && members.iter().all(|m| eval_array_body(body, m, outer))
+            ArrayQuantifier::Any => Outcome::any(members, |m| eval_array_body(body, m, outer, cx)),
+            ArrayQuantifier::All if members.is_empty() => Outcome::NoMatch,
+            ArrayQuantifier::All | ArrayQuantifier::AllOrEmpty => {
+                Outcome::all(members, |m| eval_array_body(body, m, outer, cx))
             }
-            ArrayQuantifier::AllOrEmpty => members.iter().all(|m| eval_array_body(body, m, outer)),
-            ArrayQuantifier::None => !members.iter().any(|m| eval_array_body(body, m, outer)),
+            ArrayQuantifier::None => {
+                !Outcome::any(members, |m| eval_array_body(body, m, outer, cx))
+            }
         },
         // A null or missing array is empty: `none` holds vacuously, the others
         // do not.
-        EventValue::Null => array_quantifier_matches_empty(quantifier),
+        EventValue::Null => Outcome::from_bool(array_quantifier_matches_empty(quantifier)),
         // A scalar (non-array, non-null) value is a single-member array.
         single => match quantifier {
-            ArrayQuantifier::None => !eval_array_body(body, single, outer),
-            _ => eval_array_body(body, single, outer),
+            ArrayQuantifier::None => !eval_array_body(body, single, outer, cx),
+            _ => eval_array_body(body, single, outer, cx),
         },
     }
 }
@@ -68,15 +75,16 @@ pub(crate) fn array_quantifier_matches_empty(quantifier: ArrayQuantifier) -> boo
 /// of recorded traces cannot change `matched`.
 pub(crate) fn array_quantifier_from_member_matches(
     quantifier: ArrayQuantifier,
-    member_matched: &[bool],
-) -> bool {
+    member_matched: &[Outcome],
+) -> Outcome {
     if member_matched.is_empty() {
-        return array_quantifier_matches_empty(quantifier);
+        return Outcome::from_bool(array_quantifier_matches_empty(quantifier));
     }
+    let members = member_matched.iter().copied();
     match quantifier {
-        ArrayQuantifier::Any => member_matched.iter().any(|&m| m),
-        ArrayQuantifier::All | ArrayQuantifier::AllOrEmpty => member_matched.iter().all(|&m| m),
-        ArrayQuantifier::None => member_matched.iter().all(|&m| !m),
+        ArrayQuantifier::Any => Outcome::any(members, |m| m),
+        ArrayQuantifier::All | ArrayQuantifier::AllOrEmpty => Outcome::all(members, |m| m),
+        ArrayQuantifier::None => !Outcome::any(members, |m| m),
     }
 }
 
@@ -148,31 +156,36 @@ pub(crate) fn join_member_field(member_path: &str, relative: Option<&str>) -> St
 ///
 /// Field references inside `body` resolve relative to the member; a body item
 /// with no field name matches the member value itself.
-pub(crate) fn eval_array_body<E: Event>(
-    body: &CompiledDetection,
+pub(crate) fn eval_array_body<'a, E: Event>(
+    body: &'a CompiledDetection,
     member: &EventValue,
-    outer: &E,
-) -> bool {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> Outcome {
     match body {
-        CompiledDetection::AllOf(items) => items
-            .iter()
-            .all(|item| eval_array_item(item, member, outer)),
-        CompiledDetection::AnyOf(dets) => dets.iter().any(|d| eval_array_body(d, member, outer)),
-        CompiledDetection::And(dets) => dets.iter().all(|d| eval_array_body(d, member, outer)),
+        CompiledDetection::AllOf(items) => {
+            Outcome::all(items, |item| eval_array_item(item, member, outer, cx))
+        }
+        CompiledDetection::AnyOf(dets) => {
+            Outcome::any(dets, |d| eval_array_body(d, member, outer, cx))
+        }
+        CompiledDetection::And(dets) => {
+            Outcome::all(dets, |d| eval_array_body(d, member, outer, cx))
+        }
         CompiledDetection::ArrayMatch {
             field,
             quantifier,
             body: inner,
         } => match element_field(member, field) {
-            Some(value) => eval_array_quantified(value, *quantifier, inner, outer),
-            None => array_quantifier_matches_empty(*quantifier),
+            Some(value) => eval_array_quantified(value, *quantifier, inner, outer, cx),
+            None => Outcome::from_bool(array_quantifier_matches_empty(*quantifier)),
         },
         // Keywords inside an element scope match the member value directly.
-        CompiledDetection::Keywords(matcher) => matcher.matches(member, outer),
+        CompiledDetection::Keywords(matcher) => matcher.matches_cx(member, outer, cx),
         // Extended block body: evaluate the condition over named sub-selections
         // against this member (same-element binding under and/or/not).
         CompiledDetection::Conditional { named, condition } => {
-            eval_array_condition(condition, named, member, outer)
+            eval_array_condition(condition, named, member, outer, cx)
         }
     }
 }
@@ -184,69 +197,60 @@ pub(crate) fn eval_array_body<E: Event>(
 /// selector quantifiers like `1 of x_*`) is applied. This is the element-scoped
 /// analogue of the top-level condition evaluator; it carries no bloom because
 /// array members are not bloom-indexed.
-pub(crate) fn eval_array_condition<E: Event>(
-    expr: &ConditionExpr,
-    named: &HashMap<String, CompiledDetection>,
+pub(crate) fn eval_array_condition<'a, E: Event>(
+    expr: &'a ConditionExpr,
+    named: &'a HashMap<String, CompiledDetection>,
     member: &EventValue,
-    outer: &E,
-) -> bool {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> Outcome {
     match expr {
-        ConditionExpr::Identifier(name) => named
-            .get(name)
-            .is_some_and(|d| eval_array_body(d, member, outer)),
-        ConditionExpr::And(exprs) => exprs
-            .iter()
-            .all(|e| eval_array_condition(e, named, member, outer)),
-        ConditionExpr::Or(exprs) => exprs
-            .iter()
-            .any(|e| eval_array_condition(e, named, member, outer)),
-        ConditionExpr::Not(inner) => !eval_array_condition(inner, named, member, outer),
+        ConditionExpr::Identifier(name) => match named.get(name) {
+            Some(d) => eval_array_body(d, member, outer, cx),
+            None => Outcome::NoMatch,
+        },
+        ConditionExpr::And(exprs) => {
+            Outcome::all(exprs, |e| eval_array_condition(e, named, member, outer, cx))
+        }
+        ConditionExpr::Or(exprs) => {
+            Outcome::any(exprs, |e| eval_array_condition(e, named, member, outer, cx))
+        }
+        ConditionExpr::Not(inner) => !eval_array_condition(inner, named, member, outer, cx),
         ConditionExpr::Selector {
             quantifier,
             pattern,
         } => {
-            let names: Vec<&String> = named
-                .keys()
-                .filter(|n| pattern.matches_detection_name(n))
-                .collect();
-            let count = names
+            let verdicts = named
                 .iter()
-                .filter(|n| {
-                    named
-                        .get(**n)
-                        .is_some_and(|d| eval_array_body(d, member, outer))
-                })
-                .count() as u64;
-            match quantifier {
-                Quantifier::Any => count >= 1,
-                Quantifier::All => count == names.len() as u64,
-                Quantifier::Count(n) => count >= n.get(),
-            }
+                .filter(|(n, _)| pattern.matches_detection_name(n))
+                .map(|(_, d)| eval_array_body(d, member, outer, cx));
+            super::quantified(quantifier, verdicts)
         }
     }
 }
 
 /// Evaluate one body item against an array member.
-pub(crate) fn eval_array_item<E: Event>(
-    item: &CompiledDetectionItem,
+pub(crate) fn eval_array_item<'a, E: Event>(
+    item: &'a CompiledDetectionItem,
     member: &EventValue,
-    outer: &E,
-) -> bool {
+    outer: &'a E,
+    cx: &EvalCx<'a>,
+) -> Outcome {
     if let Some(expect_exists) = item.exists {
         let exists = match &item.field {
             Some(name) => element_field(member, name).is_some(),
             None => true,
         };
-        return exists == expect_exists;
+        return Outcome::from_bool(exists == expect_exists);
     }
 
     match &item.field {
         Some(name) => match element_field(member, name) {
-            Some(value) => item.matcher.matches(value, outer),
-            None => item.matcher.matches_absent(),
+            Some(value) => item.matcher.matches_cx(value, outer, cx),
+            None => Outcome::from_bool(item.matcher.matches_absent()),
         },
         // No field name: match the array member value itself.
-        None => item.matcher.matches(member, outer),
+        None => item.matcher.matches_cx(member, outer, cx),
     }
 }
 
@@ -400,21 +404,25 @@ mod tests {
 
     #[test]
     fn quantifier_from_member_matches_empty_and_all() {
-        assert!(array_quantifier_from_member_matches(
-            ArrayQuantifier::None,
-            &[]
-        ));
-        assert!(!array_quantifier_from_member_matches(
-            ArrayQuantifier::All,
-            &[]
-        ));
-        assert!(array_quantifier_from_member_matches(
-            ArrayQuantifier::All,
-            &[true, true]
-        ));
-        assert!(!array_quantifier_from_member_matches(
-            ArrayQuantifier::All,
-            &[true, false]
-        ));
+        use Outcome::{Match, NoMatch, Undecided};
+        let verdict = array_quantifier_from_member_matches;
+        assert_eq!(verdict(ArrayQuantifier::None, &[]), Match);
+        assert_eq!(verdict(ArrayQuantifier::All, &[]), NoMatch);
+        assert_eq!(verdict(ArrayQuantifier::All, &[Match, Match]), Match);
+        assert_eq!(verdict(ArrayQuantifier::All, &[Match, NoMatch]), NoMatch);
+        assert_eq!(
+            verdict(ArrayQuantifier::All, &[Undecided, NoMatch]),
+            NoMatch
+        );
+        assert_eq!(
+            verdict(ArrayQuantifier::All, &[Undecided, Match]),
+            Undecided
+        );
+        assert_eq!(verdict(ArrayQuantifier::Any, &[Undecided, Match]), Match);
+        assert_eq!(
+            verdict(ArrayQuantifier::None, &[Undecided, NoMatch]),
+            Undecided
+        );
+        assert_eq!(verdict(ArrayQuantifier::None, &[Undecided, Match]), NoMatch);
     }
 }

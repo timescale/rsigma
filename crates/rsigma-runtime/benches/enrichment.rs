@@ -50,6 +50,7 @@ fn detection(i: usize) -> EvaluationResult {
                 serde_json::json!(format!("10.0.0.{}", i % 256)),
             )],
             event: None,
+            evaluation: None,
         }),
     }
 }

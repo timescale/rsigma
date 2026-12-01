@@ -36,6 +36,7 @@ fn detection(ip: &str) -> EvaluationResult {
             matched_selections: vec![],
             matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!(ip))],
             event: None,
+            evaluation: None,
         }),
     }
 }

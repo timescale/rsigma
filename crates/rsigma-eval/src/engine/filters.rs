@@ -1,7 +1,230 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rsigma_ir::LowerOptions;
 use rsigma_parser::{
-    ConditionExpr, FilterRule, FilterRuleTarget, LogSource, SelectorPattern, SigmaCollection,
-    SigmaRule,
+    ConditionExpr, Detection, Detections, FilterRule, FilterRuleTarget, LogSource, SelectorPattern,
+    SigmaCollection, SigmaRule,
 };
+
+use crate::compiler::{CompiledFilter, CompiledRule, compile_filter_detection};
+use crate::error::{EvalError, Result};
+use crate::pipeline::{Pipeline, apply_pipelines};
+
+/// Most filter rules that may apply to one rule.
+///
+/// A rule evaluates every filter applied to it, so loading fails with
+/// [`EvalError::TooManyFilters`] when more than this many target one rule.
+pub const MAX_FILTERS_PER_RULE: usize = 64;
+
+/// Compile `filter`, numbered `counter`, from its detections keyed by their
+/// namespaced names.
+pub(super) fn compile_filter<'d>(
+    filter: &FilterRule,
+    counter: usize,
+    detections: impl IntoIterator<Item = (String, &'d Detection)>,
+    opts: &LowerOptions,
+) -> Result<CompiledFilter> {
+    let mut compiled = HashMap::new();
+    let mut windash_variants = 0u64;
+    for (key, detection) in detections {
+        let (detection, variants) = compile_filter_detection(detection, opts)?;
+        windash_variants = windash_variants.saturating_add(variants);
+        compiled.insert(key, detection);
+    }
+    Ok(CompiledFilter {
+        title: filter.title.clone(),
+        id: filter.id.clone(),
+        name: filter.name.clone(),
+        detections: compiled,
+        condition: namespaced_filter_condition(filter, counter),
+        windash_variants,
+    })
+}
+
+/// `filter`'s detections under their namespaced names.
+pub(super) fn namespaced_detections(
+    filter: &FilterRule,
+    counter: usize,
+) -> impl Iterator<Item = (String, &Detection)> {
+    filter
+        .detection
+        .named
+        .iter()
+        .map(move |(name, detection)| (filter_detection_key(counter, name), detection))
+}
+
+/// The error for `filter` applied to `rule` beyond [`MAX_FILTERS_PER_RULE`].
+pub(super) fn too_many_filters(rule: &str, filter: &FilterRule) -> EvalError {
+    EvalError::TooManyFilters {
+        rule: rule.to_string(),
+        filter: filter.id.clone().unwrap_or_else(|| filter.title.clone()),
+    }
+}
+
+/// Fail when `rule`'s own `|windash` variants and those of its filters
+/// together exceed the limit for one rule.
+pub(super) fn check_filtered_windash(rule: &CompiledRule, extra: u64) -> Result<()> {
+    let total = rule.filters.iter().map(|f| f.windash_variants).fold(
+        rule.windash_variants.saturating_add(extra),
+        u64::saturating_add,
+    );
+    rsigma_parser::validate::check_windash_total(total)
+        .map_err(|e| EvalError::InvalidModifiers(format!("rule '{}': {e}", rule.title)))
+}
+
+/// The filters of one collection, compiled once and shared by the rules
+/// they apply to.
+pub(crate) struct FilterSet<'c> {
+    filters: &'c [FilterRule],
+    first_counter: usize,
+    stable: Vec<Vec<String>>,
+    applied: Vec<bool>,
+    /// Each filter compiled as written, for rules loaded without pipelines.
+    plain: Vec<Option<Arc<CompiledFilter>>>,
+    /// Each filter as the pipelines rewrite it for a rule, by filter and
+    /// rewritten detections, so the rules the pipelines treat alike share
+    /// one compiled filter.
+    transformed: HashMap<(usize, String), Arc<CompiledFilter>>,
+}
+
+impl<'c> FilterSet<'c> {
+    /// The filters of `collection`, numbered from `first_counter`.
+    pub(crate) fn new(collection: &'c SigmaCollection, first_counter: usize) -> Self {
+        let identities: Vec<_> = collection
+            .rules
+            .iter()
+            .map(|r| (r.id.as_deref(), r.name.as_deref()))
+            .collect();
+        Self {
+            filters: &collection.filters,
+            first_counter,
+            stable: collection
+                .filters
+                .iter()
+                .map(|filter| stable_references(filter, &identities))
+                .collect(),
+            applied: vec![false; collection.filters.len()],
+            plain: vec![None; collection.filters.len()],
+            transformed: HashMap::new(),
+        }
+    }
+
+    /// The compiled filters that apply to `rule`, in collection order.
+    ///
+    /// Without pipelines every rule shares one compiled form of a filter.
+    /// With pipelines, a filter is rewritten in the context of the rule it
+    /// applies to, as when its detections are merged into the rule before
+    /// the pipelines run, and rules that end up with the same rewritten
+    /// detections share one compiled form.
+    pub(crate) fn for_rule(
+        &mut self,
+        rule: &SigmaRule,
+        pipelines: &[Pipeline],
+    ) -> Result<Vec<Arc<CompiledFilter>>> {
+        let target = FilterTarget {
+            id: rule.id.as_deref(),
+            name: rule.name.as_deref(),
+            title: &rule.title,
+            logsource: &rule.logsource,
+        };
+        let mut attached = Vec::new();
+        let mut header = None;
+        for (index, filter) in self.filters.iter().enumerate() {
+            if filter.detection.named.is_empty()
+                || !filter_targets(filter, &self.stable[index], &target)
+            {
+                continue;
+            }
+            if attached.len() == MAX_FILTERS_PER_RULE {
+                let label = rule.id.as_deref().unwrap_or(&rule.title);
+                return Err(too_many_filters(label, filter));
+            }
+            self.applied[index] = true;
+            let counter = self.first_counter + index;
+            let compiled = if pipelines.is_empty() {
+                match &self.plain[index] {
+                    Some(compiled) => Arc::clone(compiled),
+                    None => {
+                        let compiled = Arc::new(compile_filter(
+                            filter,
+                            counter,
+                            namespaced_detections(filter, counter),
+                            &LowerOptions::default(),
+                        )?);
+                        self.plain[index] = Some(Arc::clone(&compiled));
+                        compiled
+                    }
+                }
+            } else {
+                let header = header.get_or_insert_with(|| SigmaRule {
+                    detection: Detections {
+                        named: HashMap::new(),
+                        conditions: Vec::new(),
+                        condition_strings: Vec::new(),
+                        timeframe: None,
+                    },
+                    ..rule.clone()
+                });
+                self.transformed(index, filter, counter, header, pipelines)?
+            };
+            attached.push(compiled);
+        }
+        Ok(attached)
+    }
+
+    /// `filter` rewritten by `pipelines` within `header`, a rule the filter
+    /// applies to with its own detections left out.
+    fn transformed(
+        &mut self,
+        index: usize,
+        filter: &FilterRule,
+        counter: usize,
+        header: &SigmaRule,
+        pipelines: &[Pipeline],
+    ) -> Result<Arc<CompiledFilter>> {
+        let mut rule = header.clone();
+        rule.detection.named = namespaced_detections(filter, counter)
+            .map(|(key, detection)| (key, detection.clone()))
+            .collect();
+        let condition = namespaced_filter_condition(filter, counter);
+        rule.detection.condition_strings = vec![condition.to_string()];
+        rule.detection.conditions = vec![condition];
+        apply_pipelines(pipelines, &mut rule)?;
+
+        let prefix = format!("__filter_{counter}_");
+        let mut detections: Vec<(String, Detection)> = rule
+            .detection
+            .named
+            .into_iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .collect();
+        detections.sort_by(|a, b| a.0.cmp(&b.0));
+        let key = (index, format!("{detections:?}"));
+        if let Some(compiled) = self.transformed.get(&key) {
+            return Ok(Arc::clone(compiled));
+        }
+        let compiled = Arc::new(compile_filter(
+            filter,
+            counter,
+            detections
+                .iter()
+                .map(|(key, detection)| (key.clone(), detection)),
+            &LowerOptions::default(),
+        )?);
+        self.transformed.insert(key, Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
+    /// Log every filter that names specific rules but applied to none.
+    pub(crate) fn warn_unapplied(&self) {
+        for (filter, applied) in self.filters.iter().zip(&self.applied) {
+            if !applied {
+                warn_unapplied_filter(filter);
+            }
+        }
+    }
+}
 
 /// Asymmetric containment check for filter-to-rule matching: every field the
 /// filter specifies must be present and equal in the rule. Fields the filter
@@ -171,13 +394,17 @@ pub(super) fn namespaced_filter_condition(filter: &FilterRule, counter: usize) -
 /// pipelines to the returned rules afterwards, so field mappings reach the
 /// filter's fields too. Filters target rules the same way
 /// [`Engine::apply_filter`](crate::Engine::apply_filter) does.
+///
+/// Every returned rule carries its own copy of each filter that targets it.
+/// [`Engine::add_collection`](crate::Engine::add_collection) does not merge:
+/// it compiles each filter once and shares it among the rules it targets.
 pub fn apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule> {
     apply_filters_from(collection, 0).0
 }
 
 /// [`apply_filters`] with the injected keys numbered from `first_counter`,
 /// also returning, per filter, whether it applied to any rule.
-pub(crate) fn apply_filters_from(
+fn apply_filters_from(
     collection: &SigmaCollection,
     first_counter: usize,
 ) -> (Vec<SigmaRule>, Vec<bool>) {
@@ -238,19 +465,6 @@ pub(super) fn warn_unapplied_filter(filter: &FilterRule) {
             filter.rules
         );
     }
-}
-
-/// The filter rule, among `filters` numbered from `first_counter`, that
-/// injected the detection stored under `key`.
-pub(crate) fn injecting_filter<'a>(
-    key: &str,
-    filters: &'a [FilterRule],
-    first_counter: usize,
-) -> Option<&'a FilterRule> {
-    let rest = key.strip_prefix("__filter_")?;
-    let (counter, _) = rest.split_once('_')?;
-    let counter: usize = counter.parse().ok()?;
-    filters.get(counter.checked_sub(first_counter)?)
 }
 
 /// Conflict-based compatibility check for hot-path logsource pruning.

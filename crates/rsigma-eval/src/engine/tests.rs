@@ -1216,9 +1216,19 @@ fn filters_from_separate_collections_do_not_collide() {
     engine
         .add_collection(&parse_sigma_yaml(&second).unwrap())
         .unwrap();
-    let mut keys: Vec<&String> = engine.rules()[1].detections.keys().collect();
-    keys.sort();
-    assert_eq!(keys, ["__filter_1_v_selection", "sel"]);
+    let keys: Vec<&String> = engine.rules()[1].detections.keys().collect();
+    assert_eq!(keys, ["sel"]);
+    let filters = &engine.rules()[1].filters;
+    assert_eq!(filters.len(), 1);
+    let keys: Vec<&String> = filters[0].detections.keys().collect();
+    assert_eq!(keys, ["__filter_1_v_selection"]);
+    assert_eq!(
+        engine.rules()[0].filters[0]
+            .detections
+            .keys()
+            .collect::<Vec<_>>(),
+        ["__filter_0_v_selection"]
+    );
 }
 
 #[test]
@@ -3128,8 +3138,19 @@ fn fired(engine: &Engine, event: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+fn undecided(engine: &Engine, event: &serde_json::Value) -> Vec<String> {
+    engine
+        .evaluate(&JsonEvent::borrow(event))
+        .iter()
+        .filter(|m| {
+            m.as_detection().and_then(|d| d.evaluation) == Some(crate::Evaluation::UndecidedBudget)
+        })
+        .map(|m| m.header.rule_title.clone())
+        .collect()
+}
+
 #[test]
-fn a_run_out_fails_a_filter_open_and_does_not_match_a_selection() {
+fn a_run_out_fails_a_filter_open_and_fires_an_undecided_selection() {
     let collection = parse_sigma_yaml(BUDGET_RULES).unwrap();
     let event = budget_event();
 
@@ -3140,22 +3161,24 @@ fn a_run_out_fails_a_filter_open_and_does_not_match_a_selection() {
         crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
     );
     assert_eq!(fired(&engine, &event), ["Known Pair Used"]);
+    assert!(undecided(&engine, &event).is_empty());
     assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 0);
 
     engine.set_runtime_placeholder_budget(50);
-    assert_eq!(fired(&engine, &event), ["Shell Without Known Pair"]);
+    let mut both = fired(&engine, &event);
+    both.sort();
+    assert_eq!(both, ["Known Pair Used", "Shell Without Known Pair"]);
     assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 2);
+    let mut marked = undecided(&engine, &event);
+    marked.sort();
+    assert_eq!(marked, both);
 
     let events = [event.clone(), event.clone()];
     let borrowed: Vec<JsonEvent> = events.iter().map(JsonEvent::borrow).collect();
     let refs: Vec<&JsonEvent> = borrowed.iter().collect();
     let batch = engine.evaluate_batch(&refs);
-    assert!(
-        batch
-            .iter()
-            .all(|r| r.len() == 1 && r[0].header.rule_title == "Shell Without Known Pair")
-    );
-    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 6);
+    assert!(batch.iter().all(|r| r.len() == 2));
+    assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 8);
 }
 
 #[test]
@@ -3191,7 +3214,7 @@ filter:
     engine.apply_filter(&filter.filters[0]).unwrap();
     assert!(fired(&engine, &event).is_empty());
     engine.set_runtime_placeholder_budget(50);
-    assert_eq!(fired(&engine, &event), ["Shell"]);
+    assert_eq!(undecided(&engine, &event), ["Shell"]);
     assert_eq!(engine.runtime_placeholder_budget_exceeded_total(), 1);
 
     let mut cached = Engine::new();
@@ -3202,7 +3225,7 @@ filter:
     let mut warm = Engine::new();
     warm.load_hir(&cached.save_hir().unwrap()).unwrap();
     warm.set_runtime_placeholder_budget(50);
-    assert_eq!(fired(&warm, &event), ["Shell Without Known Pair"]);
+    assert_eq!(undecided(&warm, &event).len(), 2);
     assert_eq!(warm.runtime_placeholder_budget_exceeded_total(), 2);
 
     let mut correlation = crate::CorrelationEngine::new(crate::CorrelationConfig::default());
@@ -3214,7 +3237,7 @@ filter:
     let result = correlation.process_event(&JsonEvent::borrow(&event));
     assert_eq!(
         crate::ProcessResultExt::detection_count(result.as_slice()),
-        1
+        2
     );
     assert_eq!(correlation.runtime_placeholder_budget_exceeded_total(), 2);
 }

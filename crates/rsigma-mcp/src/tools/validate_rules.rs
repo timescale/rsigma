@@ -198,6 +198,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_rules_rejects_too_many_filters_on_one_rule() {
+        let filtered = |filters: usize| {
+            let mut yaml = String::from(
+                "title: Filtered\nid: 00000000-0000-4000-8000-000000000000\nlogsource:\n    category: test\ndetection:\n    sel:\n        EventID: 1\n    condition: sel\n",
+            );
+            for f in 0..filters {
+                yaml.push_str(&format!(
+                    "---\ntitle: Filter {f}\nid: 00000000-0000-4000-9000-{f:012}\nlogsource:\n    category: test\nfilter:\n    rules: any\n    selection:\n        User: admin{f}\n    condition: not selection\n"
+                ));
+            }
+            yaml
+        };
+        let v = validate(&filtered(65)).await.unwrap();
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["compile_errors"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["compile_errors"][0]["rule"], "Filter 64");
+        assert_eq!(
+            v["compile_errors"][0]["error"],
+            "rule '00000000-0000-4000-8000-000000000000' has more than 64 filters: filter '00000000-0000-4000-9000-000000000064' is one too many"
+        );
+        let v = validate(&filtered(64)).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+    }
+
+    #[tokio::test]
     async fn validate_rules_ok_parse_error_and_compile_error() {
         let ok = handler()
             .run_validate_rules(ValidateInput {

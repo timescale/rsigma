@@ -99,6 +99,7 @@ mod tests {
                     FieldMatch::new("SourceIp", serde_json::json!("10.0.0.1")),
                 ],
                 event: Some(serde_json::json!({"host": {"name": "dc01"}})),
+                evaluation: None,
             }),
         }
     }

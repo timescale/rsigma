@@ -152,6 +152,31 @@ pub struct DetectionBody {
     /// sets `rsigma.include_event: "true"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<serde_json::Value>,
+    /// How the verdict was reached when it was not decided outright. `None`,
+    /// and absent from the JSON, for a rule whose condition and filters were
+    /// all decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<Evaluation>,
+}
+
+/// Why a detection fired without a decided verdict.
+///
+/// ```
+/// use rsigma_eval::Evaluation;
+///
+/// assert_eq!(
+///     serde_json::to_string(&Evaluation::UndecidedBudget).unwrap(),
+///     r#""undecided_budget""#
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evaluation {
+    /// A runtime placeholder (`expand`) or `fieldref` comparison ran out of
+    /// the rule's step budget before it could decide the rule's condition,
+    /// or a filter's. The rule fires so an inflated event cannot hide it,
+    /// and a filter that is left undecided does not exclude the detection.
+    UndecidedBudget,
 }
 
 /// Details of an absence correlation result: which rules never matched, the
@@ -427,6 +452,7 @@ mod tests {
                     serde_json::json!("powershell -enc ..."),
                 )],
                 event: None,
+                evaluation: None,
             }),
         };
 
@@ -480,6 +506,7 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![],
                 event: None,
+                evaluation: None,
             }),
         };
         assert!(det.is_detection());

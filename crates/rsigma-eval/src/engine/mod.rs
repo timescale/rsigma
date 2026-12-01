@@ -21,7 +21,7 @@ use rsigma_ir::{IrRule, LowerOptions, lower_rule};
 
 use crate::candidate_index::CandidateIndex;
 use crate::compiler::{
-    CompiledRule, RuntimePlaceholderRule, compile_detection, compile_to_compiled,
+    CompiledRule, FilterVerdicts, RuntimePlaceholderRule, compile_to_compiled,
     evaluate_rule_with_bloom,
 };
 use crate::error::{EvalError, Result};
@@ -33,12 +33,12 @@ use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 
 use bloom_index::{BloomCache, BloomLookup, FieldBloomIndex};
 
-pub use filters::apply_filters;
-pub(crate) use filters::apply_filters_from;
+pub(crate) use filters::FilterSet;
 use filters::{
-    FilterTarget, filter_detection_key, filter_targets, logsource_compatible, logsource_matches,
-    namespaced_filter_condition, stable_references,
+    FilterTarget, check_filtered_windash, compile_filter, filter_targets, logsource_compatible,
+    logsource_matches, namespaced_detections, stable_references, too_many_filters,
 };
+pub use filters::{MAX_FILTERS_PER_RULE, apply_filters};
 
 #[derive(Debug)]
 pub(crate) struct IdentifiedEvaluation {
@@ -435,22 +435,33 @@ impl<L> Engine<L> {
         self.reject_runtime_placeholders
     }
 
-    /// Set the steps one runtime placeholder match may take (default
+    /// Set the steps one rule evaluation may spend on runtime placeholder
+    /// and `fieldref` comparisons (default
     /// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`](crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET)).
     ///
-    /// A runtime placeholder match counts the candidates it reads, the
-    /// comparisons it makes, and the bytes and matches its automata scan.
-    /// A match that runs out stops and does not match, and neither does its
-    /// `neq` form, so under a condition's `not` the negated detection
-    /// matches: an event cannot exhaust the budget to make a filter
-    /// suppress a detection. Each run-out is counted in
+    /// The comparisons count the candidates they read, the comparisons they
+    /// make, and the bytes and matches their automata scan, against one
+    /// budget for the whole evaluation of a rule against an event: every
+    /// item, array member, and searched event value draws on it, and a
+    /// field-less item spends at most
+    /// [`DEFAULT_STEPS_PER_VALUE`](crate::matcher::DEFAULT_STEPS_PER_VALUE)
+    /// on each value. A comparison that runs out is undecided, and so is
+    /// what it decides, negations included. A rule whose condition is
+    /// undecided fires with
+    /// [`Evaluation::UndecidedBudget`](crate::Evaluation::UndecidedBudget),
+    /// and a filter whose condition is undecided does not exclude the
+    /// detection, which then carries the same marker: an inflated event can
+    /// neither hide a detection nor make a filter suppress one. Each filter
+    /// applied to the rule has a budget of the same size. Each evaluation
+    /// that runs out is counted in
     /// [`runtime_placeholder_budget_exceeded_total`](Self::runtime_placeholder_budget_exceeded_total)
     /// and logged, naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
     pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
         self.runtime_placeholder_budget = steps;
     }
 
-    /// The steps one runtime placeholder match may take.
+    /// The steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons.
     pub fn runtime_placeholder_budget(&self) -> u64 {
         self.runtime_placeholder_budget
     }
@@ -473,27 +484,17 @@ impl<L> Engine<L> {
     }
 
     /// Rule evaluations, one per rule and event, in which a runtime
-    /// placeholder match ran out of budget, since the engine was created.
+    /// placeholder or `fieldref` comparison of the rule or of one of its
+    /// filters ran out of budget, since the engine was created.
     pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
         self.runtime_placeholder_budget_exceeded
             .load(Ordering::Relaxed)
     }
 
     /// Fail with [`EvalError::RuntimePlaceholder`] when runtime placeholders
-    /// are rejected and `rule` has some.
+    /// are rejected and `rule` has some. When every placeholder comes from
+    /// one filter applied to the rule, the error names that filter.
     pub(crate) fn check_runtime_placeholders(&self, rule: &CompiledRule) -> Result<()> {
-        self.check_runtime_placeholders_with_filters(rule, &[], 0)
-    }
-
-    /// [`Self::check_runtime_placeholders`] for a rule that `filters`,
-    /// numbered from `first_counter`, were merged into: when every
-    /// placeholder comes from one filter, the error names that filter.
-    pub(crate) fn check_runtime_placeholders_with_filters(
-        &self,
-        rule: &CompiledRule,
-        filters: &[FilterRule],
-        first_counter: usize,
-    ) -> Result<()> {
         if !self.reject_runtime_placeholders {
             return Ok(());
         }
@@ -501,12 +502,17 @@ impl<L> Engine<L> {
         if placeholders.is_empty() {
             return Ok(());
         }
-        let mut sources = rule.detections.iter().filter_map(|(key, detection)| {
-            let mut names = Vec::new();
-            detection.collect_placeholders(&mut names);
-            (!names.is_empty())
-                .then(|| filters::injecting_filter(key, filters, first_counter).map(|f| &f.title))
-        });
+        let mut sources = rule
+            .detections
+            .values()
+            .filter(|detection| detection.reads_runtime_placeholders())
+            .map(|_| None)
+            .chain(
+                rule.filters
+                    .iter()
+                    .filter(|filter| filter.reads_runtime_placeholders())
+                    .map(|filter| Some(&filter.title)),
+            );
         let first = sources.next().flatten();
         let named = match first {
             Some(title) if sources.all(|other| other == Some(title)) => title.clone(),
@@ -570,39 +576,75 @@ impl<L> Engine<L> {
 
     /// Add all detection rules from a parsed collection, with its filters.
     ///
-    /// Filter rules are merged into the detection rules they target before
-    /// the pipelines run (see [`apply_filters`]), as conversion and pySigma
-    /// do, so field mappings and placeholder pipelines reach the filters'
-    /// fields too. Correlation rules are handled by `CorrelationEngine`.
-    /// The inverted index is rebuilt once after all rules are loaded.
+    /// Each filter rule is compiled once and shared by the detection rules it
+    /// targets, at most [`MAX_FILTERS_PER_RULE`] per rule. The pipelines
+    /// reach the filters' fields too: a filter is rewritten in the context
+    /// of each rule it applies to, as conversion and pySigma do when they
+    /// merge it into the rule. Correlation rules are handled by
+    /// `CorrelationEngine`. The inverted index is rebuilt once after all
+    /// rules are loaded.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
-        let first_counter = self.filter_counter;
-        for rule in self.merge_filters(collection) {
-            self.compile_and_store_with_filters(&rule, &collection.filters, first_counter)?;
+        let mut filters = self.filter_set(collection);
+        for rule in &collection.rules {
+            let (ir, compiled) = self.compile_filtered(rule, &mut filters)?;
+            self.store(ir, compiled);
         }
+        filters.warn_unapplied();
         self.rebuild_index();
         Ok(())
     }
 
-    /// The number the next applied filter's injected detections get.
-    pub(crate) fn filter_counter(&self) -> usize {
-        self.filter_counter
-    }
-
-    /// The collection's detection rules with its filters merged in, numbering
-    /// the injected detections after any filters this engine applied before.
-    pub(crate) fn merge_filters(&mut self, collection: &SigmaCollection) -> Vec<SigmaRule> {
-        if collection.filters.is_empty() {
-            return collection.rules.clone();
-        }
-        let (rules, applied) = apply_filters_from(collection, self.filter_counter);
-        self.filter_counter += collection.filters.len();
-        for (filter, applied) in collection.filters.iter().zip(applied) {
-            if !applied {
-                filters::warn_unapplied_filter(filter);
+    /// Add the detection rules of `collection` that `keep` selects, with the
+    /// collection's filters, returning `(rule_index_in_collection, error)`
+    /// for each rule that failed to load instead of stopping at it.
+    pub(crate) fn add_collection_rules_where(
+        &mut self,
+        collection: &SigmaCollection,
+        keep: impl Fn(&SigmaRule) -> bool,
+    ) -> Vec<(usize, EvalError)> {
+        let mut filters = self.filter_set(collection);
+        let mut errors = Vec::new();
+        for (index, rule) in collection.rules.iter().enumerate() {
+            if !keep(rule) {
+                continue;
+            }
+            match self.compile_filtered(rule, &mut filters) {
+                Ok((ir, compiled)) => self.store(ir, compiled),
+                Err(error) => errors.push((index, error)),
             }
         }
-        rules
+        self.rebuild_index();
+        errors
+    }
+
+    /// Lower and compile `rule` with the filters of its collection that
+    /// apply to it attached, and check it for loading.
+    fn compile_filtered(
+        &self,
+        rule: &SigmaRule,
+        filters: &mut FilterSet<'_>,
+    ) -> Result<(IrRule, CompiledRule)> {
+        let ir = self.lower_with_pipelines(rule)?;
+        let mut compiled = compile_to_compiled(&ir)?;
+        compiled.filters = filters.for_rule(rule, &self.pipelines)?;
+        self.check_loaded_rule(&compiled)?;
+        Ok((ir, compiled))
+    }
+
+    /// The filters of `collection`, numbered after any filters this engine
+    /// loaded before.
+    pub(crate) fn filter_set<'c>(&mut self, collection: &'c SigmaCollection) -> FilterSet<'c> {
+        let filters = FilterSet::new(collection, self.filter_counter);
+        self.filter_counter += collection.filters.len();
+        filters
+    }
+
+    /// The checks a compiled rule passes before it loads, filters attached:
+    /// the `|windash` limit over the rule and its filters together, and the
+    /// runtime placeholder policy.
+    pub(crate) fn check_loaded_rule(&self, rule: &CompiledRule) -> Result<()> {
+        check_filtered_windash(rule, 0)?;
+        self.check_runtime_placeholders(rule)
     }
 
     /// Lower a rule to HIR (applying any configured pipelines first), compile
@@ -614,18 +656,9 @@ impl<L> Engine<L> {
     /// Both pushes happen only after lowering and compilation succeed, so a
     /// failing rule leaves neither vector mutated.
     fn compile_and_store(&mut self, rule: &SigmaRule) -> Result<()> {
-        self.compile_and_store_with_filters(rule, &[], 0)
-    }
-
-    fn compile_and_store_with_filters(
-        &mut self,
-        rule: &SigmaRule,
-        filters: &[FilterRule],
-        first_counter: usize,
-    ) -> Result<()> {
         let ir = self.lower_with_pipelines(rule)?;
         let compiled = compile_to_compiled(&ir)?;
-        self.check_runtime_placeholders_with_filters(&compiled, filters, first_counter)?;
+        self.check_runtime_placeholders(&compiled)?;
         self.store(ir, compiled);
         Ok(())
     }
@@ -744,10 +777,13 @@ impl<L> Engine<L> {
 
     /// Apply a filter rule to all referenced detection rules and rebuild the index.
     ///
-    /// The filter's detections are compiled as written: the engine's pipelines
+    /// The filter is compiled once and shared by the rules it targets. Its
+    /// detections are compiled as written: the engine's pipelines
     /// transform rules when they load, and a filter applied to loaded rules
     /// comes after that. Load filters with [`Engine::add_collection`] to have
-    /// the pipelines reach them.
+    /// the pipelines reach them. Fails with [`EvalError::TooManyFilters`],
+    /// applying the filter to no rule, when a targeted rule already has
+    /// [`MAX_FILTERS_PER_RULE`] filters.
     pub fn apply_filter(&mut self, filter: &FilterRule) -> Result<()> {
         self.apply_filter_no_rebuild(filter)?;
         self.rebuild_index();
@@ -757,21 +793,21 @@ impl<L> Engine<L> {
     /// Apply a filter rule without rebuilding the index.
     /// Used internally when multiple mutations are batched.
     fn apply_filter_no_rebuild(&mut self, filter: &FilterRule) -> Result<()> {
-        // Compile filter detections
-        let mut filter_detections = Vec::new();
-        for (name, detection) in &filter.detection.named {
-            let compiled = compile_detection(detection)?;
-            filter_detections.push((name.clone(), compiled));
-        }
-
-        if filter_detections.is_empty() {
+        if filter.detection.named.is_empty() {
             return Ok(());
         }
+        let fc = self.filter_counter;
+        let compiled = compile_filter(
+            filter,
+            fc,
+            namespaced_detections(filter, fc),
+            &LowerOptions {
+                permissive_placeholders: true,
+            },
+        )?;
         if self.reject_runtime_placeholders {
             let mut names = Vec::new();
-            for (_, detection) in &filter_detections {
-                detection.collect_placeholders(&mut names);
-            }
+            compiled.collect_placeholders(&mut names);
             if !names.is_empty() {
                 names.sort_unstable();
                 names.dedup();
@@ -781,8 +817,6 @@ impl<L> Engine<L> {
                 });
             }
         }
-
-        let fc = self.filter_counter;
         self.filter_counter += 1;
 
         let identities: Vec<_> = self
@@ -791,34 +825,41 @@ impl<L> Engine<L> {
             .map(|rule| (rule.id.as_deref(), rule.name.as_deref()))
             .collect();
         let stable = stable_references(filter, &identities);
-        let rewritten_cond = namespaced_filter_condition(filter, fc);
-
-        let mut matched_any = false;
-        for rule in &mut self.rules {
-            let target = FilterTarget {
-                id: rule.id.as_deref(),
-                name: rule.name.as_deref(),
-                title: &rule.title,
-                logsource: &rule.logsource,
-            };
-            if !filter_targets(filter, &stable, &target) {
-                continue;
+        let targets: Vec<usize> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                filter_targets(
+                    filter,
+                    &stable,
+                    &FilterTarget {
+                        id: rule.id.as_deref(),
+                        name: rule.name.as_deref(),
+                        title: &rule.title,
+                        logsource: &rule.logsource,
+                    },
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for &index in &targets {
+            let rule = &self.rules[index];
+            if rule.filters.len() >= MAX_FILTERS_PER_RULE {
+                return Err(too_many_filters(rule.label(), filter));
             }
-            for (name, compiled) in &filter_detections {
-                rule.reads_runtime_placeholders |= compiled.reads_runtime_placeholders();
-                rule.detections
-                    .insert(filter_detection_key(fc, name), compiled.clone());
-            }
-            for cond in &mut rule.conditions {
-                crate::condition::add_and_operand(cond, &rewritten_cond, false);
-            }
-            matched_any = true;
+            check_filtered_windash(rule, compiled.windash_variants)?;
         }
 
-        if !matched_any {
+        if targets.is_empty() {
             filters::warn_unapplied_filter(filter);
         }
-
+        let compiled = std::sync::Arc::new(compiled);
+        for index in targets {
+            self.rules[index]
+                .filters
+                .push(std::sync::Arc::clone(&compiled));
+        }
         Ok(())
     }
 
@@ -1045,6 +1086,7 @@ impl<L> Engine<L> {
         let candidates = self.logsource_candidates(event, event_logsource);
         let mut results = Vec::new();
         let mut pruned = 0u64;
+        let mut filters = FilterVerdicts::default();
         for idx in candidates {
             if let Some(ref mask) = keep
                 && !mask[idx]
@@ -1058,7 +1100,7 @@ impl<L> Engine<L> {
                 pruned += 1;
                 continue;
             }
-            if let Some(m) = self.evaluate_one(rule, event, bloom) {
+            if let Some(m) = self.evaluate_one(rule, event, bloom, &mut filters) {
                 results.push(IdentifiedEvaluation {
                     result: m,
                     rule_id: rule.id.clone(),
@@ -1071,24 +1113,27 @@ impl<L> Engine<L> {
     }
 
     /// Evaluate one rule, attaching the event when `include_event` is set.
+    /// `filters` keeps the verdicts of the filters evaluated against `event`
+    /// for the other rules they apply to.
     fn evaluate_one<E: Event, B: BloomLookup>(
         &self,
         rule: &CompiledRule,
         event: &E,
         bloom: &B,
+        filters: &mut FilterVerdicts,
     ) -> Option<EvaluationResult> {
-        let mut m = if rule.reads_runtime_placeholders {
-            let (m, exceeded) =
-                crate::matcher::budget::scoped(self.runtime_placeholder_budget, || {
-                    evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)
-                });
-            if exceeded > 0 {
-                self.record_budget_exceeded(rule);
-            }
-            m?
-        } else {
-            evaluate_rule_with_bloom(rule, event, bloom, self.match_detail)?
-        };
+        let evaluation = evaluate_rule_with_bloom(
+            rule,
+            event,
+            bloom,
+            self.match_detail,
+            self.runtime_placeholder_budget,
+            filters,
+        );
+        if evaluation.ran_out {
+            self.record_budget_exceeded(rule);
+        }
+        let mut m = evaluation.result?;
         if self.include_event
             && let Some(d) = m.as_detection_mut()
             && d.event.is_none()
@@ -1098,8 +1143,9 @@ impl<L> Engine<L> {
         Some(m)
     }
 
-    /// Count one evaluation of `rule` in which a runtime placeholder match
-    /// ran out of budget, logging when the total reaches a power of two.
+    /// Count one evaluation of `rule` in which a runtime placeholder or
+    /// `fieldref` comparison ran out of budget, logging when the total
+    /// reaches a power of two.
     fn record_budget_exceeded(&self, rule: &CompiledRule) {
         let after = self
             .runtime_placeholder_budget_exceeded
@@ -1118,8 +1164,9 @@ impl<L> Engine<L> {
                 .map(|id| format!(" ({id})"))
                 .unwrap_or_default();
             log::warn!(
-                "rule '{}'{id} ran out of its runtime placeholder budget of {} steps; the runtime \
-                 placeholder items that ran out do not match ({} run-outs so far)",
+                "rule '{}'{id} ran out of its runtime placeholder budget of {} steps; a rule left \
+                 undecided fires with evaluation undecided_budget and a filter left undecided does \
+                 not exclude ({} run-outs so far)",
                 rule.title,
                 self.runtime_placeholder_budget,
                 after
@@ -1163,6 +1210,7 @@ impl<L> Engine<L> {
     ) -> Vec<EvaluationResult> {
         let keep = self.cross_rule_ac_keep_mask(event);
         let mut results = Vec::new();
+        let mut filters = FilterVerdicts::default();
         for idx in self.rule_index.candidates(event) {
             if let Some(ref mask) = keep
                 && !mask[idx]
@@ -1171,7 +1219,7 @@ impl<L> Engine<L> {
             }
             let rule = &self.rules[idx];
             if logsource_matches(&rule.logsource, event_logsource)
-                && let Some(m) = self.evaluate_one(rule, event, bloom)
+                && let Some(m) = self.evaluate_one(rule, event, bloom, &mut filters)
             {
                 results.push(m);
             }
@@ -1241,11 +1289,12 @@ impl<L> Engine<L> {
         keep: impl Fn(&CompiledRule) -> bool,
     ) -> Vec<EvaluationResult> {
         let mut results = Vec::new();
+        let mut filters = FilterVerdicts::default();
         for rule in &self.rules {
             if !keep(rule) {
                 continue;
             }
-            if let Some(m) = self.evaluate_one(rule, event, &bloom_index::NoBloom) {
+            if let Some(m) = self.evaluate_one(rule, event, &bloom_index::NoBloom, &mut filters) {
                 results.push(m);
             }
         }

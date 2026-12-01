@@ -40,6 +40,7 @@ fn detection_with_field(field: &str, value: serde_json::Value) -> EvaluationResu
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new(field, value)],
             event: None,
+            evaluation: None,
         }),
     }
 }

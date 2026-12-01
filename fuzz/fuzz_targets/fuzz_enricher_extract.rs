@@ -65,6 +65,7 @@ fn detection(value: &str) -> EvaluationResult {
             matched_selections: vec![],
             matched_fields: vec![FieldMatch::new("V", json!(value))],
             event: None,
+            evaluation: None,
         }),
     }
 }

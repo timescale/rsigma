@@ -35,6 +35,7 @@ fn detection_with_hash(hash: &str) -> EvaluationResult {
             matched_selections: vec!["sel".into()],
             matched_fields: vec![FieldMatch::new("Hash", json!(hash))],
             event: None,
+            evaluation: None,
         }),
     }
 }

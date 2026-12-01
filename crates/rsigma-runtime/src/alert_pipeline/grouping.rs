@@ -1047,6 +1047,7 @@ mod tests {
                     FieldMatch::new("User", serde_json::json!(user)),
                 ],
                 event: None,
+                evaluation: None,
             }),
         }
     }

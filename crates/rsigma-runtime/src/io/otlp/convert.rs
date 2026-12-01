@@ -1748,6 +1748,7 @@ mod tests {
                     serde_json::json!("powershell -enc"),
                 )],
                 event: None,
+                evaluation: None,
             }),
         };
 
@@ -1864,6 +1865,7 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![],
                 event: None,
+                evaluation: None,
             }),
         };
 
@@ -2548,6 +2550,7 @@ mod tenant_tests {
                 matched_selections: vec![],
                 matched_fields: vec![],
                 event: None,
+                evaluation: None,
             }),
         };
         let request = evaluation_results_to_logs_request(&[result]);

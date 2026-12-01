@@ -599,6 +599,7 @@ mod tests {
                 matched_selections: vec!["selection".to_string()],
                 matched_fields: vec![FieldMatch::new("CommandLine", serde_json::json!("malware"))],
                 event: None,
+                evaluation: None,
             }),
         }]
     }

@@ -95,6 +95,7 @@ fn detection(rule_id: &str, command_line: &str) -> EvaluationResult {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("CommandLine", json!(command_line))],
             event: None,
+            evaluation: None,
         }),
     }
 }

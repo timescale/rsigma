@@ -505,6 +505,12 @@ pub fn check_windash_budget(detections: &Detections) -> std::result::Result<(), 
     for name in names {
         total = total.saturating_add(check_detection_windash_budget(&detections.named[name])?);
     }
+    check_windash_total(total)
+}
+
+/// Check the `|windash` variants of a rule, its own items and those of the
+/// filters applied to it together, against [`MAX_WINDASH_VARIANTS_PER_RULE`].
+pub fn check_windash_total(total: u64) -> std::result::Result<(), String> {
     if total > MAX_WINDASH_VARIANTS_PER_RULE {
         return Err(format!(
             "|windash expands the rule into {total} variants, more than the limit of \

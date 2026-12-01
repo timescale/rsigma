@@ -48,6 +48,7 @@ fn detection_result() -> EvaluationResult {
                 serde_json::json!("powershell -enc QQA="),
             )],
             event: Some(serde_json::json!({"User": "alice", "Host": "dc01"})),
+            evaluation: None,
         }),
     }
 }
@@ -261,6 +262,7 @@ fn enrichment_fallback_prefers_a_matched_field_over_the_event() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![FieldMatch::new("User", serde_json::json!("bob"))],
         event: Some(serde_json::json!({"User": "alice"})),
+        evaluation: None,
     });
     assert_eq!(
         render_enricher_template("${detection.fields.User}", &r),
@@ -275,6 +277,7 @@ fn enrichment_fallback_keeps_a_matched_null() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![FieldMatch::new("User", serde_json::Value::Null)],
         event: Some(serde_json::json!({"User": "alice"})),
+        evaluation: None,
     });
     assert_eq!(render_enricher_template("${detection.fields.User}", &r), "");
 }
@@ -291,6 +294,7 @@ fn enrichment_fallback_reads_an_unmatched_field_from_the_event() {
             "nested": {"x": "deep"},
             "arr": [10, 20],
         })),
+        evaluation: None,
     });
     assert_eq!(
         render_enricher_template("${detection.fields.SourceIp}", &r),
@@ -318,6 +322,7 @@ fn enrichment_fallback_renders_empty_without_an_event() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![],
         event: None,
+        evaluation: None,
     });
     assert_eq!(
         render_enricher_template("${detection.fields.SourceIp}", &r),
@@ -332,6 +337,7 @@ fn public_renderers_do_not_fall_back_to_the_event() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![],
         event: Some(serde_json::json!({"SourceIp": "203.0.113.7"})),
+        evaluation: None,
     });
     assert_eq!(render_template("${detection.fields.SourceIp}", &r), "");
     assert_eq!(

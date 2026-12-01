@@ -1,13 +1,32 @@
 use regex::RegexSet;
 
-use super::budget;
-use super::candidates::{field_ref_matches, with_resolved_template};
+use super::budget::{DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, EvalCx};
+use super::candidates::{Prepared, field_ref_outcome, resolved_template};
 use super::helpers::{
     NumericOp, ascii_lowercase_cow, extract_timestamp_part, match_cidr, match_numeric_value,
     match_str_value,
 };
-use super::{CompiledMatcher, GroupMode};
+use super::{CompiledMatcher, GroupMode, Outcome};
 use crate::event::{Event, EventValue};
+
+/// Whether `value` is the boolean `expected`, or text or a number that
+/// stands for it.
+fn bool_eq(value: &EventValue, expected: bool) -> bool {
+    match value {
+        EventValue::Bool(b) => *b == expected,
+        EventValue::Str(s) => match s.to_lowercase().as_str() {
+            "true" | "1" | "yes" => expected,
+            "false" | "0" | "no" => !expected,
+            _ => false,
+        },
+        EventValue::Int(1) => expected,
+        EventValue::Int(0) => !expected,
+        EventValue::Float(f) if *f == 1.0 => expected,
+        EventValue::Float(f) if *f == 0.0 => !expected,
+        EventValue::Array(arr) => arr.iter().any(|v| bool_eq(v, expected)),
+        _ => false,
+    }
+}
 
 /// Reduce a [`RegexSet`] match against `s` according to `mode`.
 ///
@@ -43,9 +62,87 @@ impl CompiledMatcher {
 
     /// Check if this matcher matches an [`EventValue`] from an event.
     ///
-    /// The `event` parameter is needed for `FieldRef` to access other fields.
+    /// The `event` parameter is needed for `FieldRef` and `Expand` to access
+    /// other fields. Their comparisons run under
+    /// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`]; one that runs out does not
+    /// match, and neither does its negation.
     #[inline]
     pub fn matches(&self, value: &EventValue, event: &impl Event) -> bool {
+        self.matches_cx(
+            value,
+            event,
+            &EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET),
+        )
+        .is_match()
+    }
+
+    /// [`Self::matches`] within a rule evaluation, whose budget and resolved
+    /// candidates `cx` holds.
+    pub(crate) fn matches_cx<'a, E: Event>(
+        &'a self,
+        value: &EventValue,
+        event: &'a E,
+        cx: &EvalCx<'a>,
+    ) -> Outcome {
+        match self {
+            CompiledMatcher::FieldRef {
+                field: ref_field,
+                op,
+                case_insensitive,
+            } => field_ref_outcome(
+                self.key(),
+                value,
+                ref_field,
+                *op,
+                *case_insensitive,
+                event,
+                cx,
+            ),
+
+            CompiledMatcher::Expand {
+                template,
+                op,
+                case_insensitive,
+            } => {
+                let prepared =
+                    resolved_template(self.key(), template, event, *case_insensitive, cx);
+                match prepared.as_ref() {
+                    Prepared::Template(resolved) => {
+                        let mark = cx.mark();
+                        let matched = match_str_value(value, |s| {
+                            resolved.matches(*op, s, *case_insensitive, cx)
+                        });
+                        cx.decide(mark, matched)
+                    }
+                    Prepared::RanOut => Outcome::Undecided,
+                    Prepared::Unresolved | Prepared::Referenced(_) => Outcome::NoMatch,
+                }
+            }
+
+            CompiledMatcher::TimestampPart { part, inner } => {
+                if let EventValue::Array(arr) = value {
+                    return Outcome::any(arr, |v| self.matches_cx(v, event, cx));
+                }
+                match extract_timestamp_part(value, *part) {
+                    Some(n) => inner.matches_cx(&EventValue::Int(n), event, cx),
+                    None => Outcome::NoMatch,
+                }
+            }
+
+            CompiledMatcher::Not(inner) => !inner.matches_cx(value, event, cx),
+            CompiledMatcher::AnyOf(matchers) => {
+                Outcome::any(matchers, |m| m.matches_cx(value, event, cx))
+            }
+            CompiledMatcher::AllOf(matchers) => {
+                Outcome::all(matchers, |m| m.matches_cx(value, event, cx))
+            }
+
+            plain => Outcome::from_bool(plain.matches_plain(value)),
+        }
+    }
+
+    /// Match a matcher that reads nothing but `value`.
+    fn matches_plain(&self, value: &EventValue) -> bool {
         match self {
             // -- String matchers --
             CompiledMatcher::Exact {
@@ -124,66 +221,9 @@ impl CompiledMatcher {
             // A value is present even when it is null.
             CompiledMatcher::Exists(expect) => *expect,
 
-            CompiledMatcher::FieldRef {
-                field: ref_field,
-                op,
-                case_insensitive,
-            } => event.get_field(ref_field).is_some_and(|ref_value| {
-                field_ref_matches(value, &ref_value, *op, *case_insensitive)
-            }),
-
             CompiledMatcher::Null => value.is_null(),
 
-            CompiledMatcher::BoolEq(expected) => match value {
-                EventValue::Bool(b) => b == expected,
-                EventValue::Str(s) => match s.to_lowercase().as_str() {
-                    "true" | "1" | "yes" => *expected,
-                    "false" | "0" | "no" => !*expected,
-                    _ => false,
-                },
-                EventValue::Int(1) => *expected,
-                EventValue::Int(0) => !*expected,
-                EventValue::Float(f) if *f == 1.0 => *expected,
-                EventValue::Float(f) if *f == 0.0 => !*expected,
-                EventValue::Array(arr) => arr.iter().any(|v| self.matches(v, event)),
-                _ => false,
-            },
-
-            // -- Expand --
-            CompiledMatcher::Expand {
-                template,
-                op,
-                case_insensitive,
-            } => with_resolved_template(template, event, *case_insensitive, |resolved, steps| {
-                match_str_value(value, |s| {
-                    resolved.matches(*op, s, *case_insensitive, steps)
-                })
-            }),
-
-            // -- Timestamp --
-            CompiledMatcher::TimestampPart { part, inner } => {
-                if let EventValue::Array(arr) = value {
-                    return arr.iter().any(|v| self.matches(v, event));
-                }
-                match extract_timestamp_part(value, *part) {
-                    Some(n) => {
-                        let num_val = EventValue::Int(n);
-                        inner.matches(&num_val, event)
-                    }
-                    None => false,
-                }
-            }
-
-            // -- Negation --
-            CompiledMatcher::Not(inner) => {
-                let exceeded = budget::exceeded_count();
-                let matched = inner.matches(value, event);
-                !matched && budget::exceeded_count() == exceeded
-            }
-
-            // -- Composite --
-            CompiledMatcher::AnyOf(matchers) => matchers.iter().any(|m| m.matches(value, event)),
-            CompiledMatcher::AllOf(matchers) => matchers.iter().all(|m| m.matches(value, event)),
+            CompiledMatcher::BoolEq(expected) => bool_eq(value, *expected),
 
             CompiledMatcher::CaseInsensitiveGroup { children, mode } => {
                 match_str_value(value, |s| {
@@ -197,6 +237,16 @@ impl CompiledMatcher {
                             .all(|c| c.matches_pre_lowered(lowered.as_ref())),
                     }
                 })
+            }
+
+            other @ (CompiledMatcher::FieldRef { .. }
+            | CompiledMatcher::Expand { .. }
+            | CompiledMatcher::TimestampPart { .. }
+            | CompiledMatcher::Not(_)
+            | CompiledMatcher::AnyOf(_)
+            | CompiledMatcher::AllOf(_)) => {
+                debug_assert!(false, "matches_plain called with {other:?}");
+                false
             }
         }
     }
@@ -345,7 +395,6 @@ impl CompiledMatcher {
 mod tests {
     use super::*;
     use crate::event::JsonEvent;
-    use crate::matcher::budget;
     use crate::matcher::helpers::parse_expand_template;
     use crate::matcher::{ExpandPart, TimePart};
     use ipnet::IpNet;
@@ -1165,8 +1214,13 @@ mod tests {
         ] {
             for case_insensitive in [true, false] {
                 let m = expand("%a%-%b%-%c%-%d%", op, case_insensitive);
-                assert!(!m.matches(&s(&miss), &event), "{op:?}");
-                let steps = budget::last_used();
+                let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+                assert_eq!(
+                    m.matches_cx(&s(&miss), &event, &cx),
+                    Outcome::NoMatch,
+                    "{op:?}"
+                );
+                let steps = cx.used();
                 // 128^4 combinations would be 268 million; the walk stays in
                 // the thousands.
                 assert!(steps < 20_000, "{op:?} {case_insensitive}: {steps} steps");
@@ -1176,23 +1230,22 @@ mod tests {
     }
 
     #[test]
-    fn a_match_that_runs_out_of_budget_does_not_match_in_either_polarity() {
+    fn a_match_that_runs_out_of_budget_is_undecided_in_either_polarity() {
         let e = arrays(&["a", "b"], 64);
         let event = JsonEvent::borrow(&e);
         let m = expand("%a%-%b%", IrStrOp::Exact, true);
         let value = s("a3-b4");
-        let (matched, exceeded) = budget::scoped(10, || m.matches(&value, &event));
-        assert!(!matched);
-        assert_eq!(exceeded, 1);
+        let cx = EvalCx::new(10);
+        assert_eq!(m.matches_cx(&value, &event, &cx), Outcome::Undecided);
+        assert!(cx.exhausted());
+        assert!(!m.matches(&value, &JsonEvent::borrow(&json!({}))));
         let neq = CompiledMatcher::Not(Box::new(expand("%a%-%b%", IrStrOp::Exact, true)));
-        let (matched, exceeded) = budget::scoped(10, || neq.matches(&s("zz"), &event));
-        assert!(!matched, "neq of a run-out must not match");
-        assert_eq!(exceeded, 1);
-        let (matched, exceeded) = budget::scoped(1_000_000, || m.matches(&value, &event));
-        assert!(matched);
-        assert_eq!(exceeded, 0);
-        let (matched, _) = budget::scoped(1_000_000, || neq.matches(&s("zz"), &event));
-        assert!(matched);
+        let cx = EvalCx::new(10);
+        assert_eq!(neq.matches_cx(&s("zz"), &event, &cx), Outcome::Undecided);
+        let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+        assert_eq!(m.matches_cx(&value, &event, &cx), Outcome::Match);
+        assert!(!cx.exhausted());
+        assert!(neq.matches(&s("zz"), &event));
     }
 
     #[test]
@@ -1203,12 +1256,102 @@ mod tests {
         }
         let event = JsonEvent::borrow(&e);
         let m = expand("%a%-%b%", IrStrOp::Contains, true);
-        let (matched, exceeded) = budget::scoped(500, || m.matches_keyword(&event));
-        assert!(!matched);
-        assert_eq!(exceeded, 1);
+        let cx = EvalCx::new(500);
+        assert_eq!(m.matches_keyword_cx(&event, &cx), Outcome::Undecided);
         let negated = CompiledMatcher::Not(Box::new(expand("%a%-%b%", IrStrOp::Contains, true)));
-        let (matched, _) = budget::scoped(500, || negated.matches_keyword(&event));
-        assert!(!matched);
+        let cx = EvalCx::new(500);
+        assert_eq!(negated.matches_keyword_cx(&event, &cx), Outcome::Undecided);
+    }
+
+    #[test]
+    fn a_keyword_value_over_its_allowance_does_not_hide_a_later_match() {
+        let mut e = arrays(&["a", "b"], 64);
+        for i in 0..100 {
+            e[format!("f{i:03}")] = json!("x".repeat(5_000));
+        }
+        e["zz"] = json!("then a7-b9");
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Contains, false);
+        let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+        assert_eq!(m.matches_keyword_cx(&event, &cx), Outcome::Match);
+        assert!(!cx.exhausted());
+        e["zz"] = json!("then nothing");
+        let event = JsonEvent::borrow(&e);
+        let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+        assert_eq!(
+            m.matches_keyword_cx(&event, &cx),
+            Outcome::Undecided,
+            "values over their allowance leave a miss undecided"
+        );
+    }
+
+    #[test]
+    fn a_keyword_automaton_is_built_once_outside_the_value_allowance() {
+        let mut e = arrays(&["a", "b"], 5_000);
+        for i in 0..20 {
+            e[format!("f{i:02}")] = json!(format!("value {i}"));
+        }
+        e["zz"] = json!("then a4321-b17 now");
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Contains, false);
+        let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+        assert_eq!(m.matches_keyword_cx(&event, &cx), Outcome::Match);
+        e["zz"] = json!("then nothing");
+        let event = JsonEvent::borrow(&e);
+        let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+        assert_eq!(m.matches_keyword_cx(&event, &cx), Outcome::NoMatch);
+    }
+
+    #[test]
+    fn array_fieldref_cost_is_linear() {
+        let (members, referenced) = (10_000_usize, 10_000_usize);
+        let e = json!({
+            "items": (0..members).map(|i| format!("member-{i}")).collect::<Vec<_>>(),
+            "allowed": (0..referenced).map(|i| format!("allowed-{i}")).collect::<Vec<_>>(),
+        });
+        let event = JsonEvent::borrow(&e);
+        let EventValue::Array(items) = event.get_field("items").unwrap() else {
+            panic!("items is an array");
+        };
+        for op in [
+            IrStrOp::Exact,
+            IrStrOp::Contains,
+            IrStrOp::StartsWith,
+            IrStrOp::EndsWith,
+        ] {
+            let m = field_ref("allowed", op, true);
+            let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+            let outcome = Outcome::any(&items, |member| m.matches_cx(member, &event, &cx));
+            let steps = cx.used() as usize;
+            assert_eq!(outcome, Outcome::NoMatch, "{op:?}");
+            assert!(
+                steps <= 4 * (members + referenced),
+                "{op:?}: {steps} steps for {members} members and {referenced} referenced values"
+            );
+        }
+    }
+
+    #[test]
+    fn budget_spans_array_members() {
+        let e = arrays(&["a", "b"], 64);
+        let event = JsonEvent::borrow(&e);
+        let m = expand("%a%-%b%", IrStrOp::Exact, false);
+        let one = s("aX-bY");
+        let cx = EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+        assert_eq!(m.matches_cx(&one, &event, &cx), Outcome::NoMatch);
+        let per_member = cx.used();
+        let limit = per_member * 10;
+
+        let members: Vec<EventValue> = (0..100).map(|_| s("aX-bY")).collect();
+        let cx = EvalCx::new(limit);
+        let outcome = Outcome::any(&members, |v| m.matches_cx(v, &event, &cx));
+        assert_eq!(outcome, Outcome::Undecided);
+        assert_eq!(cx.used(), limit, "members draw on one budget");
+
+        let array = EventValue::Array(members);
+        let cx = EvalCx::new(limit);
+        assert_eq!(m.matches_cx(&array, &event, &cx), Outcome::Undecided);
+        assert_eq!(cx.used(), limit, "an array value draws on the same budget");
     }
 
     mod brute_force {

@@ -51,6 +51,7 @@ pub fn detection_result(field: &str, value: Value) -> EvaluationResult {
             matched_selections: vec!["selection".into()],
             matched_fields: vec![FieldMatch::new(field, value)],
             event: None,
+            evaluation: None,
         }),
     }
 }
