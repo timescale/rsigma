@@ -62,9 +62,9 @@
 //! # Skipped and shed results
 //!
 //! A result whose enricher was not called, because its breaker was open or
-//! no permit came free in time, carries `{"status": "skipped"}` or
-//! `{"status": "shed"}` under that enricher's `inject_field`, and the rest
-//! of the chain still runs.
+//! no permit came free in time, records `skipped` or `shed` for that
+//! enricher's id in [`EvaluationResult::enrichment_status`], leaves its
+//! `inject_field` absent, and the rest of the chain still runs.
 //!
 //! # Shared requests and the failure cache
 //!
@@ -440,8 +440,8 @@ impl Default for CircuitBreakerConfig {
 /// breaker skipped. The enricher's `on_error` policy does not apply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnBreakerOpen {
-    /// Deliver the result with `{"status": "skipped"}` under the
-    /// enricher's `inject_field`. Default.
+    /// Deliver the result with status `skipped` for the enricher in its
+    /// `enrichment_status`. Default.
     #[default]
     Deliver,
     /// Drop the result.
@@ -1012,9 +1012,9 @@ impl EnrichmentPipeline {
     }
 
     /// Deliver `results` without enriching them: every enricher that
-    /// applies to a result records `{"status": "shed"}` under its
-    /// `inject_field`, and `waited` as its duration. For a caller, like the
-    /// daemon's sink, that cannot start enriching a batch in time.
+    /// applies to a result records status `shed` in the result's
+    /// `enrichment_status`, and `waited` as its duration. For a caller, like
+    /// the daemon's sink, that cannot start enriching a batch in time.
     pub fn shed(&self, results: &mut [EvaluationResult], waited: Duration) {
         for result in results {
             for enricher in &self.enrichers {
@@ -1022,7 +1022,7 @@ impl EnrichmentPipeline {
                     continue;
                 }
                 self.metrics.on_enrichment_shed(enricher.id());
-                mark_unenriched(result, enricher.inject_field(), Unenriched::Shed);
+                mark_unenriched(result, enricher.id(), Unenriched::Shed);
                 self.metrics.on_enrichment_completed(
                     enricher.id(),
                     enricher.kind().as_str(),
@@ -1357,8 +1357,8 @@ impl EnrichmentPipeline {
         self.apply_policy(enricher, result, err, elapsed)
     }
 
-    /// Finish a result whose enricher was not called: record the status
-    /// under `inject_field` and deliver it, or drop it when the breaker was
+    /// Finish a result whose enricher was not called: record the status in
+    /// `enrichment_status` and deliver it, or drop it when the breaker was
     /// open and its policy says so.
     fn unenriched(
         &self,
@@ -1395,7 +1395,7 @@ impl EnrichmentPipeline {
                 }
             }
         }
-        mark_unenriched(result, enricher.inject_field(), how);
+        mark_unenriched(result, id, how);
         metrics.on_enrichment_completed(id, kind_label, how.status(), elapsed);
         EnrichOutcome::Skip
     }
@@ -1523,13 +1523,12 @@ impl Clone for EnrichmentPipeline {
     }
 }
 
-/// Record under `inject_field` that the enricher was not called.
-fn mark_unenriched(result: &mut EvaluationResult, inject_field: &str, how: Unenriched) {
-    inject_enrichment(
-        result,
-        inject_field,
-        serde_json::json!({ "status": how.status() }),
-    );
+/// Record in `enrichment_status` that the enricher was not called. Its
+/// `inject_field` stays absent, so no selector reads the status as a value.
+fn mark_unenriched(result: &mut EvaluationResult, enricher_id: &str, how: Unenriched) {
+    result
+        .enrichment_status
+        .insert(enricher_id.to_string(), how.status());
 }
 
 /// Helper for [`Enricher::enrich`] implementations: write `value` into

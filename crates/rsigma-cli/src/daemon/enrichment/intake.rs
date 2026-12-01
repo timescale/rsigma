@@ -369,10 +369,10 @@ mod tests {
             sent.elapsed()
         );
         assert_eq!(delivered.len(), batches);
-        let shed = serde_json::json!({"status": "shed"});
         let shed_count = delivered
             .iter()
-            .filter(|d| owner(d) == Some(shed.clone()))
+            .filter(|d| d.results[0].enrichment_status.get("slow") == Some(&"shed"))
+            .inspect(|d| assert_eq!(owner(d), None))
             .count();
         let enriched = delivered
             .iter()

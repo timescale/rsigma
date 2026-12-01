@@ -108,8 +108,10 @@ fn owner(result: &EvaluationResult) -> Option<&Value> {
     result.header.enrichments.as_ref()?.get("owner")
 }
 
-fn skipped() -> Value {
-    json!({"status": "skipped"})
+/// The open breaker skipped the `owner` enricher: its status is recorded and
+/// `enrichments.owner` is absent.
+fn skipped(result: &EvaluationResult) -> bool {
+    result.enrichment_status.get("owner") == Some(&"skipped") && owner(result).is_none()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -136,7 +138,7 @@ async fn rate_limited_upstream_opens_breaker() {
     let delivered = run_users(&pipeline, 40).await;
     assert_eq!(metrics.opened.load(Ordering::SeqCst), 1);
     assert!(requests.load(Ordering::SeqCst) < 40);
-    assert_eq!(owner(&delivered[39][0]), Some(&skipped()));
+    assert!(skipped(&delivered[39][0]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -154,7 +156,7 @@ async fn breaker_open_delivers_unenriched_with_drop_policy() {
         "failed calls drop under on_error; skipped ones are delivered"
     );
     for results in kept {
-        assert_eq!(owner(&results[0]), Some(&skipped()));
+        assert!(skipped(&results[0]));
     }
 }
 
@@ -244,7 +246,7 @@ enrichers:
         let delivered = run_names(&pipeline, "broken.example.com").await;
         assert_eq!(metrics.opened.load(Ordering::SeqCst), 1);
         assert_eq!(owner(&delivered[0][0]), Some(&Value::Null));
-        assert_eq!(owner(&delivered[39][0]), Some(&skipped()));
+        assert!(skipped(&delivered[39][0]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
