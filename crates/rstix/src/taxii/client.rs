@@ -14,7 +14,7 @@ use crate::model::{ParseOptions, StixObject};
 
 use super::TaxiiAuthProvider;
 use super::TaxiiError;
-use super::address_filter::{AddressFilter, FilteringResolver, ProxyRoutes};
+use super::address_filter::{AddressFilter, FilteringResolver, ProxyHostResolver, ProxyRoutes};
 use super::capability::{
     ensure_api_root_supports_taxii, ensure_collection_accepts_stix, ensure_post_content_type,
 };
@@ -226,9 +226,10 @@ impl TaxiiClientConfig {
     /// hop to another origin drops the credentials, and a hop from `https` to
     /// `http` is refused unless [`Self::allow_insecure_http`] is set. Proxies
     /// come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`
-    /// unless [`Self::proxies`] sets them, and a proxy's own host is never
-    /// filtered. With no filter, the client keeps its default resolver and
-    /// redirect policy.
+    /// unless [`Self::proxies`] sets them. A proxy's own address is not
+    /// filtered for the connection to the proxy, but a request that goes
+    /// straight to the proxy's host is filtered like any other. With no
+    /// filter, the client keeps its default resolver and redirect policy.
     pub fn address_filter(mut self, filter: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>) -> Self {
         self.address_filter = Some(filter);
         self
@@ -377,28 +378,56 @@ impl TaxiiClient {
             identity,
             system_roots(),
         )?;
-        let mut builder = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .use_preconfigured_tls(tls);
+        let builder = || {
+            reqwest::Client::builder()
+                .timeout(config.timeout)
+                .use_preconfigured_tls(tls.clone())
+        };
         let routes = config.proxies.clone().unwrap_or_else(ProxyRoutes::from_env);
-        if config.address_filter.is_some() || config.proxies.is_some() {
-            builder = builder.no_proxy().proxy(routes.reqwest_proxy());
-        }
-        if let Some(filter) = config.address_filter.clone() {
-            builder = builder
-                .redirect(reqwest::redirect::Policy::none())
-                .dns_resolver(FilteringResolver {
-                    permit: filter,
-                    routes: routes.clone(),
-                });
-        }
-        let client = builder.build().map_err(TaxiiError::NetworkError)?;
+        let (client, proxied) = match config.address_filter.clone() {
+            // Requests that go straight to their destination and requests
+            // that go through a proxy leave by different clients, so the
+            // proxies' hosts are exempt from the filter only for the
+            // connection to the proxy.
+            Some(filter) => {
+                let direct = builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .dns_resolver(Arc::new(FilteringResolver { permit: filter }))
+                    .build()
+                    .map_err(TaxiiError::NetworkError)?;
+                let proxied = if routes.has_proxies() {
+                    Some(
+                        builder()
+                            .no_proxy()
+                            .proxy(routes.reqwest_proxy())
+                            .redirect(reqwest::redirect::Policy::none())
+                            .dns_resolver(Arc::new(ProxyHostResolver {
+                                routes: routes.clone(),
+                            }))
+                            .build()
+                            .map_err(TaxiiError::NetworkError)?,
+                    )
+                } else {
+                    None
+                };
+                (direct, proxied)
+            }
+            None => {
+                let mut builder = builder();
+                if config.proxies.is_some() {
+                    builder = builder.no_proxy().proxy(routes.reqwest_proxy());
+                }
+                (builder.build().map_err(TaxiiError::NetworkError)?, None)
+            }
+        };
 
         Ok(Self {
             base_url,
             inner: Arc::new(TaxiiClientInner {
                 http: TaxiiHttp {
                     client,
+                    proxied,
                     user_agent: config.user_agent,
                     auth: config.auth,
                     retry: config.retry,

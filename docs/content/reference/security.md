@@ -95,7 +95,9 @@ The egress policy governs the daemon's outbound clients: dynamic-source resoluti
 - A destination host name is resolved locally, and the request is refused when any address it resolves to is denied. A name that does not resolve locally (an external name only the proxy can resolve) is handed to the proxy.
 - Every redirect target is checked the same way before the next request goes to the proxy.
 
-The proxy's own address is not filtered, so a proxy on a loopback or private address keeps working under `strict`. The proxy resolves the destination again after the local check, so enforce the same deny list on the proxy as well; the daemon logs a warning at startup when a proxy variable is set and the policy is not `permissive`.
+The proxy's own address is not filtered for the connection to the proxy, so a proxy on a loopback or private address keeps working under `strict`. The proxy resolves the destination again after the local check, so enforce the same deny list on the proxy as well; the daemon logs a warning at startup when a proxy variable is set and the policy is not `permissive`.
+
+{{ added "unreleased" }} That exemption covers only connections to the proxy. A request that goes straight to its destination is filtered at resolution even when its host is the proxy's host: with `HTTP_PROXY=http://localhost:3128` and no `HTTPS_PROXY`, a direct `https://localhost:9200/` request, or a redirect to it, is refused under `strict` like any other loopback destination. The same holds for `NO_PROXY` hosts, TAXII clients with an address filter, and CLI downloads.
 
 A denied request fails with the policy's reason (for example `egress policy denied link-local address 169.254.169.254`) in the source, enricher, or webhook error.
 

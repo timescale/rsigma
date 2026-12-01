@@ -73,6 +73,7 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 ///   failures: 10
 ///   window: 30s
 ///   cooldown: 30s
+///   on_breaker_open: deliver
 /// enrichers:
 ///   - id: runbook_det
 ///     kind: detection
@@ -102,8 +103,8 @@ pub struct EnrichersFile {
     pub circuit_breaker: Option<CircuitBreakerFile>,
 
     /// How long a call to such an enricher may wait for a free call before
-    /// it fails with a timeout. Defaults to each enricher's own `timeout`.
-    /// The call then has its full `timeout`.
+    /// the result is delivered without it, with status `shed`. Defaults to
+    /// each enricher's own `timeout`. The call then has its full `timeout`.
     #[serde(default, with = "humantime_opt")]
     pub queue_timeout: Option<Duration>,
 
@@ -134,17 +135,41 @@ pub struct EnrichersFile {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CircuitBreakerFile {
-    /// Timeouts or fetch failures within `window` that open the breaker.
-    /// `0` turns the breakers off. Defaults to 10.
+    /// Unhealthy calls (upstream failures and slow successes) among the
+    /// recent calls that open the breaker, which also needs at least 20
+    /// recent calls and half of them unhealthy. `0` turns the breakers off.
+    /// Defaults to 10.
     #[serde(default)]
     pub failures: Option<u32>,
-    /// How far back failures count. Defaults to 30 seconds.
+    /// How far back calls count. Defaults to 30 seconds.
     #[serde(default, with = "humantime_opt")]
     pub window: Option<Duration>,
-    /// How long an open breaker fails calls fast before one probe call.
+    /// How long an open breaker skips calls before one probe call.
     /// Defaults to 30 seconds.
     #[serde(default, with = "humantime_opt")]
     pub cooldown: Option<Duration>,
+    /// What happens to a result whose enricher an open breaker skipped:
+    /// `deliver` it with status `skipped` (the default) or `drop` it.
+    #[serde(default)]
+    pub on_breaker_open: Option<OnBreakerOpenLabel>,
+}
+
+/// `on_breaker_open:` discriminator.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnBreakerOpenLabel {
+    #[default]
+    Deliver,
+    Drop,
+}
+
+impl From<OnBreakerOpenLabel> for crate::OnBreakerOpen {
+    fn from(label: OnBreakerOpenLabel) -> Self {
+        match label {
+            OnBreakerOpenLabel::Deliver => crate::OnBreakerOpen::Deliver,
+            OnBreakerOpenLabel::Drop => crate::OnBreakerOpen::Drop,
+        }
+    }
 }
 
 impl CircuitBreakerFile {
@@ -154,6 +179,10 @@ impl CircuitBreakerFile {
             failures: self.failures.unwrap_or(defaults.failures),
             window: self.window.unwrap_or(defaults.window),
             cooldown: self.cooldown.unwrap_or(defaults.cooldown),
+            on_open: self
+                .on_breaker_open
+                .map(Into::into)
+                .unwrap_or(defaults.on_open),
         };
         if config.failures > 0 && (config.window.is_zero() || config.cooldown.is_zero()) {
             return Err(EnrichersConfigError::InvalidValue {
@@ -2804,6 +2833,32 @@ enrichers:
         let unknown = "circuit_breaker:\n  threshold: 3\nenrichers: []\n";
         assert!(matches!(
             parse_enrichers_config(unknown),
+            Err(EnrichersConfigError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn on_breaker_open_is_read_and_defaults_to_deliver() {
+        let resolve = |yaml: &str| {
+            parse_enrichers_config(yaml)
+                .unwrap()
+                .circuit_breaker
+                .unwrap_or_default()
+                .resolve()
+                .unwrap()
+                .on_open
+        };
+        assert_eq!(resolve("enrichers: []\n"), crate::OnBreakerOpen::Deliver);
+        assert_eq!(
+            resolve("circuit_breaker:\n  on_breaker_open: deliver\nenrichers: []\n"),
+            crate::OnBreakerOpen::Deliver
+        );
+        assert_eq!(
+            resolve("circuit_breaker:\n  on_breaker_open: drop\nenrichers: []\n"),
+            crate::OnBreakerOpen::Drop
+        );
+        assert!(matches!(
+            parse_enrichers_config("circuit_breaker:\n  on_breaker_open: skip\nenrichers: []\n"),
             Err(EnrichersConfigError::Yaml(_))
         ));
     }

@@ -61,9 +61,12 @@ pub trait MetricsHook: Send + Sync {
 
     /// One enrichment call completed (success, skip, error, timeout, drop).
     /// `kind` is the enricher's declared kind (`detection` / `correlation`).
-    /// `status` is one of `success`, `skip`, `error`, `timeout`, `miss`, or
-    /// `drop`. A miss ([`EnrichErrorKind::Miss`](crate::EnrichErrorKind::Miss))
-    /// that is skipped or injected as `null` reports `miss`.
+    /// `status` is one of `success`, `skip`, `error`, `timeout`, `miss`,
+    /// `drop`, `skipped`, or `shed`. A miss
+    /// ([`EnrichErrorKind::Miss`](crate::EnrichErrorKind::Miss)) that is
+    /// skipped or injected as `null` reports `miss`. `skipped` is a call an
+    /// open circuit breaker did not make, and `shed` one that got no free
+    /// permit within the queue timeout.
     fn on_enrichment_completed(
         &self,
         _enricher_id: &str,
@@ -80,10 +83,14 @@ pub trait MetricsHook: Send + Sync {
     /// or failed to fetch within the failure cache TTL. The result still
     /// reports its usual `on_enrichment_completed` status.
     fn on_enrichment_short_circuit(&self, _enricher_id: &str) {}
-    /// An enricher's circuit breaker opened (`open`) after repeated timeouts
-    /// or fetch failures, or a failed probe kept it open, or a successful
+    /// An enricher's circuit breaker opened (`open`) after repeated upstream
+    /// failures or slow calls, or a failed probe kept it open, or a healthy
     /// probe closed it (`!open`).
     fn on_enrichment_circuit(&self, _enricher_id: &str, _open: bool) {}
+    /// A result was delivered without calling an enricher because no permit
+    /// came free within the queue timeout, or the daemon's sink could not
+    /// start enriching its batch in time.
+    fn on_enrichment_shed(&self, _enricher_id: &str) {}
     /// HTTP enrichment cache lookup hit a live entry.
     fn on_enrichment_http_cache_hit(&self, _enricher_id: &str) {}
     /// HTTP enrichment cache lookup missed (no entry).

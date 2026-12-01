@@ -285,6 +285,61 @@ async fn a_redirect_through_the_proxy_is_checked_per_hop() {
     assert_eq!(lines.lock().unwrap().len(), 1);
 }
 
+/// Accept and close connections on 127.0.0.1, counting them.
+fn counting_listener() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_err() {
+                break;
+            }
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (port, count)
+}
+
+#[tokio::test]
+async fn the_proxy_host_is_filtered_for_requests_that_do_not_go_through_it() {
+    let (origin, connections) = counting_listener();
+    let (proxy_port, lines) = forward_proxy(format!(
+        "HTTP/1.1 302 Found\r\nLocation: https://localhost:{origin}/taxii2/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+
+    let direct = TaxiiClient::new(through_proxy(
+        &format!("https://localhost:{origin}"),
+        proxy_port,
+    ))
+    .unwrap();
+    direct
+        .discover()
+        .await
+        .expect_err("direct request to the proxy host");
+
+    let redirected = TaxiiClient::new(through_proxy(
+        "http://taxii.rsigma-test.invalid",
+        proxy_port,
+    ))
+    .unwrap();
+    redirected
+        .discover()
+        .await
+        .expect_err("redirect to the proxy host");
+    assert_eq!(
+        lines.lock().unwrap().len(),
+        1,
+        "the redirect came through the proxy"
+    );
+    assert_eq!(
+        connections.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a request that does not go through the proxy reached a rejected address on its host"
+    );
+}
+
 async fn filtered_paths(server: &MockServer) -> Vec<String> {
     server
         .received_requests()

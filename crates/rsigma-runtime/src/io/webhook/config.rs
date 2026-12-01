@@ -657,9 +657,8 @@ fn build_one(
 ///
 /// The CA bundle is trusted in addition to the system roots; a client cert and
 /// key together enable mutual TLS. Egress filtering (SSRF defense) is preserved
-/// the same way as for the default client: the resolver and proxy routes
-/// from `egress_client_builder`, and a destination check before each request
-/// and redirect hop.
+/// the same way as for the default client: the clients of `EgressClient`,
+/// and a destination check before each request and redirect hop.
 fn build_tls_client(
     id: &str,
     tls: &WebhookTlsConfig,
@@ -679,36 +678,51 @@ fn build_tls_client(
     }
 
     ensure_crypto_provider();
-    let policy = crate::egress::default_egress_policy();
-    let routes = crate::egress::ProxyRoutes::from_env();
-    let mut builder = crate::egress::egress_client_builder(policy, &routes);
+    let ca = match &tls.ca {
+        Some(ca_path) => {
+            let pem = std::fs::read(ca_path)
+                .map_err(|e| err(format!("failed to read tls.ca '{ca_path}': {e}")))?;
+            Some(
+                reqwest::Certificate::from_pem(&pem)
+                    .map_err(|e| err(format!("invalid tls.ca PEM: {e}")))?,
+            )
+        }
+        None => None,
+    };
 
-    if let Some(ca_path) = &tls.ca {
-        let pem = std::fs::read(ca_path)
-            .map_err(|e| err(format!("failed to read tls.ca '{ca_path}': {e}")))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
-            .map_err(|e| err(format!("invalid tls.ca PEM: {e}")))?;
-        builder = builder.add_root_certificate(cert);
-    }
+    let identity = match (&tls.client_cert, &tls.client_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert = std::fs::read(cert_path)
+                .map_err(|e| err(format!("failed to read tls.client_cert '{cert_path}': {e}")))?;
+            let key = std::fs::read(key_path)
+                .map_err(|e| err(format!("failed to read tls.client_key '{key_path}': {e}")))?;
+            // reqwest's rustls identity wants a single PEM buffer of cert + key.
+            let mut pem = cert;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            Some(
+                reqwest::Identity::from_pem(&pem)
+                    .map_err(|e| err(format!("invalid client identity PEM: {e}")))?,
+            )
+        }
+        _ => None,
+    };
 
-    if let (Some(cert_path), Some(key_path)) = (&tls.client_cert, &tls.client_key) {
-        let cert = std::fs::read(cert_path)
-            .map_err(|e| err(format!("failed to read tls.client_cert '{cert_path}': {e}")))?;
-        let key = std::fs::read(key_path)
-            .map_err(|e| err(format!("failed to read tls.client_key '{key_path}': {e}")))?;
-        // reqwest's rustls identity wants a single PEM buffer of cert + key.
-        let mut pem = cert;
-        pem.push(b'\n');
-        pem.extend_from_slice(&key);
-        let identity = reqwest::Identity::from_pem(&pem)
-            .map_err(|e| err(format!("invalid client identity PEM: {e}")))?;
-        builder = builder.identity(identity);
-    }
-
-    builder
-        .build()
-        .map(|c| HttpEnricherClient::with_egress_policy(c, policy, routes))
-        .map_err(|e| err(format!("TLS client build failed: {e}")))
+    crate::egress::EgressClient::build(
+        crate::egress::default_egress_policy(),
+        &crate::egress::ProxyRoutes::from_env(),
+        |mut builder| {
+            if let Some(ca) = &ca {
+                builder = builder.add_root_certificate(ca.clone());
+            }
+            if let Some(identity) = &identity {
+                builder = builder.identity(identity.clone());
+            }
+            builder
+        },
+    )
+    .map(HttpEnricherClient::with_egress)
+    .map_err(|e| err(format!("TLS client build failed: {e}")))
 }
 
 /// Pin the process-default rustls `CryptoProvider` when more than one is in the

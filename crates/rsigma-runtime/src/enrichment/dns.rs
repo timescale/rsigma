@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::op::{Message, Query};
+use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{Name, RecordType};
 use hickory_resolver::{ResponseCache, TokioResolver, TtlConfig};
 use rsigma_eval::EvaluationResult;
@@ -591,6 +591,15 @@ impl DnsEnricher {
             }
             Err(NetError::Dns(DnsError::NoRecordsFound(_))) => QueryOutcome::Miss,
             Err(NetError::Timeout) => QueryOutcome::Error(EnrichErrorKind::Timeout),
+            // The nameserver answered; only SERVFAIL and REFUSED say it is
+            // unwell rather than that this query was wrong.
+            Err(NetError::Dns(DnsError::ResponseCode(code)))
+                if !matches!(code, ResponseCode::ServFail | ResponseCode::Refused) =>
+            {
+                QueryOutcome::Error(EnrichErrorKind::Rejected(
+                    NetError::Dns(DnsError::ResponseCode(code)).to_string(),
+                ))
+            }
             Err(e) => QueryOutcome::Error(EnrichErrorKind::Fetch(e.to_string())),
         }
     }
@@ -640,7 +649,7 @@ impl Enricher for DnsEnricher {
         let rendered = render_enricher_template(&self.key_template, result);
         let key = rendered.trim();
         if key.is_empty() {
-            return Err(self.error(EnrichErrorKind::Fetch(empty_key_message(
+            return Err(self.error(EnrichErrorKind::Rejected(empty_key_message(
                 &self.key_template,
             ))));
         }
@@ -1207,7 +1216,7 @@ mod tests {
         let mut result = detection_result("Host", serde_json::json!("host.example.com"));
         let err = e.enrich(&mut result).await.unwrap_err();
         assert!(
-            matches!(&err.kind, EnrichErrorKind::Fetch(m) if m.contains("key rendered empty")),
+            matches!(&err.kind, EnrichErrorKind::Rejected(m) if m.contains("key rendered empty")),
             "got {err}"
         );
     }

@@ -11,10 +11,7 @@ use super::file::parse_data;
 use super::{
     DEFAULT_SOURCE_TIMEOUT, MAX_SOURCE_RESPONSE_BYTES, ResolvedValue, SourceError, SourceErrorKind,
 };
-use crate::egress::{
-    EgressPolicy, ProxyRoutes, SendError, default_egress_policy, egress_client_builder,
-    send_checked,
-};
+use crate::egress::{EgressClient, ProxyRoutes, SendError, default_egress_policy, send_checked};
 
 /// Process-wide shared HTTP client for source fetches. Built lazily on first
 /// use and reused for every subsequent call so refresh storms (e.g. a
@@ -24,23 +21,23 @@ use crate::egress::{
 /// safe even when callers want different timeouts.
 static DEFAULT_HTTP_SOURCE_CLIENT: OnceLock<SourceClient> = OnceLock::new();
 
-/// The shared source client and the egress policy it was built with, so the
-/// per-request URL check uses the same policy as the client's resolver.
+/// The shared source clients, and the direct one handed out by
+/// [`shared_http_source_client`].
 struct SourceClient {
     client: Arc<reqwest::Client>,
-    policy: EgressPolicy,
-    routes: ProxyRoutes,
+    egress: EgressClient,
 }
 
 /// Return the process-wide HTTP client used by source resolution.
 ///
 /// The first call constructs the client; subsequent calls return the same
-/// `Arc<reqwest::Client>`. The client enforces the [`default_egress_policy`]
-/// on resolved hostnames, routes requests through the proxies the environment
-/// names, and follows no redirects; [`resolve_http`] checks each request's
-/// destination, and each redirect hop's, before sending, so a Sigma rule that points the
-/// daemon at a cloud metadata endpoint, by hostname or by IP literal, cannot
-/// exfiltrate IAM credentials.
+/// `Arc<reqwest::Client>`. The client connects straight to its destination,
+/// enforces the [`default_egress_policy`] on every resolved hostname, and
+/// follows no redirects. [`resolve_http`] sends through the proxy the
+/// environment names for a URL, when there is one, and checks each request's
+/// destination, and each redirect hop's, before sending, so a Sigma rule that
+/// points the daemon at a cloud metadata endpoint, by hostname or by IP
+/// literal, cannot exfiltrate IAM credentials.
 ///
 /// Errors building the client are surfaced as `SourceError` rather than
 /// panicking so callers can fail-soft on broken TLS setups instead of
@@ -53,20 +50,15 @@ fn shared_source_client() -> Result<&'static SourceClient, SourceError> {
     if let Some(client) = DEFAULT_HTTP_SOURCE_CLIENT.get() {
         return Ok(client);
     }
-    let policy = default_egress_policy();
-    let routes = ProxyRoutes::from_env();
-    let built = egress_client_builder(policy, &routes)
-        .build()
-        .map(Arc::new)
+    let egress = EgressClient::build(default_egress_policy(), &ProxyRoutes::from_env(), |b| b)
         .map_err(|e| SourceError {
             source_id: String::new(),
             kind: SourceErrorKind::Fetch(format!("failed to build HTTP client: {e}")),
         })?;
     // Other threads may have raced us; whichever insert wins is fine.
     Ok(DEFAULT_HTTP_SOURCE_CLIENT.get_or_init(|| SourceClient {
-        client: built,
-        policy,
-        routes,
+        client: Arc::new(egress.direct().clone()),
+        egress,
     }))
 }
 
@@ -113,11 +105,7 @@ where
     F: FnOnce(&str, Option<Instant>) -> Result<serde_json::Value, SourceError> + Send + 'static,
 {
     let timeout = timeout.unwrap_or(DEFAULT_SOURCE_TIMEOUT);
-    let SourceClient {
-        client,
-        policy,
-        routes,
-    } = shared_source_client()?;
+    let SourceClient { client, egress } = shared_source_client()?;
 
     // A request carrying a body defaults to POST when no method is given; a
     // bodyless request defaults to GET. An explicit method always wins.
@@ -147,7 +135,7 @@ where
             crate::egress::request_error(&e)
         )),
     })?;
-    let response = send_checked(client, request, *policy, routes)
+    let response = send_checked(egress, request)
         .await
         .map_err(|e: SendError| SourceError {
             source_id: String::new(),

@@ -13,10 +13,10 @@ use rsigma_eval::{
 use rsigma_parser::{CorrelationType, Level};
 
 use super::{
-    Admission, CircuitBreaker, CircuitBreakerConfig, EnrichError, EnrichErrorKind, Enricher,
-    EnricherKind, EnrichmentPipeline, OnError, ProbeGuard, Scope, TemplateEnricher, TemplateError,
-    empty_key_message, register_builtin, render_enricher_template, render_template,
-    render_webhook_body, validate_template_namespace,
+    Admission, CallHealth, CircuitBreaker, CircuitBreakerConfig, EnrichError, EnrichErrorKind,
+    Enricher, EnricherKind, EnrichmentPipeline, OnBreakerOpen, OnError, ProbeGuard, Scope,
+    SharedOutcome, TemplateEnricher, TemplateError, empty_key_message, register_builtin,
+    render_enricher_template, render_template, render_webhook_body, validate_template_namespace,
 };
 use crate::{
     EnricherResources, EnrichersFile, MetricsHook, NoopMetrics, SourceCache, build_enrichers_full,
@@ -1249,15 +1249,22 @@ async fn concurrent_runs_share_the_concurrency_bound() {
             results
         })
     });
+    let mut shed = 0;
     for run in runs.collect::<Vec<_>>() {
         let results = run.await.unwrap();
-        assert!(results[0].header.enrichments.as_ref().unwrap()["owner"].is_null());
+        let owner = &results[0].header.enrichments.as_ref().unwrap()["owner"];
+        if *owner == serde_json::json!({"status": "shed"}) {
+            shed += 1;
+        } else {
+            assert!(owner.is_null(), "{owner}");
+        }
     }
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         2,
-        "only two calls run at once; the others time out waiting for a permit"
+        "only two calls run at once; the others are shed waiting for a permit"
     );
+    assert_eq!(shed, 2);
     assert_eq!(
         started.elapsed(),
         timeout,
@@ -1332,11 +1339,11 @@ async fn a_follower_makes_the_call_when_the_leader_goes_away() {
     let super::Flight::Follower(rx) = in_flight.join([8u8; 32]) else {
         panic!("follows");
     };
-    guard.publish(Ok(Some(serde_json::json!(1))));
-    assert_eq!(
-        super::wait_for_leader(rx).await.unwrap().unwrap(),
-        Some(serde_json::json!(1))
-    );
+    guard.publish(SharedOutcome::Done(Some(serde_json::json!(1))));
+    assert!(matches!(
+        super::wait_for_leader(rx).await,
+        Some(SharedOutcome::Done(Some(v))) if v == serde_json::json!(1)
+    ));
 }
 
 #[tokio::test]
@@ -2095,56 +2102,338 @@ async fn a_dead_upstream_does_not_delay_detections_that_do_not_use_it() {
     assert!(started.elapsed() < Duration::from_secs(60));
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_breaker_lets_one_probe_through_after_the_cooldown() {
-    let breaker = CircuitBreaker::new(CircuitBreakerConfig {
-        failures: 2,
+fn breaker(failures: u32) -> CircuitBreaker {
+    CircuitBreaker::new(CircuitBreakerConfig {
+        failures,
         window: Duration::from_secs(10),
         cooldown: Duration::from_secs(30),
-    });
+        on_open: OnBreakerOpen::Deliver,
+    })
+}
+
+#[test]
+fn call_health_classes() {
+    let timeout = Duration::from_secs(4);
+    let err = |kind| {
+        Err(EnrichError {
+            enricher_id: "e".into(),
+            kind,
+        })
+    };
+    let fast = Duration::from_secs(1);
+    let slow = Duration::from_secs(3);
+    assert_eq!(CallHealth::of(&Ok(()), fast, timeout), CallHealth::Ok);
+    assert_eq!(CallHealth::of(&Ok(()), slow, timeout), CallHealth::Slow);
+    for kind in [
+        EnrichErrorKind::Timeout,
+        EnrichErrorKind::Fetch("HTTP 503".into()),
+    ] {
+        assert_eq!(
+            CallHealth::of(&err(kind), fast, timeout),
+            CallHealth::UpstreamFailure
+        );
+    }
+    for kind in [
+        EnrichErrorKind::Rejected("HTTP 404".into()),
+        EnrichErrorKind::Miss("none".into()),
+        EnrichErrorKind::Parse("JSON".into()),
+    ] {
+        assert_eq!(
+            CallHealth::of(&err(kind), slow, timeout),
+            CallHealth::RequestFailure
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_opens_on_a_majority_of_unhealthy_recent_calls() {
     let now = tokio::time::Instant::now();
-    assert!(matches!(breaker.admit(now), Admission::Call));
-    assert_eq!(breaker.record(true, false, now), None);
+    let b = breaker(10);
+    for _ in 0..19 {
+        assert_eq!(b.record(CallHealth::UpstreamFailure, false, now), None);
+    }
     assert_eq!(
-        breaker.record(true, false, now + Duration::from_secs(11)),
-        None,
-        "a failure outside the window does not count"
+        b.record(CallHealth::UpstreamFailure, false, now),
+        Some(true),
+        "20 calls, all unhealthy"
     );
-    let opened = now + Duration::from_secs(12);
-    assert_eq!(breaker.record(true, false, opened), Some(true));
-    assert!(matches!(breaker.admit(opened), Admission::Reject));
+
+    let b = breaker(10);
+    for _ in 0..30 {
+        assert_eq!(b.record(CallHealth::RequestFailure, false, now), None);
+    }
+    for _ in 0..29 {
+        assert_eq!(b.record(CallHealth::Slow, false, now), None);
+    }
+    assert_eq!(
+        b.record(CallHealth::Slow, false, now),
+        Some(true),
+        "30 healthy and 30 slow calls"
+    );
+
+    let b = breaker(10);
+    for i in 0..200 {
+        let health = if i % 3 == 0 {
+            CallHealth::UpstreamFailure
+        } else {
+            CallHealth::Ok
+        };
+        assert_eq!(b.record(health, false, now), None, "a third unhealthy");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_forgets_calls_outside_the_window_and_the_oldest_past_100() {
+    let now = tokio::time::Instant::now();
+    let b = breaker(10);
+    for _ in 0..19 {
+        b.record(CallHealth::UpstreamFailure, false, now);
+    }
+    assert_eq!(
+        b.record(
+            CallHealth::UpstreamFailure,
+            false,
+            now + Duration::from_secs(11)
+        ),
+        None,
+        "the earlier failures left the window"
+    );
+
+    let b = breaker(10);
+    for _ in 0..20 {
+        assert_eq!(b.record(CallHealth::Ok, false, now), None);
+    }
+    for _ in 0..40 {
+        assert_eq!(b.record(CallHealth::UpstreamFailure, false, now), None);
+        assert_eq!(b.record(CallHealth::Ok, false, now), None);
+    }
+    for _ in 0..100 {
+        assert_eq!(b.record(CallHealth::Ok, false, now), None);
+    }
+    for _ in 0..49 {
+        assert_eq!(
+            b.record(CallHealth::UpstreamFailure, false, now),
+            None,
+            "the earlier failures were pushed out by the healthy calls"
+        );
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, now),
+        Some(true)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_raises_the_unhealthy_calls_needed() {
+    let now = tokio::time::Instant::now();
+    let b = breaker(40);
+    for _ in 0..39 {
+        assert_eq!(b.record(CallHealth::UpstreamFailure, false, now), None);
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, now),
+        Some(true)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_lets_one_probe_through_after_the_cooldown() {
+    let b = breaker(10);
+    let opened = tokio::time::Instant::now();
+    for _ in 0..19 {
+        b.record(CallHealth::UpstreamFailure, false, opened);
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, opened),
+        Some(true)
+    );
+    assert!(matches!(b.admit(opened), Admission::Reject));
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, opened),
+        None,
+        "a call admitted before the breaker opened does not change it"
+    );
 
     let later = opened + Duration::from_secs(30);
-    assert!(matches!(breaker.admit(later), Admission::Probe));
+    assert!(matches!(b.admit(later), Admission::Probe));
     assert!(
-        matches!(breaker.admit(later), Admission::Reject),
+        matches!(b.admit(later), Admission::Reject),
         "one probe at a time"
     );
-    assert_eq!(breaker.record(true, true, later), Some(true));
-    assert!(matches!(breaker.admit(later), Admission::Reject));
+    assert_eq!(b.record(CallHealth::Slow, true, later), Some(true));
+    assert!(matches!(b.admit(later), Admission::Reject));
 
     let again = later + Duration::from_secs(30);
-    assert!(matches!(breaker.admit(again), Admission::Probe));
-    assert_eq!(breaker.record(false, true, again), Some(false));
-    assert!(matches!(breaker.admit(again), Admission::Call));
+    assert!(matches!(b.admit(again), Admission::Probe));
+    assert_eq!(
+        b.record(CallHealth::RequestFailure, true, again),
+        Some(false),
+        "a refused request means the upstream answers"
+    );
+    assert!(matches!(b.admit(again), Admission::Call));
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_abandoned_probe_frees_the_probe_slot() {
-    let breaker = CircuitBreaker::new(CircuitBreakerConfig {
-        failures: 1,
-        window: Duration::from_secs(10),
-        cooldown: Duration::from_secs(1),
-    });
+    let b = breaker(1);
     let now = tokio::time::Instant::now();
-    breaker.record(true, false, now);
-    let later = now + Duration::from_secs(1);
-    assert!(matches!(breaker.admit(later), Admission::Probe));
+    for _ in 0..20 {
+        b.record(CallHealth::UpstreamFailure, false, now);
+    }
+    let later = now + Duration::from_secs(30);
+    assert!(matches!(b.admit(later), Admission::Probe));
     drop(ProbeGuard {
-        breaker: &breaker,
+        breaker: &b,
         recorded: false,
     });
-    assert!(matches!(breaker.admit(later), Admission::Probe));
+    assert!(matches!(b.admit(later), Admission::Probe));
+}
+
+/// Succeeds for every key, after `delay`.
+struct DelayedUpstream {
+    delay: Duration,
+    timeout: Duration,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    on_error: OnError,
+}
+
+#[async_trait::async_trait]
+impl Enricher for DelayedUpstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        "delayed"
+    }
+    fn inject_field(&self) -> &str {
+        "owner"
+    }
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+    fn scope(&self) -> &Scope {
+        static SCOPE: std::sync::OnceLock<Scope> = std::sync::OnceLock::new();
+        SCOPE.get_or_init(Scope::default)
+    }
+    fn on_error(&self) -> OnError {
+        self.on_error
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        super::inject_enrichment(result, "owner", serde_json::json!(user_of(result)));
+        Ok(())
+    }
+}
+
+fn owner_of(result: &EvaluationResult) -> Option<&serde_json::Value> {
+    result.header.enrichments.as_ref()?.get("owner")
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_successes_open_the_breaker() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let timeout = Duration::from_secs(1);
+    let pipeline = EnrichmentPipeline::new(
+        vec![Box::new(DelayedUpstream {
+            delay: timeout * 9 / 10,
+            timeout,
+            calls: calls.clone(),
+            on_error: OnError::Null,
+        })],
+        16,
+    );
+    let mut owners = Vec::new();
+    for i in 0..30 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+        owners.push(owner_of(&results[0]).cloned());
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 20);
+    assert_eq!(owners[19], Some(serde_json::json!("user-19")));
+    assert_eq!(
+        owners[20],
+        Some(serde_json::json!({"status": "skipped"})),
+        "the open breaker skips the call and the result is delivered"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_out_the_queue_timeout_is_shed_not_failed() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let timeout = Duration::from_secs(1);
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(
+            vec![Box::new(DelayedUpstream {
+                delay: timeout / 4,
+                timeout,
+                calls: calls.clone(),
+                on_error: OnError::Drop,
+            })],
+            1,
+        )
+        .with_queue_timeout(Some(Duration::from_millis(100))),
+    );
+    let runs: Vec<_> = (0..2)
+        .map(|i| {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let mut results = vec![detection_for(&format!("user-{i}"))];
+                pipeline.run(&mut results).await;
+                results
+            })
+        })
+        .collect();
+    let mut owners = Vec::new();
+    for run in runs {
+        let results = run.await.unwrap();
+        assert_eq!(results.len(), 1, "a shed result is delivered, not dropped");
+        owners.push(owner_of(&results[0]).cloned().unwrap());
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    owners.sort_by_key(|o| o.to_string());
+    assert_eq!(
+        owners,
+        [
+            serde_json::json!("user-0"),
+            serde_json::json!({"status": "shed"})
+        ]
+    );
+}
+
+#[test]
+fn shed_marks_every_enricher_that_applies() {
+    let template =
+        |id: &str, kind| -> Box<dyn Enricher> { Box::new(template_enricher(id, kind, id, "x")) };
+    let pipeline = EnrichmentPipeline::new(
+        vec![
+            template("det", EnricherKind::Detection),
+            template("cor", EnricherKind::Correlation),
+        ],
+        4,
+    );
+    let mut results = vec![detection_result(), correlation_result()];
+    assert!(pipeline.applies_to(&results[0]));
+    pipeline.shed(&mut results, Duration::ZERO);
+    let shed = serde_json::json!({"status": "shed"});
+    let det = results[0].header.enrichments.as_ref().unwrap();
+    assert_eq!(det.get("det"), Some(&shed));
+    assert_eq!(det.get("cor"), None);
+    let cor = results[1].header.enrichments.as_ref().unwrap();
+    assert_eq!(cor.get("cor"), Some(&shed));
+
+    let scoped = EnrichmentPipeline::new(
+        vec![Box::new(DeadUpstream {
+            id: "dead",
+            calls: Arc::default(),
+            scope: Scope::new(vec!["other-rule".into()], vec![], vec![]).unwrap(),
+        })],
+        4,
+    );
+    assert!(!scoped.applies_to(&detection_result()));
 }
 
 #[tokio::test(start_paused = true)]
