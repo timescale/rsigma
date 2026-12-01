@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### PostgreSQL conversion survives extreme numbers, bounds regex and field reference work, checks template placement, and keeps every view and helper apart
+### PostgreSQL conversion survives extreme numbers, bounds regex and field reference work, checks template placement, and keeps every view and helper apart (#848)
 
 Reading a JSONB number past the `float8` range scaled it by 2^1075 before testing for an infinity, which overflows `numeric` for magnitudes near its 10^131072 limit, so one such event failed the whole detection query with "value overflows numeric format". The infinity test now runs first, and the text of an infinite number is spelled out as `Infinity` or `-Infinity` instead of cast through `numeric`, which has no infinity before PostgreSQL 14. The PostgreSQL engine workflow now runs a test with numbers at the `numeric` limits on PostgreSQL 12, 16, and 18.
 
