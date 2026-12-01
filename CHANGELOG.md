@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Enrichment circuit breakers judge the upstream, slow enrichment no longer holds up delivery, and proxy hosts are filtered for direct requests
+### Enrichment circuit breakers judge the upstream, slow enrichment no longer holds up delivery, and proxy hosts are filtered for direct requests (#850)
 
 Enrichment: an enricher's circuit breaker counted every fetch failure, including an HTTP 4xx and a command's non-zero exit, and opened after 10 within 30 seconds. Detections whose lookups fail on their own (unknown hashes, crafted keys) could therefore switch an enricher off for every other detection, and while it was open each call failed under `on_error`, so `on_error: drop` dropped every detection that used it. The breaker now sorts each call into a health class: timeouts, connection errors, HTTP 5xx, 408, and 429, DNS SERVFAIL and REFUSED, and successes slower than half the timeout are unhealthy, and everything else is healthy. It opens when the last 100 calls within `window` number at least 20, with at least `failures` of them and half of them unhealthy. An open breaker skips the call without applying `on_error`: the detection carries `{"status": "skipped"}` under the enricher's `inject_field` and is delivered, or dropped with the new `circuit_breaker.on_breaker_open: drop` (default `deliver`).
 
