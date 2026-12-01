@@ -61,7 +61,7 @@ Verified against the LynxDB backend's golden tests at [`crates/rsigma-convert/sr
 | `contains`, `startswith`, `endswith` | `field=*"value"*`, `field="value"*`, `field=*"value"` | `match(field, "(?i)value")`, anchored with `^` or `$` |
 | Wildcards `*` and `?` | `field="pre"*`, with the literal quoted and the wildcards outside the quotes | `.*` and `.` in the `match()` regex |
 | Case-sensitive (`cased` modifier) | | `match(field, "^Value$")` (no `(?i)`) |
-| Regex (`re` modifier) | | `match(field, "pattern")`; the `i`, `m`, and `s` flags are prepended as an inline group, such as `(?i)pattern`. LynxDB's RE2 refuses a repetition count above 1000, also as a product of nested counts, so a longer count is rewritten into a sequence of repetitions that each fit and match the same strings. {{ added "unreleased" }} |
+| Regex (`re` modifier) | | `match(field, "pattern")`; the `i`, `m`, and `s` flags are prepended as an inline group, such as `(?i)pattern`. LynxDB's RE2 refuses a repetition count above 1000, also as a product of nested counts, so a longer count is rewritten into a sequence of repetitions that each fit and match the same strings. {{ added "unreleased" }} The rewritten repetitions of one pattern may total at most 64 KiB; a rule past that fails conversion with a regex error naming the repetition, instead of expanding a count near 2^32 into gigabytes. {{ added "unreleased" }} |
 | CIDR (`cidr` modifier) | | `cidrmatch("cidr", field)` |
 | Numeric equality | `field=4688` | `coalesce(tonumber(field)=4688, false)` |
 | `lt`, `lte`, `gt`, `gte` | | `coalesce(tonumber(field)>1000, false)` |

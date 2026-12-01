@@ -38,7 +38,7 @@ Every Sigma modifier is translated to a native PostgreSQL construct. The mapping
 | `startswith` | `"field" ILIKE 'value%'` |
 | `endswith` | `"field" ILIKE '%value'` |
 | `cased` (any of the above) | switches `ILIKE` to `LIKE` (case-sensitive); a plain `cased` equality renders as `"field" = 'value'` |
-| `re` | `"field" ~ 'pattern'` (case-sensitive, as the Sigma specification requires); `~*` with `\|i`. `\|m` adds the `(?w)` embedded option so `^` and `$` match at line breaks, merged into a leading options group such as `(?i)` because PostgreSQL reads only one. PostgreSQL's `.` matches a line break even without `\|s`, so a regex can over-match a multi-line value but never misses one. {{ added "0.24.0" }} PostgreSQL refuses a repetition bound above 255 (`RE_DUP_MAX`), so a longer count is rewritten into nested repetitions that match the same strings: `.{1000,}` becomes `(?:(?:.){255}){3}(?:.){235}(?:.)*` and `[^\\]{1,256}` becomes `(?:[^\\]){1}(?:[^\\]){0,255}`. {{ added "unreleased" }} |
+| `re` | `"field" ~ 'pattern'` (case-sensitive, as the Sigma specification requires); `~*` with `\|i`. `\|m` adds the `(?w)` embedded option so `^` and `$` match at line breaks, merged into a leading options group such as `(?i)` because PostgreSQL reads only one. PostgreSQL's `.` matches a line break even without `\|s`, so a regex can over-match a multi-line value but never misses one. {{ added "0.24.0" }} PostgreSQL refuses a repetition bound above 255 (`RE_DUP_MAX`), so a longer count is rewritten into nested repetitions that match the same strings: `.{1000,}` becomes `(?:(?:.){255}){3}(?:.){235}(?:.)*` and `[^\\]{1,256}` becomes `(?:[^\\]){1}(?:[^\\]){0,255}`. {{ added "unreleased" }} The rewritten repetitions of one pattern may total at most 64 KiB, and nested counts may multiply to at most 65536, past which PostgreSQL refuses the pattern as too complex anyway; a rule past either limit fails conversion with a regex error naming the repetition, instead of expanding a count near 2^32 into gigabytes. {{ added "unreleased" }} |
 | `cidr` | `(CASE WHEN ("field")::text ~ '^address$' THEN ("field")::inet END) <<= 'value'::cidr`, where `address` is a pattern for an IPv4 or IPv6 address of the network's family. The value is cast only when it is such an address, so a value such as `-`, which Windows logs for a missing address, does not match instead of failing the whole query, as in the rsigma engine. In columns mode the address may carry a mask, as an `inet` column's text does. |
 | `exists: true` | `"field" IS NOT NULL`; `data->'field' IS NOT NULL` in [JSONB mode](#jsonb-mode), where a dotted path tests whether the [path walk](#dotted-paths) reaches a value {{ added "unreleased" }} |
 | `exists: false` | `"field" IS NULL`; `data->'field' IS NULL` in [JSONB mode](#jsonb-mode), with the same path walk for a dotted path {{ added "unreleased" }} |
@@ -46,7 +46,7 @@ Every Sigma modifier is translated to a native PostgreSQL construct. The mapping
 | boolean | `"field" = true`; in JSONB mode a JSON boolean, the strings `true`, `1`, and `yes` (or `false`, `0`, and `no`) in any case, and the numbers 1 and 0 match, as in the evaluator {{ added "unreleased" }} |
 | `all` | values combined with `AND` instead of the default `OR` |
 | `fieldref` | Every value of the field against every value of the other field, as the evaluator compares them: the scalars of an array at any depth, numbers and booleans as text, nulls and objects skipped. Two single strings compare directly, as `lower((data->>'field')) = lower((data->>'other'))` (without `lower()` under `cased`); anything else takes an `EXISTS` over the values of both fields. Columns are read through `to_jsonb`, so columns of different types compare as text. See [Field references](#field-references). {{ added "unreleased" }} |
-| `fieldref` with `contains` | The same shape with `strpos(a, b) > 0`; `startswith` uses `strpos(a, b) = 1` and `endswith` uses `right(a, char_length(b)) = b`. `\|cased` drops the `lower()` calls. `%` and `_` in the referenced value stay literal. {{ added "0.23.0" }} |
+| `fieldref` with `contains` | The same shape with `strpos(a, b) > 0`; `startswith` uses `strpos(a, b) = 1` and `endswith` uses `right(a, char_length(b)) = b`. `\|cased` drops the `lower()` calls. `%` and `_` in the referenced value stay literal. {{ added "0.23.0" }} Only the first 1024 scalar values of each field are compared; see [Field references](#field-references). {{ added "unreleased" }} |
 | `neq` | `("field" ILIKE 'value') IS NOT TRUE`, which also matches when the field is missing or null. A list negates the whole item: `("field" ILIKE 'a' OR "field" ILIKE 'b') IS NOT TRUE`. {{ added "0.24.0" }} |
 | `fieldref` with `neq` | `(<fieldref>) IS NOT TRUE`, which matches when no value of the field equals a value of the other field, or when either field is missing or has no values. {{ added "unreleased" }} |
 | `null` value | `"field" IS NULL` |
@@ -83,6 +83,8 @@ The rule title and ID render for where the template places them, always on one l
 - In a dollar-quoted constant (`$$...$$`), as is. A value holding `$` fails conversion.
 - Anywhere else the text would read as SQL, so conversion fails with `InvalidQueryTemplate`.
 
+`{query}` and `{table}` must be in SQL code: in a string constant, a quoted identifier, or a comment, the generated SQL's own constants would end the template's and a rule value could read as SQL, so conversion fails with `InvalidQueryTemplate`. The template is read past each substituted value the way PostgreSQL reads the value, and the rendered query is read again from the start: a value whose first or last character joins the template text next to it into one token fails conversion, such as `*` after a `/` in a block comment, which opens a nested comment, `/` after a `*`, which ends it, or a title that completes a `$tag$` delimiter with the template's `$` characters. {{ added "unreleased" }}
+
 [`hunt run`](../../cli/hunt/run.md) refuses rules whose pipeline sets a template. {{ added "unreleased" }}
 
 ## Output formats
@@ -107,6 +109,8 @@ Wraps each rule's query in `CREATE OR REPLACE VIEW sigma_<sanitized-id> AS SELEC
 CREATE OR REPLACE VIEW sigma_8b1d8c97_5b3a_4d77_9b48_7c5f7c8b1a2a AS
     SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'
 ```
+
+The view of a rule's second and later conditions (a `condition` list) ends in `_1`, `_2`, and so on, so each condition keeps its own view. A name longer than the 63 bytes PostgreSQL keeps would be truncated into the name of another rule's view, so it keeps its first 46 bytes and ends in 16 hex digits of a SHA-256 of the whole name. The same names apply to `continuous_aggregate`. {{ added "unreleased" }}
 
 Useful for dashboards: each rule becomes a named view that Grafana, Superset, or any SQL client can query without parsing rsigma's SQL. Combine with a CI pipeline that runs `backend convert -f view ... > views.sql` and `psql -f views.sql` to keep the database in sync with the rule repo.
 
@@ -136,10 +140,12 @@ CREATE MATERIALIZED VIEW sigma_9d2e7c48_4a3b_4f99_93c9_1c5f7c8b1a2a
 
 TimescaleDB refreshes the aggregate in the background; your dashboards query the materialized result instead of the raw hypertable.
 
-TimescaleDB refuses CTEs and subqueries in a continuous aggregate, which the array-aware predicates of [JSONB mode](#jsonb-mode), [dotted paths](#dotted-paths), [field references](#field-references), array blocks, and [array columns](#array-columns) need. In this format each such predicate moves into an `IMMUTABLE` SQL function emitted before the view and named after it (`sigma_<id>_p0`, `sigma_<id>_p1`, and so on). The view calls it with the JSONB column, or with `to_jsonb` of each column the predicate reads, and the string arm of a top-level field stays in the view. The function body is dollar-quoted with a tag that does not occur in it. {{ added "unreleased" }}
+TimescaleDB refuses CTEs and subqueries in a continuous aggregate, which the array-aware predicates of [JSONB mode](#jsonb-mode), [dotted paths](#dotted-paths), [field references](#field-references), array blocks, and [array columns](#array-columns) need. In this format each such predicate moves into an `IMMUTABLE` SQL function emitted before the view. The view calls it with the JSONB column, or with `to_jsonb` of each column the predicate reads, and the string arm of a top-level field stays in the view. The function body is dollar-quoted with a tag that does not occur in it. {{ added "unreleased" }}
+
+A function's name is the first 40 bytes of the view name and 16 hex digits of a SHA-256 over the rule's ID (or title), the condition's index, the function's parameters, and its body. Two functions share a name only when they have the same definition, so `CREATE OR REPLACE FUNCTION` never changes the function of another view, even when two rules' view names sanitize or truncate to the same text. A predicate repeated in one query becomes one function, and a name recorded with a different body fails conversion. {{ added "unreleased" }}
 
 ```sql
-CREATE OR REPLACE FUNCTION sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b40_p0(data jsonb) RETURNS boolean
+CREATE OR REPLACE FUNCTION sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b_<16 hex digits>(data jsonb) RETURNS boolean
     LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $sigma_p0$ SELECT EXISTS (WITH RECURSIVE ...) $sigma_p0$;
 
 CREATE MATERIALIZED VIEW sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b40
@@ -149,7 +155,7 @@ CREATE MATERIALIZED VIEW sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b40
     WHERE (((jsonb_typeof(data->'CommandLine') = 'string' AND data->>'CommandLine' ILIKE '%whoami%')
         OR (jsonb_typeof(data->'CommandLine') = 'number' AND <digits of an i64 integer> ILIKE '%whoami%'))
         OR (<any other number, a boolean, or an array>
-            AND sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b40_p0(data)))
+            AND sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b_<16 hex digits>(data)))
     GROUP BY time_bucket('1 hour', time), data->>'User'
     WITH NO DATA
 ```
@@ -277,7 +283,7 @@ PostgreSQL returns a scalar itself for `scalar -> 0`, where the evaluator finds 
 
 {{ added "unreleased" }}
 
-Numeric comparisons read each value the way the evaluator reads it. A JSON integer in the `i64` range, and a string of decimal digits in that range, compare exactly. Any other JSON number, and a string in Rust's `f64` grammar (`1.5`, `.5`, `12.`, `1e3`, and `inf` or `infinity` in any case), compares as a `float8`. Magnitudes past the `float8` range saturate to an infinity or to zero as Rust does, where a plain cast would fail the query, and so does an exponent of five or more digits. `NaN` never matches, and a string longer than 1001 characters is not read as a number, so the casts cannot overflow. An integer literal compares against a float exactly, through the float's floor, since a `float8` to `numeric` cast keeps only 15 digits. A float literal compares against the value as an `f64`, with equality within `f64::EPSILON`, as the evaluator does.
+Numeric comparisons read each value the way the evaluator reads it. A JSON integer in the `i64` range, and a string of decimal digits in that range, compare exactly. Any other JSON number, and a string in Rust's `f64` grammar (`1.5`, `.5`, `12.`, `1e3`, and `inf` or `infinity` in any case), compares as a `float8`. Magnitudes past the `float8` range saturate to an infinity or to zero as Rust does, where a plain cast would fail the query, and so does an exponent of five or more digits. The test for an infinity runs before any arithmetic, so JSONB numbers up to the `numeric` limits of about 10^131072 and 10^-16383 read without the overflow error that would fail the whole query. {{ added "unreleased" }} `NaN` never matches, and a string longer than 1001 characters is not read as a number, so the casts cannot overflow. An integer literal compares against a float exactly, through the float's floor, since a `float8` to `numeric` cast keeps only 15 digits. A float literal compares against the value as an `f64`, with equality within `f64::EPSILON`, as the evaluator does.
 
 A JSON integer in the `i64` range compared with integer literals does not need the subquery: it compares as `numeric` (`(data->'ProcessId')::numeric > 1000`), a list of equalities as one `IN` list, and other values take the candidates below. {{ added "unreleased" }}
 
@@ -287,7 +293,7 @@ A JSON integer in the `i64` range compared with integer literals does not need t
   ELSE COALESCE((CASE WHEN __sigma_s.f IS NULL THEN NULL ... WHEN floor(__sigma_s.f)::bigint > 1000 THEN 1 ... END) > 0, false) END)
 ```
 
-A number matches string values as the evaluator prints it: an `i64` integer in decimal, and any other number as its `f64` value in the shortest round-trip digits without an exponent, so `1.0` reads as `1`, `1e300` as `1` followed by 300 zeros, and `1.5e-7` as `0.00000015`. The text reads the `float8` output, those shortest round-trip digits from PostgreSQL 12 on while `extra_float_digits` is positive (the default), as `numeric`, which drops the exponent. JSONB stores numbers as `numeric`, so it keeps an exponent-form integer such as `9.007199254740993e15` exact and reads `-0.0` as 0, and the evaluator reads JSON numbers the same way.
+A number matches string values as the evaluator prints it: an `i64` integer in decimal, and any other number as its `f64` value in the shortest round-trip digits without an exponent, so `1.0` reads as `1`, `1e300` as `1` followed by 300 zeros, and `1.5e-7` as `0.00000015`. The text reads the `float8` output, those shortest round-trip digits from PostgreSQL 12 on while `extra_float_digits` is positive (the default), as `numeric`, which drops the exponent. JSONB stores numbers as `numeric`, so it keeps an exponent-form integer such as `9.007199254740993e15` exact and reads `-0.0` as 0, and the evaluator reads JSON numbers the same way. A number past the `float8` range reads as `Infinity` or `-Infinity`, spelled out rather than cast through `numeric`, which has no infinity before PostgreSQL 14. {{ added "unreleased" }}
 
 Each path segment is validated against `^@?[A-Za-z_][A-Za-z0-9_$]*(-[A-Za-z0-9_$]+)*$` before insertion, which admits identifiers, hyphenated names such as `cs-method` and `c-uri`, and `@timestamp`; malformed and empty segments fail conversion. {{ added "unreleased" }} See [Security Hardening](../security.md#sql-injection-prevention).
 
@@ -336,10 +342,14 @@ A `fieldref` collects the values of both fields the way the value matchers do an
 (CASE WHEN jsonb_typeof(data->'Image') = 'string' AND jsonb_typeof(data->'ParentImage') = 'string'
   THEN lower((data->>'Image')) = lower((data->>'ParentImage'))
   ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (...), __sigma_b_c(v) AS (...)
-    SELECT 1 FROM __sigma_a_c AS __sigma_a_r CROSS JOIN LATERAL (SELECT lower(<text of __sigma_a_r.v>) AS t) AS __sigma_a_s,
-      __sigma_b_c AS __sigma_b_r CROSS JOIN LATERAL (SELECT lower(<text of __sigma_b_r.v>) AS t) AS __sigma_b_s
-    WHERE <both are scalars> AND __sigma_a_s.t = __sigma_b_s.t) END)
+    SELECT __sigma_a_s.t FROM __sigma_a_c AS __sigma_a_r CROSS JOIN LATERAL (SELECT lower(<text of __sigma_a_r.v>) AS t) AS __sigma_a_s
+      WHERE <__sigma_a_r.v is a scalar>
+    INTERSECT
+    SELECT __sigma_b_s.t FROM __sigma_b_c AS __sigma_b_r CROSS JOIN LATERAL (SELECT lower(<text of __sigma_b_r.v>) AS t) AS __sigma_b_s
+      WHERE <__sigma_b_r.v is a scalar>) END)
 ```
+
+Equality intersects the two sets of texts, which PostgreSQL does by hashing or sorting, so its work grows with the number of values rather than the number of pairs. A substring operator (`contains`, `startswith`, `endswith`) has to test pairs, so each side is limited to its first 1024 scalar values (`LIMIT 1024`), which bounds the work at about a million comparisons per row. A match on a value past the first 1024 of either field is not found, where the evaluator compares every value. {{ added "unreleased" }}
 
 Two arrays match when they share a value, and a scalar matches an array that holds it, on either side. Two empty arrays, two nulls, and two equal objects do not match, and `cased` compares text, so `5` equals `"5"`. In column mode each column is read through `to_jsonb("column")`, so `text`, numeric, `jsonb`, and array columns compare by the same rules. A field-to-field comparison cannot use an index, so its cost is per row and grows with the number of values on each side.
 

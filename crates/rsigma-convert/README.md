@@ -385,7 +385,7 @@ data->'actor'->'detail'->>'alternateId'
 
 This matches the nested traversal behavior of the evaluation engine (`rsigma-eval`), which splits dotted field names on `.` and walks into nested JSON objects.
 
-Value matchers and `fieldref` match the way the evaluator does: a field holding an array matches when any scalar in it matches, a dotted path that crosses arrays visits every element, a key equal to the whole dotted path wins, and numbers and booleans match string values as the evaluator prints them. String values keep the `->>` predicate shown above, and other values are tested through an `EXISTS` over the field's values. In `continuous_aggregate` output, predicates that need a subquery move into `IMMUTABLE` helper functions emitted before the view, since TimescaleDB refuses subqueries in a continuous aggregate.
+Value matchers and `fieldref` match the way the evaluator does: a field holding an array matches when any scalar in it matches, a dotted path that crosses arrays visits every element, a key equal to the whole dotted path wins, and numbers and booleans match string values as the evaluator prints them. String values keep the `->>` predicate shown above, and other values are tested through an `EXISTS` over the field's values. In `continuous_aggregate` output, predicates that need a subquery move into `IMMUTABLE` helper functions emitted before the view, since TimescaleDB refuses subqueries in a continuous aggregate. Each helper's name ends in a hash of its definition, so no statement replaces another view's helper. A `fieldref` with `contains`, `startswith`, or `endswith` compares at most the first 1024 scalar values of each field, which bounds the work per row.
 
 ```bash
 # Convert rules with JSONB field access against a "data" column
