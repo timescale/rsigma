@@ -825,8 +825,10 @@ pub(crate) struct EnginePartial {
     /// event fields at match time: `allow`, `warn` (default), or `reject`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_placeholders: Option<String>,
-    /// Steps one runtime placeholder match may take before it stops and
-    /// does not match (default 1000000).
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// fieldref comparisons; one that runs out is undecided, and an
+    /// undecided rule fires with evaluation undecided_budget (default
+    /// 1000000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_placeholder_budget: Option<u64>,
     /// Cross-rule Aho-Corasick pre-filter. Ignored unless built with `daachorse-index`.
@@ -1341,8 +1343,10 @@ pub(crate) struct EvalPartial {
     /// (`--runtime-placeholders`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_placeholders: Option<String>,
-    /// Steps one runtime placeholder match may take before it stops and
-    /// does not match (`--runtime-placeholder-budget`, default 1000000).
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// fieldref comparisons; one that runs out is undecided, and an
+    /// undecided rule fires with evaluation undecided_budget
+    /// (`--runtime-placeholder-budget`, default 1000000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_placeholder_budget: Option<u64>,
     /// Finding wire shape: `native` or `ocsf` (`--finding-format`).

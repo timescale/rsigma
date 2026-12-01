@@ -205,6 +205,8 @@ Each match prints one JSON `EvaluationResult` on stdout. Detection and correlati
 
 `matched_selections` lists, once each, the selections whose match decides the condition, and `matched_fields` comes from those selections only. A selection that matched but did not make the rule fire is left out: `(s1 and s2) or s3` firing on `s3` reports only `s3` even when `s1` matched, and `a and not b` never reports `b`. {{ added "0.25.0" }}
 
+A detection also carries `"evaluation": "undecided_budget"` when the rule fired because its `expand` or `fieldref` comparisons ran out of the [runtime placeholder budget](../reference/modifiers.md#runtime-placeholder-budget) before they could decide its condition, or a filter's. The field is absent from every decided detection. {{ added "unreleased" }}
+
 ### Including the event body
 
 `--include-event` embeds the full event JSON in every match. Useful for forensic timelines; it also bloats output:

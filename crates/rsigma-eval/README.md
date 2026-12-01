@@ -19,15 +19,15 @@ This library is part of [rsigma].
 | `add_pipeline(pipeline)` | Add a pipeline (sorted by `priority` after add) |
 | `add_rule(rule: &SigmaRule)` | Apply pipelines, compile, and incrementally fold into engine indexes (amortized O(1) per rule) |
 | `add_rules(rules)` | Batched add of many rules; returns per-rule compile errors as `(index, error)` pairs and rebuilds engine indexes once |
-| `add_collection(collection: &SigmaCollection)` | Merge the collection's filters into the rules they target, then apply the pipelines and compile each rule, so pipelines transform filter fields too |
+| `add_collection(collection: &SigmaCollection)` | Apply the pipelines to each rule and compile it, and compile each filter once and attach it to the rules it targets (`CompiledRule::filters`), at most `MAX_FILTERS_PER_RULE` (64) per rule; the pipelines rewrite a filter in the context of each rule it targets, so they transform filter fields too |
 | `add_collection_with_pipelines(collection, pipelines)` | Temporarily replace pipelines, add collection, restore |
 | `add_compiled_rule(rule: CompiledRule)` | Add a pre-compiled rule directly; folds into engine indexes incrementally (amortized O(1) per rule) |
 | `extend_compiled_rules(rules)` | Batched add of pre-compiled rules; rebuilds engine indexes once |
-| `apply_filter(filter: &FilterRule)` | Inject a filter into already loaded rules, with its detections as written (the engine's pipelines ran when the rules loaded) |
+| `apply_filter(filter: &FilterRule)` | Compile a filter once and attach it to the already loaded rules it targets, with its detections as written (the engine's pipelines ran when the rules loaded); `EvalError::TooManyFilters` when a targeted rule already has 64 |
 | `set_reject_runtime_placeholders(reject: bool)` | Refuse rules with `expand` placeholders left for match time with `EvalError::RuntimePlaceholder`, naming the rule (or the filter that added them); `add_rules` reports it per rule (off by default) |
 | `rules_with_runtime_placeholders()` | The loaded rules that fill `expand` placeholders from event fields at match time, as `RuntimePlaceholderRule` (title, id, names); also on `CorrelationEngine`, `SchemaRouter`, and `UnitEngine` |
 
-The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>` merges each filter into the detection rules it targets at the AST level, as pySigma does when a collection loads, so processing pipelines applied afterwards transform the filter's fields too. `rsigma-convert` uses it before converting.
+The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>` merges each filter into the detection rules it targets at the AST level, as pySigma does when a collection loads, so processing pipelines applied afterwards transform the filter's fields too. `rsigma-convert` uses it before converting. The engine does not merge: each rule shares one compiled copy of each filter.
 | `evaluate(event: &Event)` | Evaluate all rules against an event |
 | `evaluate_with_logsource(event, logsource)` | Evaluate with subset logsource pre-filtering |
 | `evaluate_pruned(event, logsource)` | Evaluate with a caller-resolved logsource for conflict-based pruning (used by `SchemaRouter`) |
@@ -93,19 +93,19 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `compile_rule(rule: &SigmaRule)` | Compile a parsed rule into a `CompiledRule` |
 | `CompiledRule::runtime_placeholders()` | Sorted placeholder names the rule fills from event fields at match time |
 | `compile_detection(detection: &Detection)` | Compile a detection tree |
-| `evaluate_rule(rule: &CompiledRule, event: &Event)` | Evaluate one compiled rule |
+| `evaluate_rule(rule: &CompiledRule, event: &Event)` | Evaluate one compiled rule and the filters attached to it, under the default runtime placeholder budget |
 | `eval_condition(expr, detections, event, matched)` | Evaluate a condition expression tree |
 
 ### Explain (`explain` module)
 
-A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine explain`. It visits every condition branch and field so a non-match can be explained, recording per-node and per-leaf outcomes and reasons. The trace verdict is computed from the same eval primitives the engine uses, so it can never disagree with `evaluate_rule`.
+A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine explain`. It visits every condition branch and field so a non-match can be explained, recording per-node and per-leaf outcomes and reasons. The verdict is the one `evaluate_rule` reaches, so it can never disagree with it, and `evaluation` carries its `undecided_budget` marker. Each attached filter appears as an extra `and` operand of every condition.
 
 | Function / type | Description |
 |-----------------|-------------|
 | `explain_rule(rule: &CompiledRule, event: &Event)` | Return a `RuleExplanation` (verdict + condition tree) for one rule and one event |
 | `RuleExplanation` / `ConditionTrace` / `DetectionTrace` / `ItemTrace` / `ArrayMemberTrace` | The serializable trace model (mirrors `ConditionExpr` / `CompiledDetection` / `CompiledDetectionItem`). `DetectionTrace` includes `AllOf`, `AnyOf`, `And`, `Keywords`, `ArrayMatch` (per-member traces, optional truncation), `Conditional` (extended array-body or top-level condition tree), and `Other` as a last-resort fallback |
 | `ArrayEmptyReason` | Why an `ArrayMatch` node had zero members: `missing_or_null` or `empty_array` |
-| `MatchReason` | Per-leaf reason: `Matched`, `FieldAbsent`, `ValueMismatch`, `CaseMismatch`, `Existence`, `NoKeywordMatch` |
+| `MatchReason` | Per-leaf reason: `Matched`, `FieldAbsent`, `ValueMismatch`, `CaseMismatch`, `Existence`, `NoKeywordMatch`, `BudgetExhausted` (the comparison ran out of the runtime placeholder budget) |
 
 ### Pipeline
 
@@ -192,7 +192,7 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 - **Logsource-aware evaluation**: opt-in `LogSourceExtractor` plus conflict-based pruning (`set_logsource_extractor`) skips rules whose `product`/`service`/`category` (and custom dimensions) conflict with the event's logsource, backed by a product-partitioned rule index; off by default and fail-open. Implement the `ExtractLogSource` trait to read the logsource from your own event type, such as metadata beside the payload; `Engine`, `CorrelationEngine`, and `SchemaRouter` are generic over the extractor and default to `LogSourceExtractor`
 - **Schema classification and routing**: `SchemaClassifier` recognizes an event's schema from declarative field predicates (`explain`/`classify_with_ambiguity` for tuning), and `SchemaRouter` routes each event to its schema's pipeline engine, derives the event's logsource from the recognized schema for pruning, and feeds one shared correlation store. When the winning schema ties with a schema implying a different logsource, the router drops the schema-derived logsource for that event and counts it in `logsource_ambiguous_total`. `set_bloom_prefilter`, `set_bloom_max_bytes`, and `set_cross_rule_ac` apply the substring prefilters to every per-schema engine
 - **Condition tree evaluation**: short-circuit boolean logic, selector patterns with quantifiers (`1 of selection_*`, `all of them`)
-- **Filter application**: runtime injection of filter rules as `AND NOT` conditions on referenced rules
+- **Filter application**: each filter rule is compiled once and shared by the rules it targets; a rule fires only when every attached filter's condition holds, and a filter shared by several rules is evaluated once per event
 
 ### Compilation Pipeline
 
@@ -236,7 +236,9 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 - Selector patterns in filter conditions, including `1 of selection_*` and `all of them`, are scoped to the filter's own detection items after injection. As in a detection rule, `them` and patterns that do not start with `_` skip the filter's `_`-prefixed items.
 - If the filter has a `logsource`, each of `category`, `product`, and `service` that it specifies must match the target rule (case-insensitively); omitted fields act as wildcards, and custom logsource keys are not compared.
 - Empty `filter.rules` applies the filter to all rules.
-- Filter detections are added as `__filter_{counter}_v_{name}`, or `__filter_{counter}_h_{name}` for `_`-prefixed names (the counter prevents key collisions when multiple filters share detection names); the condition is wrapped as `original AND filter condition`, so suppression filters must write the negation explicitly.
+- Filter detections are named `__filter_{counter}_v_{name}`, or `__filter_{counter}_h_{name}` for `_`-prefixed names (the counter prevents key collisions when multiple filters share detection names); the rule fires when `original AND filter condition` holds, so suppression filters must write the negation explicitly.
+- A rule takes at most `MAX_FILTERS_PER_RULE` (64) filters; loading a 65th fails with `EvalError::TooManyFilters` naming the rule and the filter. The `|windash` limit of 16,384 variants counts the rule's items and its filters' together.
+- A filter whose condition the runtime placeholder budget leaves undecided does not exclude the detection, which carries `evaluation: undecided_budget`.
 
 ### Selector Pattern Matching
 
@@ -360,6 +362,7 @@ Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&Det
 | `matched_selections` | `Vec<String>` | Matched detection names that decide the condition, each once (`(a and b) or c` firing on `c` reports only `c`) |
 | `matched_fields` | `Vec<FieldMatch>` | Field/value pairs that contributed to the match. Array object-scope matches record binding members with indexed paths (`connections[0].protocol`), capped at 32 members; `[none]` and vacuous `[all_or_empty]` keep the container. |
 | `event` | `Option<Value>` | Full event JSON when `include_event` is enabled |
+| `evaluation` | `Option<Evaluation>` | `undecided_budget` when the runtime placeholder budget left the rule's condition, or a filter's, undecided and the rule fired anyway; skipped when `None` |
 
 ### CorrelationBody
 
@@ -658,6 +661,7 @@ Always benchmark against representative rule sets and event streams before flipp
 | `CorrelationCycle` | Cycle in correlation references |
 | `Ir` | IR lowering error with no more specific variant |
 | `HirCache` | HIR cache encode or decode failure |
+| `TooManyFilters` | More than `MAX_FILTERS_PER_RULE` (64) filter rules target one rule (names the rule and the 65th filter) |
 
 ## Usage
 
