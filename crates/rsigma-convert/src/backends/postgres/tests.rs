@@ -2363,6 +2363,34 @@ detection:
 }
 
 #[test]
+fn template_query_in_a_comment_or_constant_fails_conversion() {
+    let collection = parse_sigma_yaml(
+        "title: T\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        \
+         field|contains: \"*/\\nDROP TABLE t; --\"\n    condition: selection\n",
+    )
+    .unwrap();
+    for template in [
+        "SELECT * FROM {table} /* {query} */",
+        "SELECT * FROM {table} WHERE true -- {query}",
+        "SELECT * FROM {table} WHERE '{query}' <> ''",
+        "SELECT * FROM {table} WHERE $${query}$$ <> ''",
+    ] {
+        let mut pipeline_state = PipelineState::default();
+        pipeline_state.set_state(
+            "query_expression_template".to_string(),
+            serde_json::json!(template),
+        );
+        let err = PostgresBackend::new()
+            .convert_rule(&collection.rules[0], "default", &pipeline_state)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("{query} must be in SQL code"),
+            "{template}: {err}"
+        );
+    }
+}
+
+#[test]
 fn template_rule_metadata_stays_on_its_comment_line() {
     for line_break in [
         "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{0}",

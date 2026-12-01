@@ -151,11 +151,102 @@ fn metadata(placeholder: &str, value: &str, ctx: &Context) -> Result<String> {
     }
 }
 
+/// Render generated SQL, which only SQL code can hold: anywhere else its
+/// own string constants would end the template's and its rule values would
+/// read as SQL.
+fn sql(placeholder: &str, value: &str, ctx: &Context) -> Result<String> {
+    if *ctx != Context::Code {
+        return Err(ConvertError::InvalidQueryTemplate {
+            placeholder: placeholder.to_string(),
+            reason: format!(
+                "{{{placeholder}}} must be in SQL code, outside any string constant, quoted \
+                 identifier, or comment"
+            ),
+        });
+    }
+    Ok(value.to_string())
+}
+
+/// Consume `text` from `ctx`, returning the context and the last character
+/// after it.
+fn lex(text: &str, mut ctx: Context, mut prev: Option<char>) -> (Context, Option<char>) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (len, next) = step(&ctx, rest, prev);
+        let token = &rest[..len.min(rest.len())];
+        prev = token.chars().last().or(prev);
+        ctx = next;
+        rest = &rest[token.len()..];
+    }
+    (ctx, prev)
+}
+
+/// A substituted value: its bytes in the output, its placeholder, and the
+/// context it was rendered for.
+struct Insertion<'a> {
+    start: usize,
+    end: usize,
+    placeholder: &'a str,
+    ctx: Context,
+    /// Generated SQL, whose own tokens may change the context inside it.
+    sql: bool,
+}
+
+/// Check that each value in `out` reads the way it was rendered: lexing the
+/// whole output puts its first and last bytes at token edges in the context
+/// it was rendered for, and keeps a metadata value in that context
+/// throughout. A value fails when its edge characters join the template text
+/// next to it into one token, such as `/` and `*` into a comment delimiter,
+/// or `$`, a tag, and `$` into the end of a dollar-quoted constant.
+fn verify(out: &str, insertions: &[Insertion<'_>]) -> Result<()> {
+    let mut edges = vec![(0, Context::Code)];
+    let (mut ctx, mut prev, mut pos) = (Context::Code, None, 0);
+    while pos < out.len() {
+        let rest = &out[pos..];
+        let (len, next) = step(&ctx, rest, prev);
+        let token = &rest[..len.min(rest.len())];
+        prev = token.chars().last();
+        pos += token.len();
+        ctx = next;
+        edges.push((pos, ctx.clone()));
+    }
+    let at = |offset: usize| edges.binary_search_by_key(&offset, |(o, _)| *o).ok();
+    for ins in insertions {
+        let holds = match (at(ins.start), at(ins.end)) {
+            (Some(first), Some(last)) => {
+                edges[first].1 == ins.ctx
+                    && edges[last].1 == ins.ctx
+                    && (ins.sql || edges[first..=last].iter().all(|(_, c)| *c == ins.ctx))
+            }
+            _ => false,
+        };
+        if !holds {
+            let reason = match ins.ctx {
+                Context::BlockComment(_) => {
+                    "the value's first or last character forms /* or */ with the template text \
+                     next to it, which would change where the block comment ends"
+                }
+                _ => {
+                    "the value joins the template text next to it into one token, which would \
+                     change how the template reads"
+                }
+            };
+            return Err(ConvertError::InvalidQueryTemplate {
+                placeholder: ins.placeholder.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Substitute `{query}`, `{table}`, `{rule.title}`, and `{rule.id}` in
 /// `template` in one pass, as [`crate::backend::render_query_template`] does,
-/// with the rule metadata rendered for its place in the template.
+/// with the rule metadata rendered for its place in the template, then check
+/// that every value reads in the output the way it was rendered.
 pub(super) fn render(template: &str, query: &str, table: &str, rule: &SigmaRule) -> Result<String> {
     let mut out = String::with_capacity(template.len() + query.len());
+    let mut insertions = Vec::new();
     let mut ctx = Context::Code;
     let mut prev = None;
     let mut rest = template;
@@ -166,8 +257,8 @@ pub(super) fn render(template: &str, query: &str, table: &str, rule: &SigmaRule)
         {
             let name = &rest[1..end];
             let value = match name {
-                "query" => Some(query.to_string()),
-                "table" => Some(table.to_string()),
+                "query" => Some(sql(name, query, &ctx)?),
+                "table" => Some(sql(name, table, &ctx)?),
                 "rule.title" => Some(metadata(name, &rule.title, &ctx)?),
                 "rule.id" => rule
                     .id
@@ -177,10 +268,16 @@ pub(super) fn render(template: &str, query: &str, table: &str, rule: &SigmaRule)
                 _ => None,
             };
             if let Some(value) = value {
-                if let Some(last) = value.chars().last() {
-                    prev = Some(last);
-                }
+                let start = out.len();
                 out.push_str(&value);
+                insertions.push(Insertion {
+                    start,
+                    end: out.len(),
+                    placeholder: name,
+                    ctx: ctx.clone(),
+                    sql: matches!(name, "query" | "table"),
+                });
+                (ctx, prev) = lex(&value, ctx, prev);
                 rest = &rest[end + 1..];
                 continue;
             }
@@ -192,5 +289,6 @@ pub(super) fn render(template: &str, query: &str, table: &str, rule: &SigmaRule)
         ctx = next;
         rest = &rest[token.len()..];
     }
+    verify(&out, &insertions)?;
     Ok(out)
 }

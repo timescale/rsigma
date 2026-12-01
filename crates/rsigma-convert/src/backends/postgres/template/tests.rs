@@ -32,11 +32,146 @@ fn rejected(template: &str, title: &str) -> String {
     }
 }
 
+/// The reason `render` refuses `template` with `query` as the query.
+fn refused(template: &str, query: &str, placeholder: &str) -> String {
+    match render(template, query, "t", &rule("x", Some("i"))) {
+        Err(ConvertError::InvalidQueryTemplate {
+            placeholder: p,
+            reason,
+        }) => {
+            assert_eq!(p, placeholder, "{template}");
+            reason
+        }
+        other => panic!("expected InvalidQueryTemplate for {template}, got {other:?}"),
+    }
+}
+
 #[test]
-fn query_and_table_substitute_anywhere() {
+fn query_and_table_substitute_in_code() {
     assert_eq!(
-        rendered("SELECT * FROM {table} WHERE {query} -- {table}", "x"),
-        "SELECT * FROM t WHERE q -- t"
+        rendered("SELECT * FROM {table} WHERE {query} -- note", "x"),
+        "SELECT * FROM t WHERE q -- note"
+    );
+}
+
+#[test]
+fn query_and_table_outside_code_are_rejected() {
+    for template in [
+        "SELECT 1 -- {query}",
+        "SELECT 1 /* {query} */",
+        "SELECT '{query}'",
+        "SELECT E'{query}'",
+        "SELECT \"{query}\"",
+        "SELECT $${query}$$",
+        "SELECT $q${query}$q$",
+    ] {
+        let reason = refused(template, "x = 'a'", "query");
+        assert!(
+            reason.contains("must be in SQL code"),
+            "{template}: {reason}"
+        );
+        let reason = refused(&template.replace("query", "table"), "q", "table");
+        assert!(
+            reason.contains("must be in SQL code"),
+            "{template}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn a_rule_value_cannot_end_a_comment_around_the_query() {
+    // The query holds the value in a string constant, which a comment
+    // around it would not read as one.
+    let query = "\"CommandLine\" ILIKE '%*/\nDROP TABLE t; --%'";
+    let reason = refused("SELECT * FROM t /* {query} */", query, "query");
+    assert!(reason.contains("must be in SQL code"), "{reason}");
+    assert_eq!(
+        render(
+            "SELECT * FROM {table} WHERE {query}",
+            query,
+            "t",
+            &rule("x", None)
+        )
+        .unwrap(),
+        format!("SELECT * FROM t WHERE {query}")
+    );
+}
+
+#[test]
+fn the_context_after_the_query_is_read_from_the_query() {
+    // The query's constant holds `/*` and `'`, which do not open a comment
+    // or a constant after it.
+    assert_eq!(
+        render(
+            "SELECT {query}, '{rule.title}'",
+            "a = '/*' AND b = 'it''s'",
+            "t",
+            &rule("x'y", None)
+        )
+        .unwrap(),
+        "SELECT a = '/*' AND b = 'it''s', 'x''y'"
+    );
+    // A query that leaves a constant open would put the metadata after it
+    // in code, where the template reads a constant.
+    let reason = refused("SELECT {query}', '{rule.title}'", "a = 'b", "query");
+    assert!(reason.contains("next to it"), "{reason}");
+}
+
+#[test]
+fn block_comment_rejects_values_that_form_a_delimiter_with_the_template() {
+    for (template, title) in [
+        // `/` and `*` open a nested comment that swallows the closing `*/`.
+        ("/* a /{rule.title} */ SELECT 1", "* b"),
+        ("/* {rule.title}* b */ SELECT 1", "a /"),
+        // `*` and `/` close the comment early.
+        ("/* a *{rule.title} b */ SELECT 1", "/ x"),
+        ("/* {rule.title}/ DROP TABLE t; -- */ SELECT 1", "x *"),
+    ] {
+        let reason = rejected(template, title);
+        assert!(reason.contains("block comment"), "{template}: {reason}");
+    }
+    assert_eq!(
+        rendered("/* {rule.title} */ SELECT 1", "*a / b*"),
+        "/* *a / b* */ SELECT 1"
+    );
+    assert_eq!(
+        rendered("/* a /{rule.title} */ SELECT 1", "b *"),
+        "/* a /b * */ SELECT 1"
+    );
+}
+
+#[test]
+fn metadata_cannot_complete_a_dollar_quote_delimiter() {
+    // `$` + `x` + `$` would end `$x$` and put the id after it in code.
+    let reason = rejected("SELECT $x$ a ${rule.title}$ {rule.id} $x$", "x");
+    assert!(reason.contains("next to it"), "{reason}");
+    assert_eq!(
+        rendered("SELECT $x$ a ${rule.title}$ {rule.id} $x$", "y"),
+        "SELECT $x$ a $y$ i $x$"
+    );
+}
+
+#[test]
+fn adjacent_metadata_cannot_form_a_delimiter() {
+    let reason = match render(
+        "/* {rule.title}{rule.id} */ SELECT 1",
+        "q",
+        "t",
+        &rule("a *", Some("/ b")),
+    ) {
+        Err(ConvertError::InvalidQueryTemplate { reason, .. }) => reason,
+        other => panic!("expected InvalidQueryTemplate, got {other:?}"),
+    };
+    assert!(reason.contains("block comment"), "{reason}");
+}
+
+#[test]
+fn a_title_with_a_comment_end_and_a_line_break_stays_in_its_comment() {
+    let reason = rejected("/* {rule.title} */ SELECT 1", "x */\nDROP TABLE t; --");
+    assert!(reason.contains("block comment"), "{reason}");
+    assert_eq!(
+        rendered("-- {rule.title}\nSELECT 1", "x */\nDROP TABLE t; --"),
+        "-- x */ DROP TABLE t; --\nSELECT 1"
     );
 }
 
