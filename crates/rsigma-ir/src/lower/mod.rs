@@ -39,10 +39,15 @@ pub struct LowerOptions {
     pub permissive_placeholders: bool,
 }
 
+/// A `|windash` budget rejection, carried as the parser's error for it.
+fn windash_budget(message: String) -> IrError {
+    IrError::Parser(rsigma_parser::SigmaParserError::WindashBudget(message))
+}
+
 /// Lower a single parsed `SigmaRule` into its HIR form.
 pub fn lower_rule(rule: &SigmaRule, opts: &LowerOptions) -> Result<IrRule> {
     check_windash_budget(&rule.detection)
-        .map_err(|e| IrError::WindashBudget(format!("rule '{}': {e}", rule.title)))?;
+        .map_err(|e| windash_budget(format!("rule '{}': {e}", rule.title)))?;
     let mut detections = HashMap::new();
     for (name, detection) in &rule.detection.named {
         detections.insert(name.clone(), lower_detection(detection, opts)?);
@@ -80,9 +85,9 @@ pub fn lower_conditions(section: &Detections) -> Result<Vec<IrCondition>> {
 
 /// Lower a parsed detection into `IrDetection`.
 pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrDetection> {
-    let total = check_detection_windash_budget(detection).map_err(IrError::WindashBudget)?;
+    let total = check_detection_windash_budget(detection).map_err(windash_budget)?;
     if total > MAX_WINDASH_VARIANTS_PER_RULE {
-        return Err(IrError::WindashBudget(format!(
+        return Err(windash_budget(format!(
             "|windash expands the detection into {total} variants, more than the limit of \
              {MAX_WINDASH_VARIANTS_PER_RULE} for one rule"
         )));
@@ -183,7 +188,7 @@ fn lower_detection_in(
 
 /// Lower a detection item — absorbs modifier interpretation.
 pub fn lower_detection_item(item: &DetectionItem, opts: &LowerOptions) -> Result<IrDetectionItem> {
-    check_item_windash_budget(item).map_err(IrError::WindashBudget)?;
+    check_item_windash_budget(item).map_err(windash_budget)?;
     lower_item(item, opts, false)
 }
 
@@ -375,7 +380,7 @@ pub fn lower_correlation(corr: &CorrelationRule) -> Result<IrCorrelation> {
 /// Lower a filter rule into `IrFilter`.
 pub fn lower_filter(filter: &FilterRule, opts: &LowerOptions) -> Result<IrFilter> {
     check_windash_budget(&filter.detection)
-        .map_err(|e| IrError::WindashBudget(format!("filter '{}': {e}", filter.title)))?;
+        .map_err(|e| windash_budget(format!("filter '{}': {e}", filter.title)))?;
     let mut detections = HashMap::new();
     for (name, detection) in &filter.detection.named {
         detections.insert(name.clone(), lower_detection(detection, opts)?);

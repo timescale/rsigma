@@ -14,7 +14,8 @@ use libfuzzer_sys::fuzz_target;
 use rsigma_eval::event::JsonEvent;
 use rsigma_eval::{Engine, EvalError};
 use rsigma_parser::{
-    DiagnosticKind, LintRule, SigmaParserErrorKind, lint_yaml_str, parse_sigma_yaml,
+    DiagnosticKind, LintRule, SigmaParserError, SigmaParserErrorKind, lint_yaml_str,
+    parse_sigma_yaml,
 };
 use serde_json::json;
 
@@ -53,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = engine.evaluate(&JsonEvent::borrow(&event));
             }
             Err(error) => assert!(
-                !matches!(error, EvalError::WindashBudget(_)),
+                !matches!(error, EvalError::Parser(SigmaParserError::WindashBudget(_))),
                 "a parsed rule hit the budget when compiling: {error}"
             ),
         }
