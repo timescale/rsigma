@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Command enricher argv checks read shell, csh, and perl option groups and container `exec` options the way those programs do
+### Command enricher argv checks read shell, csh, and perl option groups and container `exec` options the way those programs do (#842)
 
 The `command` enricher's argv check read a value-taking letter inside a shell's option group as taking the rest of the group. bash, dash, and busybox ash take its value from the next argument instead, so in `bash -euoc pipefail SCRIPT`, `bash -Oc extglob SCRIPT`, and `sh -oc errexit SCRIPT` the check saw no `-c` and let a `${detection.*}` or `${correlation.*}` reference into the script. A lone `-` or `+` before the script (`bash -c - SCRIPT`) was read as the script itself, leaving SCRIPT as `$0`, and `zsh --emulate sh -c SCRIPT` and every other long option a shell does not have were read as flags. The check now follows each shell's own reading: bash, dash, and ash take `-o` and `-O` values from the arguments after the group in order; zsh, yash, ksh93, and mksh take them from the rest of the group, and ksh93 and mksh skip one that starts with `-` or `+`; a lone `-` ends the options, and a lone `+` ends them in zsh and the ksh family and is skipped by the others; and `+s` turns reading the script from stdin off again. `sh`, `ash`, and `ksh` name several shells, so a reference is accepted there only where every one of them takes data. A shell's long options are limited to the ones bash and zsh document, and any other is unknown.
 
