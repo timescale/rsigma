@@ -37,9 +37,7 @@ use super::{
     inject_enrichment, render_enricher_template, render_enricher_template_json,
     render_enricher_template_url, sanitize_header_value,
 };
-use crate::egress::{
-    EgressPolicy, ProxyRoutes, default_egress_policy, egress_client_builder, send_checked,
-};
+use crate::egress::{EgressClient, ProxyRoutes, default_egress_policy, send_checked};
 use crate::metrics::{MetricsHook, NoopMetrics};
 use crate::sources::MAX_SOURCE_RESPONSE_BYTES;
 
@@ -92,9 +90,9 @@ pub struct HttpEnricher {
 #[derive(Clone)]
 pub struct HttpEnricherClient {
     client: Arc<reqwest::Client>,
-    /// Policy and proxies the client was built with, applied to each request's
-    /// destination and redirect hop before it is sent.
-    egress: Option<(EgressPolicy, ProxyRoutes)>,
+    /// The clients requests leave by when an egress policy applies: each
+    /// request's destination and redirect hop is checked before it is sent.
+    egress: Option<Arc<EgressClient>>,
 }
 
 impl HttpEnricherClient {
@@ -110,17 +108,12 @@ impl HttpEnricherClient {
             egress: None,
         }
     }
-    /// Wrap a client built by [`egress_client_builder`] for `policy` and
-    /// `routes`, so each request's destination and redirect hop is checked
-    /// against `policy` before it is sent.
-    pub(crate) fn with_egress_policy(
-        client: reqwest::Client,
-        policy: EgressPolicy,
-        routes: ProxyRoutes,
-    ) -> Self {
+    /// Wrap the clients of `egress`, so each request's destination and
+    /// redirect hop is checked against its policy before it is sent.
+    pub(crate) fn with_egress(egress: EgressClient) -> Self {
         Self {
-            client: Arc::new(client),
-            egress: Some((policy, routes)),
+            client: Arc::new(egress.direct().clone()),
+            egress: Some(Arc::new(egress)),
         }
     }
     /// Access the inner client. Crate-private so external code goes
@@ -134,7 +127,7 @@ impl HttpEnricherClient {
         request: reqwest::Request,
     ) -> Result<reqwest::Response, crate::egress::SendError> {
         match &self.egress {
-            Some((policy, routes)) => send_checked(&self.client, request, *policy, routes).await,
+            Some(egress) => send_checked(egress, request).await,
             None => self
                 .client
                 .execute(request)
@@ -155,11 +148,8 @@ impl HttpEnricherClient {
 /// refused when its host resolves here to a denied address, and each redirect
 /// hop is checked the same way before it is followed.
 pub fn build_default_http_client() -> Result<HttpEnricherClient, String> {
-    let policy = default_egress_policy();
-    let routes = ProxyRoutes::from_env();
-    egress_client_builder(policy, &routes)
-        .build()
-        .map(|c| HttpEnricherClient::with_egress_policy(c, policy, routes))
+    EgressClient::build(default_egress_policy(), &ProxyRoutes::from_env(), |b| b)
+        .map(HttpEnricherClient::with_egress)
         .map_err(|e| format!("reqwest client build failed: {e}"))
 }
 

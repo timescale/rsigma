@@ -514,36 +514,42 @@ impl tonic::codegen::Service<http::Uri> for EgressConnector {
 fn build_http_client(
     tls: Option<&OtlpClientTls>,
 ) -> Result<crate::enrichment::HttpEnricherClient, RuntimeError> {
-    let policy = crate::egress::default_egress_policy();
-    let routes = crate::egress::ProxyRoutes::from_env();
-    let finish = |builder: reqwest::ClientBuilder| {
-        builder
-            .build()
-            .map(|c| {
-                crate::enrichment::HttpEnricherClient::with_egress_policy(c, policy, routes.clone())
-            })
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))
+    let io_error = |e: reqwest::Error| RuntimeError::Io(std::io::Error::other(e));
+    let ca = tls
+        .and_then(|tls| tls.ca_pem.as_ref())
+        .map(|ca| reqwest::Certificate::from_pem(ca))
+        .transpose()
+        .map_err(io_error)?;
+    let identity = match tls {
+        Some(OtlpClientTls {
+            client_cert_pem: Some(cert),
+            client_key_pem: Some(key),
+            ..
+        }) => {
+            // reqwest's rustls identity wants a single PEM buffer of cert + key.
+            let mut pem = cert.clone();
+            pem.push(b'\n');
+            pem.extend_from_slice(key);
+            Some(reqwest::Identity::from_pem(&pem).map_err(io_error)?)
+        }
+        _ => None,
     };
-    let mut builder =
-        crate::egress::egress_client_builder(policy, &routes).connect_timeout(CONNECT_TIMEOUT);
-    let Some(tls) = tls else {
-        return finish(builder);
-    };
-    if let Some(ca) = &tls.ca_pem {
-        let cert = reqwest::Certificate::from_pem(ca)
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
-        builder = builder.add_root_certificate(cert);
-    }
-    if let (Some(cert), Some(key)) = (&tls.client_cert_pem, &tls.client_key_pem) {
-        // reqwest's rustls identity wants a single PEM buffer of cert + key.
-        let mut pem = cert.clone();
-        pem.push(b'\n');
-        pem.extend_from_slice(key);
-        let identity = reqwest::Identity::from_pem(&pem)
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
-        builder = builder.identity(identity);
-    }
-    finish(builder)
+    crate::egress::EgressClient::build(
+        crate::egress::default_egress_policy(),
+        &crate::egress::ProxyRoutes::from_env(),
+        |mut builder| {
+            builder = builder.connect_timeout(CONNECT_TIMEOUT);
+            if let Some(ca) = &ca {
+                builder = builder.add_root_certificate(ca.clone());
+            }
+            if let Some(identity) = &identity {
+                builder = builder.identity(identity.clone());
+            }
+            builder
+        },
+    )
+    .map(crate::enrichment::HttpEnricherClient::with_egress)
+    .map_err(io_error)
 }
 
 /// Build the OTLP/gRPC client TLS config: custom CA (or bundled webpki roots),

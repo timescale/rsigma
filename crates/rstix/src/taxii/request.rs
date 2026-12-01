@@ -23,6 +23,9 @@ use super::{TaxiiAuthProvider, TaxiiEnvelope};
 
 pub(crate) struct TaxiiHttp {
     pub client: reqwest::Client,
+    /// The client for requests that go through a proxy, when an address
+    /// filter is installed and proxies are configured.
+    pub proxied: Option<reqwest::Client>,
     pub user_agent: String,
     pub auth: Option<Arc<dyn TaxiiAuthProvider>>,
     pub retry: RetryPolicy,
@@ -100,8 +103,11 @@ impl TaxiiHttp {
             }
             self.prefetch_dane(&url).await?;
 
-            let mut builder = self
-                .client
+            let client = match &self.proxied {
+                Some(proxied) if self.routes.proxy_for(&url).is_some() => proxied,
+                _ => &self.client,
+            };
+            let mut builder = client
                 .request(method.clone(), url.clone())
                 .header(reqwest::header::ACCEPT, accept)
                 .header(reqwest::header::USER_AGENT, &self.user_agent);

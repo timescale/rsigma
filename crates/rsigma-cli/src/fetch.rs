@@ -60,13 +60,35 @@ mod http {
 
     /// Resolves hostnames and keeps only the addresses `policy` permits, so
     /// the connection goes to an address that passed the check even when DNS
-    /// answers differently on a second lookup. A configured proxy's own host
-    /// is resolved without filtering.
+    /// answers differently on a second lookup. Only the proxy the request
+    /// goes through, when it goes through one, is resolved without
+    /// filtering, and only for its own host and port.
     #[derive(Debug)]
     struct EgressResolver {
         policy: EgressPolicy,
-        routes: ProxyRoutes,
+        /// Host and port of the proxy this request goes through.
+        proxy: Option<(String, u16)>,
         inner: DefaultResolver,
+    }
+
+    fn normalize_host(host: &str) -> String {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    impl EgressResolver {
+        fn is_proxy(&self, uri: &Uri) -> bool {
+            let Some((host, port)) = &self.proxy else {
+                return false;
+            };
+            let uri_port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+                Some("https") => 443,
+                _ => 80,
+            });
+            uri.host().is_some_and(|h| normalize_host(h) == *host) && uri_port == *port
+        }
     }
 
     impl Resolver for EgressResolver {
@@ -77,10 +99,7 @@ mod http {
             timeout: NextTimeout,
         ) -> Result<ResolvedSocketAddrs, ureq::Error> {
             let resolved = self.inner.resolve(uri, config, timeout)?;
-            if uri
-                .host()
-                .is_some_and(|host| self.routes.is_proxy_host(host))
-            {
+            if self.is_proxy(uri) {
                 return Ok(resolved);
             }
             let mut permitted = self.inner.empty();
@@ -116,12 +135,22 @@ mod http {
             policy
                 .check_destination_blocking(current.as_str(), routes)
                 .map_err(|denial| denial.to_string())?;
-            let proxy = match routes.proxy_for(current.as_str()) {
+            let proxy_url = routes.proxy_for(current.as_str());
+            let proxy = match &proxy_url {
                 Some(proxy) => Some(
-                    ureq::Proxy::new(&proxy).map_err(|error| format!("invalid proxy: {error}"))?,
+                    ureq::Proxy::new(proxy).map_err(|error| format!("invalid proxy: {error}"))?,
                 ),
                 None => None,
             };
+            let proxy_target = proxy_url
+                .as_deref()
+                .and_then(|proxy| url::Url::parse(proxy).ok())
+                .and_then(|proxy| {
+                    Some((
+                        normalize_host(proxy.host_str()?),
+                        proxy.port_or_known_default()?,
+                    ))
+                });
             let config = ureq::Agent::config_builder()
                 .max_redirects(0)
                 .http_status_as_error(false)
@@ -132,7 +161,7 @@ mod http {
                 DefaultConnector::new(),
                 EgressResolver {
                     policy,
-                    routes: routes.clone(),
+                    proxy: proxy_target,
                     inner: DefaultResolver::default(),
                 },
             );
@@ -338,6 +367,51 @@ mod http {
                     "GET /next HTTP/1.1",
                 ]
             );
+        }
+
+        /// Accept and close connections on 127.0.0.1, counting them.
+        fn counting_listener() -> (u16, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let counter = connections.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stream.is_err() {
+                        break;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            (port, connections)
+        }
+
+        #[test]
+        fn filters_the_proxy_host_for_requests_that_do_not_go_through_it() {
+            let strict = EgressPolicy::default().with_block_loopback(true);
+            let (origin, connections) = counting_listener();
+            let (proxy, requests) =
+                forward_proxy(vec![redirect(&format!("https://localhost:{origin}/"))]);
+            let routes = ProxyRoutes::new(Some(&proxy), None, None);
+
+            let direct =
+                get_text(&format!("https://localhost:{origin}/"), strict, &routes).unwrap_err();
+            assert!(direct.contains("loopback address"), "{direct}");
+
+            let redirected =
+                get_text("http://feed.rsigma-test.invalid/", strict, &routes).unwrap_err();
+            assert!(redirected.contains("loopback address"), "{redirected}");
+            assert_eq!(requests.lock().unwrap().len(), 2, "CONNECT and GET");
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                0,
+                "a request that does not go through the proxy reached a denied address on its host"
+            );
+
+            let (proxy, _) = forward_proxy(vec![ok("payload")]);
+            let routes = ProxyRoutes::new(Some(&proxy), None, None);
+            let body = get_text("http://feed.rsigma-test.invalid/", strict, &routes).unwrap();
+            assert_eq!(body, "payload");
         }
 
         #[test]

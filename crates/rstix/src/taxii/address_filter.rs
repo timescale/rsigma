@@ -6,8 +6,11 @@
 //! metadata service is treated as the address it stands for, and a request
 //! that goes through a proxy is refused when its host resolves here to a
 //! rejected address, since the proxy, not this host, picks the address it
-//! connects to. Requests go through the proxies [`ProxyRoutes`] names, and
-//! the proxies' own hosts are never filtered.
+//! connects to. Requests go through the proxies [`ProxyRoutes`] names. A
+//! proxied request leaves by a client that connects only to the proxies and
+//! resolves their hosts without filtering ([`ProxyHostResolver`]); a request
+//! that goes straight to its destination, the proxy's host included, has
+//! every address it resolves to filtered ([`FilteringResolver`]).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -109,6 +112,10 @@ impl ProxyRoutes {
         Some(configured.cloned().unwrap_or(chosen))
     }
 
+    pub(crate) fn has_proxies(&self) -> bool {
+        !self.proxies.is_empty()
+    }
+
     fn is_proxy_host(&self, host: &str) -> bool {
         let host = normalize_host(host);
         self.proxies
@@ -132,8 +139,15 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Resolves a direct request's host and keeps only the addresses the filter
+/// permits.
 pub(crate) struct FilteringResolver {
     pub permit: AddressFilter,
+}
+
+/// Resolves the configured proxies' hosts, unfiltered, and refuses every
+/// other name. Used only by the client that connects to proxies.
+pub(crate) struct ProxyHostResolver {
     pub routes: ProxyRoutes,
 }
 
@@ -148,34 +162,41 @@ impl std::fmt::Display for NoPermittedAddress {
 
 impl std::error::Error for NoPermittedAddress {}
 
+type ResolveError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn lookup(host: String) -> Result<std::vec::IntoIter<SocketAddr>, ResolveError> {
+    tokio::task::spawn_blocking(move || (host.as_str(), 0u16).to_socket_addrs())
+        .await
+        .map_err(|err| Box::new(err) as ResolveError)?
+        .map_err(|err| Box::new(err) as ResolveError)
+}
+
 impl Resolve for FilteringResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
         let permit = Arc::clone(&self.permit);
-        let exempt = self.routes.is_proxy_host(&host);
         Box::pin(async move {
-            let lookup_host = host.clone();
-            let joined =
-                tokio::task::spawn_blocking(move || (lookup_host.as_str(), 0u16).to_socket_addrs())
-                    .await;
-            let looked_up = match joined {
-                Ok(Ok(addrs)) => addrs,
-                Ok(Err(err)) => {
-                    return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
-                }
-                Err(err) => {
-                    return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
-                }
-            };
-            let permitted: Vec<SocketAddr> = looked_up
-                .filter(|addr| exempt || permit(addr.ip()))
+            let permitted: Vec<SocketAddr> = lookup(host.clone())
+                .await?
+                .filter(|addr| permit(addr.ip()))
                 .collect();
             if permitted.is_empty() {
-                return Err(
-                    Box::new(NoPermittedAddress(host)) as Box<dyn std::error::Error + Send + Sync>
-                );
+                return Err(Box::new(NoPermittedAddress(host)) as ResolveError);
             }
             Ok(Box::new(permitted.into_iter()) as Addrs)
+        })
+    }
+}
+
+impl Resolve for ProxyHostResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let is_proxy = self.routes.is_proxy_host(&host);
+        Box::pin(async move {
+            if !is_proxy {
+                return Err(Box::new(NoPermittedAddress(host)) as ResolveError);
+            }
+            Ok(Box::new(lookup(host).await?) as Addrs)
         })
     }
 }
