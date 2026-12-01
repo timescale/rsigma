@@ -52,6 +52,14 @@ pub struct BatchProcessOutcome {
     pub parse_error_indices: Vec<usize>,
 }
 
+/// The monotonic time idle references are taken and measured against.
+fn idle_now() -> Instant {
+    #[cfg(test)]
+    return Instant::now() + tests::IDLE_CLOCK_SHIFT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    Instant::now()
+}
+
 /// Reference point for advancing a tenant's absence clock while input is idle.
 struct IdleRef {
     /// Engine clock when the reference was taken.
@@ -61,6 +69,21 @@ struct IdleRef {
     /// The tenant has no event-time clock, or its latest event took the
     /// wall-clock timestamp fallback, so it follows the wall clock.
     wall: bool,
+    /// Newest engine clock seen since the reference was taken, including
+    /// what idle ticks advanced it to. A batch that leaves the clock at or
+    /// below it carried no newer event time, so the reference stays.
+    clock_seen: i64,
+}
+
+impl IdleRef {
+    fn new(base_secs: i64, at: Instant, wall: bool) -> Self {
+        IdleRef {
+            base_secs,
+            at,
+            wall,
+            clock_seen: base_secs,
+        }
+    }
 }
 
 /// Thread-safe handle to the engine, swappable atomically for hot-reload.
@@ -244,7 +267,7 @@ impl LogProcessor {
             return;
         }
         let wall = Utc::now().timestamp();
-        let now = Instant::now();
+        let now = idle_now();
         let mut idle = self.idle.lock();
         let mut refreshed = std::collections::HashSet::new();
         for tenant in tenants {
@@ -253,16 +276,22 @@ impl LogProcessor {
             }
             let clock = engine.clock(tenant.as_ref());
             let follows_wall = clock.is_none() || engine.follows_wall_clock(tenant.as_ref());
-            if follows_wall && idle.get(tenant).is_some_and(|reference| reference.wall) {
-                continue;
+            match (idle.get(tenant), clock) {
+                (Some(reference), _) if reference.wall && follows_wall => continue,
+                // Events at or behind the time the reference already reached
+                // neither restart it nor move a wall reference to event time.
+                (Some(reference), Some(clock))
+                    if !follows_wall
+                        && clock <= reference.clock_seen
+                        && (!reference.wall || clock <= wall) =>
+                {
+                    continue;
+                }
+                _ => {}
             }
             idle.insert(
                 tenant.clone(),
-                IdleRef {
-                    base_secs: clock.unwrap_or(wall),
-                    at: now,
-                    wall: follows_wall,
-                },
+                IdleRef::new(clock.unwrap_or(wall), now, follows_wall),
             );
         }
     }
@@ -270,7 +299,7 @@ impl LogProcessor {
     /// Reset every idle reference to now, so downtime does not count.
     fn reset_idle(&self, engine: &RuntimeEngine) {
         let wall = Utc::now().timestamp();
-        let now = Instant::now();
+        let now = idle_now();
         let mut idle = self.idle.lock();
         let previous = std::mem::take(&mut *idle);
         for tenant in engine.absence_tenants() {
@@ -282,11 +311,7 @@ impl LogProcessor {
                     .is_some_and(|reference| reference.wall);
             idle.insert(
                 tenant,
-                IdleRef {
-                    base_secs: clock.unwrap_or(wall),
-                    at: now,
-                    wall: follows_wall,
-                },
+                IdleRef::new(clock.unwrap_or(wall), now, follows_wall),
             );
         }
     }
@@ -368,7 +393,7 @@ impl LogProcessor {
     /// Advance every tenant with absence state by the real time since its last
     /// batch, firing deadlines that pass.
     pub fn advance_idle(&self) -> Vec<EvaluationResult> {
-        self.advance_idle_at(Instant::now(), Utc::now().timestamp())
+        self.advance_idle_at(idle_now(), Utc::now().timestamp())
     }
 
     /// Like [`advance_idle`](Self::advance_idle) with an injected clock, for
@@ -382,10 +407,12 @@ impl LogProcessor {
         let mut idle = self.idle.lock();
         for tenant in tenants {
             let clock = engine.clock(tenant.as_ref());
-            let reference = idle.entry(tenant.clone()).or_insert_with(|| IdleRef {
-                base_secs: clock.unwrap_or(wall_secs),
-                at: now,
-                wall: clock.is_none() || engine.follows_wall_clock(tenant.as_ref()),
+            let reference = idle.entry(tenant.clone()).or_insert_with(|| {
+                IdleRef::new(
+                    clock.unwrap_or(wall_secs),
+                    now,
+                    clock.is_none() || engine.follows_wall_clock(tenant.as_ref()),
+                )
             });
             let target = if reference.wall {
                 wall_secs
@@ -394,6 +421,8 @@ impl LogProcessor {
                 reference.base_secs.saturating_add(elapsed)
             };
             results.extend(engine.advance_clock(tenant.as_ref(), target));
+            let advanced = engine.clock(tenant.as_ref()).unwrap_or(target);
+            reference.clock_seen = reference.clock_seen.max(advanced);
         }
         drop(idle);
         self.report_absence_metrics(&mut engine, &results);
@@ -1292,6 +1321,12 @@ fn replays_as(configured: &InputFormat, actual: &InputFormat) -> bool {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// Added to the idle clock on this thread, to simulate elapsed time.
+        pub(super) static IDLE_CLOCK_SHIFT: std::cell::Cell<std::time::Duration> =
+            const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    }
+
     use super::*;
     use crate::metrics::NoopMetrics;
     use rsigma_eval::CorrelationConfig;
@@ -3082,6 +3117,48 @@ correlation:
         let fired = proc.advance_idle_at(now + std::time::Duration::from_secs(61), 1_061);
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].header.rule_title, "Login without MFA");
+    }
+
+    /// Feed a batch stamped at the obligation's own time every 500 ms of
+    /// shifted time, with a tick every second, and return the shifted second
+    /// at which the absence fired.
+    fn stale_batches_fire_at(proc: &LogProcessor, timespan: u64) -> Option<u64> {
+        let stale =
+            vec![r#"{"@timestamp": 1000, "EventType": "other", "User": "bob"}"#.to_string()];
+        for half_second in 1..=(6 * timespan) {
+            IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::from_millis(half_second * 500)));
+            proc.process_batch_with_format(&stale, &InputFormat::Json, None);
+            if half_second % 2 == 0 && !proc.advance_idle().is_empty() {
+                IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::ZERO));
+                return Some(half_second / 2);
+            }
+        }
+        IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::ZERO));
+        None
+    }
+
+    #[test]
+    fn stale_batches_do_not_freeze_absence() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let fired = stale_batches_fire_at(&proc, 60);
+        assert!(
+            fired.is_some_and(|second| second <= 62),
+            "fired at {fired:?}, deadline passes 61s after the login"
+        );
+    }
+
+    #[test]
+    fn stale_timestamped_batches_do_not_demote_a_wall_clock_tenant() {
+        let proc = make_processor(ABSENCE_RULES);
+        let login = vec![r#"{"EventType": "login", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&login, &InputFormat::Json, None);
+        let wall = chrono::Utc::now().timestamp();
+        let stale =
+            vec![r#"{"@timestamp": 1000, "EventType": "other", "User": "bob"}"#.to_string()];
+        proc.process_batch_with_format(&stale, &InputFormat::Json, None);
+        let fired = proc.advance_idle_at(idle_now(), wall + 61);
+        assert_eq!(fired.len(), 1);
     }
 
     #[test]
