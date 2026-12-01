@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### STIX timestamps keep their instant when written back
+
+`StixTimestamp::parse` found the fractional seconds by looking for a `T` between the date and the time, but RFC 3339, and the parser rstix uses, allow any one-byte separator there, such as a space or a lowercase `t`. A timestamp like `2024-01-01 00:00:00.5Z` therefore kept its half second but was written back as `2024-01-01T00:00:00Z`, so an object saved to a store and loaded again no longer equaled the one parsed. A leap second (`23:59:60Z`) is held as the nanosecond before it and was written back as `23:59:59Z`, a second earlier. A timestamp now records the fractional digits that follow its seconds whatever the separator, and never fewer than its instant needs, so a leap second is written as `23:59:59.999999999Z`. Timestamps written with a `T` are written back exactly as before.
+
 ### Markdown reports render in linear time, and scorecard, lint, and tap output is safe on a terminal (#853)
 
 The Markdown escaper behind the incident bundle, `rule doc --format markdown`, and the `rule scorecard --report` artifact looked for the closing brace of a heading-attribute group (`{#id}` at the end of a line) once for every opening brace, so a value made of many braces took quadratic time, and an event field of a few hundred kilobytes of `{` could hold a daemon worker for minutes while the bundle rendered. The escaper now works out where such a group can open once per value, so escaping takes time linear in the value's length. The Markdown bundle also cuts each incident or risk entity value (identifiers, grouping selectors and values, entities, and rule keys) longer than 4 KiB at a character boundary and ends it with `…(truncated)`, while rule titles, tags, and ADS documentation, which come from the loaded rules, are written in full. The daemon assembles and renders every bundle, JSON or Markdown, on a blocking thread instead of an async worker. The JSON bundle still carries every value in full.
