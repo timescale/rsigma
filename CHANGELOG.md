@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### STIX timestamps keep their instant when written back
+### STIX timestamps keep their instant when written back (#857)
 
 `StixTimestamp::parse` found the fractional seconds by looking for a `T` between the date and the time, but RFC 3339, and the parser rstix uses, allow any one-byte separator there, such as a space or a lowercase `t`. A timestamp like `2024-01-01 00:00:00.5Z` therefore kept its half second but was written back as `2024-01-01T00:00:00Z`, so an object saved to a store and loaded again no longer equaled the one parsed. A leap second (`23:59:60Z`) is held as the nanosecond before it and was written back as `23:59:59Z`, a second earlier. A timestamp now records the fractional digits that follow its seconds whatever the separator, and never fewer than its instant needs, so a leap second is written as `23:59:59.999999999Z`. Timestamps written with a `T` are written back exactly as before.
 
