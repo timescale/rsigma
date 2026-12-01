@@ -58,6 +58,9 @@ pub(crate) struct ArgvAnalysis {
     plus_options: Vec<bool>,
     /// Whether each argument is the separate value of the option before it.
     option_values: Vec<bool>,
+    /// Where the `NAME=VALUE` text starts in each argument, past an option
+    /// it is attached to (`--env=NAME=VALUE`).
+    assignment_starts: Vec<usize>,
     args_start: usize,
 }
 
@@ -108,6 +111,33 @@ impl ArgvAnalysis {
             self.set(index, role, owner);
         }
     }
+
+    /// The `NAME=VALUE` text of `argv[index]`.
+    fn assignment<'s>(&self, index: usize, arg: &'s str) -> &'s str {
+        let start = self.assignment_starts.get(index).copied().unwrap_or(0);
+        arg.get(start..).unwrap_or(arg)
+    }
+
+    /// Keep, for every argument from `from` on, the stricter role of this
+    /// reading and `other`: one a reference cannot use over one it can, and
+    /// data over an option value, which the leading-dash check skips.
+    fn merge(&mut self, other: &ArgvAnalysis, from: usize) {
+        for index in from..self.roles.len() {
+            let theirs = other.roles[index];
+            if self.roles[index].allows_reference()
+                && (!theirs.allows_reference() || theirs == Role::Data)
+            {
+                self.roles[index] = theirs;
+                self.owners[index] = other.owners[index];
+            }
+        }
+        for (mine, theirs) in self.option_values.iter_mut().zip(&other.option_values) {
+            *mine |= theirs;
+        }
+        for (mine, theirs) in self.plus_options.iter_mut().zip(&other.plus_options) {
+            *mine |= theirs;
+        }
+    }
 }
 
 /// Why `argv` would let a rendered event value become a program or code,
@@ -146,7 +176,10 @@ pub(crate) fn argv_problem(
             Role::Own => format!(
                 "command[{index}] is an option or operand that {program} reads itself, so it cannot use a {REF} reference; pass the value to the program {program} runs instead"
             ),
-            Role::LoaderVariable => match arg.split_once('=') {
+            Role::LoaderVariable => match analysis.assignment(index, arg).split_once('=') {
+                Some(("", _)) => format!(
+                    "command[{index}] sets an environment variable with an empty name, so its value cannot use a {REF} reference"
+                ),
                 Some((name, _)) if !has_result_ref(name) => format!(
                     "command[{index}] sets {name}, which can make a program load code, so its value cannot use a {REF} reference; pass the value in another variable"
                 ),
@@ -202,12 +235,19 @@ pub(crate) fn analyze(argv: &[String]) -> ArgvAnalysis {
         owners: vec![0; n],
         plus_options: vec![false; n],
         option_values: vec![false; n],
+        assignment_starts: vec![0; n],
         args_start: n,
     };
     let mut at = 0;
     while at < n {
         analysis.set(at, Role::Program, at);
         match parse_program(&args, at, &mut analysis) {
+            // A command starting with `-` means the wrapper's options were
+            // not read the way the wrapper reads them.
+            Next::Wrap(next) if args.get(next).is_some_and(|arg| arg.starts_with('-')) => {
+                analysis.rest(next, Role::Unknown, at);
+                break;
+            }
             Next::Wrap(next) => at = next,
             Next::Done(start) => {
                 // An option that takes a value can end the argv, pointing
@@ -232,10 +272,15 @@ fn parse_program(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next {
     let program = program_name(&args[at]);
     let p = program.as_str();
     match p {
-        "sh" | "bash" | "rbash" | "dash" | "zsh" | "ash" | "yash" => parse_shell(args, at, a, &SH),
-        "ksh" | "ksh93" | "mksh" | "pdksh" | "lksh" => parse_shell(args, at, a, &KSH),
+        "bash" | "rbash" | "dash" => parse_shell(args, at, a, &[&SH]),
+        "ash" => parse_shell(args, at, a, &[&SH, &BUSYBOX_SH]),
+        "zsh" | "yash" => parse_shell(args, at, a, &[&ZSH]),
+        "ksh" | "ksh93" | "mksh" | "pdksh" | "lksh" => {
+            parse_shell(args, at, a, &[&KSH, &KSH_ATTACHED])
+        }
+        "sh" => parse_shell(args, at, a, &[&SH, &BUSYBOX_SH, &ZSH, &KSH, &KSH_ATTACHED]),
         "fish" => parse_interpreter(args, at, a, &FISH),
-        "csh" | "tcsh" => parse_interpreter(args, at, a, &CSH),
+        "csh" | "tcsh" => parse_csh(args, at, a),
         "cmd" => parse_cmd(args, at, a),
         "powershell" | "powershell_ise" => parse_powershell(args, at, a, false),
         "pwsh" => parse_powershell(args, at, a, true),
@@ -325,6 +370,12 @@ enum Arity {
     Optional(Role),
     /// Two values as the next two arguments (`jq --arg NAME VALUE`).
     Two(Role),
+    /// A number attached to the letter, after which the group goes on
+    /// (`perl -l0e`, `perl -0777n`): octal digits, or with `hex`, an `x`
+    /// and the rest of the group.
+    AttachedDigits {
+        hex: bool,
+    },
 }
 
 /// How one program spells its options.
@@ -343,6 +394,19 @@ struct Grammar {
     permute: bool,
     /// An unknown `--name=value` is one of the program's own settings.
     attached_long_is_own: bool,
+    /// A value-taking short option inside a group reads its value from the
+    /// next argument, not from the rest of the group (POSIX sh `set`
+    /// style): `-euo pipefail`, `-oc errexit SCRIPT`. Several such letters
+    /// take the following arguments in order.
+    value_from_next_arg: bool,
+    /// A value-taking short option that ends its group does not take a next
+    /// argument that starts with `-` or `+`.
+    value_skips_options: bool,
+    /// A lone `-` ends the options like `--`.
+    dash_ends_options: bool,
+    /// With `plus`, a lone `+` ends the options like `--`; otherwise it is
+    /// an empty group of options.
+    plus_ends_options: bool,
 }
 
 const NO_WHOLE: fn(&str) -> Option<Arity> = |_| None;
@@ -388,6 +452,14 @@ struct Getopt<'a> {
     /// of short options.
     letter: Option<usize>,
     done: bool,
+    /// Roles of the values the letters of the current group take from the
+    /// arguments after it, in order, with `value_from_next_arg`.
+    pending: Vec<Role>,
+    /// The value attached to the option just read (`-eNAME=VALUE`,
+    /// `--env=NAME=VALUE`).
+    attached: Option<&'a str>,
+    /// Whether the current group of short options starts with `+`.
+    plus_group: bool,
 }
 
 impl<'a> Getopt<'a> {
@@ -399,7 +471,20 @@ impl<'a> Getopt<'a> {
             next: start,
             letter: None,
             done: false,
+            pending: Vec::new(),
+            attached: None,
+            plus_group: false,
         }
+    }
+
+    /// The value attached to the option just read, without the option.
+    fn attached(&self) -> Option<&'a str> {
+        self.attached
+    }
+
+    /// Whether the short option just read was in a group starting with `+`.
+    fn in_plus_group(&self) -> bool {
+        self.plus_group
     }
 
     /// Treat every remaining argument as an operand.
@@ -432,10 +517,32 @@ impl<'a> Getopt<'a> {
         self.next = self.args.len();
         self.letter = None;
         self.done = true;
+        self.pending.clear();
         Event::Unknown
     }
 
+    /// Move past the group of short options just read, then give the
+    /// letters that wait for a value the arguments after the group.
+    fn end_group(&mut self, a: &mut ArgvAnalysis) {
+        self.letter = None;
+        self.next += 1;
+        for role in std::mem::take(&mut self.pending) {
+            self.take_value(a, role);
+        }
+    }
+
+    /// Go on to the letter at byte offset `at` of the current group, or
+    /// past the group when it ends there.
+    fn continue_group(&mut self, a: &mut ArgvAnalysis, at: usize) {
+        if at >= self.args[self.next].len() || !self.grammar.cluster {
+            self.end_group(a);
+        } else {
+            self.letter = Some(at);
+        }
+    }
+
     fn next(&mut self, a: &mut ArgvAnalysis) -> Option<Event<'a>> {
+        self.attached = None;
         if self.grammar.plus
             && let Some(slot) = a.plus_options.get_mut(self.owner)
         {
@@ -444,13 +551,20 @@ impl<'a> Getopt<'a> {
         if let Some(offset) = self.letter {
             return Some(self.short(a, offset));
         }
+        if !self.done && self.grammar.plus && !self.grammar.plus_ends_options {
+            while self.args.get(self.next).is_some_and(|arg| arg == "+") {
+                a.set(self.next, Role::Own, self.owner);
+                self.next += 1;
+            }
+        }
         let index = self.next;
         let arg = self.args.get(index)?.as_str();
         if self.done {
             self.next += 1;
             return Some(Event::Operand(index));
         }
-        if arg == "--" {
+        let lone_plus = self.grammar.plus && arg == "+";
+        if arg == "--" || lone_plus || (self.grammar.dash_ends_options && arg == "-") {
             a.set(index, Role::Own, self.owner);
             self.next += 1;
             self.done = true;
@@ -462,6 +576,7 @@ impl<'a> Getopt<'a> {
         let dash = arg.starts_with('-') || (self.grammar.plus && arg.starts_with('+'));
         if dash && arg.len() > 1 {
             a.set(index, Role::Own, self.owner);
+            self.plus_group = arg.starts_with('+');
             if !self.grammar.cluster && arg.len() > 2 {
                 return Some(self.whole(a, index, arg));
             }
@@ -478,50 +593,63 @@ impl<'a> Getopt<'a> {
         let index = self.next;
         let arg = self.args[index].as_str();
         let Some(letter) = arg[offset..].chars().next() else {
-            self.letter = None;
-            self.next += 1;
+            self.end_group(a);
             return match self.next(a) {
                 Some(event) => event,
                 None => Event::Operand(self.args.len()),
             };
         };
-        let rest = &arg[offset + letter.len_utf8()..];
+        let after = offset + letter.len_utf8();
+        let rest = &arg[after..];
         let name = Name::Short(letter);
         match (self.grammar.short)(letter) {
             None => self.unknown(a, index),
             Some(Arity::Flag) => {
-                if rest.is_empty() || !self.grammar.cluster {
-                    self.letter = None;
-                    self.next += 1;
+                self.continue_group(a, after);
+                Event::Option { name, value: None }
+            }
+            Some(Arity::Value(role)) if self.grammar.value_from_next_arg => {
+                self.pending.push(role);
+                self.continue_group(a, after);
+                Event::Option { name, value: None }
+            }
+            Some(Arity::AttachedDigits { hex }) => {
+                let digits = if hex && rest.starts_with('x') {
+                    rest.len()
                 } else {
-                    self.letter = Some(offset + letter.len_utf8());
-                }
+                    rest.bytes()
+                        .take_while(|b| (b'0'..=b'7').contains(b))
+                        .count()
+                };
+                self.continue_group(a, after + digits);
                 Event::Option { name, value: None }
             }
             Some(Arity::Value(role) | Arity::Optional(role)) if !rest.is_empty() => {
                 a.set(index, value_role(role), self.owner);
-                self.letter = None;
-                self.next += 1;
+                self.end_group(a);
+                self.attached = Some(rest);
                 Event::Option {
                     name,
                     value: Some(index),
                 }
             }
             Some(Arity::Value(role)) => {
-                self.letter = None;
-                self.next += 1;
-                let value = self.take_value(a, role);
+                self.end_group(a);
+                let skip = self.grammar.value_skips_options
+                    && self
+                        .args
+                        .get(self.next)
+                        .is_some_and(|next| next.starts_with(['-', '+']));
+                let value = if skip { None } else { self.take_value(a, role) };
                 Event::Option { name, value }
             }
             Some(Arity::Optional(_)) => {
-                self.letter = None;
-                self.next += 1;
+                self.end_group(a);
                 Event::Option { name, value: None }
             }
             Some(Arity::Two(_)) if !rest.is_empty() => self.unknown(a, index),
             Some(Arity::Two(role)) => {
-                self.letter = None;
-                self.next += 1;
+                self.end_group(a);
                 let value = self.take_value(a, role);
                 self.take_value(a, role);
                 Event::Option { name, value }
@@ -543,7 +671,9 @@ impl<'a> Getopt<'a> {
                 self.take_value(a, role);
                 Event::Option { name, value }
             }
-            Some(Arity::Optional(_)) | None => self.unknown(a, index),
+            Some(Arity::Optional(_) | Arity::AttachedDigits { .. }) | None => {
+                self.unknown(a, index)
+            }
         }
     }
 
@@ -565,7 +695,9 @@ impl<'a> Getopt<'a> {
                     value: Some(index),
                 }
             }
-            (None, _) | (Some(Arity::Flag | Arity::Two(_)), Some(_)) => self.unknown(a, index),
+            (None, _)
+            | (Some(Arity::Flag | Arity::Two(_)), Some(_))
+            | (Some(Arity::AttachedDigits { .. }), _) => self.unknown(a, index),
             (Some(Arity::Flag), None) | (Some(Arity::Optional(_)), None) => {
                 self.next += 1;
                 Event::Option {
@@ -573,9 +705,10 @@ impl<'a> Getopt<'a> {
                     value: None,
                 }
             }
-            (Some(Arity::Value(role) | Arity::Optional(role)), Some(_)) => {
+            (Some(Arity::Value(role) | Arity::Optional(role)), Some(value)) => {
                 a.set(index, value_role(role), self.owner);
                 self.next += 1;
+                self.attached = Some(value);
                 Event::Option {
                     name: event_name,
                     value: Some(index),
@@ -621,6 +754,8 @@ fn long_flags(set: &[&str], name: &str) -> Option<Arity> {
 // Shells
 // ---------------------------------------------------------------------------
 
+/// bash, dash, and busybox ash: each `-o` or `-O` in a group takes the
+/// next argument after the group, so `-euoc pipefail SCRIPT` runs SCRIPT.
 const SH: Grammar = Grammar {
     short: |c| match c {
         'o' | 'O' => Some(Arity::Value(Role::Own)),
@@ -633,21 +768,61 @@ const SH: Grammar = Grammar {
     plus: true,
     permute: false,
     attached_long_is_own: false,
+    value_from_next_arg: true,
+    value_skips_options: false,
+    dash_ends_options: true,
+    plus_ends_options: false,
 };
 
+/// busybox ash ignores the long options it does not know, so none of them
+/// takes a value.
+const BUSYBOX_SH: Grammar = Grammar {
+    long: |_| Some(Arity::Flag),
+    ..SH
+};
+
+/// zsh and yash: `-o` takes the rest of its group (`-oerrexit`), or the
+/// next argument when it ends the group, and a lone `+` ends the options.
+const ZSH: Grammar = Grammar {
+    short: |c| match c {
+        'o' => Some(Arity::Value(Role::Own)),
+        c if c.is_ascii_alphanumeric() => Some(Arity::Flag),
+        _ => None,
+    },
+    value_from_next_arg: false,
+    plus_ends_options: true,
+    ..SH
+};
+
+/// The ksh family, which adds the `-R` and `-T` values and ends the
+/// options at a lone `+`.
 const KSH: Grammar = Grammar {
     short: |c| match c {
         'o' | 'O' | 'R' | 'T' => Some(Arity::Value(Role::Own)),
         c if c.is_ascii_alphanumeric() => Some(Arity::Flag),
         _ => None,
     },
+    plus_ends_options: true,
     ..SH
+};
+
+/// ksh93 and mksh read option values like zsh, but `-o` at the end of a
+/// group does not take a next argument starting with `-` or `+`
+/// (`ksh -o -c CMD` runs CMD).
+const KSH_ATTACHED: Grammar = Grammar {
+    value_from_next_arg: false,
+    value_skips_options: true,
+    ..KSH
 };
 
 fn sh_long(name: &str) -> Option<Arity> {
     match name {
-        "rcfile" | "init-file" | "profile" => Some(Arity::Value(Role::Own)),
-        name if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => Some(Arity::Flag),
+        "rcfile" | "init-file" | "profile" | "emulate" => Some(Arity::Value(Role::Own)),
+        "login" | "noprofile" | "norc" | "posix" | "restricted" | "verbose" | "version"
+        | "help" | "debugger" | "dump-strings" | "dump-po-strings" | "noediting"
+        | "pretty-print" | "interactive" | "no-rcs" | "no-globalrcs" | "privileged" => {
+            Some(Arity::Flag)
+        }
         _ => None,
     }
 }
@@ -655,7 +830,29 @@ fn sh_long(name: &str) -> Option<Arity> {
 /// A POSIX-style shell: with `-c` the first operand is the script and the
 /// second its `$0`; with `-s` the operands are positional parameters;
 /// otherwise the first operand is the path of the script to run.
-fn parse_shell(args: &[String], at: usize, a: &mut ArgvAnalysis, grammar: &Grammar) -> Next {
+///
+/// Shells that share a name read option groups differently (`sh` may be
+/// bash, dash, ash, mksh, or ksh), so the argv is read with each grammar
+/// in `readings`, and every argument keeps the strictest role any of them
+/// gives it.
+fn parse_shell(args: &[String], at: usize, a: &mut ArgvAnalysis, readings: &[&Grammar]) -> Next {
+    let base = a.clone();
+    let mut start = 0;
+    for (k, grammar) in readings.iter().enumerate() {
+        let mut reading = base.clone();
+        start = start.max(read_shell(args, at, &mut reading, grammar));
+        if k == 0 {
+            *a = reading;
+        } else {
+            a.merge(&reading, at + 1);
+        }
+    }
+    Next::Done(start)
+}
+
+/// One reading of a shell's argv; returns where the arguments of the
+/// script start.
+fn read_shell(args: &[String], at: usize, a: &mut ArgvAnalysis, grammar: &Grammar) -> usize {
     let mut g = Getopt::new(args, at, at + 1, grammar);
     let (mut command, mut stdin) = (false, false);
     let mut operands = Vec::new();
@@ -665,14 +862,16 @@ fn parse_shell(args: &[String], at: usize, a: &mut ArgvAnalysis, grammar: &Gramm
                 name: Name::Short('c'),
                 ..
             } => command = true,
+            // `+s` turns reading the script from stdin off again in dash,
+            // zsh, and ksh.
             Event::Option {
                 name: Name::Short('s'),
                 ..
-            } => stdin = true,
+            } => stdin = !g.in_plus_group(),
             Event::Option { .. } | Event::End(_) => {}
             Event::Operand(i) if i < args.len() => operands.push(i),
             Event::Operand(_) => {}
-            Event::Unknown => return Next::Done(args.len()),
+            Event::Unknown => return args.len(),
         }
     }
     for &i in &operands {
@@ -683,14 +882,14 @@ fn parse_shell(args: &[String], at: usize, a: &mut ArgvAnalysis, grammar: &Gramm
         if let Some(&script) = operands.first() {
             a.set(script, Role::Code, at);
         }
-        Next::Done(after(1))
+        after(1)
     } else if stdin {
-        Next::Done(operands.first().copied().unwrap_or(args.len()))
+        operands.first().copied().unwrap_or(args.len())
     } else {
         if let Some(&script) = operands.first() {
             a.set(script, Role::Code, at);
         }
-        Next::Done(after(0))
+        after(0)
     }
 }
 
@@ -885,6 +1084,10 @@ const PYTHON: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("cm", &[]),
     code_ends_options: true,
@@ -895,7 +1098,9 @@ const PERL: Interpreter = Interpreter {
         short: |c| match c {
             'e' | 'E' | 'I' | 'm' | 'M' => Some(Arity::Value(Role::Code)),
             'd' | 'F' => Some(Arity::Optional(Role::Code)),
-            '0' | 'C' | 'D' | 'i' | 'l' | 'x' | 'V' => Some(Arity::Optional(Role::Own)),
+            '0' => Some(Arity::AttachedDigits { hex: true }),
+            'l' => Some(Arity::AttachedDigits { hex: false }),
+            'C' | 'D' | 'i' | 'x' | 'V' => Some(Arity::Optional(Role::Own)),
             c => flags("acfhnpsStTuUvwWX", c),
         },
         long: NO_LONG,
@@ -904,6 +1109,10 @@ const PERL: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("eE", &[]),
     code_ends_options: false,
@@ -941,6 +1150,10 @@ const RUBY: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: true,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("e", &[]),
     code_ends_options: false,
@@ -959,6 +1172,10 @@ const LUA: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |_| false,
     code_ends_options: false,
@@ -998,6 +1215,10 @@ const PHP: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| {
         name.is(
@@ -1028,6 +1249,10 @@ const OSASCRIPT: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("e", &[]),
     code_ends_options: false,
@@ -1071,6 +1296,10 @@ const RSCRIPT: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: true,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("e", &["file"]),
     code_ends_options: false,
@@ -1180,6 +1409,10 @@ const NODE: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: true,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("ep", &["eval", "print", "-pe", "-ep"]),
     code_ends_options: false,
@@ -1198,6 +1431,10 @@ const EXPECT: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("fb", &[]),
     code_ends_options: false,
@@ -1235,28 +1472,67 @@ const FISH: Interpreter = Interpreter {
         plus: false,
         permute: false,
         attached_long_is_own: false,
+        value_from_next_arg: false,
+        value_skips_options: false,
+        dash_ends_options: false,
+        plus_ends_options: false,
     },
     code: |name| name.is("c", &["command"]),
     code_ends_options: false,
 };
 
-const CSH: Interpreter = Interpreter {
-    grammar: Grammar {
-        short: |c| match c {
-            'c' => Some(Arity::Value(Role::Code)),
-            'D' => Some(Arity::Optional(Role::Own)),
-            c => flags("bdefFilmnqstvVxX", c),
-        },
-        long: |name| long_flags(&["help", "version"], name),
-        cluster: true,
-        whole: NO_WHOLE,
-        plus: false,
-        permute: false,
-        attached_long_is_own: false,
+/// `csh` and `tcsh`: every `-c` in a group takes the next argument after
+/// the group as the command, whatever it starts with (`-cf CMD`, `-fcb
+/// CMD`, `-c -f`).
+const CSH: Grammar = Grammar {
+    short: |c| match c {
+        'c' => Some(Arity::Value(Role::Code)),
+        c => flags("bdefFilmnqstvVxX", c),
     },
-    code: |name| name.is("c", &[]),
-    code_ends_options: false,
+    long: |name| long_flags(&["help", "version"], name),
+    cluster: true,
+    whole: NO_WHOLE,
+    plus: false,
+    permute: false,
+    attached_long_is_own: false,
+    value_from_next_arg: true,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
+
+/// `csh` and `tcsh`: after the options, the operands are the `argv` of the
+/// `-c` command (the last `-c` wins), or the script and its `argv`. `-b`
+/// ends the options after its group, and `--` does not end them: BSD `csh`
+/// reads it as an empty group.
+fn parse_csh(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next {
+    let n = args.len();
+    let mut g = Getopt::new(args, at, at + 1, &CSH);
+    let mut command = false;
+    while let Some(event) = g.next(a) {
+        match event {
+            Event::Option { name, .. } => {
+                command |= name == Name::Short('c');
+                if name == Name::Short('b') {
+                    g.end_options();
+                }
+            }
+            Event::End(i) => g = Getopt::new(args, at, i + 1, &CSH),
+            Event::Operand(i) if i < n => {
+                if command {
+                    a.rest(i, Role::Data, at);
+                    return Next::Done(i);
+                }
+                a.set(i, Role::Code, at);
+                a.rest(i + 1, Role::Data, at);
+                return Next::Done(i + 1);
+            }
+            Event::Operand(_) => break,
+            Event::Unknown => return Next::Done(n),
+        }
+    }
+    Next::Done(n)
+}
 
 /// An interpreter: after its options comes the code (from an option or as
 /// the path of a script operand), then the arguments the code receives.
@@ -1404,6 +1680,10 @@ const BUN: Grammar = Grammar {
     plus: false,
     permute: false,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 const BUN_SUBCOMMANDS: &[&str] = &[
@@ -1534,6 +1814,10 @@ const DENO: Grammar = Grammar {
     plus: false,
     permute: false,
     attached_long_is_own: true,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 const DENO_SUBCOMMANDS: &[&str] = &[
@@ -1662,6 +1946,10 @@ const AWK: Grammar = Grammar {
     plus: false,
     permute: false,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// `awk`: the first operand is the program unless `-f`, `-e`, or `-E`
@@ -1734,6 +2022,10 @@ const SED: Grammar = Grammar {
     plus: false,
     permute: true,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// `sed`: the first operand is the script unless `-e` or `-f` gives it.
@@ -1820,6 +2112,10 @@ const JQ: Grammar = Grammar {
     plus: false,
     permute: true,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// `jq`: the first positional argument is the filter, wherever it appears.
@@ -1905,6 +2201,10 @@ const YQ: Grammar = Grammar {
     plus: false,
     permute: true,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// `yq`: like `jq`, with the `eval` and `eval-all` sub-commands before the
@@ -1993,6 +2293,10 @@ const WRAPPER_GRAMMAR: Grammar = Grammar {
     plus: false,
     permute: false,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 const WRAPPER: Wrapper = Wrapper {
@@ -2585,6 +2889,10 @@ const CONTAINER_GLOBAL: Grammar = Grammar {
     plus: false,
     permute: false,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 const CONTAINER_EXEC: Grammar = Grammar {
@@ -2615,6 +2923,10 @@ const CONTAINER_EXEC: Grammar = Grammar {
     plus: false,
     permute: false,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// Read-only sub-commands whose operands are names and filters.
@@ -2655,6 +2967,10 @@ const CONTAINER_DATA: Grammar = Grammar {
     plus: false,
     permute: true,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// `docker`, `podman`, and `nerdctl`: `exec` runs its command directly in a
@@ -2691,18 +3007,22 @@ fn parse_container_cli(args: &[String], at: usize, a: &mut ArgvAnalysis) -> Next
     match args[i].as_str() {
         "exec" => {
             let mut g = Getopt::new(args, at, i + 1, &CONTAINER_EXEC);
-            let mut container_seen = false;
+            let (mut container_seen, mut latest) = (false, false);
             while let Some(event) = g.next(a) {
                 match event {
                     Event::Option { name, value } => {
+                        latest |= name.is("l", &["latest"]);
                         if name.is("e", &["env"])
                             && let Some(value) = value
                         {
-                            a.set(value, assignment_role(&args[value]), at);
+                            let assignment = g.attached().unwrap_or(&args[value]);
+                            a.set(value, assignment_role(assignment), at);
+                            a.assignment_starts[value] = args[value].len() - assignment.len();
                         }
                     }
+                    // With `--latest` there is no container operand.
                     Event::Operand(j) if j < n => {
-                        if container_seen {
+                        if container_seen || latest {
                             return Next::Wrap(j);
                         }
                         a.set(j, Role::Own, at);
@@ -2813,6 +3133,10 @@ const KUBECTL: Grammar = Grammar {
     plus: false,
     permute: true,
     attached_long_is_own: false,
+    value_from_next_arg: false,
+    value_skips_options: false,
+    dash_ends_options: false,
+    plus_ends_options: false,
 };
 
 /// Read-only `kubectl` sub-commands whose operands are names.
@@ -2934,12 +3258,15 @@ fn loads_code(name: &str) -> bool {
 }
 
 /// The role of a `NAME=VALUE` assignment a wrapper puts in the
-/// environment of the command it runs.
+/// environment of the command it runs. Without an `=`, a reference gives
+/// the whole assignment.
 fn assignment_role(arg: &str) -> Role {
     match literal_equals(arg).map(|at| (&arg[..at], &arg[at + 1..])) {
-        Some((name, _)) if has_result_ref(name) => Role::LoaderVariable,
+        Some((name, _)) if has_result_ref(name) || name.is_empty() => Role::LoaderVariable,
         Some((name, value)) if loads_code(name) && has_result_ref(value) => Role::LoaderVariable,
-        _ => Role::Data,
+        Some(_) => Role::Data,
+        None if has_result_ref(arg) => Role::LoaderVariable,
+        None => Role::Data,
     }
 }
 
@@ -2998,39 +3325,53 @@ pub(crate) fn has_result_ref(text: &str) -> bool {
     template_refs(text).any(|(_, r)| matches!(r, TemplateRef::Result(_)))
 }
 
-/// Whether `template` starts with a result reference, so its rendered value
-/// controls the argument's first character.
-pub(crate) fn starts_with_result_ref(template: &str) -> bool {
-    template_refs(template)
-        .next()
-        .is_some_and(|(range, r)| range.start == 0 && matches!(r, TemplateRef::Result(_)))
+/// Whether the first character `template` renders to comes from a result
+/// reference: environment references before it that render empty leave
+/// the event value first.
+fn first_char_from_result(template: &str) -> bool {
+    let mut pos = 0;
+    for (range, reference) in template_refs(template) {
+        if range.start != pos {
+            return false;
+        }
+        match reference {
+            TemplateRef::Result(_) => return true,
+            TemplateRef::Env(name) if std::env::var(name).unwrap_or_default().is_empty() => {
+                pos = range.end;
+            }
+            TemplateRef::Env(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether `value` starts with a dash a program may read as the start of an
+/// option: `-`, or the en dash, em dash, or horizontal bar PowerShell also
+/// accepts.
+fn starts_with_dash(value: &str) -> bool {
+    value.starts_with(['-', '\u{2013}', '\u{2014}', '\u{2015}'])
 }
 
 /// Why a rendered argv would hand an option to the program that receives
-/// it: an argument whose template starts with a reference renders to a
-/// value starting with `-` (or `+`, for a shell that reads `+` options), and
-/// no literal `--` of that program comes before it.
+/// it: an argument whose first character comes from a result reference
+/// renders to a value starting with a dash (or `+`, for a shell that reads
+/// `+` options), and no literal `--` of that program comes before it.
 pub(crate) fn leading_dash_problem(
     argv: &[String],
     rendered: &[String],
     analysis: &ArgvAnalysis,
 ) -> Option<String> {
     for (i, (template, value)) in argv.iter().zip(rendered).enumerate().skip(1) {
-        // An environment reference before the result reference can expand
-        // to nothing, leaving the event value first.
         let option =
-            value.starts_with('-') || (value.starts_with('+') && analysis.reads_plus_options(i));
-        if !option
-            || !starts_with_result_ref(&resolve_env(template))
-            || analysis.role(i) == Role::OptionValue
-        {
+            starts_with_dash(value) || (value.starts_with('+') && analysis.reads_plus_options(i));
+        if !option || !first_char_from_result(template) || analysis.role(i) == Role::OptionValue {
             continue;
         }
         let start = analysis.args_start().min(i);
         if (start..i).any(|j| argv[j] == "--" && !analysis.is_option_value(j)) {
             continue;
         }
-        let lead = &value[..1];
+        let lead = value.chars().next().unwrap_or_default();
         return Some(format!(
             "command[{i}] starts with '{lead}' from an event value, so the program could read it as an option; put \"--\" before it if the program accepts one"
         ));
@@ -3547,10 +3888,10 @@ mod tests {
 
     #[test]
     fn a_leading_result_reference_is_detected() {
-        assert!(starts_with_result_ref("${detection.fields.Host}"));
-        assert!(starts_with_result_ref("${detection.fields.Host}.example"));
-        assert!(!starts_with_result_ref("--host=${detection.fields.Host}"));
-        assert!(!starts_with_result_ref("${HOME}/x"));
+        assert!(first_char_from_result("${detection.fields.Host}"));
+        assert!(first_char_from_result("${detection.fields.Host}.example"));
+        assert!(!first_char_from_result("--host=${detection.fields.Host}"));
+        assert!(!first_char_from_result("${HOME}/x"));
     }
 
     #[test]
@@ -3580,5 +3921,336 @@ mod tests {
         let (roles, start) = command_argv_roles(&owned(&["timeout", "5", "lookup", "-v", V]));
         assert_eq!(roles, ["program", "own", "program", "data", "data"]);
         assert_eq!(start, 3);
+    }
+
+    const X: &str = "${detection.fields.x}";
+
+    #[test]
+    fn rejects_bash_euoc_cluster() {
+        rejected(&["bash", "-euoc", "pipefail", "echo ${detection.fields.x}"]);
+    }
+
+    #[test]
+    fn rejects_bash_shopt_c_cluster() {
+        rejected(&["bash", "-Oc", "extglob", "echo ${detection.fields.x}"]);
+    }
+
+    #[test]
+    fn rejects_sh_oc_cluster() {
+        rejected(&["sh", "-oc", "errexit", X]);
+    }
+
+    #[test]
+    fn rejects_dash_and_ash_clusters() {
+        rejected(&["dash", "-oc", "errexit", X]);
+        rejected(&["ash", "-xoc", "errexit", X]);
+        rejected(&["busybox", "ash", "-oc", "errexit", X]);
+        rejected(&["rbash", "-ooc", "errexit", "nounset", X]);
+    }
+
+    #[test]
+    fn rejects_tcsh_cf() {
+        rejected(&["tcsh", "-cf", "echo ${detection.fields.x}"]);
+    }
+
+    #[test]
+    fn rejects_tcsh_fc() {
+        rejected(&["tcsh", "-fc", "echo ${detection.fields.x}"]);
+    }
+
+    #[test]
+    fn rejects_csh_c_mid_group() {
+        rejected(&["csh", "-fcb", "echo ${detection.fields.x}"]);
+    }
+
+    /// Each `-c` takes the next argument, and the last one is the command.
+    #[test]
+    fn rejects_csh_repeated_c() {
+        rejected(&["tcsh", "-cc", "echo", X]);
+        rejected(&["csh", "-c", "echo", "-c", X]);
+    }
+
+    /// BSD `csh` reads `--` as an empty option group, not as the end of
+    /// the options.
+    #[test]
+    fn rejects_csh_double_dash_then_c() {
+        rejected(&["csh", "--", "-c", X]);
+        rejected(&["tcsh", "--", "-fc", X]);
+    }
+
+    #[test]
+    fn accepts_csh_argv_after_command() {
+        accepted(&["tcsh", "-fc", "lookup $argv[1]", X]);
+        accepted(&["csh", "-cf", "lookup $1", X]);
+    }
+
+    #[test]
+    fn rejects_perl_le_then_e() {
+        rejected(&["perl", "-le", "print 1", "-e", X]);
+    }
+
+    #[test]
+    fn rejects_perl_lne_then_e() {
+        rejected(&["perl", "-lne", "1", "-e", X]);
+    }
+
+    #[test]
+    fn rejects_perl_0777e() {
+        rejected(&["perl", "-0777e", X]);
+    }
+
+    #[test]
+    fn rejects_perl_digit_switches_before_e() {
+        rejected(&["perl", "-l0e", X]);
+        rejected(&["perl", "-l012ne", "1", "-e", X]);
+        rejected(&["perl", "-00e", X]);
+        rejected(&["perl", "-0777e", "1", "-e", X]);
+        rejected(&["perl", "-0x41", "-e", X]);
+    }
+
+    #[test]
+    fn rejects_zsh_emulate_c() {
+        rejected(&["zsh", "--emulate", "sh", "-c", X]);
+    }
+
+    #[test]
+    fn rejects_bash_unknown_long_option() {
+        rejected(&["bash", "--frobnicate", "-c", X]);
+    }
+
+    #[test]
+    fn accepts_bash_c_with_data_arg() {
+        accepted(&["bash", "-c", "echo \"$1\"", "sh", X]);
+    }
+
+    #[test]
+    fn accepts_perl_e_with_argv_data() {
+        accepted(&["perl", "-e", "print @ARGV", "--", X]);
+    }
+
+    #[test]
+    fn accepts_perl_digit_switches_with_argv_data() {
+        accepted(&["perl", "-le", "print $ARGV[0]", X]);
+        accepted(&["perl", "-0777ne", "print", X]);
+    }
+
+    /// A lone `-` or `+` ends a shell's options like `--`, so the argument
+    /// after it is the script.
+    #[test]
+    fn rejects_shell_lone_sign_before_the_script() {
+        for shell in ["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash"] {
+            rejected(&[shell, "-c", "-", X]);
+            rejected(&[shell, "-c", "+", X]);
+            rejected(&[shell, "-", X]);
+        }
+        accepted(&["bash", "-c", "lookup \"$1\"", "-", X]);
+        accepted(&["bash", "-s", "-", X]);
+    }
+
+    /// zsh, ksh, mksh, and yash take an `-o` value attached to the group
+    /// (`-oerrexit`), so the argument after the group is not the value.
+    #[test]
+    fn rejects_attached_shell_option_values_before_the_script() {
+        for shell in ["sh", "zsh", "ksh", "ksh93", "mksh", "yash"] {
+            rejected(&[shell, "-oerrexit", "-o", "noglob", X]);
+        }
+        accepted(&["zsh", "-oerrexit", "/opt/lookup.zsh", X]);
+        accepted(&["bash", "-o", "errexit", "/opt/lookup.sh", X]);
+    }
+
+    /// `+s` turns reading the script from stdin off again in dash, zsh,
+    /// and ksh.
+    #[test]
+    fn rejects_shell_plus_s_after_s() {
+        rejected(&["sh", "-s", "+s", X]);
+        rejected(&["dash", "-sv", "+mas", X]);
+        rejected(&["ksh", "-s", "+skB", X]);
+        accepted(&["bash", "-s", X]);
+    }
+
+    /// ksh93 and mksh do not take an argument starting with `-` or `+` as
+    /// the value of `-o`.
+    #[test]
+    fn rejects_ksh_option_before_c() {
+        rejected(&["ksh", "-o", "-c", X]);
+        rejected(&["mksh", "-xo", "-c", X]);
+        rejected(&["ksh93", "-o", "+c", X]);
+        rejected(&["sh", "-o", "-c", X]);
+    }
+
+    /// zsh's `-O` takes no value.
+    #[test]
+    fn rejects_zsh_capital_o_before_c() {
+        rejected(&["zsh", "-BsO", "-c", X]);
+    }
+
+    /// bash, dash, and ash skip a lone `+` and go on reading options.
+    #[test]
+    fn rejects_shell_lone_plus_before_options() {
+        rejected(&["ash", "+", "+", "-c", X]);
+        rejected(&["bash", "+", "-c", X]);
+        rejected(&["dash", "+", "-a", X]);
+        let mut argv = vec!["sh"];
+        argv.extend(std::iter::repeat_n("+", 200_000));
+        argv.extend(["-c", X]);
+        rejected(&argv);
+    }
+
+    /// busybox `ash` ignores long options it does not know, so
+    /// `--rcfile` takes no value there.
+    #[test]
+    fn rejects_ash_long_option_without_a_value() {
+        rejected(&["ash", "--rcfile", "-o", "errexit", X]);
+        rejected(&["sh", "--rcfile", "-o", "errexit", X]);
+    }
+
+    #[test]
+    fn rejects_podman_exec_l_sh_c() {
+        rejected(&["podman", "exec", "-l", "sh", "-c", X]);
+    }
+
+    #[test]
+    fn rejects_podman_exec_latest_sh_c() {
+        rejected(&["podman", "exec", "--latest", "sh", "-c", X]);
+    }
+
+    #[test]
+    fn rejects_podman_exec_latest_wrapper() {
+        rejected(&["podman", "exec", "-l", "timeout", "5", "sh", "-c", X]);
+        rejected(&["podman", "exec", "-it", "--latest", "env", "sh", "-c", X]);
+    }
+
+    #[test]
+    fn rejects_docker_exec_dash_program() {
+        rejected(&["docker", "exec", "ctr", "-x", X]);
+    }
+
+    #[test]
+    fn accepts_podman_exec_ctr_data() {
+        accepted(&["podman", "exec", "ctr", "printf", "%s", X]);
+        accepted(&["podman", "exec", "--latest", "printf", "%s", X]);
+    }
+
+    #[test]
+    fn rejects_env_attached_ld_preload() {
+        rejected(&[
+            "docker",
+            "exec",
+            "--env=LD_PRELOAD=${detection.fields.x}",
+            "c",
+            "true",
+        ]);
+    }
+
+    #[test]
+    fn rejects_e_attached_bash_env() {
+        rejected(&[
+            "docker",
+            "exec",
+            "-eBASH_ENV=${detection.fields.x}",
+            "c",
+            "true",
+        ]);
+    }
+
+    #[test]
+    fn rejects_e_attached_in_a_group() {
+        rejected(&[
+            "docker",
+            "exec",
+            "-ieLD_PRELOAD=${detection.fields.x}",
+            "c",
+            "true",
+        ]);
+    }
+
+    #[test]
+    fn rejects_e_whole_ref() {
+        rejected(&["docker", "exec", "-e", X, "c", "true"]);
+    }
+
+    #[test]
+    fn rejects_env_eq_whole_ref() {
+        rejected(&["docker", "exec", "--env=${detection.fields.x}", "c", "true"]);
+    }
+
+    #[test]
+    fn accepts_e_host() {
+        accepted(&[
+            "docker",
+            "exec",
+            "-e",
+            "HOST=${detection.fields.x}",
+            "c",
+            "true",
+        ]);
+    }
+
+    #[test]
+    fn accepts_env_eq_host() {
+        accepted(&[
+            "docker",
+            "exec",
+            "--env=HOST=${detection.fields.x}",
+            "c",
+            "true",
+        ]);
+        accepted(&[
+            "docker",
+            "exec",
+            "-eHOST=${detection.fields.x}",
+            "c",
+            "true",
+        ]);
+    }
+
+    #[test]
+    fn attached_loader_variables_are_named() {
+        let message = problem(&[
+            "docker",
+            "exec",
+            "--env=LD_PRELOAD=${detection.fields.x}",
+            "c",
+            "true",
+        ])
+        .unwrap();
+        assert!(message.contains("sets LD_PRELOAD,"), "{message}");
+    }
+
+    #[test]
+    fn refuses_unset_env_prefix() {
+        let argv = owned(&["tool", "${RSIGMA_TEST_UNSET_X}${detection.fields.x}"]);
+        assert!(command_argv_render(&argv, "-rf").1);
+        assert!(!command_argv_render(&argv, "rf").1);
+        assert!(first_char_from_result(&argv[1]));
+    }
+
+    #[test]
+    fn accepts_nonempty_env_prefix() {
+        // SAFETY: the variable name is unique to this test.
+        unsafe { std::env::set_var("RSIGMA_TEST_SET_X", "a") };
+        let argv = owned(&["tool", "${RSIGMA_TEST_SET_X}${detection.fields.x}"]);
+        assert!(!command_argv_render(&argv, "-rf").1);
+        assert!(!first_char_from_result(&argv[1]));
+        assert!(!first_char_from_result("a${detection.fields.x}"));
+        assert!(first_char_from_result(
+            "${RSIGMA_TEST_UNSET_Y}${RSIGMA_TEST_UNSET_X}${detection.fields.x}"
+        ));
+    }
+
+    #[test]
+    fn refuses_pwsh_en_dash() {
+        let problem = guard(&["pwsh", "-File", "s.ps1", X], "\u{2013}c").unwrap();
+        assert!(problem.contains("starts with '\u{2013}'"), "{problem}");
+    }
+
+    #[test]
+    fn refuses_pwsh_em_dash() {
+        assert!(guard(&["pwsh", "-File", "s.ps1", X], "\u{2014}c").is_some());
+    }
+
+    #[test]
+    fn refuses_pwsh_horizontal_bar() {
+        assert!(guard(&["pwsh", "-File", "s.ps1", X], "\u{2015}c").is_some());
     }
 }
