@@ -36,21 +36,17 @@ const HYBRID_CACHE_CAPACITY: usize = 2 << 20;
 /// Bytes of string data scanned per evaluation step.
 const SCAN_BYTES_PER_STEP: usize = 64;
 
-/// Bytes of compiled regex per unit of fallback weight. A search the lazy
-/// DFA cannot finish runs in time proportional to the haystack times the
-/// regex at worst, and is started only while one step per unit for every
-/// [`SCAN_BYTES_PER_STEP`] bytes fits in the steps left: at this rate one
-/// such search takes well under a second.
-const REGEX_BYTES_PER_WEIGHT: usize = 64;
-
-/// Nanoseconds of a fallback search charged as one step, the rate at which
-/// the lazy DFA's charges add up, so [`MAX_EVAL_STEPS`] is about a second of
-/// searching either way.
-const FALLBACK_NANOS_PER_STEP: u128 = 100;
+/// NFA states per unit of fallback weight. A search the lazy DFA cannot
+/// finish runs the meta regex, whose work per haystack byte grows with the
+/// NFA states active at once, so it is charged up front one step per unit
+/// for every [`SCAN_BYTES_PER_STEP`] bytes. Realistic regexes keep few of
+/// their states active; a regex built to keep thousands active costs a few
+/// times more time per step than the lazy DFA does.
+const NFA_STATES_PER_WEIGHT: usize = 16;
 
 /// Bytes of lazy DFA states built per evaluation step. Building a state
 /// takes a few nanoseconds per byte of it.
-const DFA_BUILD_BYTES_PER_STEP: usize = 32;
+const DFA_BUILD_BYTES_PER_STEP: usize = 16;
 
 /// Haystack bytes the lazy DFA walks between two charges to [`Steps`].
 const DFA_METER_BYTES: usize = 4096;
@@ -104,11 +100,27 @@ fn build_meta(pattern: &str, size_limit: usize) -> Result<meta::Regex, regex::Er
         })
 }
 
-/// Forward lazy DFA for `pattern` with the settings the meta regex gives its
+/// Forward Thompson NFA for `pattern` without capture states, compiled as
+/// the meta regex compiles its own for its lazy DFA.
+fn build_nfa(pattern: &str, size_limit: usize) -> Result<thompson::NFA, PatternMatchError> {
+    thompson::Compiler::new()
+        .syntax(syntax::Config::new().utf8(true).dot_matches_new_line(true))
+        .configure(
+            thompson::Config::new()
+                .nfa_size_limit(Some(size_limit))
+                .which_captures(thompson::WhichCaptures::None),
+        )
+        .build(pattern)
+        .map_err(|err| PatternMatchError::RegexCompile {
+            msg: err.to_string(),
+        })
+}
+
+/// Forward lazy DFA over `nfa` with the settings the meta regex gives its
 /// own: it quits on a non-ASCII byte next to a Unicode word boundary, and
 /// gives up once it keeps clearing its cache for little progress. `None`
 /// when the cache cannot hold the few states it needs.
-fn build_lazy_dfa(pattern: &str, size_limit: usize) -> Option<lazy::DFA> {
+fn build_lazy_dfa(nfa: thompson::NFA) -> Option<lazy::DFA> {
     lazy::Builder::new()
         .configure(
             lazy::Config::new()
@@ -118,9 +130,7 @@ fn build_lazy_dfa(pattern: &str, size_limit: usize) -> Option<lazy::DFA> {
                 .minimum_cache_clear_count(Some(3))
                 .minimum_bytes_per_state(Some(10)),
         )
-        .syntax(syntax::Config::new().utf8(true).dot_matches_new_line(true))
-        .thompson(thompson::Config::new().nfa_size_limit(Some(size_limit)))
-        .build(pattern)
+        .build_from_nfa(nfa)
         .ok()
 }
 
@@ -139,14 +149,6 @@ impl Steps {
 
     pub(crate) fn with_limit(limit: u64) -> Self {
         Self { used: 0, limit }
-    }
-
-    /// Fail as [`Steps::spend`] would for `steps`, without spending them.
-    pub(crate) fn reserve(&self, steps: u64) -> Result<(), PatternMatchError> {
-        if self.used.saturating_add(steps) > self.limit {
-            return Err(PatternMatchError::StepLimitExceeded { max: self.limit });
-        }
-        Ok(())
     }
 
     pub(crate) fn spend(&mut self, steps: u64) -> Result<(), PatternMatchError> {
@@ -193,38 +195,36 @@ impl<'s> ScanMeter<'s> {
 
 /// A compiled `MATCHES` regex and the search caches kept for it.
 ///
-/// A search walks the forward lazy DFA one byte at a time, charging the
-/// bytes it reads and the states it builds as it goes, so its cost is the
-/// work it does. Only when the lazy DFA quits (on a non-ASCII byte next to a
+/// A search walks the forward lazy DFA one byte at a time with a fresh
+/// cache, charging the bytes it reads and the states it builds as it goes,
+/// so its cost is the work it does and the same search always costs the
+/// same steps. Only when the lazy DFA quits (on a non-ASCII byte next to a
 /// Unicode word boundary) or gives up (when it keeps rebuilding its states)
-/// does the search fall back to the meta regex. That search starts only if
-/// its worst case, the haystack times the regex's size, fits in the steps
-/// left, and is charged for the time it takes.
+/// does the search fall back to the meta regex, charged before it starts by
+/// the haystack's length times the regex's NFA states.
 pub(crate) struct CompiledRegex {
     regex: meta::Regex,
     dfa: Option<lazy::DFA>,
     /// Heap bytes of the meta regex, measured once after compiling.
     size: usize,
-    /// Search caches not in use. A search takes one (or creates one when
-    /// none is free) and returns it, so concurrent searches never share a
-    /// cache and later searches reuse the ones already grown.
-    caches: Mutex<Vec<SearchCache>>,
-}
-
-struct SearchCache {
-    meta: meta::Cache,
-    dfa: Option<lazy::Cache>,
+    /// States of the regex's forward NFA.
+    nfa_states: usize,
+    /// Meta regex caches not in use. A fallback search takes one (or
+    /// creates one when none is free) and returns it, so concurrent searches
+    /// never share a cache.
+    caches: Mutex<Vec<meta::Cache>>,
 }
 
 /// Why the lazy DFA left a search to the meta regex.
 struct Unfinished;
 
 impl CompiledRegex {
-    fn new(regex: meta::Regex, dfa: Option<lazy::DFA>) -> Self {
+    fn new(regex: meta::Regex, nfa: thompson::NFA) -> Self {
         Self {
             size: regex.memory_usage(),
+            nfa_states: nfa.states().len(),
+            dfa: build_lazy_dfa(nfa),
             regex,
-            dfa,
             caches: Mutex::new(Vec::new()),
         }
     }
@@ -237,7 +237,7 @@ impl CompiledRegex {
     /// Steps charged per [`SCAN_BYTES_PER_STEP`] bytes of a fallback
     /// search, at least one.
     pub(crate) fn weight(&self) -> u64 {
-        (self.size / REGEX_BYTES_PER_WEIGHT).max(1) as u64
+        (self.nfa_states / NFA_STATES_PER_WEIGHT).max(1) as u64
     }
 
     /// Whether the regex matches somewhere in `haystack`, charging the work
@@ -247,36 +247,18 @@ impl CompiledRegex {
         haystack: &str,
         steps: &mut Steps,
     ) -> Result<bool, PatternMatchError> {
-        let mut cache = lock(&self.caches).pop().unwrap_or_else(|| SearchCache {
-            meta: self.regex.create_cache(),
-            dfa: self.dfa.as_ref().map(lazy::Cache::new),
-        });
-        let found = self.search(&mut cache, haystack, steps);
-        lock(&self.caches).push(cache);
-        found
-    }
-
-    fn search(
-        &self,
-        cache: &mut SearchCache,
-        haystack: &str,
-        steps: &mut Steps,
-    ) -> Result<bool, PatternMatchError> {
-        if let (Some(dfa), Some(dfa_cache)) = (&self.dfa, cache.dfa.as_mut()) {
-            match lazy_search(dfa, dfa_cache, haystack.as_bytes(), steps) {
-                Ok(Ok(found)) => return Ok(found),
-                Ok(Err(Unfinished)) => {}
-                Err(limit) => return Err(limit),
-            }
+        if let Some(dfa) = &self.dfa
+            && let Ok(found) = lazy_search(dfa, haystack.as_bytes(), steps)?
+        {
+            return Ok(found);
         }
         let scanned = haystack.len().div_ceil(SCAN_BYTES_PER_STEP).max(1) as u64;
-        steps.reserve(scanned.saturating_mul(self.weight()))?;
-        let started = std::time::Instant::now();
-        let found = self
-            .regex
-            .is_match_with(&mut cache.meta, &Input::new(haystack));
-        let took = started.elapsed().as_nanos() / FALLBACK_NANOS_PER_STEP;
-        steps.spend(u64::try_from(took).unwrap_or(u64::MAX).max(scanned))?;
+        steps.spend(scanned.saturating_mul(self.weight()))?;
+        let mut cache = lock(&self.caches)
+            .pop()
+            .unwrap_or_else(|| self.regex.create_cache());
+        let found = self.regex.is_match_with(&mut cache, &Input::new(haystack));
+        lock(&self.caches).push(cache);
         Ok(found)
     }
 
@@ -286,17 +268,18 @@ impl CompiledRegex {
     }
 }
 
-/// Earliest unanchored forward search of `haystack` with the lazy DFA,
+/// Earliest unanchored forward search of `haystack` with the lazy DFA and a
+/// fresh cache, so states built by earlier searches never make it cheaper,
 /// charging one step per [`SCAN_BYTES_PER_STEP`] bytes read (at least one)
 /// and one per [`DFA_BUILD_BYTES_PER_STEP`] bytes of states built, every
 /// [`DFA_METER_BYTES`] bytes. `Unfinished` when the lazy DFA quits or gives
 /// up, after charging what it did.
 fn lazy_search(
     dfa: &lazy::DFA,
-    cache: &mut lazy::Cache,
     haystack: &[u8],
     steps: &mut Steps,
 ) -> Result<Result<bool, Unfinished>, PatternMatchError> {
+    let cache = &mut lazy::Cache::new(dfa);
     let mut meter = BuildMeter::new(cache);
     let input = Input::new(haystack).earliest(true);
     let Ok(mut sid) = dfa.start_state_forward(cache, &input) else {
@@ -445,11 +428,11 @@ pub(crate) fn matches_regex(
         ),
         Err(err) => return Err(compile_error(err)),
     };
+    let nfa = build_nfa(&normalized, limit)?;
     #[cfg(test)]
     COMPILES.with(|count| count.set(count.get() + 1));
     steps.spend((limit / REGEX_COMPILE_BYTES_PER_STEP) as u64)?;
-    let dfa = build_lazy_dfa(&normalized, limit);
-    let regex = Arc::new(CompiledRegex::new(regex, dfa));
+    let regex = Arc::new(CompiledRegex::new(regex, nfa));
     lock(&REGEX_CACHE).insert(constant, &regex);
     Ok(regex)
 }
@@ -573,38 +556,83 @@ mod tests {
         let cached = matches_regex(&constant, &mut Steps::new()).expect("regex");
         assert!(cached.dfa.is_some());
         let haystack = "z".repeat(4096 + 1);
-        charged(&cached, &haystack);
+        let start = charged(&cached, "");
+        assert!(start > 1, "a fresh cache builds the start states");
         assert_eq!(
             charged(&cached, &haystack),
-            65,
-            "a warm cache builds nothing"
+            start + 64,
+            "the walk reads 4097 bytes and builds no new state"
         );
-        assert_eq!(charged(&cached, ""), 1);
         let anchored = matches_regex(&format!("^{constant}"), &mut Steps::new()).expect("regex");
-        charged(&anchored, &haystack);
         assert_eq!(
             charged(&anchored, &haystack),
-            1,
+            charged(&anchored, ""),
             "the walk stops at a dead state"
         );
     }
 
     #[test]
-    fn fallback_search_starts_only_when_its_worst_case_fits() {
+    fn fallback_search_is_charged_its_worst_case_before_it_starts() {
         let constant = format!("\\bfoo{}\\b", uuid::Uuid::new_v4().simple());
         let cached = matches_regex(&constant, &mut Steps::new()).expect("regex");
+        assert_eq!(
+            cached.weight(),
+            (cached.nfa_states / NFA_STATES_PER_WEIGHT).max(1) as u64
+        );
         let haystack = format!("{}é", "z".repeat(4096));
         let scanned = haystack.len().div_ceil(SCAN_BYTES_PER_STEP) as u64;
-        assert!(!is_match(&cached, &haystack));
-        assert!(charged(&cached, &haystack) >= scanned);
         let worst = scanned * cached.weight();
         let mut steps = Steps::with_limit(worst - 1);
         assert_eq!(
             cached.is_match(&haystack, &mut steps),
             Err(PatternMatchError::StepLimitExceeded { max: worst - 1 })
         );
-        let mut steps = Steps::with_limit(worst + 2 * scanned);
+        assert_eq!(cached.idle_caches(), 0, "the meta regex never ran");
+        let total = charged(&cached, &haystack);
+        assert_eq!(cached.idle_caches(), 1, "the search fell back");
+        assert!(total > worst, "{total} steps, {worst} for the fallback");
+        let mut steps = Steps::with_limit(total - 1);
+        assert_eq!(
+            cached.is_match(&haystack, &mut steps),
+            Err(PatternMatchError::StepLimitExceeded { max: total - 1 })
+        );
+        let mut steps = Steps::with_limit(total);
         assert_eq!(cached.is_match(&haystack, &mut steps), Ok(false));
+    }
+
+    #[test]
+    fn repeated_searches_charge_the_same_steps() {
+        let id = uuid::Uuid::new_v4().simple();
+        let mut tail = String::new();
+        let mut seed = 0x9e37_79b9_u32;
+        for _ in 0..60_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            tail.push(if seed & 1 == 0 { 'a' } else { 'b' });
+        }
+        let cases = [
+            (format!("(?i)power{id}"), "z".repeat(3 * DFA_METER_BYTES), 0),
+            (
+                format!("\\bfoo{id}\\b"),
+                format!("{}é", "z".repeat(4096)),
+                1,
+            ),
+            (format!("[ab]*a[ab]{{200}}{id}"), tail, 1),
+        ];
+        for (constant, haystack, fallbacks) in &cases {
+            let cached = matches_regex(constant, &mut Steps::new()).expect("regex");
+            let first = charged(&cached, haystack);
+            assert_eq!(cached.idle_caches(), *fallbacks, "{constant}");
+            for _ in 0..3 {
+                assert_eq!(charged(&cached, haystack), first, "{constant}");
+            }
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| assert_eq!(charged(&cached, haystack), first, "{constant}"));
+                }
+            });
+        }
     }
 
     #[test]
@@ -651,18 +679,20 @@ mod tests {
     }
 
     #[test]
-    fn searches_reuse_one_cache_per_concurrent_search() {
-        let constant = format!("^b+{}$", uuid::Uuid::new_v4().simple());
+    fn fallback_searches_reuse_one_cache_per_concurrent_search() {
+        let constant = format!("\\bb+{}\\b", uuid::Uuid::new_v4().simple());
         let cached = matches_regex(&constant, &mut Steps::new()).expect("regex");
+        assert!(!is_match(&cached, "bbb"));
+        assert_eq!(cached.idle_caches(), 0, "the lazy DFA finished the search");
         for _ in 0..100 {
-            assert!(!is_match(&cached, "bbb"));
+            assert!(!is_match(&cached, "bbbé"));
         }
         assert_eq!(cached.idle_caches(), 1);
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..100 {
-                        assert!(!is_match(&cached, "bbb"));
+                        assert!(!is_match(&cached, "bbbé"));
                     }
                 });
             }
@@ -683,9 +713,10 @@ mod tests {
             (REGEX_SIZE_LIMIT / REGEX_COMPILE_BYTES_PER_STEP) as u64
         );
         assert!(cached.size > SMALL_REGEX_SIZE_LIMIT, "{}", cached.size);
+        assert!(cached.nfa_states > 5000, "{}", cached.nfa_states);
         assert_eq!(
             cached.weight(),
-            (cached.size / REGEX_BYTES_PER_WEIGHT) as u64
+            (cached.nfa_states / NFA_STATES_PER_WEIGHT) as u64
         );
     }
 

@@ -320,10 +320,11 @@ fn dereference_reaching_too_many_objects_is_rejected() {
 }
 
 /// A large `MATCHES` regex the lazy DFA gives up on is searched in time
-/// proportional to the haystack times the regex. Each search is charged by
-/// the regex's compiled size, so 256 long observations, each ending in a
-/// different run of `a` and `b` so no search reuses another's DFA states,
-/// stop at the step limit after a bounded amount of that work.
+/// proportional to the haystack times the regex. Each search is charged for
+/// the DFA states it builds before giving up and, up front, for the haystack
+/// times the regex's NFA states, so 256 long observations, each ending in a
+/// different run of `a` and `b`, stop at the step limit after a bounded
+/// amount of that work.
 #[test]
 fn large_matches_regex_over_many_observations_stops_at_the_step_limit() {
     use rstix::model::sco::ScoObject;
@@ -453,15 +454,18 @@ fn mutexes(names: impl Iterator<Item = String>) -> Vec<rstix::model::sco::ScoObj
 }
 
 /// Realistic `MATCHES` regexes evaluate over the most observations a context
-/// may hold, each a 16 KiB string, within the default step limit, and over
-/// 1 KiB strings with non-ASCII text, where a Unicode word boundary sends
-/// the search to the fallback engine.
+/// may hold, each a 16 KiB string, within the default step limit, with ASCII
+/// text and with non-ASCII text, where a Unicode word boundary sends the
+/// search to the fallback engine.
 #[test]
 fn realistic_matches_regexes_fit_the_default_step_limit() {
     let ascii = mutexes((0..MAX_OBSERVATIONS).map(|n| command_line_text(16 << 10, n)));
-    let unicode = mutexes(
-        (0..MAX_OBSERVATIONS).map(|n| format!("{} Grüße aus München", command_line_text(1000, n))),
-    );
+    let unicode = mutexes((0..MAX_OBSERVATIONS).map(|n| {
+        format!(
+            "{} Grüße aus München",
+            command_line_text((16 << 10) - 40, n)
+        )
+    }));
     for scos in [&ascii, &unicode] {
         let observations: Vec<TimestampedObservation<'_>> = scos
             .iter()

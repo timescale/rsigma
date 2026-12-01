@@ -97,10 +97,6 @@ fn matches_agrees_with_the_regex_crate(text: &str) {
     }
 }
 
-fn ran_out_of_steps(result: &Result<bool, PatternMatchError>) -> bool {
-    matches!(result, Err(PatternMatchError::StepLimitExceeded { .. }))
-}
-
 fuzz_target!(|data: &[u8]| {
     if data.len() > 64 * 1024 {
         return;
@@ -116,16 +112,11 @@ fuzz_target!(|data: &[u8]| {
     let _ = pattern.simple_observables();
 
     // Evaluation stays within its step, fan-out, and regex-cache limits, and a
-    // repeat (which reuses the cached regexes) gives the same answer. A
-    // `MATCHES` search is charged for the work it does, which a warm cache
-    // makes smaller, so only running out of steps may differ.
+    // repeat (which reuses the cached regexes) gives the same answer.
     let bundle = &*BUNDLE;
     for (sco, _) in OBSERVATIONS.iter() {
         let first = pattern.matches_single_with_bundle(sco, Some(bundle));
-        let again = pattern.matches_single_with_bundle(sco, Some(bundle));
-        if !ran_out_of_steps(&first) && !ran_out_of_steps(&again) {
-            assert_eq!(first, again);
-        }
+        assert_eq!(first, pattern.matches_single_with_bundle(sco, Some(bundle)));
     }
     let observations: Vec<TimestampedObservation<'_>> = OBSERVATIONS
         .iter()
@@ -139,8 +130,5 @@ fuzz_target!(|data: &[u8]| {
         bundle: Some(bundle),
     };
     let first = pattern.evaluate(&ctx);
-    let again = pattern.clone().evaluate(&ctx);
-    if !ran_out_of_steps(&first) && !ran_out_of_steps(&again) {
-        assert_eq!(first, again);
-    }
+    assert_eq!(first, pattern.clone().evaluate(&ctx));
 });

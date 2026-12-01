@@ -1384,6 +1384,57 @@ mod work {
         assert_eq!(security::compiles_on_this_thread() - before, 1);
     }
 
+    /// Steps one evaluation of `pattern` over mutexes named `names` spends.
+    fn matches_steps(pattern: &Pattern, names: &[String]) -> u64 {
+        let scos: Vec<ScoObject> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                ScoObject::parse_str(
+                    &serde_json::json!({
+                        "type": "mutex",
+                        "spec_version": "2.1",
+                        "id": format!("mutex--00000000-0000-4000-8000-{n:012x}"),
+                        "name": name,
+                    })
+                    .to_string(),
+                )
+                .expect("mutex")
+            })
+            .collect();
+        let observations: Vec<TimestampedObservation<'_>> = scos
+            .iter()
+            .map(|sco| TimestampedObservation { sco, at: None })
+            .collect();
+        let ctx = ObservationContext::from_scos(&observations);
+        let mut evaluator = Evaluator::new(pattern.ast(), &ctx, Steps::new());
+        evaluator.eval_node(0).expect("eval");
+        evaluator.leaf.steps.used()
+    }
+
+    #[test]
+    fn repeated_matches_evaluations_charge_the_same_steps() {
+        let id = uuid::Uuid::new_v4().simple();
+        let pattern = Pattern::parse(&format!(
+            "[mutex:name MATCHES '(?i)\\\\b(?:iex|invoke-expression){id}\\\\b'] OR [mutex:name MATCHES '^[a-z]{{12,32}}\\\\.{id}$']"
+        ))
+        .expect("pattern");
+        let names: Vec<String> = (0..32)
+            .map(|n| format!("cmd /c payload{n}.exe --run {} Grüße", "x".repeat(n * 97)))
+            .collect();
+        let compiling = matches_steps(&pattern, &names);
+        let first = matches_steps(&pattern, &names);
+        assert!(compiling > first, "only the first evaluation compiles");
+        for _ in 0..3 {
+            assert_eq!(matches_steps(&pattern, &names), first);
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(matches_steps(&pattern, &names), first));
+            }
+        });
+    }
+
     #[test]
     fn evaluation_stops_at_the_step_limit() {
         let pattern = and_chain(4);
