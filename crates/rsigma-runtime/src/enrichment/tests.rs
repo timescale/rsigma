@@ -2125,14 +2125,20 @@ fn call_health_classes() {
     };
     let fast = Duration::from_secs(1);
     let slow = Duration::from_secs(3);
-    assert_eq!(CallHealth::of(&Ok(()), fast, timeout), CallHealth::Ok);
-    assert_eq!(CallHealth::of(&Ok(()), slow, timeout), CallHealth::Slow);
+    assert_eq!(
+        CallHealth::of(&Ok(()), fast, timeout, false),
+        CallHealth::Ok
+    );
+    assert_eq!(
+        CallHealth::of(&Ok(()), slow, timeout, false),
+        CallHealth::Slow
+    );
     for kind in [
         EnrichErrorKind::Timeout,
         EnrichErrorKind::Fetch("HTTP 503".into()),
     ] {
         assert_eq!(
-            CallHealth::of(&err(kind), fast, timeout),
+            CallHealth::of(&err(kind), fast, timeout, false),
             CallHealth::UpstreamFailure
         );
     }
@@ -2142,10 +2148,31 @@ fn call_health_classes() {
         EnrichErrorKind::Parse("JSON".into()),
     ] {
         assert_eq!(
-            CallHealth::of(&err(kind), slow, timeout),
+            CallHealth::of(&err(kind), slow, timeout, false),
             CallHealth::RequestFailure
         );
     }
+
+    // When the request controls how long a call takes, only a fetch failure
+    // is the upstream's.
+    assert_eq!(CallHealth::of(&Ok(()), fast, timeout, true), CallHealth::Ok);
+    assert_eq!(
+        CallHealth::of(&Ok(()), slow, timeout, true),
+        CallHealth::RequestFailure
+    );
+    assert_eq!(
+        CallHealth::of(&err(EnrichErrorKind::Timeout), timeout, timeout, true),
+        CallHealth::RequestFailure
+    );
+    assert_eq!(
+        CallHealth::of(
+            &err(EnrichErrorKind::Fetch("io".into())),
+            fast,
+            timeout,
+            true
+        ),
+        CallHealth::UpstreamFailure
+    );
 }
 
 #[tokio::test(start_paused = true)]
