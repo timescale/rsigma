@@ -966,6 +966,14 @@ pub(crate) fn build_correlation_config(
         _ => rsigma_eval::TimestampFallback::WallClock,
     };
 
+    // The default absence cap follows a lower state cap; only a value the
+    // operator chose can exceed it, and that is refused below.
+    let max_absence_entries = if max_absence_entries == config::defaults::MAX_ABSENCE_ENTRIES {
+        max_absence_entries.min(max_state_entries)
+    } else {
+        max_absence_entries
+    };
+
     let mut config = CorrelationConfig {
         suppress: suppress_secs,
         action_on_match,
@@ -984,6 +992,11 @@ pub(crate) fn build_correlation_config(
         let mut fields = extra_timestamp_fields;
         fields.extend(config.timestamp_fields);
         config.timestamp_fields = fields;
+    }
+
+    if let Err(e) = config.validate() {
+        eprintln!("{e}");
+        process::exit(exit_code::CONFIG_ERROR);
     }
 
     config
@@ -1236,6 +1249,32 @@ mod config_default_drift {
             defaults::MAX_STATE_ENTRIES,
             CorrelationConfig::default().max_state_entries
         );
+    }
+
+    fn caps(max_state_entries: usize, max_absence_entries: usize) -> CorrelationConfig {
+        build_correlation_config(
+            None,
+            None,
+            false,
+            "none".to_string(),
+            10,
+            max_state_entries,
+            max_absence_entries,
+            None,
+            "5m",
+            Vec::new(),
+            "wallclock",
+        )
+    }
+
+    #[test]
+    fn the_default_absence_cap_follows_a_lower_state_cap() {
+        let config = caps(1_000, defaults::MAX_ABSENCE_ENTRIES);
+        assert_eq!(config.max_absence_entries, 1_000);
+        let config = caps(1_000, 500);
+        assert_eq!(config.max_absence_entries, 500);
+        let config = caps(defaults::MAX_STATE_ENTRIES, defaults::MAX_ABSENCE_ENTRIES);
+        assert_eq!(config.max_absence_entries, defaults::MAX_ABSENCE_ENTRIES);
     }
 
     #[test]

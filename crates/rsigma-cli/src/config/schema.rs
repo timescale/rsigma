@@ -728,11 +728,13 @@ pub(crate) struct CorrelationPartial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_events: Option<usize>,
     /// Hard cap on `(correlation, group-key)` state entries before
-    /// stalest-first eviction (default 100,000).
+    /// stalest-first eviction (default 100,000). Absence groups with a
+    /// pending deadline do not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_state_entries: Option<usize>,
     /// Hard cap on absence groups with a pending obligation or an armed
-    /// deadman (default 100,000).
+    /// deadman (default 100,000, or `max_state_entries` when that is lower).
+    /// Must not be larger than `max_state_entries`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_absence_entries: Option<usize>,
     /// Cap on retained entries within a single group's window state.

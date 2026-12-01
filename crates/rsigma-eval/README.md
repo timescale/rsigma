@@ -272,9 +272,9 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 |-------|------|---------|-------------|
 | `timestamp_fields` | `Vec<String>` | `["@timestamp", "timestamp", "syslog.timestamp", "EventTime", "TimeCreated", "eventTime"]` | Field names to try for timestamp extraction, in priority order |
 | `timestamp_fallback` | `TimestampFallback` | `WallClock` | `WallClock` (use `Utc::now()`) or `Skip` (skip event from correlation) |
-| `max_state_entries` | `usize` | `100,000` | Hard cap across all correlations and group keys |
+| `max_state_entries` | `usize` | `100,000` | Hard cap across all correlations and group keys. Absence groups with a pending obligation or an armed deadman do not count; `max_absence_entries` bounds them |
 | `max_group_entries` | `Option<usize>` | `None` | Cap on retained entries within a single group's window state. `None` applies `DEFAULT_MAX_GROUP_ENTRIES` (10,000), raised to one more than the largest threshold of an `event_count` or `value_count` condition. Oldest entries dropped on overflow (session windows keep their span anchor). A `value_count` entry is a distinct value; dropped in-window entries are drained by `take_window_truncations` |
-| `max_absence_entries` | `usize` | `100,000` | Cap on absence groups with a pending obligation or an armed deadman. A hit that would make a group pending at the cap is refused instead of evicting a pending deadline |
+| `max_absence_entries` | `usize` | `100,000` | Cap on absence groups with a pending obligation or an armed deadman. At the cap a newcomer replaces only a pending group that fires later, and is otherwise refused. `CorrelationConfig::validate` rejects a value larger than `max_state_entries` |
 | `max_future_skew` | `u64` | `300` | Seconds an event timestamp may be ahead of the wall clock. An event further ahead is skipped for correlation and counted in `future_skipped()`; a smaller lead is clamped to the wall clock. Restored state gets the same bound |
 | `suppress` | `Option<u64>` | `None` | Default suppression window in seconds |
 | `action_on_match` | `CorrelationAction` | `Alert` | `Alert` (keep state) or `Reset` (clear window state) |
@@ -289,7 +289,8 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 - **Empty windows**: a window nothing has contributed a value to never fires, so an upper-bound condition such as `lt: 3` does not fire on events that lack the condition field
 - **Temporal counting**: `temporal` and `temporal_ordered` thresholds count distinct referenced rules, so a rule listed twice in `rules` counts once
 - **Extended temporal conditions**: boolean expressions over rule references (e.g. `rule_a and rule_b and not rule_c`)
-- **Absence correlations**: a negated rule reference means the correlation fires at a deadline when that rule did not match; a condition with only one negated rule is a deadman alert. The engine keeps a per-tenant event-time clock, fires pending obligations from it or from `finalize()`, and reports an `AbsenceDetail` on the result. See `WindowState::Absence`, `Obligation`, `Deadman`, and `AbsenceCounters`
+- **Absence correlations**: a negated rule reference means the correlation fires at a deadline when that rule did not match; a condition with only one negated rule is a deadman alert. The engine keeps a per-tenant event-time clock, fires pending obligations from it or from `finalize()`, and reports an `AbsenceDetail` on the result. Pending obligations and armed deadmen keep their deadlines through `export_state` and `import_state`, and `WindowState::next_fire_at` gives a group's earliest one. See `WindowState::Absence`, `Obligation`, `Deadman`, and `AbsenceCounters`
+- **Numeric aggregation**: `value_sum`, `value_avg`, `value_percentile`, and `value_median` skip NaN and infinity (`EventValue::as_f64` returns only finite numbers), and a snapshot entry whose value is `null` is dropped on import while the rest of the snapshot restores
 - **Cycle detection**: DFS-based validation of the correlation reference graph at load time
 
 ### Alert Management

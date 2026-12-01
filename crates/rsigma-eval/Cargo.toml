@@ -75,6 +75,10 @@ harness = false
 name = "correlation"
 harness = false
 
+[[bench]]
+name = "absence_index"
+harness = false
+
 # Not a Criterion bench: measures peak heap via a counting global allocator
 # (window-mode memory stress). Prints an aligned results table.
 [[bench]]

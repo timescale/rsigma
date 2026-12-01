@@ -265,8 +265,8 @@ impl DistinctValues {
                 });
             }
         }
-        if self.stale > 64 && self.stale > self.live / 4 {
-            self.compact();
+        if self.queue_waste() {
+            self.compact_queue();
         }
     }
 
@@ -373,14 +373,57 @@ impl DistinctValues {
 
     /// Release memory that dropped values left once it is a large share.
     fn trim(&mut self) {
-        let arena_waste = self.dead > 4096 && self.dead * 4 > self.arena.len();
-        let queue_waste = self.stale > 64 && self.stale > self.live / 4;
-        if arena_waste || queue_waste {
+        if self.dead > 4096 && self.dead * 4 > self.arena.len() {
             self.compact();
+        } else if self.queue_waste() {
+            self.compact_queue();
         }
     }
 
-    /// Rebuild every buffer from the live values, oldest first.
+    /// Whether stale entries make up enough of the queue to renumber it.
+    /// Renumbering visits the queue and every table bucket, so it waits for
+    /// stale entries in proportion to both; a refresh then costs O(1)
+    /// amortized whatever the size of the values.
+    fn queue_waste(&self) -> bool {
+        self.stale > 64 && self.stale > (self.live + self.index.capacity()) / 2
+    }
+
+    /// Drop the stale entries from the queue. Values stay where they are in
+    /// the arena and the table; only the sequence numbers that point into the
+    /// queue change, so no value is copied or hashed again.
+    fn compact_queue(&mut self) {
+        let head = self.head;
+        let mut renumbered = Vec::with_capacity(self.queue.len());
+        let mut next = head;
+        for slot in &self.queue {
+            if slot.live() {
+                renumbered.push(next);
+                next = next.wrapping_add(1);
+            } else {
+                renumbered.push(STALE);
+            }
+        }
+        #[cfg(test)]
+        tests::COMPACTION_ENTRIES
+            .with(|w| w.set(w.get() + self.queue.len() + self.index.capacity() + self.late.len()));
+        self.queue.retain(Slot::live);
+        if self.queue.capacity() > 2 * self.queue.len() + 16 {
+            self.queue.shrink_to_fit();
+        }
+        let renumber = |seq: u32| renumbered[seq.wrapping_sub(head) as usize];
+        for seq in self.index.iter_mut() {
+            *seq = renumber(*seq);
+        }
+        self.late = self
+            .late
+            .iter()
+            .map(|&(ts, seq)| (ts, renumber(seq)))
+            .collect();
+        self.stale = 0;
+    }
+
+    /// Rebuild every buffer from the live values, oldest first, to release
+    /// the arena bytes of dropped values.
     fn compact(&mut self) {
         let start = self.start;
         let mut entries: Vec<(i64, u32, Slot)> = self
@@ -395,6 +438,11 @@ impl DistinctValues {
             .iter()
             .map(|(_, _, s)| entry(&self.arena, s.at()).1)
             .sum();
+        #[cfg(test)]
+        {
+            tests::COMPACTION_BYTES.with(|w| w.set(w.get() + size));
+            tests::COMPACTION_ENTRIES.with(|w| w.set(w.get() + entries.len()));
+        }
         let mut fresh = DistinctValues {
             arena: Vec::with_capacity(size),
             queue: VecDeque::with_capacity(entries.len()),
@@ -455,6 +503,63 @@ mod tests {
     thread_local! {
         /// Give every value the same hash, to exercise collision chains.
         pub(super) static COLLIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Value bytes compaction has copied and hashed on this thread.
+        pub(super) static COMPACTION_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Queue entries and table buckets compaction has visited on this thread.
+        pub(super) static COMPACTION_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Refresh one small value `refreshes` times beside `others` values of
+    /// `len` bytes that are never refreshed, and return the value bytes and
+    /// the entries compaction touched meanwhile. Stops early once the bytes
+    /// pass `byte_limit`.
+    fn refresh_work(
+        others: usize,
+        len: usize,
+        refreshes: i64,
+        byte_limit: usize,
+    ) -> (usize, usize) {
+        let mut values = DistinctValues::default();
+        let filler = "x".repeat(len);
+        for i in 0..others {
+            values.push(0, &format!("{i:03}{filler}"));
+        }
+        COMPACTION_BYTES.with(|w| w.set(0));
+        COMPACTION_ENTRIES.with(|w| w.set(0));
+        for ts in 1..=refreshes {
+            values.push(ts, "small");
+            if COMPACTION_BYTES.with(std::cell::Cell::get) > byte_limit {
+                break;
+            }
+        }
+        assert_eq!(values.len(), others + 1);
+        (
+            COMPACTION_BYTES.with(std::cell::Cell::get),
+            COMPACTION_ENTRIES.with(std::cell::Cell::get),
+        )
+    }
+
+    #[test]
+    fn refresh_cost_flat_with_large_values() {
+        let refreshes = 1_000_000;
+        let (large_bytes, large_entries) = refresh_work(100, 64 * 1024, refreshes, 0);
+        assert_eq!(large_bytes, 0, "refreshes never copy a value");
+        let (_, small_entries) = refresh_work(100, 1, refreshes, usize::MAX);
+        assert_eq!(
+            large_entries, small_entries,
+            "value size does not change the work"
+        );
+
+        // One unit per push plus one per entry compaction visits, against the
+        // same refreshes with no other values held.
+        let (_, alone_entries) = refresh_work(0, 0, refreshes, usize::MAX);
+        let units = |entries: usize| refreshes as usize + entries;
+        assert!(
+            units(large_entries) < 2 * units(alone_entries),
+            "{} units beside large values, {} alone",
+            units(large_entries),
+            units(alone_entries)
+        );
     }
 
     #[test]

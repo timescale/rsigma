@@ -231,9 +231,6 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     retention: Vec<Retention>,
     /// Whether `retention` needs recomputing before the next event.
     retention_dirty: bool,
-    /// Absence groups that currently have a pending obligation or an armed
-    /// deadman, which is the quantity `max_absence_entries` bounds.
-    absence_groups: usize,
     /// Absence outcome counters, drained by `take_absence_counters`.
     absence_counters: AbsenceCounters,
     /// Event time of the last absence cap warning, and the refusals and
@@ -250,8 +247,12 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     wall_clock_tenants: std::collections::HashSet<Option<TenantId>>,
     /// Per-tenant earliest absence deadline per group, keyed by
     /// `(fire_at, group, correlation index)`. An entry exists exactly when its
-    /// group has a pending obligation or an armed deadman.
+    /// group has a pending obligation or an armed deadman, so the number of
+    /// entries is the number of pending groups `max_absence_entries` bounds.
     deadlines: HashMap<Option<TenantId>, BTreeSet<(i64, GroupKey, usize)>>,
+    /// Each pending group's `fire_at` in `deadlines`, so its entry is found
+    /// without a scan.
+    deadline_of: HashMap<StateKey, i64>,
 }
 
 impl CorrelationEngine {
@@ -294,7 +295,6 @@ impl<L> CorrelationEngine<L> {
             next_event_seq: 1,
             retention: Vec::new(),
             retention_dirty: true,
-            absence_groups: 0,
             absence_counters: AbsenceCounters::default(),
             absence_cap_warned_at: None,
             absence_cap_warn_pending: 0,
@@ -302,6 +302,7 @@ impl<L> CorrelationEngine<L> {
             clocks: HashMap::new(),
             wall_clock_tenants: std::collections::HashSet::new(),
             deadlines: HashMap::new(),
+            deadline_of: HashMap::new(),
         }
     }
 
@@ -932,8 +933,11 @@ impl<L> CorrelationEngine<L> {
         };
         self.high_water = self.high_water.max(timestamp_secs);
 
-        // Memory management — evict before adding new state to enforce limit
-        if self.state.len() >= self.config.max_state_entries {
+        // Memory management: evict before adding new state to enforce the
+        // limit. Pending absence groups are bounded by `max_absence_entries`
+        // and never evicted, so they do not count toward it.
+        if self.state.len().saturating_sub(self.absence_pending()) >= self.config.max_state_entries
+        {
             self.evict_all(timestamp_secs);
         }
 
@@ -1456,9 +1460,12 @@ impl<L> CorrelationEngine<L> {
         let is_new = !self.state.contains_key(&state_key);
         if is_new
             && let Some(cap) = self.config.max_state_entries_per_tenant
-            && self.tenant_len(&state_key.tenant) >= cap
+            && self
+                .tenant_len(&state_key.tenant)
+                .saturating_sub(self.tenant_absence_pending(&state_key.tenant))
+                >= cap
         {
-            self.evict_tenant(tenant, ts);
+            self.evict_tenant(tenant, ts, false);
         }
         if is_new {
             self.note_tenant_insert(&state_key);
@@ -1713,7 +1720,11 @@ impl<L> CorrelationEngine<L> {
             && let Some(cap) = self.config.max_state_entries_per_tenant
             && self.tenant_len(&state_key.tenant) >= cap
         {
-            self.evict_tenant(tenant, ts);
+            // A tenant's absence groups count against its quota. Only its
+            // other windows can make room, so skip the sweep when it has none.
+            if self.tenant_len(&state_key.tenant) > self.tenant_absence_pending(&state_key.tenant) {
+                self.evict_tenant(tenant, ts, true);
+            }
             if self.tenant_len(&state_key.tenant) >= cap {
                 self.absence_counters.refused_tenant_quota += 1;
                 self.warn_absence_cap(ts);
@@ -1804,15 +1815,6 @@ impl<L> CorrelationEngine<L> {
                 }
             }
             self.refresh_absence_index(&state_key);
-            let now_pending = self
-                .state
-                .get(&state_key)
-                .is_some_and(WindowState::absence_pending);
-            if !was_pending && now_pending {
-                self.absence_groups += 1;
-            } else if was_pending && !now_pending {
-                self.absence_groups = self.absence_groups.saturating_sub(1);
-            }
             return None;
         }
 
@@ -1917,12 +1919,8 @@ impl<L> CorrelationEngine<L> {
             self.warn_absence_cap(ts);
             return None;
         }
-        let inserted = match self.state.get_mut(&state_key) {
-            Some(state) => state.push_obligation(obligation),
-            None => false,
-        };
-        if inserted && !was_pending {
-            self.absence_groups += 1;
+        if let Some(state) = self.state.get_mut(&state_key) {
+            state.push_obligation(obligation);
         }
         self.refresh_absence_index(&state_key);
         None
@@ -2017,44 +2015,42 @@ impl<L> CorrelationEngine<L> {
     /// The earliest `fire_at` of a group's pending obligation or armed
     /// deadman, or `None` when it has neither.
     fn earliest_absence_fire(&self, key: &StateKey) -> Option<i64> {
-        let grace = self.absence_grace(key.corr_idx);
-        match self.state.get(key) {
-            Some(WindowState::Absence {
-                obligations,
-                deadman,
-                ..
-            }) => {
-                let mut earliest: Option<i64> = None;
-                for obligation in obligations {
-                    let fire = obligation.deadline.saturating_add(grace as i64);
-                    earliest = Some(earliest.map_or(fire, |value: i64| value.min(fire)));
-                }
-                if let Some(deadman) = deadman {
-                    let fire = deadman.deadline.saturating_add(grace as i64);
-                    earliest = Some(earliest.map_or(fire, |value: i64| value.min(fire)));
-                }
-                earliest
-            }
-            _ => None,
-        }
+        let grace = self.absence_grace(key.corr_idx) as i64;
+        self.state
+            .get(key)?
+            .next_fire_at()
+            .map(|deadline| deadline.saturating_add(grace))
     }
 
     /// Point the tenant deadline index at `fire_at` for this group, replacing
     /// any earlier entry.
     fn index_set(&mut self, key: &StateKey, fire_at: i64) {
         let set = self.deadlines.entry(key.tenant.clone()).or_default();
-        set.retain(|(_, group, corr)| !(*corr == key.corr_idx && group == &key.group_key));
+        if let Some(old) = self.deadline_of.insert(key.clone(), fire_at) {
+            if old == fire_at {
+                return;
+            }
+            set.remove(&(old, key.group_key.clone(), key.corr_idx));
+        }
         set.insert((fire_at, key.group_key.clone(), key.corr_idx));
     }
 
     /// Drop this group's deadline-index entry.
     fn index_clear(&mut self, key: &StateKey) {
-        if let Some(set) = self.deadlines.get_mut(&key.tenant) {
-            set.retain(|(_, group, corr)| !(*corr == key.corr_idx && group == &key.group_key));
+        if let Some(old) = self.deadline_of.remove(key)
+            && let Some(set) = self.deadlines.get_mut(&key.tenant)
+        {
+            set.remove(&(old, key.group_key.clone(), key.corr_idx));
             if set.is_empty() {
                 self.deadlines.remove(&key.tenant);
             }
         }
+    }
+
+    /// Absence groups of `tenant` with a pending obligation or an armed
+    /// deadman.
+    fn tenant_absence_pending(&self, tenant: &Option<TenantId>) -> usize {
+        self.deadlines.get(tenant).map_or(0, BTreeSet::len)
     }
 
     /// Make room under `max_absence_entries` for a group that would first fire
@@ -2063,7 +2059,7 @@ impl<L> CorrelationEngine<L> {
     /// obligations cannot push out one that is about to fire. Returns whether
     /// there is room.
     fn reclaim_absence_slot(&mut self, fire_at: i64, now: i64) -> bool {
-        if self.absence_groups < self.config.max_absence_entries {
+        if self.absence_pending() < self.config.max_absence_entries {
             return true;
         }
         let victim = self
@@ -2087,7 +2083,7 @@ impl<L> CorrelationEngine<L> {
         self.drop_absence_group(&victim);
         self.absence_counters.evicted_global_cap += 1;
         self.warn_absence_cap(now);
-        self.absence_groups < self.config.max_absence_entries
+        self.absence_pending() < self.config.max_absence_entries
     }
 
     /// Log a warning about absence cap refusals and evictions at most once
@@ -2121,7 +2117,6 @@ impl<L> CorrelationEngine<L> {
     /// Drop an absence group after its deadman fired. Its `last_alert` entry
     /// stays so suppression survives until the next heartbeat re-arms it.
     fn drop_absence_group(&mut self, key: &StateKey) {
-        self.absence_groups = self.absence_groups.saturating_sub(1);
         self.state.remove(key);
         self.note_tenant_removal(key);
         self.event_buffers.remove(key);
@@ -2211,6 +2206,10 @@ impl<L> CorrelationEngine<L> {
         }
         let tenant_key = tenant.cloned();
         let mut out = Vec::new();
+        // The group's entry stays in the index while it fires, so a result
+        // chained into an absence parent sees the true pending count. Firing
+        // removes every due obligation or drops the group, so the refresh at
+        // the end of each pass moves the entry past `fire_at` or clears it.
         while let Some((fire_at, group, corr_idx)) = self
             .deadlines
             .get(&tenant_key)
@@ -2218,9 +2217,6 @@ impl<L> CorrelationEngine<L> {
         {
             if fire_at >= before {
                 break;
-            }
-            if let Some(set) = self.deadlines.get_mut(&tenant_key) {
-                set.remove(&(fire_at, group.clone(), corr_idx));
             }
             let key = StateKey {
                 tenant: tenant_key.clone(),
@@ -2310,16 +2306,8 @@ impl<L> CorrelationEngine<L> {
                     }
                     self.drop_absence_group(&key);
                 }
-            } else {
-                let pending = self
-                    .state
-                    .get(&key)
-                    .is_some_and(WindowState::absence_pending);
-                if !pending {
-                    self.absence_groups = self.absence_groups.saturating_sub(1);
-                }
-                self.refresh_absence_index(&key);
             }
+            self.refresh_absence_index(&key);
         }
         out
     }
@@ -2341,8 +2329,24 @@ impl<L> CorrelationEngine<L> {
                     Some(*fire_at),
                     "index fire_at must be the group's earliest"
                 );
+                assert_eq!(
+                    self.deadline_of.get(&key),
+                    Some(fire_at),
+                    "deadline_of must point at the group's index entry"
+                );
             }
         }
+        let indexed: usize = self.deadlines.values().map(BTreeSet::len).sum();
+        assert_eq!(
+            self.deadline_of.len(),
+            indexed,
+            "deadline_of and the index must hold the same groups"
+        );
+        assert_eq!(
+            self.deadline_of.len(),
+            self.state.values().filter(|s| s.absence_pending()).count(),
+            "every pending group is indexed once"
+        );
         for (key, state) in &self.state {
             if state.absence_pending() {
                 let set = self
@@ -2740,9 +2744,12 @@ impl<L> CorrelationEngine<L> {
                 let is_new = !self.state.contains_key(&state_key);
                 if is_new
                     && let Some(cap) = self.config.max_state_entries_per_tenant
-                    && self.tenant_len(&state_key.tenant) >= cap
+                    && self
+                        .tenant_len(&state_key.tenant)
+                        .saturating_sub(self.tenant_absence_pending(&state_key.tenant))
+                        >= cap
                 {
-                    self.evict_tenant(tenant.as_ref(), ts);
+                    self.evict_tenant(tenant.as_ref(), ts, false);
                 }
                 if is_new {
                     self.note_tenant_insert(&state_key);
@@ -2907,13 +2914,6 @@ impl<L> CorrelationEngine<L> {
 
     /// Remove one state entry and every sidecar keyed by it.
     fn remove_state_entry(&mut self, key: &StateKey) -> bool {
-        if self
-            .state
-            .get(key)
-            .is_some_and(WindowState::absence_pending)
-        {
-            self.absence_groups = self.absence_groups.saturating_sub(1);
-        }
         self.index_clear(key);
         let existed = self.state.remove(key).is_some();
         if existed {
@@ -2927,7 +2927,16 @@ impl<L> CorrelationEngine<L> {
 
     /// Evict one tenant's expired entries, then its stalest entries down to 90%
     /// of the configured per-tenant cap. Returns how many entries were removed.
-    fn evict_tenant(&mut self, tenant: Option<&TenantId>, now_secs: i64) -> usize {
+    ///
+    /// Pending absence groups are never evicted. With `counts_pending` they
+    /// still count toward the cap, to make room for a new absence group;
+    /// without it only the tenant's other entries count.
+    fn evict_tenant(
+        &mut self,
+        tenant: Option<&TenantId>,
+        now_secs: i64,
+        counts_pending: bool,
+    ) -> usize {
         let Some(cap) = self.config.max_state_entries_per_tenant else {
             return 0;
         };
@@ -2979,7 +2988,10 @@ impl<L> CorrelationEngine<L> {
 
         // Stalest phase: at the cap, drop the tenant's stalest windows down to
         // 90% of it, and at least one.
-        let count = self.tenant_len(&tenant_key);
+        let mut count = self.tenant_len(&tenant_key);
+        if !counts_pending {
+            count = count.saturating_sub(self.tenant_absence_pending(&tenant_key));
+        }
         if count >= cap {
             let target = cap * 9 / 10;
             let excess = count.saturating_sub(target);
@@ -3114,16 +3126,18 @@ impl<L> CorrelationEngine<L> {
         // Phase 2: Hard cap — if still over limit after time-based eviction (e.g.
         // high-cardinality traffic with long windows), drop the stalest entries
         // until we're at 90% capacity to avoid evicting on every single event.
-        if self.state.len() >= self.config.max_state_entries {
+        // Pending absence groups have their own cap and are not counted.
+        let windows = self.state.len().saturating_sub(self.absence_pending());
+        if windows >= self.config.max_state_entries {
             let target = self.config.max_state_entries * 9 / 10;
-            let excess = self.state.len() - target;
+            let excess = windows - target;
 
             log::warn!(
                 "Correlation state hard cap reached ({} entries, max {}); \
                  evicting {} stalest entries to {} (90% capacity). \
                  This indicates high-cardinality traffic; consider raising \
                  max_state_entries or shortening correlation windows.",
-                self.state.len(),
+                windows,
                 self.config.max_state_entries,
                 excess,
                 target,
@@ -3191,7 +3205,7 @@ impl<L> CorrelationEngine<L> {
 
     /// Number of absence groups with a pending obligation or an armed deadman.
     pub fn absence_pending(&self) -> usize {
-        self.absence_groups
+        self.deadline_of.len()
     }
 
     /// The tenant's event-time clock, or `None` when it has not advanced.
@@ -3294,8 +3308,8 @@ impl<L> CorrelationEngine<L> {
             .filter(|(_, state)| state.absence_pending())
             .map(|(key, _)| key.clone())
             .collect();
-        self.absence_groups = pending.len();
         self.deadlines.clear();
+        self.deadline_of.clear();
         for key in pending {
             self.refresh_absence_index(&key);
         }
@@ -3514,6 +3528,9 @@ impl<L> CorrelationEngine<L> {
             if let Some(clock) = clock
                 && self.absence_compiled
             {
+                // A live clock never passes the wall clock, so a restored one
+                // from a host whose clock ran ahead gets the same bound.
+                let clock = clock.min(clamp_to);
                 let entry = self.clocks.entry(tenant.clone()).or_insert(clock);
                 *entry = (*entry).max(clock);
             }
@@ -3537,7 +3554,7 @@ impl<L> CorrelationEngine<L> {
                         ws.bound_restored(clamp_to, drop_after);
                         match ws.latest_timestamp() {
                             Some(latest) => self.high_water = self.high_water.max(latest),
-                            None if had_entries => {
+                            None if had_entries && !ws.absence_pending() => {
                                 stats.discarded_future += 1;
                                 continue;
                             }
@@ -3627,11 +3644,6 @@ impl<L> CorrelationEngine<L> {
         }
 
         self.resequence_imported_buffers();
-        self.absence_groups = self
-            .state
-            .values()
-            .filter(|state| state.absence_pending())
-            .count();
         let pending: Vec<StateKey> = self
             .state
             .iter()
@@ -3639,6 +3651,7 @@ impl<L> CorrelationEngine<L> {
             .map(|(key, _)| key.clone())
             .collect();
         self.deadlines.clear();
+        self.deadline_of.clear();
         for key in pending {
             self.refresh_absence_index(&key);
         }
@@ -3911,7 +3924,7 @@ fn chained_contribution(parent: &CompiledCorrelation, pairs: &[(String, String)]
         | CorrelationType::ValueMedian => fields
             .first()
             .and_then(value_of)
-            .and_then(|value| value.parse::<f64>().ok())
+            .and_then(|value| value_to_f64_ev(&EventValue::Str(Cow::Owned(value))))
             .map(Contribution::Numeric),
     };
     found.unwrap_or(Contribution::Missing)

@@ -62,7 +62,7 @@ Each type computes one number per group and window, the `aggregated_value` in th
 | `temporal` | Number of distinct referenced rules that matched. Fires when all of them did, unless `condition` says otherwise. | no | Several techniques from one host in a short span |
 | `temporal_ordered` | Same as `temporal`, but the rules must match in the order listed in `rules`. | no | Attack chains: access, then escalation, then exfiltration |
 
-The four numeric types read `field` as a number. Integers, floats, and numeric strings such as `"4096"` count; any other value is skipped. They take a single field; a list of fields is rejected when the rules load.
+The four numeric types read `field` as a number. Integers, floats, and numeric strings such as `"4096"` count; any other value is skipped. They take a single field; a list of fields is rejected when the rules load. NaN and infinity are skipped too, including text such as `"NaN"`, `"inf"`, or `"1e999"` and a chained child's group-key value, so one such value cannot decide a window's sum or average. {{ added "unreleased" }}
 
 A window that no event has added a value to never fires, whatever the condition. An event that matches a referenced rule but lacks `field`, or carries a non-numeric value for a numeric type, adds nothing, so a correlation with only an upper bound such as `lt: 3` fires once at least one event in the window carried the field, not on events that never had it. {{ added "unreleased" }}
 
@@ -187,6 +187,8 @@ An absence result carries an `absence` object with the missing rule references, 
   "absence": { "missing": ["mfa_success"], "window_start": 1735689600, "deadline": 1735689900 }
 }
 ```
+
+Pending obligations and armed deadmen keep their deadlines across a state restore and a rule reload, however long the `timespan`; only one opened by a hit further ahead of the wall clock than `max_future_skew` is dropped. {{ added "unreleased" }}
 
 A negated hit that arrives after the obligation fired cannot retract the alert. The daemon counts such late hits in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. {{ added "unreleased" }}
 
@@ -341,7 +343,7 @@ custom_attributes:
 
 Correlation state is a window per correlation and group key. In `engine eval` it lives in memory for the length of the run. The daemon keeps it across restarts when you pass `--state-db`, which snapshots state to SQLite periodically and on shutdown (see [State persistence](streaming-detection.md#state-persistence)).
 
-Memory grows with the number of distinct group keys and with window length. `--max-state-entries` (default 100,000) caps the total number of groups across all correlations and evicts the stalest when reached, and `--max-group-entries` or `rsigma.max_group_entries` caps how much a single group retains (default 10,000, raised for an `event_count` or `value_count` condition with a larger threshold). Absence correlations have their own caps: `--max-absence-entries` (default 100,000) bounds the number of absence groups with a pending obligation or an armed deadman, and a hit that would make a group pending at the cap is refused instead of evicting a pending deadline. Pending obligations per group default to 1,000 when neither `--max-group-entries` nor `rsigma.max_group_entries` is set. {{ added "unreleased" }} [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) covers sizing.
+Memory grows with the number of distinct group keys and with window length. `--max-state-entries` (default 100,000) caps the total number of groups across all correlations and evicts the stalest when reached; absence groups with a pending deadline do not count toward it. {{ added "unreleased" }} `--max-group-entries` or `rsigma.max_group_entries` caps how much a single group retains (default 10,000, raised for an `event_count` or `value_count` condition with a larger threshold). Absence correlations have their own caps: `--max-absence-entries` (default 100,000) bounds the number of absence groups with a pending obligation or an armed deadman, and a hit that would make a group pending at the cap is refused instead of evicting a pending deadline that fires sooner. It must not be larger than `--max-state-entries`; left at its default, it follows a lower `--max-state-entries`. {{ added "unreleased" }} Pending obligations per group default to 1,000 when neither `--max-group-entries` nor `rsigma.max_group_entries` is set. {{ added "unreleased" }} [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) covers sizing.
 
 When several daemons share a NATS consumer group, each replica keeps its own state, so the events of one group key must reach the same replica to correlate. See [consumer groups](nats-streaming.md#consumer-groups).
 

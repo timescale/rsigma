@@ -156,13 +156,15 @@ pub(crate) struct EvalArgs {
 
     /// Hard cap on correlation state entries across all correlations and
     /// group keys. When reached, the stalest entries are evicted down to
-    /// 90% capacity and a warning is logged.
+    /// 90% capacity and a warning is logged. Absence groups with a pending
+    /// deadline do not count; `--max-absence-entries` bounds them.
     #[arg(long = "max-state-entries", default_value_t = crate::config::defaults::MAX_STATE_ENTRIES, value_parser = clap::value_parser!(usize))]
     pub max_state_entries: usize,
 
     /// Hard cap on absence groups with a pending obligation or an armed
     /// deadman. A hit that would make a group pending at the cap is refused
-    /// and counted.
+    /// and counted. Must not exceed `--max-state-entries`; left at its
+    /// default, it follows a lower `--max-state-entries`.
     #[arg(long = "max-absence-entries", default_value_t = crate::config::defaults::MAX_ABSENCE_ENTRIES, value_parser = clap::value_parser!(usize))]
     pub max_absence_entries: usize,
 

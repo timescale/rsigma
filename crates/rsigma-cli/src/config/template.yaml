@@ -181,10 +181,12 @@ daemon:
     # Max events stored per correlation window group.
     max_events: 10
     # Hard cap on correlation state entries across all correlations and
-    # group keys; stalest entries are evicted at the cap.
+    # group keys; stalest entries are evicted at the cap. Absence groups
+    # with a pending deadline do not count.
     max_state_entries: 100000
     # Hard cap on absence groups with a pending obligation or an armed
     # deadman; a hit that would make a group pending at the cap is refused.
+    # Must not be larger than max_state_entries.
     max_absence_entries: 100000
     # Cap on retained entries within a single group's window state.
     # Unset = 10000, raised for count conditions with a larger threshold.

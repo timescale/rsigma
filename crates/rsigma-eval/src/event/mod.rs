@@ -59,7 +59,9 @@ impl<'a> EventValue<'a> {
         }
     }
 
-    /// Coerce to f64. Int lossless, Float as-is, Str parsed.
+    /// Coerce to a finite f64. Int converted, Float as-is, Str parsed. NaN
+    /// and infinities, including text such as `"NaN"`, `"inf"`, or `"1e999"`,
+    /// are `None`.
     #[inline]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
@@ -68,6 +70,7 @@ impl<'a> EventValue<'a> {
             EventValue::Str(s) => s.parse().ok(),
             _ => None,
         }
+        .filter(|f: &f64| f.is_finite())
     }
 
     /// Coerce to i64. Int as-is, Float truncated if exact, Str parsed.
