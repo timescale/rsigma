@@ -55,7 +55,7 @@ pub fn extract(result: &EvaluationResult, selectors: &[ObjectSelector]) -> Vec<R
 
 /// Stringify a scalar JSON value. Arrays, objects, and null yield `None`, so a
 /// selector pointing at a structured field contributes no entity.
-fn scalar_to_string(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn scalar_to_string(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
         serde_json::Value::String(_) => None,
@@ -101,6 +101,7 @@ mod tests {
                 event: Some(serde_json::json!({"host": {"name": "dc01"}})),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

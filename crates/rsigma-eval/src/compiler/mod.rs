@@ -521,6 +521,7 @@ where
                 evaluation: (outcome == Outcome::Undecided)
                     .then_some(crate::result::Evaluation::UndecidedBudget),
             }),
+            enrichment_status: Default::default(),
         }),
         ran_out,
     }

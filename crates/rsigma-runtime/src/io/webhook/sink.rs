@@ -478,6 +478,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -795,6 +796,7 @@ mod tests {
                 event_sources: None,
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         let result: ProcessResult = vec![correlation];
         assert!(sink.send(&result, &ctx()).await.is_ok());

@@ -38,6 +38,7 @@
 //! #         event: None,
 //! #         evaluation: None,
 //! #     }),
+//! #     enrichment_status: Default::default(),
 //! # };
 //! let finding = ocsf::detection_finding(&result);
 //! assert_eq!(finding["class_uid"], 2004);

@@ -48,6 +48,7 @@ fn detection(rule: &str, fields: Vec<(&str, Value)>, level: Level) -> Evaluation
             event: Some(Value::Object(event)),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

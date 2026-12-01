@@ -53,6 +53,7 @@ pub fn detection_result(field: &str, value: Value) -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -74,6 +75,7 @@ pub fn correlation_result(field: &str, value: Value) -> EvaluationResult {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

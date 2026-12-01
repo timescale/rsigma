@@ -18,7 +18,7 @@
 //! tests under `crates/rsigma-eval/tests/wire_shape_golden.rs` pin the
 //! new ordering for both kinds.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rsigma_parser::{CorrelationType, Level};
@@ -39,6 +39,12 @@ pub struct EvaluationResult {
     pub header: RuleHeader,
     #[serde(flatten)]
     pub body: ResultBody,
+    /// Enrichers that were not called for this result, by enricher id, each
+    /// with why: `skipped` (its circuit breaker was open) or `shed` (it got
+    /// no capacity in time). Written by downstream middleware; empty for
+    /// engine-emitted results and skipped on serialize when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub enrichment_status: BTreeMap<String, &'static str>,
 }
 
 impl EvaluationResult {
@@ -454,6 +460,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -485,6 +492,7 @@ mod tests {
                 event_sources: None,
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -508,6 +516,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
         assert!(det.is_detection());
         assert!(!det.is_correlation());
@@ -526,6 +535,7 @@ mod tests {
                 event_sources: None,
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         assert!(corr.is_correlation());
         assert!(!corr.is_detection());

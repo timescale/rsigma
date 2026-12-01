@@ -47,6 +47,7 @@ fn detection_result() -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -63,6 +64,7 @@ fn correlation_result() -> EvaluationResult {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

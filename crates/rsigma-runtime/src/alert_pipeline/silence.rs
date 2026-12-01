@@ -883,6 +883,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

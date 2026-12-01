@@ -273,6 +273,7 @@ mod tests {
                 event: Some(serde_json::json!({"host": {"name": "dc01"}, "pid": 42})),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -298,6 +299,7 @@ mod tests {
                 event_sources: None,
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

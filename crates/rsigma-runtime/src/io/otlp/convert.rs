@@ -1750,6 +1750,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let request = evaluation_results_to_logs_request(std::slice::from_ref(&result));
@@ -1824,6 +1825,7 @@ mod tests {
                 event_sources: None,
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let request = evaluation_results_to_logs_request(std::slice::from_ref(&result));
@@ -1867,6 +1869,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let request =
@@ -2552,6 +2555,7 @@ mod tenant_tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
         let request = evaluation_results_to_logs_request(&[result]);
         let records = &request.resource_logs[0].scope_logs[0].log_records;

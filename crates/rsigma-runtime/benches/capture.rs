@@ -38,6 +38,7 @@ fn detection(ip: &str) -> EvaluationResult {
             event: Some(serde_json::json!({"SourceIp": ip, "raw": "event"})),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

@@ -3,7 +3,7 @@
 //! Tests sit at `super::tests` so they share visibility with `mod.rs`'s
 //! crate-private hooks (`clear_builtin_registry`, `EnrichOutcome`, …).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ fn detection_result() -> EvaluationResult {
             event: Some(serde_json::json!({"User": "alice", "Host": "dc01"})),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -75,6 +76,7 @@ fn correlation_result() -> EvaluationResult {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -1252,10 +1254,11 @@ async fn concurrent_runs_share_the_concurrency_bound() {
     let mut shed = 0;
     for run in runs.collect::<Vec<_>>() {
         let results = run.await.unwrap();
-        let owner = &results[0].header.enrichments.as_ref().unwrap()["owner"];
-        if *owner == serde_json::json!({"status": "shed"}) {
+        if results[0].enrichment_status.get("keyed") == Some(&"shed") {
+            assert_eq!(results[0].header.enrichments, None);
             shed += 1;
         } else {
+            let owner = &results[0].header.enrichments.as_ref().unwrap()["owner"];
             assert!(owner.is_null(), "{owner}");
         }
     }
@@ -2346,19 +2349,23 @@ async fn slow_successes_open_the_breaker() {
         })],
         16,
     );
-    let mut owners = Vec::new();
+    let mut delivered = Vec::new();
     for i in 0..30 {
         let mut results = vec![detection_for(&format!("user-{i}"))];
         pipeline.run(&mut results).await;
-        owners.push(owner_of(&results[0]).cloned());
+        delivered.push(results.remove(0));
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 20);
-    assert_eq!(owners[19], Some(serde_json::json!("user-19")));
     assert_eq!(
-        owners[20],
-        Some(serde_json::json!({"status": "skipped"})),
+        owner_of(&delivered[19]),
+        Some(&serde_json::json!("user-19"))
+    );
+    assert_eq!(
+        delivered[20].enrichment_status.get("delayed"),
+        Some(&"skipped"),
         "the open breaker skips the call and the result is delivered"
     );
+    assert_eq!(owner_of(&delivered[20]), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2387,19 +2394,22 @@ async fn a_call_that_waits_out_the_queue_timeout_is_shed_not_failed() {
             })
         })
         .collect();
-    let mut owners = Vec::new();
+    let mut outcomes = Vec::new();
     for run in runs {
         let results = run.await.unwrap();
         assert_eq!(results.len(), 1, "a shed result is delivered, not dropped");
-        owners.push(owner_of(&results[0]).cloned().unwrap());
+        outcomes.push((
+            owner_of(&results[0]).cloned(),
+            results[0].enrichment_status.clone(),
+        ));
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    owners.sort_by_key(|o| o.to_string());
+    outcomes.sort_by_key(|(owner, _)| owner.is_none());
     assert_eq!(
-        owners,
+        outcomes,
         [
-            serde_json::json!("user-0"),
-            serde_json::json!({"status": "shed"})
+            (Some(serde_json::json!("user-0")), BTreeMap::new()),
+            (None, BTreeMap::from([("delayed".to_string(), "shed")])),
         ]
     );
 }
@@ -2418,12 +2428,15 @@ fn shed_marks_every_enricher_that_applies() {
     let mut results = vec![detection_result(), correlation_result()];
     assert!(pipeline.applies_to(&results[0]));
     pipeline.shed(&mut results, Duration::ZERO);
-    let shed = serde_json::json!({"status": "shed"});
-    let det = results[0].header.enrichments.as_ref().unwrap();
-    assert_eq!(det.get("det"), Some(&shed));
-    assert_eq!(det.get("cor"), None);
-    let cor = results[1].header.enrichments.as_ref().unwrap();
-    assert_eq!(cor.get("cor"), Some(&shed));
+    assert_eq!(
+        results[0].enrichment_status,
+        BTreeMap::from([("det".to_string(), "shed")])
+    );
+    assert_eq!(
+        results[1].enrichment_status,
+        BTreeMap::from([("cor".to_string(), "shed")])
+    );
+    assert!(results.iter().all(|r| r.header.enrichments.is_none()));
 
     let scoped = EnrichmentPipeline::new(
         vec![Box::new(DeadUpstream {
@@ -2434,6 +2447,108 @@ fn shed_marks_every_enricher_that_applies() {
         4,
     );
     assert!(!scoped.applies_to(&detection_result()));
+}
+
+/// Open the breaker of a `delayed` enricher with slow successes, then
+/// enrich one detection per user, each skipped by the open breaker.
+async fn skipped_detections(users: &[&str]) -> Vec<EvaluationResult> {
+    let timeout = Duration::from_secs(1);
+    let pipeline = EnrichmentPipeline::new(
+        vec![Box::new(DelayedUpstream {
+            delay: timeout * 9 / 10,
+            timeout,
+            calls: Arc::default(),
+            on_error: OnError::Null,
+        })],
+        16,
+    );
+    for i in 0..20 {
+        let mut results = vec![detection_for(&format!("warmup-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    let mut skipped = Vec::new();
+    for user in users {
+        let mut results = vec![detection_for(user)];
+        pipeline.run(&mut results).await;
+        skipped.extend(results);
+    }
+    skipped
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_result_has_no_enrichment_field() {
+    use crate::alert_pipeline::{MatchOp, MatcherSet, MatcherSpec, Selector};
+
+    let skipped = skipped_detections(&["alice"]).await;
+    let result = &skipped[0];
+    assert_eq!(
+        Selector::parse("enrichment.owner").unwrap().resolve(result),
+        None
+    );
+    for (op, value) in [(MatchOp::Ne, ""), (MatchOp::ReMatch, ".+")] {
+        let set = MatcherSet::compile(&[MatcherSpec {
+            selector: "enrichment.owner".to_string(),
+            op,
+            value: value.to_string(),
+        }])
+        .unwrap();
+        assert!(!set.matches(result), "enrichment.owner {op:?} {value:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_results_from_two_entities_not_grouped() {
+    use crate::alert_pipeline::{AlertPipelineState, parse_alert_pipeline_config};
+
+    let alert_pipeline = parse_alert_pipeline_config(
+        "group:\n  mode: entity_graph\n  entities: [enrichment.owner]\n",
+    )
+    .unwrap();
+    let mut state = AlertPipelineState::default();
+    let mut incidents = Vec::new();
+    for (now, result) in skipped_detections(&["alice", "bob"])
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        let kept = alert_pipeline.process(vec![result], &mut state, now as i64, &NoopMetrics);
+        incidents.push(kept[0].header.enrichments.as_ref().unwrap()["incident_id"].clone());
+    }
+    assert_ne!(
+        incidents[0], incidents[1],
+        "two entities skipped by the same breaker share no entity value"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_recorded_in_enrichment_status() {
+    let skipped = skipped_detections(&["alice"]).await;
+    let json = serde_json::to_value(&skipped[0]).unwrap();
+    assert_eq!(
+        json["enrichment_status"],
+        serde_json::json!({"delayed": "skipped"})
+    );
+
+    let pipeline = EnrichmentPipeline::new(
+        vec![Box::new(template_enricher(
+            "runbook",
+            EnricherKind::Detection,
+            "runbook",
+            "x",
+        ))],
+        4,
+    );
+    let mut results = vec![detection_result()];
+    pipeline.shed(&mut results, Duration::ZERO);
+    let json = serde_json::to_value(&results[0]).unwrap();
+    assert_eq!(
+        json["enrichment_status"],
+        serde_json::json!({"runbook": "shed"})
+    );
+    assert!(json.get("enrichments").is_none(), "{json}");
+
+    let json = serde_json::to_value(detection_result()).unwrap();
+    assert!(json.get("enrichment_status").is_none(), "{json}");
 }
 
 #[tokio::test(start_paused = true)]

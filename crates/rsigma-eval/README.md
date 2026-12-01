@@ -343,6 +343,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 |-------|------|-------------|
 | `header` | `RuleHeader` | Shared rule metadata, flattened on serialize |
 | `body` | `ResultBody` | `Detection(DetectionBody)` or `Correlation(CorrelationBody)`, flattened on serialize |
+| `enrichment_status` | `BTreeMap<String, &'static str>` | Enrichers that were not called, by enricher id, each `skipped` (circuit breaker open) or `shed` (no capacity in time); skipped when empty |
 
 Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&DetectionBody>`, `as_correlation() -> Option<&CorrelationBody>` (plus mutable variants).
 

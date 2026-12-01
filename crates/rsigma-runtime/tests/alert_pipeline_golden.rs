@@ -32,6 +32,7 @@ fn detection() -> EvaluationResult {
             event: Some(serde_json::json!({"CommandLine": "malware.exe"})),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

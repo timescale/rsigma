@@ -97,6 +97,7 @@ fn detection(rule_id: &str, command_line: &str) -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -122,6 +123,7 @@ fn correlation(rule_id: &str, source_ip: &str, count: u64) -> EvaluationResult {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
