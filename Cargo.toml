@@ -30,3 +30,9 @@ homepage = "https://github.com/timescale/rsigma"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Optimize the regex engine in debug builds too: tests that drive a `MATCHES`
+# search to the step limit run its lazy DFA and fallback engine for millions
+# of steps, several times slower unoptimized.
+[profile.dev.package.regex-automata]
+opt-level = 3
