@@ -277,9 +277,7 @@ impl DaemonProcess {
 
         let mut api_addr = String::new();
         let mut sink_started = false;
-        // Loaded Windows runners have taken more than 10s to start a daemon
-        // with a state database while other daemon tests run.
-        let handshake_timeout = Duration::from_secs(30);
+        let handshake_timeout = Duration::from_secs(10);
         let handshake_deadline = Instant::now() + handshake_timeout;
         while !sink_started || api_addr.is_empty() {
             let remaining = handshake_deadline
