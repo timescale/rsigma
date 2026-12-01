@@ -645,22 +645,12 @@ fn overlay_error(name: &str, origin: &OverlayOrigin, detail: impl fmt::Display) 
 fn canonical_yaml_value(value: Value) -> Value {
     match value {
         Value::Mapping(map) => {
-            let mut entries: Vec<(String, Value)> = map
+            let mut entries: Vec<(Value, Value)> = map
                 .into_iter()
-                .map(|(key, value)| {
-                    let key = match key {
-                        Value::String(text) => text,
-                        other => format!("{other:?}"),
-                    };
-                    (key, canonical_yaml_value(value))
-                })
+                .map(|(key, value)| (key, canonical_yaml_value(value)))
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut sorted = yaml_serde::Mapping::new();
-            for (key, value) in entries {
-                sorted.insert(Value::String(key), value);
-            }
-            Value::Mapping(sorted)
+            entries.sort_by(|a, b| a.0.as_str().cmp(&b.0.as_str()));
+            Value::Mapping(entries.into_iter().collect())
         }
         Value::Sequence(items) => {
             Value::Sequence(items.into_iter().map(canonical_yaml_value).collect())

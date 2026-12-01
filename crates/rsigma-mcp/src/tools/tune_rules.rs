@@ -472,4 +472,28 @@ mod tests {
         let error = server.run_tune_rules(input).unwrap_err();
         assert!(format!("{error:?}").contains("symlink"));
     }
+
+    #[test]
+    fn tune_rules_long_logsource_key_round_trips() {
+        let key = "k".repeat(1500);
+        let mut input = input();
+        input.yaml = Some(VALID_RULE.replace(
+            "    product: windows\n",
+            &format!("    product: windows\n    ? {key}\n    : custom\n"),
+        ));
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(handler().run_tune_rules(input));
+        });
+        let value = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+            .unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        let filter = value["report"]["filter_yaml"].as_str().unwrap();
+        let collection = rsigma_parser::parse_sigma_yaml(filter).unwrap();
+        assert!(!collection.has_errors(), "{filter}");
+        let logsource = collection.filters[0].logsource.as_ref().unwrap();
+        assert_eq!(logsource.custom[&key], "custom");
+    }
 }

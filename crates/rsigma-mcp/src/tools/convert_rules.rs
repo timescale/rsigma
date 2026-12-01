@@ -22,7 +22,7 @@ use rsigma_convert::sigma_cli::{
     DelegateError, SigmaCli, build_convert_args, classify_output, emit_collection, install_hint,
     review_delegated_rules, without_rules,
 };
-use rsigma_parser::parse_sigma_yaml;
+use rsigma_parser::{SigmaCollection, parse_sigma_yaml};
 use serde_json::{Value, json};
 
 use super::RsigmaMcp;
@@ -210,11 +210,7 @@ impl RsigmaMcp {
             (None, Some(p), None) => self.delegated_input_path(p)?,
             (None, None, Some(name)) => {
                 let (collection, _) = self.resolve_ruleset(name)?;
-                let dir = tempfile::TempDir::new()
-                    .map_err(|e| invalid(format!("cannot create temp dir: {e}")))?;
-                let path = dir.path().join("rules.yml");
-                std::fs::write(&path, emit_collection(&collection))
-                    .map_err(|e| invalid(format!("cannot stage ruleset '{name}': {e}")))?;
+                let (dir, path) = stage_collection(&collection, &format!("ruleset '{name}'"))?;
                 _tempdir = Some(dir);
                 path
             }
@@ -261,11 +257,7 @@ impl RsigmaMcp {
             }
             let titles: Vec<&str> = review.unresolved.iter().map(|(t, _)| t.as_str()).collect();
             let kept = without_rules(collection.as_ref().expect("reviewed"), &titles);
-            let dir = tempfile::TempDir::new()
-                .map_err(|e| invalid(format!("cannot create temp dir: {e}")))?;
-            let path = dir.path().join("rules.yml");
-            std::fs::write(&path, emit_collection(&kept))
-                .map_err(|e| invalid(format!("cannot stage rules: {e}")))?;
+            let (dir, path) = stage_collection(&kept, "rules")?;
             _tempdir = Some(dir);
             rule_path = path;
         }
@@ -420,6 +412,22 @@ impl RsigmaMcp {
         }
         Ok(resolved)
     }
+}
+
+/// Write `collection` as `rules.yml` in a new temporary directory for
+/// sigma-cli. A document whose emitted YAML would read back differently fails
+/// the conversion; `what` names the input in the error.
+fn stage_collection(
+    collection: &SigmaCollection,
+    what: &str,
+) -> Result<(tempfile::TempDir, PathBuf), McpError> {
+    let yaml =
+        emit_collection(collection).map_err(|e| invalid(format!("cannot stage {what}: {e}")))?;
+    let dir =
+        tempfile::TempDir::new().map_err(|e| invalid(format!("cannot create temp dir: {e}")))?;
+    let path = dir.path().join("rules.yml");
+    std::fs::write(&path, yaml).map_err(|e| invalid(format!("cannot stage {what}: {e}")))?;
+    Ok((dir, path))
 }
 
 /// Whether a pipeline spec is a bare sigma-cli pipeline name rather than a
@@ -910,5 +918,28 @@ mod tests {
         let raw = v["raw"].as_str().unwrap();
         assert!(raw.contains("title: Whoami Execution"), "{raw}");
         assert!(raw.contains("level: critical"), "{raw}");
+    }
+
+    #[test]
+    fn mcp_convert_rejects_bad_emitted_doc() {
+        let mut collection = parse_sigma_yaml(VALID_RULE).unwrap();
+        stage_collection(&collection, "rules").expect("a parsed rule stages");
+        let tag = |name: &str, value| {
+            yaml_serde::Value::Tagged(Box::new(yaml_serde::value::TaggedValue {
+                tag: yaml_serde::value::Tag::new(name),
+                value,
+            }))
+        };
+        collection.rules[0].custom_attributes.insert(
+            "double".to_string(),
+            tag("a", tag("b", yaml_serde::Value::String("v".into()))),
+        );
+        let error = stage_collection(&collection, "ruleset 'base'").unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("cannot stage ruleset 'base': detection 'Whoami Execution' "),
+            "{error:?}"
+        );
     }
 }

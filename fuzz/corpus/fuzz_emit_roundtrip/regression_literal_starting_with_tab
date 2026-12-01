@@ -1,0 +1,17 @@
+title: Drop
+lgosource:
+    product: windows
+ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿfilter:
+    rules:
+        - a
+  	  selection:
+        User: SYSTEM
+    conditibursts
+id: 5b0c6f7e-0000-4000-8000-000000000003
+correlation:
+    type: event_count
+    rules:
+        - brute_burst
+    on: selection
+ser: SYSTEM
+    contagged: !f%20g v

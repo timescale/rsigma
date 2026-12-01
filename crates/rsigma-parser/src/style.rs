@@ -127,9 +127,14 @@ pub(crate) fn encode(s: &str, ctx: ScalarCtx) -> Encoded {
     Encoded::Single(single_quote(s))
 }
 
+/// Written keys this long go in the explicit `? key` form: libyaml stops
+/// looking for an implicit key's `:` 1024 bytes after the key starts, and
+/// PyYAML 1024 characters after.
+pub(crate) const MAX_IMPLICIT_KEY_BYTES: usize = 1024;
+
 /// Write a mapping key in the given context.
 pub(crate) fn encode_key(s: &str, ctx: KeyCtx) -> String {
-    if s.chars().any(single_quote_cannot_carry) {
+    if s.len() >= MAX_IMPLICIT_KEY_BYTES || s.chars().any(single_quote_cannot_carry) {
         return double_quote(s);
     }
     let safe = match ctx {
@@ -194,11 +199,34 @@ pub(crate) fn double_quote(s: &str) -> String {
     out
 }
 
+/// The text a mapping entry starts with: `{indent}{key}:`, or, for a written
+/// key YAML would not read as an implicit key, `{indent}? {key}` and then
+/// `{indent}:` on the next line.
+pub(crate) fn key_prefix(indent: &str, key: &str) -> String {
+    if key.len() >= MAX_IMPLICIT_KEY_BYTES {
+        format!("{indent}? {key}\n{indent}:")
+    } else {
+        format!("{indent}{key}:")
+    }
+}
+
+/// Write one mapping entry line: `{indent}{key}: {value}`, or `{indent}{key}:`
+/// when `value` is empty and the value follows on deeper lines, with the
+/// explicit key form [`key_prefix`] picks for a long key.
+pub(crate) fn push_key_value(out: &mut String, indent: &str, key: &str, value: &str) {
+    out.push_str(&key_prefix(indent, key));
+    if !value.is_empty() {
+        out.push(' ');
+        out.push_str(value);
+    }
+    out.push('\n');
+}
+
 /// Write `{indent}{key}: token` or `{indent}- token`, or a literal block whose
 /// content sits at `{indent}{STEP}`.
 pub(crate) fn push_scalar(out: &mut String, indent: &str, lead: Lead<'_>, s: &str, ctx: ScalarCtx) {
     let prefix = match lead {
-        Lead::Key(key) => format!("{indent}{key}:"),
+        Lead::Key(key) => key_prefix(indent, key),
         Lead::Dash => format!("{indent}-"),
     };
     match encode(s, ctx) {
@@ -267,10 +295,13 @@ fn literal(s: &str) -> Encoded {
             lines.push(String::new());
         }
     }
+    // Without an indicator, readers take the indentation from the first
+    // non-empty line, and libyaml rejects a tab where that line's
+    // indentation ends.
     let indent_indicator = lines
         .iter()
         .find(|line| !line.is_empty())
-        .is_some_and(|line| line.starts_with(' '));
+        .is_some_and(|line| line.starts_with([' ', '\t']));
     let header = if indent_indicator {
         format!("|4{chomp}")
     } else {

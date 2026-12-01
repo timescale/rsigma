@@ -4,7 +4,7 @@ description: "How RSigma is fuzzed: the cargo-fuzz harness inventory, the weekly
 
 # Fuzzing
 
-The workspace ships 68 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 62 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
+The workspace ships 69 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) harnesses under `fuzz/fuzz_targets/`. The `Fuzz` GitHub Actions workflow runs 63 of them weekly (Monday 03:00 UTC) on `libFuzzer`; specialized differential and subsystem targets remain manual. One job compiles every harness, and a job per scheduled target runs its binary from that build.
 
 ## Harness inventory
 
@@ -36,6 +36,7 @@ The workspace ships 68 [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuz
 | `fuzz_rule_tune` | False-positive-driven rule tuning over JSON FP and TP corpora. A proposed filter must never fail its own round-trip check. {{ added "unreleased" }} | 65536 |
 | `fuzz_draft_groups` | Correlation draft grouping over grouped timed events (`draft_correlation`). A draft must never fail its own round-trip check. {{ added "unreleased" }} | 65536 |
 | `fuzz_draft_emit` | Event field names and values written into generated YAML, one JSON event per line: `draft_rule` must never fail its own round-trip check, and the signatures `mine_events` proposes must read back exactly through `parse_schema_signatures`. Seeds in `fuzz/corpus/fuzz_draft_emit/` cover keys with YAML syntax, every YAML line break, control characters, keys over the length limits, and values that YAML would read as another type. {{ added "unreleased" }} | 65536 |
+| `fuzz_emit_roundtrip` | Sigma YAML emission (`emit_rule_yaml`, `emit_correlation_yaml`, `emit_filter_yaml`). Every document of text that parses without errors must emit one YAML document that passes `verify_emitted` and re-emits unchanged, and a rule built from arbitrary custom attributes (tags, non-scalar and long mapping keys, nested values) and logsource keys must parse back equal. Seeds in `fuzz/corpus/fuzz_emit_roundtrip/` cover tags with YAML and URI syntax, keys at and over the 1024-byte implicit key limit, flow-collection keys, and SigmaHQ rules. {{ added "unreleased" }} | 8192 |
 | `fuzz_extract_jq` | jq extract language. | 4096 |
 | `fuzz_extract_jsonpath` | JSONPath extract language. | 4096 |
 | `fuzz_extract_cel` | CEL extract language. | 4096 |

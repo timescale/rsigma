@@ -1,0 +1,18 @@
+title: T
+logsource:
+    category: test
+detection:
+    selection:
+        a: b
+    condition: selection
+scalar: !a%20b%0Ac 'v'
+number: !a%3A%20b 5
+map: !m%23x
+    k: v
+seq: !s%21x
+    - !i%2C%5B%5D x
+    - y
+empty: !e%7B%7D {}
+bang: !%21 v
+unicode: !%C3%A9 v
+uri: !a;/?:@&=+$_.~*'()b v

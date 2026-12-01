@@ -25,7 +25,11 @@ use crate::ast::{
     Detection, DetectionItem, Detections, FieldAlias, FilterRule, FilterRuleTarget, LogSource,
     Modifier, Related, RelationType, SigmaCollection, SigmaRule, Status, WindowMode,
 };
-use crate::style::{KeyCtx, Lead, RSIGMA_ORDER, STEP, ScalarCtx, encode_key, push_scalar};
+use crate::ruleset::DocumentKind;
+use crate::style::{
+    KeyCtx, Lead, MAX_IMPLICIT_KEY_BYTES, RSIGMA_ORDER, STEP, ScalarCtx, encode_key, key_prefix,
+    push_key_value, push_scalar,
+};
 use crate::value::{SigmaString, SigmaValue, SpecialChar, StringPart};
 
 /// Emit a single detection [`SigmaRule`] as canonical Sigma YAML.
@@ -503,9 +507,9 @@ fn emit_custom_attributes(out: &mut String, attrs: &HashMap<String, yaml_serde::
 ///
 /// The result is single-quoted when single quotes can carry every character,
 /// and double-quoted with escapes otherwise (line breaks, control characters,
-/// and the characters YAML readers reject raw). It is valid both as a value
-/// and as a mapping key of up to 1024 characters, which is the longest key
-/// YAML reads without the explicit `? ` form.
+/// and the characters YAML readers reject raw). It is valid as a value, and
+/// as a mapping key when it is shorter than 1024 bytes; YAML readers need the
+/// explicit `? ` form for a longer key, which [`push_yaml_key_value`] writes.
 ///
 /// ```rust
 /// use rsigma_parser::quote_yaml_string;
@@ -538,6 +542,130 @@ pub fn sanitize_single_line(s: &str) -> std::borrow::Cow<'_, str> {
     } else {
         std::borrow::Cow::Borrowed(s)
     }
+}
+
+/// Write one YAML mapping entry: `{indent}{key}: {value}` and a newline, or
+/// `{indent}{key}:` when `value` is empty and the value follows on deeper
+/// lines.
+///
+/// `key` and `value` are already-written YAML text, such as the output of
+/// [`quote_yaml_string`]. A key of 1024 bytes or more is written in the
+/// explicit `? key` form, since YAML readers do not read a longer implicit
+/// key.
+///
+/// ```rust
+/// use rsigma_parser::push_yaml_key_value;
+///
+/// let mut out = String::new();
+/// push_yaml_key_value(&mut out, "    ", "short", "v");
+/// assert_eq!(out, "    short: v\n");
+///
+/// let mut out = String::new();
+/// let long = "k".repeat(1024);
+/// push_yaml_key_value(&mut out, "    ", &long, "v");
+/// assert_eq!(out, format!("    ? {long}\n    : v\n"));
+/// ```
+pub fn push_yaml_key_value(out: &mut String, indent: &str, key: &str, value: &str) {
+    push_key_value(out, indent, key, value);
+}
+
+/// Check that `yaml`, the emitted text of one Sigma document, parses back as
+/// exactly one document of `kind` with the same id, name, title, and custom
+/// attributes.
+///
+/// The error names the document by kind and title and says what differs.
+///
+/// ```rust
+/// use rsigma_parser::ruleset::DocumentKind;
+/// use rsigma_parser::{emit_rule_yaml, parse_sigma_yaml, verify_emitted};
+///
+/// let yaml = "title: T\nlogsource:\n    product: windows\ndetection:\n    sel:\n        a: b\n    condition: sel\n";
+/// let rule = &parse_sigma_yaml(yaml).unwrap().rules[0];
+/// let emitted = emit_rule_yaml(rule);
+/// let check = |text: &str| {
+///     verify_emitted(
+///         DocumentKind::Detection,
+///         rule.id.as_deref(),
+///         rule.name.as_deref(),
+///         &rule.title,
+///         &rule.custom_attributes,
+///         text,
+///     )
+/// };
+/// assert!(check(&emitted).is_ok());
+/// assert!(check(&emitted.replace("title: T", "title: U")).is_err());
+/// ```
+pub fn verify_emitted(
+    kind: DocumentKind,
+    id: Option<&str>,
+    name: Option<&str>,
+    title: &str,
+    custom_attributes: &HashMap<String, yaml_serde::Value>,
+    yaml: &str,
+) -> Result<(), String> {
+    let label = || format!("{} '{title}'", kind.as_str());
+    let documents = crate::count_yaml_documents(yaml)
+        .map_err(|error| format!("{} emits YAML that does not parse: {error}", label()))?;
+    if documents != 1 {
+        return Err(format!(
+            "{} emits {documents} YAML documents instead of one",
+            label()
+        ));
+    }
+    let collection = crate::parse_sigma_yaml(yaml)
+        .map_err(|error| format!("{} emits YAML that does not parse: {error}", label()))?;
+    if let Some(error) = collection.errors().next() {
+        return Err(format!(
+            "{} emits YAML that does not parse: {error}",
+            label()
+        ));
+    }
+    let (read_kind, read_id, read_name, read_title, read_attributes) = match (
+        collection.rules.as_slice(),
+        collection.correlations.as_slice(),
+        collection.filters.as_slice(),
+    ) {
+        ([rule], [], []) => (
+            DocumentKind::Detection,
+            rule.id.as_deref(),
+            rule.name.as_deref(),
+            rule.title.as_str(),
+            &rule.custom_attributes,
+        ),
+        ([], [rule], []) => (
+            DocumentKind::Correlation,
+            rule.id.as_deref(),
+            rule.name.as_deref(),
+            rule.title.as_str(),
+            &rule.custom_attributes,
+        ),
+        ([], [], [rule]) => (
+            DocumentKind::Filter,
+            rule.id.as_deref(),
+            rule.name.as_deref(),
+            rule.title.as_str(),
+            &rule.custom_attributes,
+        ),
+        _ => return Err(format!("{} does not read back as one document", label())),
+    };
+    if read_kind != kind {
+        return Err(format!(
+            "{} reads back as a {}",
+            label(),
+            read_kind.as_str()
+        ));
+    }
+    if read_id != id
+        || read_name != name
+        || read_title != title
+        || read_attributes != custom_attributes
+    {
+        return Err(format!(
+            "{} reads back with a different id, name, title, or custom attributes",
+            label()
+        ));
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -668,10 +796,11 @@ fn emit_correlation_aliases(out: &mut String, aliases: &[FieldAlias]) {
     }
     let _ = writeln!(out, "{STEP}aliases:");
     for alias in aliases {
-        let _ = writeln!(
+        push_key_value(
             out,
-            "{STEP}{STEP}{}:",
-            encode_key(&alias.alias, KeyCtx::Key)
+            &format!("{STEP}{STEP}"),
+            &encode_key(&alias.alias, KeyCtx::Key),
+            if alias.mapping.is_empty() { "{}" } else { "" },
         );
         let mut mapping: Vec<(&String, &String)> = alias.mapping.iter().collect();
         mapping.sort_by(|a, b| a.0.cmp(b.0));
@@ -688,7 +817,7 @@ fn emit_correlation_aliases(out: &mut String, aliases: &[FieldAlias]) {
 }
 
 fn emit_named_detection(out: &mut String, name: &str, det: &Detection, indent: &str) {
-    let _ = writeln!(out, "{indent}{}:", encode_key(name, KeyCtx::Key));
+    push_key_value(out, indent, &encode_key(name, KeyCtx::Key), "");
     emit_detection_value(out, det, &deeper(indent));
 }
 
@@ -698,7 +827,16 @@ fn emit_detection_value(out: &mut String, det: &Detection, indent: &str) {
     match det {
         Detection::AnyOf(subs) => {
             for sub in subs {
-                emit_list_item(out, sub, indent);
+                match sub {
+                    // A plain value in a list that also holds mappings: one
+                    // item each, since a nested list does not parse.
+                    Detection::Keywords(values) => {
+                        for value in values {
+                            push_value(out, indent, Lead::Dash, value, false, false);
+                        }
+                    }
+                    other => emit_list_item(out, other, indent),
+                }
             }
         }
         Detection::Keywords(values) => {
@@ -729,7 +867,7 @@ fn emit_map_entries(out: &mut String, det: &Detection, indent: &str) {
             body,
         } => {
             let key = format!("{}[{}]", field, array_str(*quantifier));
-            let _ = writeln!(out, "{indent}{}:", encode_key(&key, KeyCtx::FieldKey));
+            push_key_value(out, indent, &encode_key(&key, KeyCtx::FieldKey), "");
             emit_detection_value(out, body, &deeper(indent));
         }
         Detection::Conditional { named, condition } => {
@@ -782,8 +920,9 @@ fn emit_item(out: &mut String, item: &DetectionItem, indent: &str) {
         [single] => {
             push_value(out, indent, Lead::Key(&key), single, raw, expand);
         }
+        [] => push_key_value(out, indent, &key, "[]"),
         values => {
-            let _ = writeln!(out, "{indent}{key}:");
+            push_key_value(out, indent, &key, "");
             for value in values {
                 push_value(out, &deeper(indent), Lead::Dash, value, raw, expand);
             }
@@ -821,7 +960,7 @@ fn push_value(
                 SigmaValue::String(_) => unreachable!("string handled above"),
             };
             let prefix = match lead {
-                Lead::Key(key) => format!("{indent}{key}:"),
+                Lead::Key(key) => key_prefix(indent, key),
                 Lead::Dash => format!("{indent}-"),
             };
             let _ = writeln!(out, "{prefix} {token}");
@@ -836,33 +975,27 @@ fn push_value(
 fn emit_yaml_value(out: &mut String, key: &str, value: &yaml_serde::Value, indent: &str) {
     match value {
         yaml_serde::Value::Mapping(map) if !map.is_empty() => {
-            let _ = writeln!(out, "{indent}{key}:");
+            push_key_value(out, indent, key, "");
             for (k, v) in map {
                 let child_key = yaml_key(k);
                 emit_yaml_value(out, &child_key, v, &deeper(indent));
             }
         }
-        yaml_serde::Value::Mapping(_) => {
-            let _ = writeln!(out, "{indent}{key}: {{}}");
-        }
+        yaml_serde::Value::Mapping(_) => push_key_value(out, indent, key, "{}"),
         yaml_serde::Value::Sequence(seq) if !seq.is_empty() => {
-            let _ = writeln!(out, "{indent}{key}:");
+            push_key_value(out, indent, key, "");
             for v in seq {
                 emit_yaml_seq_item(out, v, &deeper(indent));
             }
         }
-        yaml_serde::Value::Sequence(_) => {
-            let _ = writeln!(out, "{indent}{key}: []");
-        }
+        yaml_serde::Value::Sequence(_) => push_key_value(out, indent, key, "[]"),
         yaml_serde::Value::String(s) => {
             push_scalar(out, indent, Lead::Key(key), s, ScalarCtx::Value);
         }
         yaml_serde::Value::Tagged(tagged) => {
-            emit_tagged(out, &format!("{indent}{key}:"), tagged, indent);
+            emit_tagged(out, &key_prefix(indent, key), tagged, indent);
         }
-        scalar => {
-            let _ = writeln!(out, "{indent}{key}: {}", yaml_scalar(scalar));
-        }
+        scalar => push_key_value(out, indent, key, &yaml_scalar(scalar)),
     }
 }
 
@@ -874,7 +1007,7 @@ fn emit_tagged(
     tagged: &yaml_serde::value::TaggedValue,
     indent: &str,
 ) {
-    let tag = &tagged.tag;
+    let tag = encode_tag(&tagged.tag);
     match &tagged.value {
         yaml_serde::Value::Mapping(map) if !map.is_empty() => {
             let _ = writeln!(out, "{prefix} {tag}");
@@ -951,6 +1084,9 @@ fn yaml_key(value: &yaml_serde::Value) -> String {
     }
 }
 
+/// Write a value on one line: scalars as tokens, and collections and tagged
+/// values in flow style, for the places a block cannot go (a mapping key, the
+/// content of a tag).
 fn yaml_scalar(value: &yaml_serde::Value) -> String {
     match value {
         yaml_serde::Value::Null => "null".to_string(),
@@ -958,10 +1094,62 @@ fn yaml_scalar(value: &yaml_serde::Value) -> String {
         yaml_serde::Value::Number(n) if n.is_f64() => float_token(n.as_f64().unwrap_or_default()),
         yaml_serde::Value::Number(n) => n.to_string(),
         yaml_serde::Value::String(s) => encode_key(s, KeyCtx::Key),
-        // Nested collections are handled by emit_yaml_value; an inline fallback
-        // keeps the emitter total for unexpected placements.
-        other => format!("{other:?}"),
+        other => emit_flow(other),
     }
+}
+
+/// Write a mapping, sequence, or tagged value in YAML flow style
+/// (`{k: v}`, `[a, b]`, `!tag v`), with every string quoted as a key would be.
+fn emit_flow(value: &yaml_serde::Value) -> String {
+    match value {
+        yaml_serde::Value::Mapping(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .map(|(k, v)| {
+                    let key = yaml_scalar(k);
+                    let value = yaml_scalar(v);
+                    if key.len() >= MAX_IMPLICIT_KEY_BYTES {
+                        format!("? {key} : {value}")
+                    } else {
+                        format!("{key}: {value}")
+                    }
+                })
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        yaml_serde::Value::Sequence(items) => {
+            let items: Vec<String> = items.iter().map(yaml_scalar).collect();
+            format!("[{}]", items.join(", "))
+        }
+        yaml_serde::Value::Tagged(tagged) => {
+            format!("{} {}", encode_tag(&tagged.tag), yaml_scalar(&tagged.value))
+        }
+        scalar => yaml_scalar(scalar),
+    }
+}
+
+/// Write a local tag so YAML reads back the same tag, percent-encoding every
+/// byte outside the URI characters libyaml and PyYAML both accept raw in a
+/// tag. `!` would start a named tag handle and `,[]{}` end a tag in flow
+/// style, so they are encoded too.
+fn encode_tag(tag: &yaml_serde::value::Tag) -> String {
+    let shown = tag.to_string();
+    let suffix = &shown[1..];
+    let mut out = String::from("!");
+    // A reader drops one leading `!` from the tag it reads, and a tag compares
+    // equal to the same tag with one leading `!` removed, so a suffix that
+    // itself starts with `!` needs one more.
+    if suffix.len() > 1 && suffix.starts_with('!') {
+        out.push_str("%21");
+    }
+    for byte in suffix.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_;/?:@&=+$.~*'()".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 // =============================================================================
@@ -1453,6 +1641,16 @@ rsigma.suppress:
     }
 
     #[test]
+    fn round_trips_an_alias_with_no_rules() {
+        let emitted = assert_correlation_round_trips(
+            "title: Empty alias\ncorrelation:\n    type: event_count\n    rules:\n        - a\n    group-by:\n        - user\n    timespan: 5m\n    condition:\n        gte: 2\n    aliases:\n        user: {}\n",
+        );
+        assert!(emitted.contains("        user: {}\n"), "{emitted}");
+        let reparsed = parse_sigma_yaml(&emitted).unwrap();
+        assert_eq!(reparsed.correlations[0].aliases.len(), 1, "{emitted}");
+    }
+
+    #[test]
     fn round_trips_value_count_range_and_field() {
         let emitted = assert_correlation_round_trips(
             "title: Port scan\ncorrelation:\n    type: value_count\n    rules:\n        - connection\n    group-by:\n        - SourceIp\n    timespan: 5m\n    condition:\n        gt: 100\n        lte: 200\n        field:\n            - DestPort\n",
@@ -1525,6 +1723,45 @@ rsigma.suppress:
         assert!(emitted.contains("rules:"), "{emitted}");
         assert!(emitted.contains("whoami_rule"), "{emitted}");
         assert!(emitted.contains("filter_main_system"), "{emitted}");
+    }
+
+    #[test]
+    fn multi_line_text_starting_with_a_tab_round_trips() {
+        let mut rule = base_rule();
+        let text = "\tfirst\nsecond\n\t\tthird";
+        rule.description = Some(text.to_string());
+        rule.logsource.custom.insert("k".into(), text.to_string());
+        rule.custom_attributes
+            .insert("attr".into(), yaml_serde::Value::String(text.to_string()));
+        let (emitted, reparsed) = emit_and_reparse(&rule);
+        assert!(emitted.contains("description: |4-\n"), "{emitted}");
+        assert_eq!(reparsed, rule, "{emitted}");
+    }
+
+    #[test]
+    fn round_trips_a_list_of_values_and_mappings() {
+        let emitted = assert_round_trips(
+            "title: Mixed\nlogsource:\n    category: test\ndetection:\n    selection:\n        - 'Image|endswith: x'\n        - OriginalFileName: msdt.exe\n        - 5\n    condition: selection\n",
+        );
+        assert!(!emitted.contains("- -"), "{emitted}");
+        let rule = &parse_sigma_yaml(&emitted).unwrap().rules[0];
+        let Detection::AnyOf(subs) = &rule.detection.named["selection"] else {
+            panic!("unexpected detection shape: {emitted}");
+        };
+        assert_eq!(subs.len(), 3, "{emitted}");
+    }
+
+    #[test]
+    fn round_trips_an_empty_value_list() {
+        let emitted = assert_round_trips(
+            "title: Empty\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: []\n        Other: x\n    condition: selection\n",
+        );
+        assert!(emitted.contains("        Field: []\n"), "{emitted}");
+        let rule = &parse_sigma_yaml(&emitted).unwrap().rules[0];
+        let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+            panic!("unexpected detection shape: {emitted}");
+        };
+        assert!(items[0].values.is_empty(), "{emitted}");
     }
 
     #[test]
@@ -1642,5 +1879,302 @@ rsigma.suppress:
         let emitted = emit_rule_yaml(&rule);
         let reparsed = parse_sigma_yaml(&emitted).unwrap();
         assert_eq!(reparsed.rules, [rule], "{emitted}");
+    }
+
+    fn base_rule() -> SigmaRule {
+        parse_sigma_yaml("title: T\nlogsource:\n    category: test\ndetection:\n    selection:\n        a: b\n    condition: selection\n")
+            .unwrap()
+            .rules
+            .remove(0)
+    }
+
+    /// Emit `rule`, check the text holds one document that parses without
+    /// errors, and return the rule it reads back as.
+    fn emit_and_reparse(rule: &SigmaRule) -> (String, SigmaRule) {
+        let emitted = emit_rule_yaml(rule);
+        assert_eq!(crate::count_yaml_documents(&emitted), Ok(1), "{emitted}");
+        let mut reparsed = parse_sigma_yaml(&emitted).unwrap();
+        assert!(!reparsed.has_errors(), "{emitted}");
+        assert_eq!(reparsed.rules.len(), 1, "{emitted}");
+        (emitted, reparsed.rules.remove(0))
+    }
+
+    fn tagged(tag: &str, value: yaml_serde::Value) -> yaml_serde::Value {
+        yaml_serde::Value::Tagged(Box::new(yaml_serde::value::TaggedValue {
+            tag: yaml_serde::value::Tag::new(tag),
+            value,
+        }))
+    }
+
+    #[test]
+    fn emit_key_over_1024_bytes_round_trips() {
+        for long in [
+            "k".repeat(1024),
+            "k".repeat(1500),
+            "é".repeat(600),
+            "a: b #c ".repeat(200),
+            format!("{}\n{}", "x".repeat(800), "y".repeat(800)),
+        ] {
+            let source = format!(
+                "title: T\nsigma-version: 3\nlogsource:\n    category: test\n    ? {key}\n    : v\ndetection:\n    ? {key}\n    :\n        ? {key}\n        : x\n        ? {array}\n        :\n            ? {key}\n            : y\n    condition: 1 of them\n",
+                key = crate::style::double_quote(&long),
+                array = crate::style::double_quote(&format!("{long}[any]")),
+            );
+            let mut collection =
+                parse_sigma_yaml(&source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            assert!(
+                !collection.has_errors(),
+                "{:?}\n{source}",
+                collection.errors().collect::<Vec<_>>()
+            );
+            let mut rule = collection.rules.remove(0);
+            assert!(rule.detection.named.contains_key(&long), "{source}");
+            let nested = yaml_serde::Mapping::from_iter([(
+                yaml_serde::Value::String(long.clone()),
+                yaml_serde::Value::Sequence(vec![yaml_serde::Value::Mapping(
+                    yaml_serde::Mapping::from_iter([
+                        (
+                            yaml_serde::Value::String(long.clone()),
+                            yaml_serde::Value::Mapping(Default::default()),
+                        ),
+                        (
+                            yaml_serde::Value::String("short".into()),
+                            yaml_serde::Value::String(long.clone()),
+                        ),
+                    ]),
+                )]),
+            )]);
+            rule.custom_attributes
+                .insert(long.clone(), yaml_serde::Value::Mapping(nested));
+            rule.custom_attributes.insert(
+                format!("{long}tagged"),
+                tagged("t", yaml_serde::Value::Number(5.into())),
+            );
+            rule.custom_attributes
+                .insert(format!("{long}empty"), yaml_serde::Value::Sequence(vec![]));
+            let (emitted, reparsed) = emit_and_reparse(&rule);
+            assert_eq!(reparsed, rule, "{emitted}");
+        }
+    }
+
+    #[test]
+    fn emit_key_over_1024_bytes_round_trips_in_correlations() {
+        let long = "k".repeat(1500);
+        let source = format!(
+            "title: C\ncorrelation:\n    type: event_count\n    rules:\n        - a\n    group-by:\n        - u\n    timespan: 5m\n    condition:\n        gte: 2\n    aliases:\n        ? {long}\n        :\n            ? {long}\n            : field\n"
+        );
+        let emitted = assert_correlation_round_trips(&source);
+        assert!(emitted.contains(&format!("? \"{long}\"")), "{emitted}");
+    }
+
+    fn assert_tag_round_trips(tag: &str) {
+        let mut rule = base_rule();
+        for (name, value) in [
+            ("scalar", yaml_serde::Value::String("v".into())),
+            ("number", yaml_serde::Value::Number(1.into())),
+            (
+                "mapping",
+                yaml_serde::Value::Mapping(yaml_serde::Mapping::from_iter([(
+                    yaml_serde::Value::String("k".into()),
+                    yaml_serde::Value::String("v".into()),
+                )])),
+            ),
+            (
+                "sequence",
+                yaml_serde::Value::Sequence(vec![yaml_serde::Value::String("v".into())]),
+            ),
+            ("empty", yaml_serde::Value::Mapping(Default::default())),
+        ] {
+            rule.custom_attributes
+                .insert(name.to_string(), tagged(tag, value.clone()));
+            rule.custom_attributes.insert(
+                format!("{name}_in_list"),
+                yaml_serde::Value::Sequence(vec![tagged(tag, value)]),
+            );
+        }
+        let (emitted, reparsed) = emit_and_reparse(&rule);
+        let mut keys: Vec<&String> = reparsed.custom_attributes.keys().collect();
+        let mut expected: Vec<&String> = rule.custom_attributes.keys().collect();
+        keys.sort();
+        expected.sort();
+        assert_eq!(keys, expected, "{emitted}");
+        let yaml_serde::Value::Tagged(read) = &reparsed.custom_attributes["scalar"] else {
+            panic!("tag lost: {emitted}");
+        };
+        assert_eq!(read.tag, yaml_serde::value::Tag::new(tag), "{emitted}");
+        assert_eq!(reparsed, rule, "{emitted}");
+    }
+
+    #[test]
+    fn tag_with_newline_round_trips() {
+        assert_tag_round_trips("line\nbreak");
+        assert_tag_round_trips("cr\rlf\u{2028}");
+    }
+
+    #[test]
+    fn tag_with_colon_space_round_trips() {
+        assert_tag_round_trips("a: b");
+        assert_tag_round_trips("trailing ");
+        assert_tag_round_trips(" ");
+    }
+
+    #[test]
+    fn tag_with_hash_and_dashes_round_trips() {
+        assert_tag_round_trips("a#b");
+        assert_tag_round_trips("--- #c");
+        assert_tag_round_trips("-");
+    }
+
+    #[test]
+    fn tags_with_uri_and_flow_characters_round_trip() {
+        for tag in [
+            "plain",
+            "a!b",
+            "!",
+            "!!",
+            "!!x",
+            "!x",
+            "a,b[c]{d}",
+            "%41",
+            "%",
+            "é",
+            "<verbatim>",
+            "tag:yaml.org,2002:str",
+            "a;/?:@&=+$_.~*'()b",
+            "\u{1}\u{7f}\u{feff}",
+            "\"'\\`|>",
+        ] {
+            assert_tag_round_trips(tag);
+        }
+    }
+
+    #[test]
+    fn tags_are_percent_encoded() {
+        let mut rule = base_rule();
+        rule.custom_attributes.insert(
+            "t".into(),
+            tagged("a b,#é", yaml_serde::Value::String("v".into())),
+        );
+        let emitted = emit_rule_yaml(&rule);
+        assert!(emitted.contains("t: !a%20b%2C%23%C3%A9 'v'"), "{emitted}");
+    }
+
+    #[test]
+    fn non_scalar_mapping_key_round_trips() {
+        let mut rule = base_rule();
+        let string = |s: &str| yaml_serde::Value::String(s.to_string());
+        let mapping = |entries: Vec<(yaml_serde::Value, yaml_serde::Value)>| {
+            yaml_serde::Value::Mapping(entries.into_iter().collect())
+        };
+        let keys = [
+            mapping(vec![(string("a"), string("b: c"))]),
+            yaml_serde::Value::Sequence(vec![string("x"), yaml_serde::Value::Number(1.into())]),
+            mapping(vec![]),
+            yaml_serde::Value::Sequence(vec![]),
+            tagged("t", string("k")),
+            tagged("t", mapping(vec![(string("x"), string("y"))])),
+            mapping(vec![(
+                yaml_serde::Value::Sequence(vec![string("nested")]),
+                mapping(vec![(string("deep"), yaml_serde::Value::Null)]),
+            )]),
+            mapping(vec![(string(&"k".repeat(1500)), string("v"))]),
+            yaml_serde::Value::Sequence(vec![string(&"s".repeat(1500))]),
+            yaml_serde::Value::Null,
+            yaml_serde::Value::Bool(true),
+            yaml_serde::Value::Number(1.5.into()),
+        ];
+        let entries: Vec<(yaml_serde::Value, yaml_serde::Value)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.clone(), yaml_serde::Value::Number(i.into())))
+            .collect();
+        rule.custom_attributes
+            .insert("keys".into(), mapping(entries.clone()));
+        rule.custom_attributes.insert(
+            "in_list".into(),
+            yaml_serde::Value::Sequence(vec![mapping(entries)]),
+        );
+        let (emitted, reparsed) = emit_and_reparse(&rule);
+        assert_eq!(reparsed, rule, "{emitted}");
+        assert!(!emitted.contains("Mapping"), "{emitted}");
+        assert!(!emitted.contains("Sequence"), "{emitted}");
+    }
+
+    /// Values parsing never produces and YAML cannot carry: a tag on a tagged
+    /// value, and a tag holding NUL, which libyaml reads as the end of the tag.
+    #[test]
+    fn unwritable_tags_are_caught_by_verification() {
+        for value in [
+            tagged("a", tagged("b", yaml_serde::Value::String("v".into()))),
+            tagged("a\u{0}b", yaml_serde::Value::String("v".into())),
+        ] {
+            let mut rule = base_rule();
+            rule.custom_attributes.insert("bad".into(), value);
+            let emitted = emit_rule_yaml(&rule);
+            assert!(!emitted.contains("Tagged"), "{emitted}");
+            let error = verify_emitted(
+                DocumentKind::Detection,
+                rule.id.as_deref(),
+                rule.name.as_deref(),
+                &rule.title,
+                &rule.custom_attributes,
+                &emitted,
+            )
+            .unwrap_err();
+            assert!(error.starts_with("detection 'T' "), "{error}");
+        }
+    }
+
+    #[test]
+    fn verify_emitted_rejects_malformed_and_mismatched_text() {
+        let rule = base_rule();
+        let emitted = emit_rule_yaml(&rule);
+        let check = |kind: DocumentKind, text: &str| {
+            verify_emitted(
+                kind,
+                rule.id.as_deref(),
+                rule.name.as_deref(),
+                &rule.title,
+                &rule.custom_attributes,
+                text,
+            )
+        };
+        check(DocumentKind::Detection, &emitted).expect("verifies");
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(
+                verify_emitted(
+                    DocumentKind::Detection,
+                    None,
+                    None,
+                    "T",
+                    &HashMap::new(),
+                    "a: [unclosed\n",
+                )
+                .unwrap_err(),
+            );
+        });
+        let error = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds");
+        assert!(
+            error.starts_with("detection 'T' emits YAML that does not parse: YAML parse error"),
+            "{error}"
+        );
+        assert_eq!(
+            check(DocumentKind::Detection, &format!("{emitted}---\n{emitted}")).unwrap_err(),
+            "detection 'T' emits 2 YAML documents instead of one"
+        );
+        assert_eq!(
+            check(DocumentKind::Filter, &emitted).unwrap_err(),
+            "filter 'T' reads back as a detection"
+        );
+        assert!(
+            check(
+                DocumentKind::Detection,
+                &emitted.replace("title: T", "title: U")
+            )
+            .is_err()
+        );
     }
 }

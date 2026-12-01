@@ -548,9 +548,10 @@ fn validate_file_against_schema(
     };
 
     for doc in yaml_serde::Deserializer::from_str(&content) {
-        let yaml_value: yaml_serde::Value = match yaml_serde::Value::deserialize(doc) {
-            Ok(v) => v,
-            Err(_) => continue,
+        // The lint pass reports the syntax error; the document iterator
+        // repeats it forever, so stop here.
+        let Ok(yaml_value) = yaml_serde::Value::deserialize(doc) else {
+            break;
         };
 
         // Skip action fragments

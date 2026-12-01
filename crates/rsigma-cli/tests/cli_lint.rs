@@ -353,6 +353,32 @@ detection:
         .stdout(predicate::str::contains("schema:"));
 }
 
+#[test]
+fn lint_with_local_schema_stops_at_malformed_yaml() {
+    let schema_file = temp_file(
+        ".json",
+        r#"{"type": "object", "properties": {"title": {"maxLength": 10}}}"#,
+    );
+    let rule = temp_file(
+        ".yml",
+        "title: This Title Is Way Too Long\n---\ntitle: [unclosed\n",
+    );
+
+    rsigma()
+        .args([
+            "rule",
+            "lint",
+            rule.path().to_str().unwrap(),
+            "--schema",
+            schema_file.path().to_str().unwrap(),
+        ])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("schema:"))
+        .stdout(predicate::str::contains("YAML parse error"));
+}
+
 // =========================================================================
 // lint --fix
 // =========================================================================

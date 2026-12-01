@@ -298,18 +298,52 @@ pub fn without_rules(
 }
 
 /// Emit a collection as one multi-document YAML stream for sigma-cli.
-pub fn emit_collection(collection: &rsigma_parser::SigmaCollection) -> String {
+///
+/// Each document is checked with [`rsigma_parser::verify_emitted`] as it is
+/// written, so a document whose text would read back differently fails the
+/// emit instead of reaching sigma-cli. The error names the document.
+pub fn emit_collection(collection: &rsigma_parser::SigmaCollection) -> Result<String, String> {
+    use rsigma_parser::ruleset::DocumentKind;
+    use rsigma_parser::verify_emitted;
+
     let mut documents = Vec::new();
     for rule in &collection.rules {
-        documents.push(rsigma_parser::emit_rule_yaml(rule));
+        let yaml = rsigma_parser::emit_rule_yaml(rule);
+        verify_emitted(
+            DocumentKind::Detection,
+            rule.id.as_deref(),
+            rule.name.as_deref(),
+            &rule.title,
+            &rule.custom_attributes,
+            &yaml,
+        )?;
+        documents.push(yaml);
     }
     for correlation in &collection.correlations {
-        documents.push(rsigma_parser::emit_correlation_yaml(correlation));
+        let yaml = rsigma_parser::emit_correlation_yaml(correlation);
+        verify_emitted(
+            DocumentKind::Correlation,
+            correlation.id.as_deref(),
+            correlation.name.as_deref(),
+            &correlation.title,
+            &correlation.custom_attributes,
+            &yaml,
+        )?;
+        documents.push(yaml);
     }
     for filter in &collection.filters {
-        documents.push(rsigma_parser::emit_filter_yaml(filter));
+        let yaml = rsigma_parser::emit_filter_yaml(filter);
+        verify_emitted(
+            DocumentKind::Filter,
+            filter.id.as_deref(),
+            filter.name.as_deref(),
+            &filter.title,
+            &filter.custom_attributes,
+            &yaml,
+        )?;
+        documents.push(yaml);
     }
-    documents.join("---\n")
+    Ok(documents.join("---\n"))
 }
 
 #[cfg(test)]
