@@ -24,6 +24,10 @@ When `--api-root` is omitted, the client runs TAXII discovery and uses the serve
 
 Re-running sync against the same store is idempotent: unchanged objects increment `objects_deduplicated` rather than `objects_added`.
 
+{{ added "unreleased" }} A sync fetches at most `--max-pages` pages and receives at most `--max-objects` objects. When the collection has more, the sync fails with exit code `3` once it reaches either limit (before importing the page that would pass `--max-objects`), and the pages imported before stay in the store. A page holding more than twice `--limit` objects fails the sync before its objects are parsed.
+
+{{ added "unreleased" }} The store keeps at most 1,000 versions of an object, dropping the oldest, and never replaces a stored marking definition with a different one under the same id (STIX marking definitions are not versioned). The summary counts the versions dropped in `versions_dropped` and the marking definitions refused in `marking_conflicts`, and stderr names each refused one in a `warning: kept the stored marking definition <id>` line.
+
 ### Network egress
 
 {{ added "unreleased" }} Every request follows the `default` [egress policy](../../reference/security.md#http-egress-policy-ssrf-defense): a server, API root, absolute URL, or redirect that leads to a link-local or cloud-metadata address fails with `destination address rejected` before anything connects to it. Loopback and private addresses stay reachable, so an internal TAXII server works.
@@ -46,7 +50,9 @@ The command goes through the proxy `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` n
 |------|---------|-------------|
 | `--api-root <URL>` | discovery | Full API root URL. When omitted, discovery runs and the `default` API root is used. |
 | `--timeout <DURATION>` | `60s` | HTTP timeout (`humantime` duration). |
-| `--limit <N>` | `64` | TAXII page size (`limit` query parameter). Must be &gt; 0. |
+| `--limit <N>` | `64` | TAXII page size (`limit` query parameter). Must be &gt; 0. A page with more than twice this many objects fails the sync. {{ added "unreleased" }} |
+| `--max-pages <N>` | `10000` | Most objects pages one sync fetches. Must be &gt; 0. {{ added "unreleased" }} |
+| `--max-objects <N>` | `1000000` | Most objects one sync receives. Must be &gt; 0. {{ added "unreleased" }} |
 | `--allow-insecure-http` | off | Allow `http://` URLs (local tests and wiremock only). |
 | `--allow-custom` | off | Parse MITRE ATT&CK and other custom SDOs (`x_*` types). Object ids must still follow the STIX 2.1 type-name rules, so a custom id cannot name a path outside the store. {{ added "0.28.0" }} |
 
@@ -87,7 +93,7 @@ The store is opened with the `--allow-custom` setting the command writes with. A
 |------|---------|
 | `0` | Sync completed; no validation rejections (or `--allow-invalid`). |
 | `1` | Validation rejected one or more objects under default `--strict`. |
-| `3` | Configuration, store, or TAXII client error. |
+| `3` | Configuration, store, or TAXII client error, including a sync that reached `--max-pages` or `--max-objects` or a page larger than twice `--limit`. |
 
 ## Examples
 

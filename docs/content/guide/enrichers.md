@@ -308,6 +308,8 @@ Optional `type_filter` restricts to known STIX 2.1 type names (`indicator`, `att
 
 A `text_search` term that renders shorter than three characters, not counting leading and trailing whitespace, fails the lookup as an error (and `on_error` applies) instead of matching most of the store. {{ added "unreleased" }}
 
+A `text_search` term, or a term derived from an `attack.t*` tag, longer than 1,024 bytes fails the lookup the same way before the store is queried. A store query that compares more than about 640 MB of indexed text (`MAX_QUERY_STEPS` in [rstix](../library/rstix.md#rstix-graph-marking-store)) fails as an error too, and frees its query slot and the store when it does. {{ added "unreleased" }}
+
 `text_match` sets how the `text_search` or `attack_technique` term is compared with the store's indexed text (each object's type, id, names, labels, descriptions, patterns, SCO values, and external references, lowercased). It applies only with `text_search` or `attack_technique`. {{ added "unreleased" }}
 
 | `text_match` | Matches when the term |

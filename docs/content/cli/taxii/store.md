@@ -24,6 +24,8 @@ Use `--bundle -` to read bundle JSON from stdin.
 
 Re-running against the same store is idempotent: unchanged objects increment `objects_deduplicated` rather than `objects_added`.
 
+{{ added "unreleased" }} The store keeps at most 1,000 versions of an object, dropping the oldest, and never replaces a stored marking definition with a different one under the same id (STIX marking definitions are not versioned). The summary counts the versions dropped in `versions_dropped` and the marking definitions refused in `marking_conflicts`, and stderr names each refused one in a `warning: kept the stored marking definition <id>` line.
+
 Each object is stored as the bundle has it, with its custom (`x_*`) properties, top-level extension properties, and other unknown top-level properties. {{ added "unreleased" }}
 
 Use this for air-gapped feeds, local MITRE ATT&CK JSON releases, CI fixtures, and development without a TAXII server. For network ingest, use [`taxii sync`](sync.md).
