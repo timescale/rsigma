@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Markdown reports render in linear time, and scorecard, lint, and tap output is safe on a terminal
+### Markdown reports render in linear time, and scorecard, lint, and tap output is safe on a terminal (#853)
 
 The Markdown escaper behind the incident bundle, `rule doc --format markdown`, and the `rule scorecard --report` artifact looked for the closing brace of a heading-attribute group (`{#id}` at the end of a line) once for every opening brace, so a value made of many braces took quadratic time, and an event field of a few hundred kilobytes of `{` could hold a daemon worker for minutes while the bundle rendered. The escaper now works out where such a group can open once per value, so escaping takes time linear in the value's length. The Markdown bundle also cuts each incident or risk entity value (identifiers, grouping selectors and values, entities, and rule keys) longer than 4 KiB at a character boundary and ends it with `…(truncated)`, while rule titles, tags, and ADS documentation, which come from the loaded rules, are written in full. The daemon assembles and renders every bundle, JSON or Markdown, on a blocking thread instead of an async worker. The JSON bundle still carries every value in full.
 
