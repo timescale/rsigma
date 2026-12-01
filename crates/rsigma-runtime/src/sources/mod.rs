@@ -275,6 +275,16 @@ impl DefaultSourceResolver {
         self.cache.clone()
     }
 
+    /// Drop the cached value of `source_id`. A watchlist's changes then
+    /// report pending until a resolve stores it again. Request a refresh of
+    /// the source afterwards to repopulate the cache.
+    pub fn invalidate(&self, source_id: &str) {
+        self.cache.invalidate(source_id);
+        if let Some(registry) = &self.watchlists {
+            registry.mark_cache_cleared(source_id, Instant::now());
+        }
+    }
+
     async fn resolve_file_source(
         &self,
         source_id: &str,
@@ -835,29 +845,53 @@ pub(crate) async fn resolve_concurrently<'a>(
         .await
 }
 
-/// Resolve sources from the cache, fetching only required sources with no
-/// cached value.
+/// Resolve sources from the cache, fetching only sources with no cached value
+/// and no value in the running rules.
 ///
-/// A hit is returned as stored. Required misses call
-/// [`SourceResolver::resolve`] concurrently, which stores each fetched value.
-/// An optional source with no cached value becomes JSON null without a fetch:
-/// it failed its last refresh, and the refresh scheduler retries it, so a
-/// source that never answers cannot hold up a rebuild.
+/// A hit is returned as stored. A watchlist with no cached value is read from
+/// its registry at once. An optional source with no cached value keeps the
+/// value in `previous`, the values the running rules were built from, without
+/// a fetch: its last refresh failed, or its cache was cleared, and the refresh
+/// scheduler fetches it again, so a source that never answers cannot hold up a
+/// rebuild. Every other miss calls [`SourceResolver::resolve`] concurrently,
+/// which stores each fetched value, and an optional source that still fails
+/// becomes JSON null.
 pub async fn resolve_all_cache_first(
     resolver: &dyn SourceResolver,
     sources: &[DynamicSource],
+    previous: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>, SourceError> {
     let mut resolved = std::collections::HashMap::new();
     let mut misses = Vec::new();
     for source in sources {
-        match resolver.cached(&source.id) {
-            Some(cached) => {
-                resolved.insert(source.id.clone(), cached);
+        if let Some(cached) = resolver.cached(&source.id) {
+            resolved.insert(source.id.clone(), cached);
+            continue;
+        }
+        if matches!(source.source_type, SourceType::Watchlist { .. }) {
+            let result = catch_resolver_panic(source, resolver.resolve(source)).await;
+            match result {
+                Ok(value) => {
+                    resolved.insert(source.id.clone(), value.data);
+                }
+                Err(e) if source.required => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        source_id = %source.id,
+                        error = %e,
+                        "Optional watchlist failed to resolve, keeping the running value"
+                    );
+                    let kept = previous.get(&source.id).cloned();
+                    resolved.insert(source.id.clone(), kept.unwrap_or(serde_json::Value::Null));
+                }
             }
-            None if !source.required => {
-                resolved.insert(source.id.clone(), serde_json::Value::Null);
+            continue;
+        }
+        match previous.get(&source.id) {
+            Some(running) if !source.required => {
+                resolved.insert(source.id.clone(), running.clone());
             }
-            None => misses.push(source),
+            _ => misses.push(source),
         }
     }
     for (source, result) in resolve_concurrently(resolver, misses).await {
@@ -966,6 +1000,78 @@ pub fn yaml_value_to_json(yaml: &yaml_serde::Value) -> serde_json::Value {
             serde_json::Value::Object(obj)
         }
         yaml_serde::Value::Tagged(tagged) => yaml_value_to_json(&tagged.value),
+    }
+}
+
+#[cfg(test)]
+mod invalidate {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn indicators_pending_until_repopulated() {
+        let source = DynamicSource {
+            id: "c2".into(),
+            source_type: SourceType::Watchlist {
+                max_indicators: 10,
+                max_value_length: 64,
+                default_ttl: None,
+            },
+            refresh: rsigma_eval::pipeline::sources::RefreshPolicy::OnDemand,
+            timeout: None,
+            on_error: ErrorPolicy::Fail,
+            required: false,
+            default: None,
+            wildcards: false,
+        };
+        let registry = Arc::new(WatchlistRegistry::from_sources(std::slice::from_ref(
+            &source,
+        )));
+        let resolver = DefaultSourceResolver::new().with_watchlists(registry.clone());
+        let pending = || {
+            registry
+                .status("c2", Instant::now())
+                .unwrap()
+                .pending_for
+                .is_some()
+        };
+
+        resolver.resolve(&source).await.unwrap();
+        assert!(!pending(), "an empty watchlist the cache holds is applied");
+
+        registry
+            .add(
+                "c2",
+                &[WatchlistItem::Bare("198.51.100.7".into())],
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        registry.mark_changed("c2", Instant::now());
+        resolver.resolve(&source).await.unwrap();
+        assert!(!pending());
+
+        resolver.invalidate("c2");
+        assert_eq!(resolver.cached("c2"), None);
+        assert!(pending(), "the cache no longer holds the indicators");
+        let status = registry.status("c2", Instant::now()).unwrap();
+        assert_eq!((status.revision, status.applied_revision), (1, 0));
+
+        resolver.resolve(&source).await.unwrap();
+        assert!(!pending(), "the resolve repopulated the cache");
+        assert_eq!(
+            resolver.cached("c2"),
+            Some(serde_json::json!(["198.51.100.7"]))
+        );
+        assert_eq!(
+            registry
+                .status("c2", Instant::now())
+                .unwrap()
+                .applied_revision,
+            1
+        );
+
+        resolver.invalidate("not-a-watchlist");
     }
 }
 

@@ -495,16 +495,16 @@ The source is declared once in a standalone `--source` file. It does not need to
 | Trigger | What runs |
 |---------|-----------|
 | A referenced source value changes (file watch, interval, NATS message, watchlist push, or a resolve that returns a new value) | Rules are rebuilt from cached source values. Sources that are already cached are not fetched again. A failed rebuild keeps the previous rules. |
-| Filesystem change to a `.yml`/`.yaml` rules or pipeline file | Full reload: rules and pipelines are re-read and built from cached source values, then every dynamic source is re-fetched in the background; a value that changed rebuilds the rules again. A source that is slow or never answers cannot hold the reload. {{ added "unreleased" }} |
+| Filesystem change to a `.yml`/`.yaml` rules or pipeline file | Full reload: rules and pipelines are re-read and built from cached source values, then every dynamic source is re-fetched in the background; a value that changed rebuilds the rules again. A source that is slow or never answers cannot hold the reload, unless it has no cached value and the running rules hold none either; then the reload waits for it up to its `timeout`. {{ added "unreleased" }} |
 | `SIGHUP` | Same as a full reload. |
 | `POST /api/v1/reload` | Same as a full reload. |
 | `POST /api/v1/sources/resolve` | Re-resolves every dynamic source. The request body is ignored. Rules reload only if a referenced value changes. |
 | `POST /api/v1/sources/resolve/{source_id}` | Re-resolves that source. No request body. An unknown id returns `404`. {{ added "unreleased" }} |
-| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates the cache. The next read fetches fresh. Always returns `200 OK`, even for nonexistent IDs. |
+| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates the cache and re-resolves that source, so the cache is filled again without another request. A watchlist reports `pending` until it is. The running rules keep the value they were built with. Always returns `200 OK`, even for nonexistent IDs. {{ added "unreleased" }} |
 | NATS message on `rsigma.control.resolve` | Re-resolves every dynamic source, or the one whose id is the message payload. The daemon subscribes on the server of a `nats://` input, with its `--nats-*` settings. {{ added "unreleased" }} |
 | Interval timer | Re-resolves the one source whose `refresh:` interval elapsed. |
 
-A full reload and a pending rebuild collapse into the full reload. The rebuild itself does not fetch sources that already have a cached value, and it does not schedule another rebuild. It does not fetch an optional source with no cached value either: that source failed its last refresh, its references expand to null, and the scheduler retries it on its `refresh:` policy. {{ added "unreleased" }}
+A full reload and a pending rebuild collapse into the full reload. The rebuild itself does not fetch sources that already have a cached value, and it does not schedule another rebuild. A watchlist with no cached value is read from its indicator set. An optional source with no cached value keeps the value the running rules were built with, without a fetch: its last refresh failed or its cache was invalidated, and the scheduler fetches it again on its `refresh:` policy or after the invalidation. Only a source the running rules hold no value for, or a required source, is fetched during the rebuild, and an optional one that still fails expands to null. {{ added "unreleased" }}
 
 Resolve requests from the API, `SIGHUP`, watchlist changes, and watchlist expiry are never dropped. Requests for one source coalesce, and a request that arrives while the source resolves runs it once more afterwards. Network, command, and TAXII sources share the `MAX_CONCURRENT_RESOLVES` slots; a watchlist resolves from memory without one, so sources that never answer cannot delay indicator pushes. {{ added "unreleased" }}
 

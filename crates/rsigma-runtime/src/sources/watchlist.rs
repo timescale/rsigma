@@ -499,6 +499,19 @@ impl WatchlistRegistry {
             .map(|since| now.saturating_duration_since(since))
     }
 
+    /// Record that the source cache no longer holds `source_id`, at `now`.
+    /// Its changes are pending again until a resolve reports
+    /// [`mark_applied`](Self::mark_applied).
+    pub fn mark_cache_cleared(&self, source_id: &str, now: Instant) -> bool {
+        let mut lists = self.lists.write();
+        let Some(list) = lists.get_mut(source_id) else {
+            return false;
+        };
+        list.applied = 0;
+        list.pending_since.get_or_insert(now);
+        true
+    }
+
     /// Committed and applied revisions of `source_id` at `now`.
     pub fn status(&self, source_id: &str, now: Instant) -> Option<WatchlistStatus> {
         let lists = self.lists.read();

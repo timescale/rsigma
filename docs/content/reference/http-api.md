@@ -35,7 +35,7 @@ All bodies are JSON unless otherwise noted. All responses include a `Content-Typ
 | `/api/v1/sources/{source_id}/indicators` | POST | `sources:write` | Add or refresh indicators. Audited. |
 | `/api/v1/sources/{source_id}/indicators` | PUT | `sources:write` | Replace the unexpired set. Audited. |
 | `/api/v1/sources/{source_id}/indicators` | DELETE | `sources:write` | Delete named indicators. Audited. |
-| `/api/v1/sources/cache/{source_id}` | DELETE | `sources:write` | Invalidate one source's cache so the next read fetches fresh. |
+| `/api/v1/sources/cache/{source_id}` | DELETE | `sources:write` | Invalidate one source's cache and re-resolve it. |
 | `/api/v1/fields` | GET | `fields:read` | Combined gap + broken-coverage report. Requires `--observe-fields`. |
 | `/api/v1/fields/unknown` | GET | `fields:read` | Fields seen in events that no rule references. Requires `--observe-fields`. |
 | `/api/v1/fields/missing` | GET | `fields:read` | Fields referenced by rules that have never appeared in an event. Requires `--observe-fields`. |
@@ -255,6 +255,8 @@ curl -sS -X DELETE http://127.0.0.1:9090/api/v1/sources/cache/ip_blocklist
 ```
 
 The endpoint returns `200 OK` for any source ID regardless of whether that ID is currently configured; nonexistent IDs are a no-op. If you need a strict check, list `/api/v1/sources` first and confirm the source is registered before invalidating.
+
+After invalidating, the daemon re-resolves the source the same way `POST /api/v1/sources/resolve/{source_id}` does, so the cache is filled again without a second request. Until it is, a watchlist's `GET /api/v1/sources/{source_id}/indicators` reports `pending: true` and `rsigma_watchlist_refresh_pending` is `1`. A rule rebuild in that window keeps the value the running rules were built with for an optional source, and reads a watchlist from its indicator set, so invalidating a cache never empties the rules that use it. {{ added "unreleased" }}
 
 ### Watchlist indicators
 

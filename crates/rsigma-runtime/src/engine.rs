@@ -20,14 +20,16 @@ use crate::sources::{self, SourceResolver, TemplateExpander};
 /// How `load_rules` obtains dynamic source values.
 ///
 /// A full reload fetches every source. A rebuild triggered by a source
-/// change reads the cache and fetches only sources that have no cached value,
-/// so the rebuild does not poll every source again.
+/// change reads the cache and fetches only sources that have no cached value
+/// and no value in the running rules, so the rebuild does not poll every
+/// source again (see [`sources::resolve_all_cache_first`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceFetch {
     /// Fetch every source.
     #[default]
     Fresh,
-    /// Use cached values, fetching only cache misses.
+    /// Use cached values, then the running rules' values for optional
+    /// sources, fetching only what neither holds.
     CacheFirst,
 }
 
@@ -35,6 +37,9 @@ pub enum SourceFetch {
 /// the runtime needs: process events, reload rules, and query state.
 pub struct RuntimeEngine {
     engine: EngineVariant,
+    /// The pipelines as configured, with their `${source.*}` references.
+    configured_pipelines: Vec<Pipeline>,
+    /// The configured pipelines with their source references expanded.
     pipelines: Vec<Pipeline>,
     pipeline_paths: Vec<PathBuf>,
     rules_path: std::path::PathBuf,
@@ -45,6 +50,10 @@ pub struct RuntimeEngine {
     /// [`SourceFetch::Fresh`]. A cache-first rebuild sets
     /// [`SourceFetch::CacheFirst`] for that load only.
     source_fetch: SourceFetch,
+    /// The source values the loaded pipelines were expanded with. A
+    /// cache-first rebuild keeps these for optional sources that have no
+    /// cached value.
+    resolved_sources: Arc<std::collections::HashMap<String, serde_json::Value>>,
     /// External dynamic source declarations (loaded via `--source`). Pipelines
     /// reference these with `${source.<id>}`; the declarations themselves no
     /// longer live inside pipeline files. Resolved and expanded into the
@@ -182,6 +191,7 @@ impl RuntimeEngine {
     ) -> Self {
         RuntimeEngine {
             engine: EngineVariant::DetectionOnly(Box::new(Engine::new())),
+            configured_pipelines: pipelines.clone(),
             pipelines,
             pipeline_paths: Vec::new(),
             rules_path: rules_path.clone(),
@@ -189,6 +199,7 @@ impl RuntimeEngine {
             include_event,
             source_resolver: None,
             source_fetch: SourceFetch::Fresh,
+            resolved_sources: Arc::default(),
             external_sources: Vec::new(),
             allow_remote_include: false,
             strict_rules: false,
@@ -611,6 +622,22 @@ impl RuntimeEngine {
         self.source_fetch
     }
 
+    /// The source values the loaded pipelines were expanded with, by source id.
+    pub fn resolved_sources(&self) -> Arc<std::collections::HashMap<String, serde_json::Value>> {
+        self.resolved_sources.clone()
+    }
+
+    /// Set the source values the running rules were built from. A
+    /// [`SourceFetch::CacheFirst`] load keeps these for optional sources that
+    /// have no cached value, so clearing a source's cache does not empty the
+    /// rules that use it. Hot-reload carries them across the engine swap.
+    pub fn set_resolved_sources(
+        &mut self,
+        values: Arc<std::collections::HashMap<String, serde_json::Value>>,
+    ) {
+        self.resolved_sources = values;
+    }
+
     /// Set the external dynamic source declarations (loaded via `--source`).
     /// The next `load_rules()` resolves them and expands `${source.*}`
     /// references in the pipelines; hot-reload carries them forward.
@@ -736,27 +763,22 @@ impl RuntimeEngine {
             return Ok(());
         };
 
-        let pipelines = std::mem::take(&mut self.pipelines);
         let external = self.external_sources.clone();
         let fetch = self.source_fetch;
-        let resolved = resolve_pipelines_async(
+        let mut used = SourceValues::new();
+        let pipelines = resolve_pipelines_async(
             resolver,
-            &pipelines,
+            &self.configured_pipelines,
             &external,
             self.allow_remote_include,
             fetch,
+            &self.resolved_sources,
+            &mut used,
         )
-        .await;
-        match resolved {
-            Ok(p) => {
-                self.pipelines = p;
-                Ok(())
-            }
-            Err(e) => {
-                self.pipelines = pipelines;
-                Err(e)
-            }
-        }
+        .await?;
+        self.pipelines = pipelines;
+        self.resolved_sources = Arc::new(used);
+        Ok(())
     }
 
     /// Load (or reload) rules from the configured path.
@@ -785,12 +807,15 @@ impl RuntimeEngine {
         }
 
         if !self.pipeline_paths.is_empty() {
-            self.pipelines = reload_pipelines(&self.pipeline_paths)?;
+            self.configured_pipelines = reload_pipelines(&self.pipeline_paths)?;
         }
 
-        if let Some(resolved) = self.resolve_pipeline_sources(&self.pipelines)? {
-            self.pipelines = resolved;
-        }
+        let mut used = SourceValues::new();
+        self.pipelines =
+            match self.resolve_pipeline_sources(&self.configured_pipelines, &mut used)? {
+                Some(resolved) => resolved,
+                None => self.configured_pipelines.clone(),
+            };
 
         let previous_state = self.export_state();
         let collection = load_collection(&self.rules_path, self.follow_external_links)?;
@@ -802,6 +827,7 @@ impl RuntimeEngine {
             &self.pipelines,
             self.routing.clone(),
             previous_state.as_ref(),
+            &mut used,
         )?;
         let placeholder_rules = self.check_runtime_placeholders(&variant, None)?;
         let mut stats = variant_stats(&variant, parse_errors);
@@ -815,6 +841,7 @@ impl RuntimeEngine {
         let mut identities = RuleIdentities::default();
         identities.add(&collection, &[]);
         self.rule_identities = Arc::new(identities);
+        self.resolved_sources = Arc::new(used);
         tracing::debug!(
             detection_rules = stats.detection_rules,
             correlation_rules = stats.correlation_rules,
@@ -830,6 +857,7 @@ impl RuntimeEngine {
         let mut parse_errors = 0usize;
         let mut placeholder_rules = 0usize;
         let mut identities = RuleIdentities::default();
+        let mut used = SourceValues::new();
 
         for binding in bindings {
             let options = ResolveOptions {
@@ -845,7 +873,7 @@ impl RuntimeEngine {
             identities.add(&collection, &binding.tenants);
             let mut pipelines = load_ruleset_pipelines(binding)?;
             if let Some(resolved) = self
-                .resolve_pipeline_sources(&pipelines)
+                .resolve_pipeline_sources(&pipelines, &mut used)
                 .map_err(|error| format!("ruleset '{}': {error}", binding.name))?
             {
                 pipelines = resolved;
@@ -858,7 +886,8 @@ impl RuntimeEngine {
             } else {
                 None
             };
-            let variant = self.build_variant(&collection, &pipelines, routing, previous_state)?;
+            let variant =
+                self.build_variant(&collection, &pipelines, routing, previous_state, &mut used)?;
             placeholder_rules += self.check_runtime_placeholders(&variant, Some(&binding.name))?;
             let field_set = RuleFieldSet::collect(&collection, &pipelines, true);
             units.push(RulesetUnit {
@@ -882,6 +911,7 @@ impl RuntimeEngine {
         };
         self.rule_field_set.store(Arc::new(field_set));
         self.rule_identities = Arc::new(identities);
+        self.resolved_sources = Arc::new(used);
         engines.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         self.engine = EngineVariant::Rulesets(Box::new(engines));
         self.parse_errors = parse_errors;
@@ -935,6 +965,7 @@ impl RuntimeEngine {
     fn resolve_pipeline_sources(
         &self,
         pipelines: &[Pipeline],
+        used: &mut SourceValues,
     ) -> Result<Option<Vec<Pipeline>>, String> {
         let Some(resolver) = self.source_resolver.clone() else {
             return Ok(None);
@@ -950,8 +981,18 @@ impl RuntimeEngine {
         let allow_remote = self.allow_remote_include;
         let external = self.external_sources.clone();
         let fetch = self.source_fetch;
+        let previous = &self.resolved_sources;
         let resolved = block_on_from_sync(&handle, async {
-            resolve_pipelines_async(&resolver, pipelines, &external, allow_remote, fetch).await
+            resolve_pipelines_async(
+                &resolver,
+                pipelines,
+                &external,
+                allow_remote,
+                fetch,
+                previous,
+                used,
+            )
+            .await
         })?;
         resolved
             .map(Some)
@@ -966,6 +1007,7 @@ impl RuntimeEngine {
         pipelines: &[Pipeline],
         routing: Option<RoutingSpec>,
         previous_state: Option<&CorrelationSnapshot>,
+        used: &mut SourceValues,
     ) -> Result<EngineVariant, String> {
         if let Some(mut spec) = routing {
             // Resolve dynamic `${source.*}` sources in the routed pipeline-sets,
@@ -984,11 +1026,20 @@ impl RuntimeEngine {
                     let allow_remote = self.allow_remote_include;
                     let external = self.external_sources.clone();
                     let fetch = self.source_fetch;
+                    let previous = &self.resolved_sources;
                     let mut resolved_sets = Vec::with_capacity(spec.pipeline_sets.len());
                     for set in spec.pipeline_sets {
                         let resolved = block_on_from_sync(&handle, async {
-                            resolve_pipelines_async(&resolver, &set, &external, allow_remote, fetch)
-                                .await
+                            resolve_pipelines_async(
+                                &resolver,
+                                &set,
+                                &external,
+                                allow_remote,
+                                fetch,
+                                previous,
+                                &mut *used,
+                            )
+                            .await
                         })?;
                         match resolved {
                             Ok(p) => resolved_sets.push(p),
@@ -1216,9 +1267,17 @@ impl RuntimeEngine {
         &self.rules_path
     }
 
-    /// Return the configured processing pipelines.
+    /// Return the processing pipelines the loaded rules were built with, with
+    /// their `${source.*}` references expanded.
     pub fn pipelines(&self) -> &[Pipeline] {
         &self.pipelines
+    }
+
+    /// Return the processing pipelines as configured, with their
+    /// `${source.*}` references. Hot-reload builds the replacement engine
+    /// from these, so a rebuild expands them with the current source values.
+    pub fn configured_pipelines(&self) -> &[Pipeline] {
+        &self.configured_pipelines
     }
 
     /// Return the correlation configuration.
@@ -1534,12 +1593,18 @@ fn reload_pipelines(paths: &[PathBuf]) -> Result<Vec<Pipeline>, String> {
 /// pipelines only carry `${source.*}` references. The external sources are
 /// resolved once into a shared data map, then every dynamic pipeline has its
 /// references and `include` directives expanded against it.
+///
+/// A cache-first fetch keeps `previous[id]` for an optional source with no
+/// cached value. The values used are added to `used`.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_pipelines_async(
     resolver: &Arc<dyn SourceResolver>,
     pipelines: &[Pipeline],
     external: &[DynamicSource],
     allow_remote_include: bool,
     fetch: SourceFetch,
+    previous: &SourceValues,
+    used: &mut SourceValues,
 ) -> Result<Vec<Pipeline>, String> {
     if !pipelines.iter().any(|p| p.is_dynamic()) {
         return Ok(pipelines.to_vec());
@@ -1548,7 +1613,7 @@ async fn resolve_pipelines_async(
     let resolved = match fetch {
         SourceFetch::Fresh => sources::resolve_all(resolver.as_ref(), external).await,
         SourceFetch::CacheFirst => {
-            sources::resolve_all_cache_first(resolver.as_ref(), external).await
+            sources::resolve_all_cache_first(resolver.as_ref(), external, previous).await
         }
     };
     let resolved_data = resolved.map_err(|e| format!("Failed to resolve dynamic sources: {e}"))?;
@@ -1569,8 +1634,12 @@ async fn resolve_pipelines_async(
             resolved_pipelines.push(pipeline.clone());
         }
     }
+    used.extend(resolved_data);
     Ok(resolved_pipelines)
 }
+
+/// Resolved source values by source id.
+type SourceValues = std::collections::HashMap<String, serde_json::Value>;
 
 /// Wait for `fut` from synchronous code running inside a Tokio runtime.
 ///
