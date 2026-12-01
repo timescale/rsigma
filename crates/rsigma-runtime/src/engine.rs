@@ -22,7 +22,7 @@ use crate::sources::{self, SourceResolver, TemplateExpander};
 /// A full reload fetches every source. A rebuild triggered by a source
 /// change reads the cache and fetches only sources that have no cached value
 /// and no value in the running rules, so the rebuild does not poll every
-/// source again (see [`sources::resolve_all_cache_first`]).
+/// source again (see [`sources::resolve_all_cache_first_with_previous`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceFetch {
     /// Fetch every source.
@@ -1613,7 +1613,8 @@ async fn resolve_pipelines_async(
     let resolved = match fetch {
         SourceFetch::Fresh => sources::resolve_all(resolver.as_ref(), external).await,
         SourceFetch::CacheFirst => {
-            sources::resolve_all_cache_first(resolver.as_ref(), external, previous).await
+            sources::resolve_all_cache_first_with_previous(resolver.as_ref(), external, previous)
+                .await
         }
     };
     let resolved_data = resolved.map_err(|e| format!("Failed to resolve dynamic sources: {e}"))?;

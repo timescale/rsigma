@@ -845,18 +845,31 @@ pub(crate) async fn resolve_concurrently<'a>(
         .await
 }
 
+/// Resolve sources from the cache, fetching only sources with no cached value.
+///
+/// A hit is returned as stored. A watchlist with no cached value is read from
+/// its registry at once. Every other miss, required or optional, calls
+/// [`SourceResolver::resolve`] concurrently, which stores each fetched value,
+/// and an optional source that still fails becomes JSON null. To keep the
+/// values the running rules were built with instead of fetching optional
+/// misses, use [`resolve_all_cache_first_with_previous`].
+pub async fn resolve_all_cache_first(
+    resolver: &dyn SourceResolver,
+    sources: &[DynamicSource],
+) -> Result<std::collections::HashMap<String, serde_json::Value>, SourceError> {
+    resolve_all_cache_first_with_previous(resolver, sources, &std::collections::HashMap::new())
+        .await
+}
+
 /// Resolve sources from the cache, fetching only sources with no cached value
 /// and no value in the running rules.
 ///
-/// A hit is returned as stored. A watchlist with no cached value is read from
-/// its registry at once. An optional source with no cached value keeps the
-/// value in `previous`, the values the running rules were built from, without
-/// a fetch: its last refresh failed, or its cache was cleared, and the refresh
-/// scheduler fetches it again, so a source that never answers cannot hold up a
-/// rebuild. Every other miss calls [`SourceResolver::resolve`] concurrently,
-/// which stores each fetched value, and an optional source that still fails
-/// becomes JSON null.
-pub async fn resolve_all_cache_first(
+/// As [`resolve_all_cache_first`], except that an optional source with no
+/// cached value keeps its value in `previous`, the values the running rules
+/// were built from, without a fetch: its last refresh failed, or its cache was
+/// cleared, and the refresh scheduler fetches it again, so a source that never
+/// answers cannot hold up a rebuild. Only sources in neither are fetched.
+pub async fn resolve_all_cache_first_with_previous(
     resolver: &dyn SourceResolver,
     sources: &[DynamicSource],
     previous: &std::collections::HashMap<String, serde_json::Value>,

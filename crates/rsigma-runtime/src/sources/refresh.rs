@@ -888,7 +888,11 @@ mod tests {
         let running = HashMap::from([("hung".to_string(), serde_json::Value::Null)]);
         let resolved = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            crate::sources::resolve_all_cache_first(resolver.as_ref(), &sources, &running),
+            crate::sources::resolve_all_cache_first_with_previous(
+                resolver.as_ref(),
+                &sources,
+                &running,
+            ),
         )
         .await
         .expect("the rebuild must not fetch the optional source")

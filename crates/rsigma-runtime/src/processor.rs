@@ -998,7 +998,7 @@ impl LogProcessor {
     ///
     /// Sources with a cached value are not fetched, and an optional source
     /// with none keeps the value the running rules use (see
-    /// [`resolve_all_cache_first`](crate::sources::resolve_all_cache_first)).
+    /// [`resolve_all_cache_first_with_previous`](crate::sources::resolve_all_cache_first_with_previous)).
     /// A failure leaves the current engine in place. The replacement engine
     /// stays on a fresh fetch for the next full reload.
     pub fn rebuild_from_sources(&self) -> Result<crate::engine::EngineStats, String> {

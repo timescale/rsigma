@@ -220,6 +220,50 @@ async fn cache_first_fetches_an_optional_source_the_running_rules_never_held() {
     );
 }
 
+#[tokio::test]
+async fn cache_first_fetches_a_missing_optional_source_instead_of_nulling_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = dir.path().join("feed.json");
+    std::fs::write(&feed, r#"["evil.exe"]"#).unwrap();
+    let source = file("feed", feed);
+    assert!(!source.required);
+    let resolver = Counting {
+        inner: DefaultSourceResolver::new(),
+        fetches: AtomicUsize::new(0),
+    };
+
+    let resolved =
+        rsigma_runtime::sources::resolve_all_cache_first(&resolver, std::slice::from_ref(&source))
+            .await
+            .unwrap();
+    assert_eq!(resolved["feed"], serde_json::json!(["evil.exe"]));
+    assert_eq!(resolver.fetches.load(Ordering::SeqCst), 1);
+
+    let resolved =
+        rsigma_runtime::sources::resolve_all_cache_first(&resolver, std::slice::from_ref(&source))
+            .await
+            .unwrap();
+    assert_eq!(resolved["feed"], serde_json::json!(["evil.exe"]));
+    assert_eq!(
+        resolver.fetches.load(Ordering::SeqCst),
+        1,
+        "the fetched value was cached"
+    );
+
+    let running =
+        std::collections::HashMap::from([("feed".to_string(), serde_json::json!(["running.exe"]))]);
+    resolver.inner.invalidate("feed");
+    let resolved = rsigma_runtime::sources::resolve_all_cache_first_with_previous(
+        &resolver,
+        std::slice::from_ref(&source),
+        &running,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved["feed"], serde_json::json!(["running.exe"]));
+    assert_eq!(resolver.fetches.load(Ordering::SeqCst), 1, "no fetch");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_expands_in_memory_pipelines_with_new_values() {
     let dir = tempfile::tempdir().unwrap();
