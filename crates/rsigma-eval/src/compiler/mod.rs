@@ -41,7 +41,8 @@ use rsigma_parser::{
 
 use crate::error::Result;
 use crate::event::{Event, EventValue};
-use crate::matcher::CompiledMatcher;
+use crate::matcher::budget::EvalCx;
+use crate::matcher::{CompiledMatcher, Outcome};
 use crate::result::{
     DetectionBody, EvaluationResult, FieldMatch, MatchDetailLevel, MatcherKind, ResultBody,
     RuleHeader,
@@ -80,9 +81,30 @@ pub struct CompiledRule {
     /// and pipeline `SetCustomAttribute` additions). Propagated to match
     /// results. Wrapped in `Arc` so per-match cloning is a pointer bump.
     pub custom_attributes: Arc<HashMap<String, serde_json::Value>>,
-    /// Whether a detection holds a runtime placeholder, which the engine
-    /// then evaluates under its placeholder budget.
-    pub(crate) reads_runtime_placeholders: bool,
+    /// The filter rules applied to this rule, at most
+    /// [`MAX_FILTERS_PER_RULE`](crate::MAX_FILTERS_PER_RULE). The rule fires
+    /// only when its condition and every filter's condition hold. A filter
+    /// is compiled once and shared by every rule it applies to.
+    pub filters: Vec<Arc<CompiledFilter>>,
+    /// The `|windash` variants of the rule's own detections, which its
+    /// filters' variants add to.
+    pub(crate) windash_variants: u64,
+}
+
+/// A compiled filter rule, shared by every rule it applies to.
+#[derive(Debug)]
+pub struct CompiledFilter {
+    pub title: String,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    /// Compiled filter detections, keyed by their namespaced name
+    /// (`__filter_<n>_v_<name>`, or `__filter_<n>_h_<name>` for names that
+    /// start with `_`).
+    pub detections: HashMap<String, CompiledDetection>,
+    /// The filter condition over `detections`.
+    pub condition: ConditionExpr,
+    /// The `|windash` variants of the filter's detections.
+    pub(crate) windash_variants: u64,
 }
 
 /// A compiled detection definition.
@@ -221,16 +243,40 @@ impl CompiledRule {
     /// filled from event fields at match time, sorted and deduplicated.
     ///
     /// Covers every detection, including keyword items, array blocks, and
-    /// detections injected by filter rules. Empty when the pipelines resolved
-    /// every placeholder.
+    /// the detections of the filters applied to the rule. Empty when the
+    /// pipelines resolved every placeholder.
     pub fn runtime_placeholders(&self) -> Vec<&str> {
         let mut names = Vec::new();
         for detection in self.detections.values() {
             detection.collect_placeholders(&mut names);
         }
+        for filter in &self.filters {
+            filter.collect_placeholders(&mut names);
+        }
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    /// The rule's id, else its title, to name it in messages.
+    pub(crate) fn label(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.title)
+    }
+}
+
+impl CompiledFilter {
+    /// Append the runtime placeholder names this filter uses to `out`.
+    pub(crate) fn collect_placeholders<'a>(&'a self, out: &mut Vec<&'a str>) {
+        for detection in self.detections.values() {
+            detection.collect_placeholders(out);
+        }
+    }
+
+    /// Whether this filter fills a placeholder from the event.
+    pub(crate) fn reads_runtime_placeholders(&self) -> bool {
+        self.detections
+            .values()
+            .any(CompiledDetection::reads_runtime_placeholders)
     }
 }
 
@@ -285,13 +331,64 @@ pub fn compile_rule(rule: &SigmaRule) -> Result<CompiledRule> {
 /// bloom pre-filtering; every detection item is evaluated directly. Engines
 /// that maintain a per-field bloom index should call the crate-private
 /// `evaluate_rule_with_bloom` variant via the `Engine` API instead.
+///
+/// The evaluation runs under
+/// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`](crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET);
+/// a rule whose verdict the budget leaves undecided fires with
+/// [`Evaluation::UndecidedBudget`](crate::Evaluation::UndecidedBudget).
 pub fn evaluate_rule(rule: &CompiledRule, event: &impl Event) -> Option<EvaluationResult> {
     evaluate_rule_with_bloom(
         rule,
         event,
         &crate::engine::bloom_index::NoBloom,
         MatchDetailLevel::Off,
+        crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+        &mut FilterVerdicts::default(),
     )
+    .result
+}
+
+/// The verdicts of the filters evaluated against one event, kept so a
+/// filter shared by several rules is evaluated once per event.
+#[derive(Default)]
+pub(crate) struct FilterVerdicts {
+    /// Built when the first rule with filters fires on the event.
+    verdicts: Option<HashMap<usize, (Outcome, bool)>>,
+}
+
+impl FilterVerdicts {
+    /// The verdict of `filter` against `event` with a budget of `limit`
+    /// steps, and whether that budget ran out.
+    fn verdict<E: Event>(
+        &mut self,
+        filter: &CompiledFilter,
+        event: &E,
+        limit: u64,
+    ) -> (Outcome, bool) {
+        *self
+            .verdicts
+            .get_or_insert_default()
+            .entry(std::ptr::from_ref(filter) as usize)
+            .or_insert_with(|| {
+                let cx = EvalCx::new(limit);
+                let outcome = eval_condition_matches_with_bloom(
+                    &filter.condition,
+                    &filter.detections,
+                    event,
+                    &crate::engine::bloom_index::NoBloom,
+                    &cx,
+                );
+                (outcome, cx.ran_out())
+            })
+    }
+}
+
+/// What evaluating a rule against an event found.
+pub(crate) struct RuleEvaluation {
+    /// The detection, when the rule fires.
+    pub result: Option<EvaluationResult>,
+    /// Whether the budget of the rule, or of a filter applied to it, ran out.
+    pub ran_out: bool,
 }
 
 /// Evaluate a compiled rule against an event with bloom pre-filtering.
@@ -301,56 +398,132 @@ pub fn evaluate_rule(rule: &CompiledRule, event: &impl Event) -> Option<Evaluati
 /// positive substring item targeting that field is short-circuited to
 /// `false` without invoking its matcher. The pre-filter is purely an
 /// optimization: it never changes the eval result vs `evaluate_rule`.
+///
+/// The rule's condition is evaluated under one budget of `limit` steps,
+/// and each filter applied to the rule under one of its own, kept in
+/// `filters` for the other rules the filter applies to. The rule fires when
+/// its condition holds or is undecided and no filter condition fails; the
+/// result then carries [`Evaluation::UndecidedBudget`](crate::Evaluation::UndecidedBudget)
+/// unless every verdict was decided.
 pub(crate) fn evaluate_rule_with_bloom<E, B>(
     rule: &CompiledRule,
     event: &E,
     bloom: &B,
     level: MatchDetailLevel,
-) -> Option<EvaluationResult>
+    limit: u64,
+    filters: &mut FilterVerdicts,
+) -> RuleEvaluation
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
 {
-    for condition in &rule.conditions {
-        if eval_condition_matches_with_bloom(condition, &rule.detections, event, bloom) {
-            let mut detail = Vec::new();
-            let matched = eval_condition_detail(
-                condition,
-                &rule.detections,
-                event,
-                bloom,
-                level,
-                &mut detail,
-            );
-            debug_assert!(matched, "detail pass must agree with boolean pass");
-            let (matched_selections, matched_fields) = flatten_detail(detail);
-
-            let event_data = if rule.include_event {
-                Some(event.to_json())
-            } else {
-                None
-            };
-
-            return Some(EvaluationResult {
-                header: RuleHeader {
-                    rule_title: rule.title.clone(),
-                    rule_id: rule.id.clone(),
-                    tenant_id: None,
-                    level: rule.level,
-                    tags: rule.tags.clone(),
-                    custom_attributes: rule.custom_attributes.clone(),
-                    enrichments: None,
-                    ruleset: None,
-                },
-                body: ResultBody::Detection(DetectionBody {
-                    matched_selections,
-                    matched_fields,
-                    event: event_data,
-                }),
-            });
+    let cx = EvalCx::new(limit);
+    let mut deciding = None;
+    for (index, condition) in rule.conditions.iter().enumerate() {
+        match eval_condition_matches_with_bloom(condition, &rule.detections, event, bloom, &cx) {
+            Outcome::Match => {
+                deciding = Some((index, Outcome::Match));
+                break;
+            }
+            Outcome::Undecided if deciding.is_none() => {
+                deciding = Some((index, Outcome::Undecided));
+            }
+            Outcome::Undecided | Outcome::NoMatch => {}
         }
     }
-    None
+    let mut ran_out = cx.ran_out();
+    let Some((index, condition_outcome)) = deciding else {
+        return RuleEvaluation {
+            result: None,
+            ran_out,
+        };
+    };
+    let mut outcome = condition_outcome;
+    let mut holding = Vec::new();
+    for filter in &rule.filters {
+        let (verdict, filter_ran_out) = filters.verdict(filter, event, limit);
+        ran_out |= filter_ran_out;
+        outcome = outcome.and(verdict);
+        if outcome == Outcome::NoMatch {
+            return RuleEvaluation {
+                result: None,
+                ran_out,
+            };
+        }
+        if verdict == Outcome::Match {
+            holding.push(filter.as_ref());
+        }
+    }
+
+    // The detail pass replays the boolean pass on a fresh budget, so it
+    // spends the same steps up to the deciding condition. It does not
+    // short-circuit, so once the budget runs out it can reach a branch the
+    // boolean pass skipped with less left; the verdict above stands, and
+    // the detail only records what matched.
+    let detail_cx = EvalCx::new(limit);
+    for condition in &rule.conditions[..index] {
+        eval_condition_matches_with_bloom(condition, &rule.detections, event, bloom, &detail_cx);
+    }
+    let mut detail = Vec::new();
+    let replayed = eval_condition_detail(
+        &rule.conditions[index],
+        &rule.detections,
+        event,
+        bloom,
+        level,
+        &mut detail,
+        &detail_cx,
+    );
+    debug_assert!(
+        replayed == condition_outcome || cx.ran_out() || detail_cx.ran_out(),
+        "detail pass must agree with boolean pass"
+    );
+    for filter in holding {
+        let filter_cx = EvalCx::new(limit);
+        let replayed = eval_condition_detail(
+            &filter.condition,
+            &filter.detections,
+            event,
+            &crate::engine::bloom_index::NoBloom,
+            level,
+            &mut detail,
+            &filter_cx,
+        );
+        debug_assert!(
+            replayed == Outcome::Match || filter_cx.ran_out(),
+            "filter detail pass must agree"
+        );
+    }
+    let (matched_selections, matched_fields) = flatten_detail(detail);
+
+    let event_data = if rule.include_event {
+        Some(event.to_json())
+    } else {
+        None
+    };
+
+    RuleEvaluation {
+        result: Some(EvaluationResult {
+            header: RuleHeader {
+                rule_title: rule.title.clone(),
+                rule_id: rule.id.clone(),
+                tenant_id: None,
+                level: rule.level,
+                tags: rule.tags.clone(),
+                custom_attributes: rule.custom_attributes.clone(),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Detection(DetectionBody {
+                matched_selections,
+                matched_fields,
+                event: event_data,
+                evaluation: (outcome == Outcome::Undecided)
+                    .then_some(crate::result::Evaluation::UndecidedBudget),
+            }),
+        }),
+        ran_out,
+    }
 }
 
 // =============================================================================
@@ -369,6 +542,19 @@ pub fn compile_detection(detection: &Detection) -> Result<CompiledDetection> {
     from_ir::compile_ir_detection(&rsigma_ir::lower::lower_detection(detection, &opts)?)
 }
 
+/// Compile a filter detection with `opts`, returning it with its `|windash`
+/// variant count.
+pub(crate) fn compile_filter_detection(
+    detection: &Detection,
+    opts: &rsigma_ir::LowerOptions,
+) -> Result<(CompiledDetection, u64)> {
+    let ir = rsigma_ir::lower::lower_detection(detection, opts)?;
+    Ok((
+        from_ir::compile_ir_detection(&ir)?,
+        from_ir::windash_variants(&ir),
+    ))
+}
+
 #[cfg(test)]
 fn compile_detection_item(item: &DetectionItem) -> Result<CompiledDetectionItem> {
     let ir = rsigma_ir::lower::lower_detection_item(item, &rsigma_ir::LowerOptions::default())?;
@@ -384,7 +570,10 @@ fn compile_detection_item(item: &DetectionItem) -> Result<CompiledDetectionItem>
 /// Returns `true` if the condition is satisfied. Appends to
 /// `matched_selections`, once each, the matched detections that decide the
 /// result: for `(a and b) or c` firing on `c` alone, only `c`, and for
-/// `a and not b`, only `a`.
+/// `a and not b`, only `a`. Runtime placeholder and `fieldref` comparisons
+/// run under
+/// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`](crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET),
+/// and a condition the budget leaves undecided is not satisfied.
 pub fn eval_condition(
     expr: &ConditionExpr,
     detections: &HashMap<String, CompiledDetection>,
@@ -399,9 +588,40 @@ pub fn eval_condition(
         &crate::engine::bloom_index::NoBloom,
         MatchDetailLevel::Off,
         &mut detail,
+        &EvalCx::new(crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET),
     );
     matched_selections.extend(flatten_detail(detail).0);
-    result
+    result.is_match()
+}
+
+/// The verdict of a selector quantifier from the verdicts of the
+/// detections its pattern selects, stopping once it is decided.
+pub(crate) fn quantified(
+    quantifier: &Quantifier,
+    verdicts: impl IntoIterator<Item = Outcome>,
+) -> Outcome {
+    match quantifier {
+        Quantifier::Any => Outcome::any(verdicts, |o| o),
+        Quantifier::All => Outcome::all(verdicts, |o| o),
+        Quantifier::Count(required) => {
+            let (mut matched, mut undecided) = (0u64, 0u64);
+            for verdict in verdicts {
+                match verdict {
+                    Outcome::Match => matched += 1,
+                    Outcome::Undecided => undecided += 1,
+                    Outcome::NoMatch => {}
+                }
+                if matched >= required.get() {
+                    return Outcome::Match;
+                }
+            }
+            if matched + undecided >= required.get() {
+                Outcome::Undecided
+            } else {
+                Outcome::NoMatch
+            }
+        }
+    }
 }
 
 /// Evaluate a condition without collecting match details.
@@ -409,54 +629,41 @@ pub fn eval_condition(
 /// This is the production fast path for the common nonmatch case. Selectors
 /// can stop as soon as their quantifier is decided; matching rules run the
 /// detail-collecting evaluator once afterward.
-fn eval_condition_matches_with_bloom<E, B>(
-    expr: &ConditionExpr,
-    detections: &HashMap<String, CompiledDetection>,
-    event: &E,
+fn eval_condition_matches_with_bloom<'a, E, B>(
+    expr: &'a ConditionExpr,
+    detections: &'a HashMap<String, CompiledDetection>,
+    event: &'a E,
     bloom: &B,
-) -> bool
+    cx: &EvalCx<'a>,
+) -> Outcome
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
 {
     match expr {
-        ConditionExpr::Identifier(name) => detections
-            .get(name)
-            .is_some_and(|det| eval_detection_with_bloom(det, event, bloom)),
-        ConditionExpr::And(exprs) => exprs
-            .iter()
-            .all(|e| eval_condition_matches_with_bloom(e, detections, event, bloom)),
-        ConditionExpr::Or(exprs) => exprs
-            .iter()
-            .any(|e| eval_condition_matches_with_bloom(e, detections, event, bloom)),
+        ConditionExpr::Identifier(name) => match detections.get(name) {
+            Some(det) => eval_detection_with_bloom(det, event, bloom, cx),
+            None => Outcome::NoMatch,
+        },
+        ConditionExpr::And(exprs) => Outcome::all(exprs, |e| {
+            eval_condition_matches_with_bloom(e, detections, event, bloom, cx)
+        }),
+        ConditionExpr::Or(exprs) => Outcome::any(exprs, |e| {
+            eval_condition_matches_with_bloom(e, detections, event, bloom, cx)
+        }),
         ConditionExpr::Not(inner) => {
-            !eval_condition_matches_with_bloom(inner, detections, event, bloom)
+            !eval_condition_matches_with_bloom(inner, detections, event, bloom, cx)
         }
         ConditionExpr::Selector {
             quantifier,
             pattern,
-        } => {
-            let mut matching = detections
+        } => quantified(
+            quantifier,
+            detections
                 .iter()
-                .filter(|(name, _)| pattern.matches_detection_name(name));
-            match quantifier {
-                Quantifier::Any => {
-                    matching.any(|(_, det)| eval_detection_with_bloom(det, event, bloom))
-                }
-                Quantifier::All => {
-                    matching.all(|(_, det)| eval_detection_with_bloom(det, event, bloom))
-                }
-                Quantifier::Count(required) => {
-                    let mut matched = 0u64;
-                    matching.any(|(_, det)| {
-                        if eval_detection_with_bloom(det, event, bloom) {
-                            matched += 1;
-                        }
-                        matched >= required.get()
-                    })
-                }
-            }
-        }
+                .filter(|(name, _)| pattern.matches_detection_name(name))
+                .map(|(_, det)| eval_detection_with_bloom(det, event, bloom, cx)),
+        ),
     }
 }
 
@@ -483,14 +690,15 @@ fn flatten_detail(detail: Vec<SelectionDetail>) -> (Vec<String>, Vec<FieldMatch>
 /// The detail pass: evaluate `expr` and record in `out` the matched
 /// selections that decide its value, each with the field matches it produced
 /// while being evaluated.
-fn eval_condition_detail<E, B>(
-    expr: &ConditionExpr,
-    detections: &HashMap<String, CompiledDetection>,
-    event: &E,
+fn eval_condition_detail<'a, E, B>(
+    expr: &'a ConditionExpr,
+    detections: &'a HashMap<String, CompiledDetection>,
+    event: &'a E,
     bloom: &B,
     level: MatchDetailLevel,
     out: &mut Vec<SelectionDetail>,
-) -> bool
+    cx: &EvalCx<'a>,
+) -> Outcome
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
@@ -498,11 +706,11 @@ where
     match expr {
         ConditionExpr::Identifier(name) => {
             let Some(det) = detections.get(name) else {
-                return false;
+                return Outcome::NoMatch;
             };
             let mut fields = Vec::new();
-            let result = eval_detection_recording(name, det, event, bloom, level, &mut fields);
-            if result {
+            let result = eval_detection_recording(name, det, event, bloom, level, &mut fields, cx);
+            if result.is_match() {
                 out.push(SelectionDetail {
                     name: name.clone(),
                     fields,
@@ -517,60 +725,68 @@ where
         // child's value, which decides the negation.
         ConditionExpr::And(exprs) => {
             let mark = out.len();
+            let mut acc = Outcome::Match;
             for e in exprs {
                 let child_mark = out.len();
-                if !eval_condition_detail(e, detections, event, bloom, level, out) {
-                    out.drain(mark..child_mark);
-                    return false;
+                match eval_condition_detail(e, detections, event, bloom, level, out, cx) {
+                    Outcome::NoMatch => {
+                        out.drain(mark..child_mark);
+                        return Outcome::NoMatch;
+                    }
+                    Outcome::Undecided => acc = Outcome::Undecided,
+                    Outcome::Match => {}
                 }
             }
-            true
+            acc
         }
 
         ConditionExpr::Or(exprs) => {
             let mark = out.len();
+            let mut acc = Outcome::NoMatch;
             for e in exprs {
                 let child_mark = out.len();
-                if eval_condition_detail(e, detections, event, bloom, level, out) {
-                    out.drain(mark..child_mark);
-                    return true;
+                match eval_condition_detail(e, detections, event, bloom, level, out, cx) {
+                    Outcome::Match => {
+                        out.drain(mark..child_mark);
+                        return Outcome::Match;
+                    }
+                    Outcome::Undecided => acc = Outcome::Undecided,
+                    Outcome::NoMatch => {}
                 }
             }
-            false
+            acc
         }
 
         ConditionExpr::Not(inner) => {
-            !eval_condition_detail(inner, detections, event, bloom, level, out)
+            !eval_condition_detail(inner, detections, event, bloom, level, out, cx)
         }
 
         ConditionExpr::Selector {
             quantifier,
             pattern,
         } => {
-            let mut candidates = 0usize;
+            let mut verdicts = Vec::new();
             let mut matched = Vec::new();
             for (name, det) in detections
                 .iter()
                 .filter(|(name, _)| pattern.matches_detection_name(name))
             {
-                candidates += 1;
                 let mut fields = Vec::new();
-                if eval_detection_recording(name, det, event, bloom, level, &mut fields) {
+                let verdict =
+                    eval_detection_recording(name, det, event, bloom, level, &mut fields, cx);
+                if verdict.is_match() {
                     matched.push(SelectionDetail {
                         name: name.clone(),
                         fields,
                     });
                 }
+                verdicts.push(verdict);
             }
 
-            let holds = match quantifier {
-                Quantifier::Any => !matched.is_empty(),
-                Quantifier::All => matched.len() == candidates,
-                Quantifier::Count(n) => matched.len() as u64 >= n.get(),
-            };
+            let holds = quantified(quantifier, verdicts);
             // Matched members explain a quantifier that holds; when it fails,
             // only the members that did not match do, and those report nothing.
-            if holds {
+            if holds != Outcome::NoMatch {
                 out.extend(matched);
             }
             holds
@@ -584,49 +800,61 @@ where
 /// `evaluate_rule_with_bloom`.
 #[cfg(test)]
 fn eval_detection_item(item: &CompiledDetectionItem, event: &impl Event) -> bool {
-    eval_detection_item_with_bloom(item, event, &crate::engine::bloom_index::NoBloom)
+    eval_detection_item_with_bloom(
+        item,
+        event,
+        &crate::engine::bloom_index::NoBloom,
+        &EvalCx::new(crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET),
+    )
+    .is_match()
 }
 
 /// Evaluate a single compiled detection item against an event without bloom
 /// pre-filtering. Used by the [`crate::explain`] recording evaluator so each
 /// per-item verdict matches the production engine exactly.
-pub(crate) fn eval_detection_item_no_bloom(
-    item: &CompiledDetectionItem,
-    event: &impl Event,
-) -> bool {
-    eval_detection_item_with_bloom(item, event, &crate::engine::bloom_index::NoBloom)
+pub(crate) fn eval_detection_item_no_bloom<'a>(
+    item: &'a CompiledDetectionItem,
+    event: &'a impl Event,
+    cx: &EvalCx<'a>,
+) -> Outcome {
+    eval_detection_item_with_bloom(item, event, &crate::engine::bloom_index::NoBloom, cx)
 }
 
 /// Evaluate a compiled detection against an event with a bloom lookup.
-fn eval_detection_with_bloom<E, B>(detection: &CompiledDetection, event: &E, bloom: &B) -> bool
+fn eval_detection_with_bloom<'a, E, B>(
+    detection: &'a CompiledDetection,
+    event: &'a E,
+    bloom: &B,
+    cx: &EvalCx<'a>,
+) -> Outcome
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
 {
     match detection {
-        CompiledDetection::AllOf(items) => items
-            .iter()
-            .all(|item| eval_detection_item_with_bloom(item, event, bloom)),
-        CompiledDetection::AnyOf(dets) => dets
-            .iter()
-            .any(|d| eval_detection_with_bloom(d, event, bloom)),
-        CompiledDetection::Keywords(matcher) => matcher.matches_keyword(event),
+        CompiledDetection::AllOf(items) => Outcome::all(items, |item| {
+            eval_detection_item_with_bloom(item, event, bloom, cx)
+        }),
+        CompiledDetection::AnyOf(dets) => {
+            Outcome::any(dets, |d| eval_detection_with_bloom(d, event, bloom, cx))
+        }
+        CompiledDetection::Keywords(matcher) => matcher.matches_keyword_cx(event, cx),
         CompiledDetection::ArrayMatch {
             field,
             quantifier,
             body,
         } => match event.get_field(field) {
-            Some(value) => eval_array_quantified(&value, *quantifier, body, event),
-            None => array_quantifier_matches_empty(*quantifier),
+            Some(value) => eval_array_quantified(&value, *quantifier, body, event, cx),
+            None => Outcome::from_bool(array_quantifier_matches_empty(*quantifier)),
         },
-        CompiledDetection::And(dets) => dets
-            .iter()
-            .all(|d| eval_detection_with_bloom(d, event, bloom)),
+        CompiledDetection::And(dets) => {
+            Outcome::all(dets, |d| eval_detection_with_bloom(d, event, bloom, cx))
+        }
         // Only produced as an `ArrayMatch` body (evaluated via
         // `eval_array_condition`). At the top level it degenerates to a
         // sub-rule over the event, which reuses the condition evaluator.
         CompiledDetection::Conditional { named, condition } => {
-            eval_condition_matches_with_bloom(condition, named, event, bloom)
+            eval_condition_matches_with_bloom(condition, named, event, bloom, cx)
         }
     }
 }
@@ -637,16 +865,21 @@ where
 /// matcher (not under negation), the bloom verdict is consulted first. A
 /// `DefinitelyNoMatch` verdict guarantees the matcher would return `false`,
 /// so we return early without invoking it.
-fn eval_detection_item_with_bloom<E, B>(item: &CompiledDetectionItem, event: &E, bloom: &B) -> bool
+fn eval_detection_item_with_bloom<'a, E, B>(
+    item: &'a CompiledDetectionItem,
+    event: &'a E,
+    bloom: &B,
+    cx: &EvalCx<'a>,
+) -> Outcome
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
 {
     if let Some(expect_exists) = item.exists {
         if let Some(field) = &item.field {
-            return event.get_field(field).is_some() == expect_exists;
+            return Outcome::from_bool(event.get_field(field).is_some() == expect_exists);
         }
-        return !expect_exists;
+        return Outcome::from_bool(!expect_exists);
     }
 
     match &item.field {
@@ -656,14 +889,14 @@ where
                     && bloom.verdict_for_field(field_name)
                         == crate::engine::bloom_index::BloomVerdict::DefinitelyNoMatch
                 {
-                    return false;
+                    return Outcome::NoMatch;
                 }
-                item.matcher.matches(&value, event)
+                item.matcher.matches_cx(&value, event, cx)
             } else {
-                item.matcher.matches_absent()
+                Outcome::from_bool(item.matcher.matches_absent())
             }
         }
-        None => item.matcher.matches_keyword(event),
+        None => item.matcher.matches_keyword_cx(event, cx),
     }
 }
 
@@ -678,51 +911,41 @@ const MAX_KEYWORD_MATCHES: usize = 16;
 /// `{ field, value }` per field-present `AllOf` item, with keyword and
 /// absence matches omitted. At `Summary` / `Full` they carry the matcher
 /// descriptor, and keyword and `Null`-on-absent matches are reported too. A
-/// detection that does not hold leaves `out` unchanged.
-fn eval_detection_recording<E, B>(
+/// detection that does not hold, or is undecided, leaves `out` unchanged.
+fn eval_detection_recording<'a, E, B>(
     selection: &str,
-    detection: &CompiledDetection,
-    event: &E,
+    detection: &'a CompiledDetection,
+    event: &'a E,
     bloom: &B,
     level: MatchDetailLevel,
     out: &mut Vec<FieldMatch>,
-) -> bool
+    cx: &EvalCx<'a>,
+) -> Outcome
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
 {
-    match detection {
-        CompiledDetection::AllOf(items) => {
-            let mark = out.len();
-            for item in items {
-                if !eval_item_recording(selection, item, event, bloom, level, out) {
-                    out.truncate(mark);
-                    return false;
-                }
-            }
-            true
-        }
+    let mark = out.len();
+    let outcome = match detection {
+        CompiledDetection::AllOf(items) => Outcome::all(items, |item| {
+            eval_item_recording(selection, item, event, bloom, level, out, cx)
+        }),
         CompiledDetection::AnyOf(dets) => {
             // Every matching branch reports its fields, so evaluate them all.
-            let mut any = false;
+            let mut any = Outcome::NoMatch;
             for d in dets {
-                any |= eval_detection_recording(selection, d, event, bloom, level, out);
+                any = any.or(eval_detection_recording(
+                    selection, d, event, bloom, level, out, cx,
+                ));
             }
             any
         }
-        CompiledDetection::And(dets) => {
-            let mark = out.len();
-            for d in dets {
-                if !eval_detection_recording(selection, d, event, bloom, level, out) {
-                    out.truncate(mark);
-                    return false;
-                }
-            }
-            true
-        }
+        CompiledDetection::And(dets) => Outcome::all(dets, |d| {
+            eval_detection_recording(selection, d, event, bloom, level, out, cx)
+        }),
         CompiledDetection::Keywords(matcher) => {
-            let matched = matcher.matches_keyword(event);
-            if matched && level != MatchDetailLevel::Off {
+            let matched = matcher.matches_keyword_cx(event, cx);
+            if matched.is_match() && level != MatchDetailLevel::Off {
                 collect_keyword_matches(selection, matcher, event, level, out);
             }
             matched
@@ -734,15 +957,15 @@ where
         } => {
             let value = event.get_field(field);
             let Some(value) = value.as_ref() else {
-                return array_quantifier_matches_empty(*quantifier);
+                return Outcome::from_bool(array_quantifier_matches_empty(*quantifier));
             };
             let (scalar, members) = array_members(value);
-            let verdicts: Vec<bool> = members
+            let verdicts: Vec<Outcome> = members
                 .iter()
-                .map(|m| array::eval_array_body(body, m, event))
+                .map(|m| array::eval_array_body(body, m, event, cx))
                 .collect();
             let holds = array::array_quantifier_from_member_matches(*quantifier, &verdicts);
-            if holds {
+            if holds.is_match() {
                 record_array_members(
                     selection,
                     field.clone(),
@@ -754,6 +977,7 @@ where
                     event,
                     level,
                     out,
+                    cx,
                 );
             }
             holds
@@ -761,30 +985,35 @@ where
         // Only produced as an array body, where members are recorded by
         // `collect_array_body_fields`.
         CompiledDetection::Conditional { named, condition } => {
-            eval_condition_matches_with_bloom(condition, named, event, bloom)
+            eval_condition_matches_with_bloom(condition, named, event, bloom, cx)
         }
+    };
+    if !outcome.is_match() {
+        out.truncate(mark);
     }
+    outcome
 }
 
 /// Evaluate one `AllOf` item, recording its field match in `out` when it holds.
-fn eval_item_recording<E, B>(
+fn eval_item_recording<'a, E, B>(
     selection: &str,
-    item: &CompiledDetectionItem,
-    event: &E,
+    item: &'a CompiledDetectionItem,
+    event: &'a E,
     bloom: &B,
     level: MatchDetailLevel,
     out: &mut Vec<FieldMatch>,
-) -> bool
+    cx: &EvalCx<'a>,
+) -> Outcome
 where
     E: Event,
     B: crate::engine::bloom_index::BloomLookup,
 {
     let Some(field_name) = &item.field else {
         let matched = match item.exists {
-            Some(expect) => !expect,
-            None => item.matcher.matches_keyword(event),
+            Some(expect) => Outcome::from_bool(!expect),
+            None => item.matcher.matches_keyword_cx(event, cx),
         };
-        if matched && level != MatchDetailLevel::Off {
+        if matched.is_match() && level != MatchDetailLevel::Off {
             collect_keyword_matches(selection, &item.matcher, event, level, out);
         }
         return matched;
@@ -793,15 +1022,16 @@ where
     match event.get_field(field_name) {
         Some(value) => {
             let matched = match item.exists {
-                Some(expect) => expect,
-                None => {
-                    !(item.bloom_eligible
-                        && bloom.verdict_for_field(field_name)
-                            == crate::engine::bloom_index::BloomVerdict::DefinitelyNoMatch)
-                        && item.matcher.matches(&value, event)
+                Some(expect) => Outcome::from_bool(expect),
+                None if item.bloom_eligible
+                    && bloom.verdict_for_field(field_name)
+                        == crate::engine::bloom_index::BloomVerdict::DefinitelyNoMatch =>
+                {
+                    Outcome::NoMatch
                 }
+                None => item.matcher.matches_cx(&value, event, cx),
             };
-            if matched {
+            if matched.is_match() {
                 out.push(make_field_match(
                     selection,
                     field_name,
@@ -828,7 +1058,7 @@ where
                     level,
                 ));
             }
-            matched
+            Outcome::from_bool(matched)
         }
     }
 }
@@ -846,23 +1076,24 @@ fn array_members<'v>(value: &'v EventValue<'v>) -> (bool, Vec<&'v EventValue<'v>
 /// Record the binding members of a nested `ArrayMatch` inside a matched
 /// array member.
 #[allow(clippy::too_many_arguments)]
-fn collect_array_match_fields<E: Event>(
+fn collect_array_match_fields<'a, E: Event>(
     selection: &str,
     field: &str,
-    body: &CompiledDetection,
+    body: &'a CompiledDetection,
     value: Option<&EventValue>,
-    outer: &E,
+    outer: &'a E,
     level: MatchDetailLevel,
     path_prefix: &str,
     out: &mut Vec<FieldMatch>,
+    cx: &EvalCx<'a>,
 ) {
     let Some(value) = value else {
         return;
     };
     let (scalar, members) = array_members(value);
-    let verdicts: Vec<bool> = members
+    let verdicts: Vec<Outcome> = members
         .iter()
-        .map(|m| array::eval_array_body(body, m, outer))
+        .map(|m| array::eval_array_body(body, m, outer, cx))
         .collect();
     let container_path = if path_prefix.is_empty() {
         field.to_string()
@@ -880,6 +1111,7 @@ fn collect_array_match_fields<E: Event>(
         outer,
         level,
         out,
+        cx,
     );
 }
 
@@ -892,22 +1124,23 @@ fn collect_array_match_fields<E: Event>(
 /// binding member (`[none]`, vacuous `[all_or_empty]`, or a null or empty
 /// array), the container is recorded.
 #[allow(clippy::too_many_arguments)]
-fn record_array_members<E: Event>(
+fn record_array_members<'a, E: Event>(
     selection: &str,
     container_path: String,
-    body: &CompiledDetection,
+    body: &'a CompiledDetection,
     value: &EventValue,
     scalar: bool,
     members: &[&EventValue],
-    verdicts: &[bool],
-    outer: &E,
+    verdicts: &[Outcome],
+    outer: &'a E,
     level: MatchDetailLevel,
     out: &mut Vec<FieldMatch>,
+    cx: &EvalCx<'a>,
 ) {
     let binding: Vec<usize> = verdicts
         .iter()
         .enumerate()
-        .filter(|(_, matched)| **matched)
+        .filter(|(_, verdict)| verdict.is_match())
         .map(|(i, _)| i)
         .take(array::ARRAY_MEMBER_CAP)
         .collect();
@@ -920,7 +1153,16 @@ fn record_array_members<E: Event>(
     for i in binding {
         let member_path = array::array_member_path(&container_path, i, scalar);
         let before = out.len();
-        collect_array_body_fields(selection, body, members[i], outer, level, &member_path, out);
+        collect_array_body_fields(
+            selection,
+            body,
+            members[i],
+            outer,
+            level,
+            &member_path,
+            out,
+            cx,
+        );
         // A binding member whose body produced no leaf entries (e.g. only
         // `not` branches matched) is still recorded as a whole. At `Off` the
         // only leafless cases are level-gated ones (keywords, absent-field
@@ -932,19 +1174,21 @@ fn record_array_members<E: Event>(
     }
 }
 
-fn collect_array_body_fields<E: Event>(
+#[allow(clippy::too_many_arguments)]
+fn collect_array_body_fields<'a, E: Event>(
     selection: &str,
-    body: &CompiledDetection,
+    body: &'a CompiledDetection,
     member: &EventValue,
-    outer: &E,
+    outer: &'a E,
     level: MatchDetailLevel,
     member_path: &str,
     out: &mut Vec<FieldMatch>,
+    cx: &EvalCx<'a>,
 ) {
     match body {
         CompiledDetection::AllOf(items) => {
             for item in items {
-                if !array::eval_array_item(item, member, outer) {
+                if !array::eval_array_item(item, member, outer, cx).is_match() {
                     continue;
                 }
                 let relative = item.field.as_deref();
@@ -971,8 +1215,17 @@ fn collect_array_body_fields<E: Event>(
         }
         CompiledDetection::AnyOf(dets) | CompiledDetection::And(dets) => {
             for d in dets {
-                if array::eval_array_body(d, member, outer) {
-                    collect_array_body_fields(selection, d, member, outer, level, member_path, out);
+                if array::eval_array_body(d, member, outer, cx).is_match() {
+                    collect_array_body_fields(
+                        selection,
+                        d,
+                        member,
+                        outer,
+                        level,
+                        member_path,
+                        out,
+                        cx,
+                    );
                 }
             }
         }
@@ -988,10 +1241,11 @@ fn collect_array_body_fields<E: Event>(
                 level,
                 member_path,
                 out,
+                cx,
             );
         }
         CompiledDetection::Keywords(matcher) => {
-            if level != MatchDetailLevel::Off && matcher.matches(member, outer) {
+            if level != MatchDetailLevel::Off && matcher.matches_cx(member, outer, cx).is_match() {
                 let d = matcher.describe();
                 out.push(FieldMatch {
                     field: member_path.to_string(),
@@ -1018,28 +1272,39 @@ fn collect_array_body_fields<E: Event>(
                 level,
                 member_path,
                 out,
+                cx,
             );
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_array_condition_fields<E: Event>(
+fn collect_array_condition_fields<'a, E: Event>(
     selection: &str,
-    expr: &ConditionExpr,
-    named: &HashMap<String, CompiledDetection>,
+    expr: &'a ConditionExpr,
+    named: &'a HashMap<String, CompiledDetection>,
     member: &EventValue,
-    outer: &E,
+    outer: &'a E,
     level: MatchDetailLevel,
     member_path: &str,
     out: &mut Vec<FieldMatch>,
+    cx: &EvalCx<'a>,
 ) {
     match expr {
         ConditionExpr::Identifier(name) => {
             if let Some(det) = named.get(name)
-                && array::eval_array_body(det, member, outer)
+                && array::eval_array_body(det, member, outer, cx).is_match()
             {
-                collect_array_body_fields(selection, det, member, outer, level, member_path, out);
+                collect_array_body_fields(
+                    selection,
+                    det,
+                    member,
+                    outer,
+                    level,
+                    member_path,
+                    out,
+                    cx,
+                );
             }
         }
         ConditionExpr::And(exprs) | ConditionExpr::Or(exprs) => {
@@ -1053,6 +1318,7 @@ fn collect_array_condition_fields<E: Event>(
                     level,
                     member_path,
                     out,
+                    cx,
                 );
             }
         }
@@ -1065,7 +1331,7 @@ fn collect_array_condition_fields<E: Event>(
             names.sort();
             for name in names {
                 if let Some(det) = named.get(name)
-                    && array::eval_array_body(det, member, outer)
+                    && array::eval_array_body(det, member, outer, cx).is_match()
                 {
                     collect_array_body_fields(
                         selection,
@@ -1075,6 +1341,7 @@ fn collect_array_condition_fields<E: Event>(
                         level,
                         member_path,
                         out,
+                        cx,
                     );
                 }
             }

@@ -122,8 +122,8 @@ mod witness;
 
 // Re-export the most commonly used types and functions at crate root
 pub use compiler::{
-    BudgetRunOut, CompiledDetection, CompiledDetectionItem, CompiledRule, RuntimePlaceholderRule,
-    compile_rule, compile_to_compiled, evaluate_rule,
+    BudgetRunOut, CompiledDetection, CompiledDetectionItem, CompiledFilter, CompiledRule,
+    RuntimePlaceholderRule, compile_rule, compile_to_compiled, evaluate_rule,
 };
 pub use correlation::{
     CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,
@@ -135,7 +135,7 @@ pub use correlation_engine::{
     DEFAULT_MAX_GROUP_ENTRIES, GroupKeyPart, GroupStateInfo, ImportStats, ProcessResult,
     TenantStateSnapshot, TimestampFallback,
 };
-pub use engine::{Engine, apply_filters};
+pub use engine::{Engine, MAX_FILTERS_PER_RULE, apply_filters};
 pub use error::{EvalError, Result};
 pub use event::{
     Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent, KvEvent, MapEvent, MappedEvent,
@@ -163,8 +163,8 @@ pub use pipeline::{
     transform_rule, validate_source_refs,
 };
 pub use result::{
-    AbsenceDetail, CorrelationBody, DetectionBody, EvaluationResult, EventSource, FieldMatch,
-    MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
+    AbsenceDetail, CorrelationBody, DetectionBody, Evaluation, EvaluationResult, EventSource,
+    FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
 };
 pub use router::{RouteOutcome, RouteResult, SchemaPruning, SchemaRouter};
 pub use rule_draft::{

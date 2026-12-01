@@ -66,7 +66,7 @@ Dynamic sources referenced by pipelines are not resolved by `engine eval`. Dynam
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--runtime-placeholders <POLICY>` | `warn` | What to do with rules that fill [`expand` placeholders](../../reference/modifiers.md#placeholders-and-expand) from event fields at match time, which an event without those fields never matches. `warn` prints one line per rule to stderr after loading, `allow` prints nothing, and `reject` refuses the rules as compile errors and exits `2`. `-q` silences the warning too. Config key: `eval.runtime_placeholders`. {{ added "unreleased" }} |
-| `--runtime-placeholder-budget <STEPS>` | `1000000` | Steps one runtime placeholder match may take; see [Runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). A match that runs out does not match, nor does its `neq` form, so a filter on it fails open, and each rule that ran out is named on stderr when the input ends (`-q` silences it). Config-file equivalent: `eval.runtime_placeholder_budget`. {{ added "unreleased" }} |
+| `--runtime-placeholder-budget <STEPS>` | `1000000` | Steps one rule evaluation may spend on runtime placeholder and `fieldref` comparisons; see [Runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). A comparison that runs out is undecided: a rule left undecided fires with `"evaluation": "undecided_budget"`, a filter left undecided does not suppress the detection, and each rule that ran out is named on stderr when the input ends (`-q` silences it). Config-file equivalent: `eval.runtime_placeholder_budget`. {{ added "unreleased" }} |
 
 The warning names the rule, its id, and its placeholders: {{ added "unreleased" }}
 
@@ -77,7 +77,7 @@ warning: rule 'ADCS - Certighost CDC Chase Certificate Request (CVE-2026-54121)'
 A rule whose runtime placeholder matches ran out of the budget is named once the input ends: {{ added "unreleased" }}
 
 ```text
-warning: rule 'Known DCs' (6b1b0a52-0000-4000-8000-000000000001) ran out of its runtime placeholder budget of 5 steps on 1 event; the items that ran out did not match there, so a filter on them did not suppress the rule. Raise --runtime-placeholder-budget to let them finish.
+warning: rule 'Known DCs' (6b1b0a52-0000-4000-8000-000000000001) ran out of its runtime placeholder budget of 5 steps on 1 event; a rule left undecided fired with evaluation undecided_budget and a filter left undecided did not suppress it. Raise --runtime-placeholder-budget to let them finish.
 ```
 
 ### Output

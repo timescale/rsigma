@@ -90,6 +90,7 @@ fn detection(value: &str) -> EvaluationResult {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("Value", json!(value))],
             event: None,
+            evaluation: None,
         }),
     }
 }
@@ -300,6 +301,7 @@ async fn documented_extract_shapes_keep_working() {
                 matched_selections: vec![],
                 matched_fields: vec![FieldMatch::new("HostName", json!("dc01"))],
                 event: None,
+                evaluation: None,
             }),
             ..detection("")
         };

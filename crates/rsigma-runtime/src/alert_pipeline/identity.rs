@@ -100,6 +100,7 @@ impl RuleIdentity {
 ///         matched_selections: vec![],
 ///         matched_fields: vec![FieldMatch::new("Port", value)],
 ///         event: None,
+///         evaluation: None,
 ///     }),
 /// };
 /// let by = [Selector::parse("match.Port").unwrap()];
@@ -601,6 +602,7 @@ mod tests {
                     .map(|(f, v)| FieldMatch::new(f, v))
                     .collect(),
                 event: None,
+                evaluation: None,
             }),
         }
     }

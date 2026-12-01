@@ -503,7 +503,9 @@ fn boolean_condition_pass_agrees_with_detail_pass() {
                 &detections,
                 &event,
                 &crate::engine::bloom_index::NoBloom,
-            );
+                &EvalCx::new(crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET),
+            )
+            .is_match();
             let detailed = eval_condition(condition, &detections, &event, &mut Vec::new());
             assert_eq!(fast, detailed, "condition={condition:?}, event={value}");
         }

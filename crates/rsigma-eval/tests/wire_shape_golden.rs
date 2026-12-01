@@ -56,6 +56,7 @@ fn detection_golden_ndjson_line() {
                 ),
             ],
             event: None,
+            evaluation: None,
         }),
     };
 
@@ -81,6 +82,7 @@ fn ruleset_is_optional_on_the_wire() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("Image", serde_json::json!("whoami.exe"))],
             event: None,
+            evaluation: None,
         }),
     };
     let without = serde_json::to_string(&result).unwrap();
@@ -121,6 +123,7 @@ fn detection_summary_golden_ndjson_line() {
                 },
             ],
             event: None,
+            evaluation: None,
         }),
     };
 
@@ -161,6 +164,7 @@ fn detection_full_golden_ndjson_line() {
                 },
             ],
             event: None,
+            evaluation: None,
         }),
     };
 
@@ -249,6 +253,7 @@ fn tenant_id_none_is_skipped() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
     };
     let json = serde_json::to_string(&result).unwrap();
@@ -269,6 +274,7 @@ fn tenant_id_golden_ndjson_line() {
                 serde_json::json!("powershell -enc ..."),
             )],
             event: None,
+            evaluation: None,
         }),
     };
 
@@ -289,6 +295,7 @@ fn enrichments_none_is_skipped() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
     };
     let json = serde_json::to_string(&result).unwrap();
@@ -321,6 +328,7 @@ fn enrichments_some_serializes_at_top_level() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
     };
     let json = serde_json::to_string(&result).unwrap();
@@ -354,6 +362,7 @@ fn detection_with_custom_attributes_emits_after_tags_before_body() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("EventID", serde_json::json!(1))],
             event: None,
+            evaluation: None,
         }),
     };
 

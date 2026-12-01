@@ -990,6 +990,7 @@ mod tests {
                 matched_selections: vec!["selection".to_string()],
                 matched_fields: vec![FieldMatch::new(field, value)],
                 event: None,
+                evaluation: None,
             }),
         }
     }

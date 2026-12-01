@@ -294,6 +294,7 @@ mod tests {
                     matched_selections: vec!["sel".to_string()],
                     matched_fields: vec![],
                     event: None,
+                    evaluation: None,
                 }),
             })
             .collect()

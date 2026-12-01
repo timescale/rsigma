@@ -208,6 +208,7 @@ fn detection_with_matched_fields_and_risk_enrichments() {
                 json!("powershell -enc ZQBjAGgAbwA="),
             )],
             event: Some(json!({"CommandLine": "powershell -enc ZQBjAGgAbwA=", "User": "alice"})),
+            evaluation: None,
         }),
     };
 
@@ -226,6 +227,7 @@ fn detection_from_a_named_ruleset_keeps_the_ruleset() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("Image", json!("whoami"))],
             event: None,
+            evaluation: None,
         }),
     };
 
@@ -731,6 +733,7 @@ fn enriched_detection() -> EvaluationResult {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("CommandLine", json!("malware.exe"))],
             event: Some(json!({"CommandLine": "malware.exe"})),
+            evaluation: None,
         }),
     }
 }
@@ -763,6 +766,7 @@ fn minted_uids_are_unique_across_a_batch() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
     };
 

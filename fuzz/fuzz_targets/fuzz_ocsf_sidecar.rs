@@ -45,6 +45,7 @@ fn detection_result() -> EvaluationResult {
             matched_selections: Vec::new(),
             matched_fields: Vec::new(),
             event: None,
+            evaluation: None,
         }),
     }
 }

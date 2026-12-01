@@ -659,7 +659,8 @@ impl RuntimeEngine {
         self.runtime_placeholders
     }
 
-    /// Set the steps one runtime placeholder match may take (see
+    /// Set the steps one rule evaluation may spend on runtime placeholder
+    /// and `fieldref` comparisons (see
     /// `rsigma_eval::Engine::set_runtime_placeholder_budget`). Applies to the
     /// loaded engine at once and to every later load.
     pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
@@ -667,7 +668,8 @@ impl RuntimeEngine {
         set_variant_runtime_placeholder_budget(&mut self.engine, steps);
     }
 
-    /// The steps one runtime placeholder match may take.
+    /// The steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons.
     pub fn runtime_placeholder_budget(&self) -> u64 {
         self.runtime_placeholder_budget
     }

@@ -227,8 +227,10 @@ daemon:
     # Rules that fill expand placeholders from event fields at match time:
     # allow (load silently), warn (log one warning per rule), or reject (refuse the load).
     runtime_placeholders: warn
-    # Steps one runtime placeholder match may take; a match that runs out does
-    # not match, is logged, and counts in rsigma_runtime_placeholder_budget_exceeded_total.
+    # Steps one rule evaluation may spend on runtime placeholder and fieldref
+    # comparisons; a rule left undecided fires with evaluation undecided_budget,
+    # a filter left undecided does not exclude, and each run-out is logged and
+    # counts in rsigma_runtime_placeholder_budget_exceeded_total.
     runtime_placeholder_budget: 1000000
     # Enable the cross-rule Aho-Corasick pre-filter (daachorse-index feature).
     # cross_rule_ac: false
@@ -378,8 +380,9 @@ eval:
   # Rules that fill expand placeholders from event fields at match time:
   # allow (no warning), warn (one warning per rule), or reject (exit 2).
   runtime_placeholders: warn
-  # Steps one runtime placeholder match may take; a match that runs out does
-  # not match and is logged.
+  # Steps one rule evaluation may spend on runtime placeholder and fieldref
+  # comparisons; a rule left undecided fires with evaluation undecided_budget,
+  # a filter left undecided does not exclude, and each run-out is reported.
   runtime_placeholder_budget: 1000000
   # Finding wire shape for each fire: native (default) or ocsf.
   # finding_format: native

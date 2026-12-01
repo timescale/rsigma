@@ -488,6 +488,7 @@ impl MmdbDatabase {
 ///         matched_selections: vec!["selection".to_string()],
 ///         matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!("192.0.2.10"))],
 ///         event: None,
+///         evaluation: None,
 ///     }),
 /// };
 /// enricher.enrich(&mut result).await.unwrap();
@@ -676,6 +677,7 @@ mod tests {
                 matched_selections: vec!["sel".into()],
                 matched_fields: vec![FieldMatch::new(field, value)],
                 event: None,
+                evaluation: None,
             }),
         }
     }

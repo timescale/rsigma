@@ -355,7 +355,8 @@ impl<L> CorrelationEngine<L> {
         self.engine.set_runtime_placeholder_budget(steps);
     }
 
-    /// The steps one runtime placeholder match may take.
+    /// The steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons.
     pub fn runtime_placeholder_budget(&self) -> u64 {
         self.engine.runtime_placeholder_budget()
     }
@@ -547,17 +548,16 @@ impl<L> CorrelationEngine<L> {
     /// the whole collection. Without this batching, large rule sets
     /// (multi-thousand rules) hit an O(N²) rebuild cost on load.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
-        // Filters merge into their rules before the pipelines run, as in
-        // `Engine::add_collection`.
-        let first_counter = self.engine.filter_counter();
-        let rules = self.engine.merge_filters(collection);
-        let mut compiled_batch = Vec::with_capacity(rules.len());
-        for rule in &rules {
+        // Filters are compiled once and shared by their rules, rewritten by
+        // the pipelines as in `Engine::add_collection`.
+        let mut filters = self.engine.filter_set(collection);
+        let mut compiled_batch = Vec::with_capacity(collection.rules.len());
+        for source in &collection.rules {
             let transformed;
             let rule = if self.pipelines.is_empty() {
-                rule
+                source
             } else {
-                let mut owned = rule.clone();
+                let mut owned = source.clone();
                 apply_pipelines(&self.pipelines, &mut owned)?;
                 transformed = owned;
                 &transformed
@@ -566,14 +566,12 @@ impl<L> CorrelationEngine<L> {
             self.rule_ids
                 .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
             // Bypass the inner engine's pipelines (would double-transform)
-            let compiled = crate::compiler::compile_rule(rule)?;
-            self.engine.check_runtime_placeholders_with_filters(
-                &compiled,
-                &collection.filters,
-                first_counter,
-            )?;
+            let mut compiled = crate::compiler::compile_rule(rule)?;
+            compiled.filters = filters.for_rule(source, &self.pipelines)?;
+            self.engine.check_loaded_rule(&compiled)?;
             compiled_batch.push(compiled);
         }
+        filters.warn_unapplied();
         self.engine.extend_compiled_rules(compiled_batch);
         for corr in &collection.correlations {
             self.add_correlation(corr)?;

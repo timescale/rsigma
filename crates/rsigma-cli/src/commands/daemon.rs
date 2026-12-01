@@ -377,11 +377,13 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = ["allow", "warn", "reject"], default_value = config::defaults::RUNTIME_PLACEHOLDERS)]
     pub runtime_placeholders: String,
 
-    /// Steps one runtime placeholder match may take. A match that runs out
-    /// stops and does not match, and neither does its `neq` form, so a
-    /// filter cannot suppress a detection that way; each run-out counts in
-    /// `rsigma_runtime_placeholder_budget_exceeded_total` and is logged,
-    /// naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons. A comparison that runs out is undecided: a
+    /// rule left undecided fires with `evaluation: undecided_budget`
+    /// (counted in `rsigma_eval_undecided_total`), and a filter left
+    /// undecided does not suppress the detection; each evaluation that ran
+    /// out counts in `rsigma_runtime_placeholder_budget_exceeded_total` and
+    /// is logged, naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
     #[arg(long = "runtime-placeholder-budget", value_name = "STEPS", default_value_t = rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, value_parser = clap::value_parser!(u64).range(1..))]
     pub runtime_placeholder_budget: u64,
 

@@ -10,16 +10,100 @@ mod candidates;
 mod helpers;
 mod matching;
 
-pub use budget::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET;
+pub use budget::{DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, DEFAULT_STEPS_PER_VALUE};
 pub use helpers::{ascii_lowercase_cow, parse_expand_template, sigma_string_to_regex};
+
+use std::cell::Cell;
 
 use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexSet};
 
 use crate::event::Event;
 use crate::result::MatcherKind;
+use budget::EvalCx;
+use candidates::Prepared;
 use ipnet::IpNet;
 use rsigma_ir::{IrStrOp, NumericLiteral};
+
+/// The verdict of a match that can run out of budget before it decides.
+///
+/// `and`, `or`, and negation follow three-valued logic: an undecided operand
+/// leaves the result undecided unless a decided operand settles it, as a
+/// `NoMatch` settles an `and` and a `Match` settles an `or`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Match,
+    NoMatch,
+    Undecided,
+}
+
+impl Outcome {
+    pub(crate) fn from_bool(matched: bool) -> Self {
+        if matched {
+            Outcome::Match
+        } else {
+            Outcome::NoMatch
+        }
+    }
+
+    pub(crate) fn is_match(self) -> bool {
+        self == Outcome::Match
+    }
+
+    pub(crate) fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Outcome::NoMatch, _) | (_, Outcome::NoMatch) => Outcome::NoMatch,
+            (Outcome::Match, Outcome::Match) => Outcome::Match,
+            _ => Outcome::Undecided,
+        }
+    }
+
+    pub(crate) fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Outcome::Match, _) | (_, Outcome::Match) => Outcome::Match,
+            (Outcome::NoMatch, Outcome::NoMatch) => Outcome::NoMatch,
+            _ => Outcome::Undecided,
+        }
+    }
+
+    /// The `and` of `f` over `items`, stopping at the first `NoMatch`.
+    pub(crate) fn all<T>(items: impl IntoIterator<Item = T>, mut f: impl FnMut(T) -> Self) -> Self {
+        let mut acc = Outcome::Match;
+        for item in items {
+            match f(item) {
+                Outcome::NoMatch => return Outcome::NoMatch,
+                Outcome::Undecided => acc = Outcome::Undecided,
+                Outcome::Match => {}
+            }
+        }
+        acc
+    }
+
+    /// The `or` of `f` over `items`, stopping at the first `Match`.
+    pub(crate) fn any<T>(items: impl IntoIterator<Item = T>, mut f: impl FnMut(T) -> Self) -> Self {
+        let mut acc = Outcome::NoMatch;
+        for item in items {
+            match f(item) {
+                Outcome::Match => return Outcome::Match,
+                Outcome::Undecided => acc = Outcome::Undecided,
+                Outcome::NoMatch => {}
+            }
+        }
+        acc
+    }
+}
+
+impl std::ops::Not for Outcome {
+    type Output = Outcome;
+
+    fn not(self) -> Outcome {
+        match self {
+            Outcome::Match => Outcome::NoMatch,
+            Outcome::NoMatch => Outcome::Match,
+            Outcome::Undecided => Outcome::Undecided,
+        }
+    }
+}
 
 /// Upper bound on the length of a `pattern` string recorded in match
 /// detail. Long Aho-Corasick / regex-set joins are truncated with an
@@ -297,35 +381,73 @@ impl CompiledMatcher {
     /// value. `Expand` resolves its placeholders from the event once and then
     /// tests every value. Other matchers test each value with `matches_str`
     /// through a short-circuiting traversal, avoiding a `Vec` of all strings.
+    ///
+    /// A runtime placeholder match runs under
+    /// [`DEFAULT_RUNTIME_PLACEHOLDER_BUDGET`]; one that runs out does not
+    /// match, and neither does its negation.
     pub fn matches_keyword(&self, event: &impl Event) -> bool {
+        self.matches_keyword_cx(event, &EvalCx::new(DEFAULT_RUNTIME_PLACEHOLDER_BUDGET))
+            .is_match()
+    }
+
+    /// [`Self::matches_keyword`] within a rule evaluation. Each event value
+    /// an `Expand` tests gets [`DEFAULT_STEPS_PER_VALUE`] of the budget.
+    pub(crate) fn matches_keyword_cx<'a, E: Event>(
+        &'a self,
+        event: &'a E,
+        cx: &EvalCx<'a>,
+    ) -> Outcome {
         match self {
             CompiledMatcher::AllOf(children)
             | CompiledMatcher::CaseInsensitiveGroup {
                 children,
                 mode: GroupMode::All,
-            } => children.iter().all(|m| m.matches_keyword(event)),
-            CompiledMatcher::Not(inner) => {
-                let exceeded = budget::exceeded_count();
-                let matched = inner.matches_keyword(event);
-                !matched && budget::exceeded_count() == exceeded
-            }
+            } => Outcome::all(children, |m| m.matches_keyword_cx(event, cx)),
+            CompiledMatcher::Not(inner) => !inner.matches_keyword_cx(event, cx),
             CompiledMatcher::AnyOf(children) if children.iter().any(Self::reads_event) => {
-                children.iter().any(|m| m.matches_keyword(event))
+                Outcome::any(children, |m| m.matches_keyword_cx(event, cx))
             }
             CompiledMatcher::Expand {
                 template,
                 op,
                 case_insensitive,
-            } => candidates::with_resolved_template(
-                template,
-                event,
-                *case_insensitive,
-                |resolved, steps| {
-                    event.any_string_value(&|s| resolved.matches(*op, s, *case_insensitive, steps))
-                },
-            ),
-            _ => event.any_string_value(&|s| self.matches_str(s)),
+            } => {
+                let prepared = candidates::resolved_template(
+                    self.key(),
+                    template,
+                    event,
+                    *case_insensitive,
+                    cx,
+                );
+                let resolved = match prepared.as_ref() {
+                    Prepared::Template(resolved) => resolved,
+                    Prepared::RanOut => return Outcome::Undecided,
+                    Prepared::Unresolved | Prepared::Referenced(_) => return Outcome::NoMatch,
+                };
+                let undecided = Cell::new(false);
+                let found = event.any_string_value(&|s| {
+                    let mark = cx.mark();
+                    let matched = cx.per_value(|| resolved.matches(*op, s, *case_insensitive, cx));
+                    if cx.decide(mark, matched) == Outcome::Undecided {
+                        undecided.set(true);
+                    }
+                    matched
+                });
+                if found {
+                    Outcome::Match
+                } else if undecided.get() {
+                    Outcome::Undecided
+                } else {
+                    Outcome::NoMatch
+                }
+            }
+            _ => Outcome::from_bool(event.any_string_value(&|s| self.matches_str(s))),
         }
+    }
+
+    /// The key of this matcher's resolved candidates within an evaluation.
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
     }
 
     /// Append the placeholder names of every `Expand` in this matcher to

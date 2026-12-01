@@ -36,6 +36,7 @@
 //! #         matched_selections: vec!["selection".to_string()],
 //! #         matched_fields: vec![FieldMatch::new("CommandLine", "powershell -enc".into())],
 //! #         event: None,
+//! #         evaluation: None,
 //! #     }),
 //! # };
 //! let finding = ocsf::detection_finding(&result);

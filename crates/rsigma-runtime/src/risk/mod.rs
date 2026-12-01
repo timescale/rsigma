@@ -459,6 +459,7 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!(ip))],
                 event: Some(serde_json::json!({"raw": "event"})),
+                evaluation: None,
             }),
         }
     }

@@ -46,6 +46,7 @@ fn detection(rule: &str, fields: Vec<(&str, Value)>, level: Level) -> Evaluation
                 .map(|(f, v)| FieldMatch::new(f, v))
                 .collect(),
             event: Some(Value::Object(event)),
+            evaluation: None,
         }),
     }
 }

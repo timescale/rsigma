@@ -520,8 +520,11 @@ impl LogProcessor {
                 let level_str = r.header.level.as_ref().map_or("unknown", |l| l.as_str());
                 let title = &r.header.rule_title;
                 match &r.body {
-                    rsigma_eval::ResultBody::Detection(_) => {
+                    rsigma_eval::ResultBody::Detection(body) => {
                         self.metrics.on_detection_match_detail(title, level_str);
+                        if body.evaluation.is_some() {
+                            self.metrics.on_undecided_detection(title);
+                        }
                     }
                     rsigma_eval::ResultBody::Correlation(body) => {
                         self.metrics.on_correlation_match_detail(
@@ -905,8 +908,11 @@ impl LogProcessor {
                 let level_str = r.header.level.as_ref().map_or("unknown", |l| l.as_str());
                 let title = &r.header.rule_title;
                 match &r.body {
-                    rsigma_eval::ResultBody::Detection(_) => {
+                    rsigma_eval::ResultBody::Detection(body) => {
                         self.metrics.on_detection_match_detail(title, level_str);
+                        if body.evaluation.is_some() {
+                            self.metrics.on_undecided_detection(title);
+                        }
                     }
                     rsigma_eval::ResultBody::Correlation(body) => {
                         self.metrics.on_correlation_match_detail(
@@ -1327,7 +1333,26 @@ detection:
         engine.set_runtime_placeholder_policy(crate::RuntimePlaceholderPolicy::Allow);
         engine.load_rules().unwrap();
         engine.set_runtime_placeholder_budget(10);
-        let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+
+        struct UndecidedMetrics(std::sync::Mutex<Vec<String>>);
+        impl MetricsHook for UndecidedMetrics {
+            fn on_parse_error(&self) {}
+            fn on_events_processed(&self, _: u64) {}
+            fn on_detection_matches(&self, _: u64) {}
+            fn on_correlation_matches(&self, _: u64) {}
+            fn observe_processing_latency(&self, _: f64) {}
+            fn on_input_queue_depth_change(&self, _: i64) {}
+            fn on_back_pressure(&self) {}
+            fn observe_batch_size(&self, _: u64) {}
+            fn on_output_queue_depth_change(&self, _: i64) {}
+            fn observe_pipeline_latency(&self, _: f64) {}
+            fn set_correlation_state_entries(&self, _: u64) {}
+            fn on_undecided_detection(&self, rule_title: &str) {
+                self.0.lock().unwrap().push(rule_title.to_string());
+            }
+        }
+        let metrics = Arc::new(UndecidedMetrics(std::sync::Mutex::new(Vec::new())));
+        let proc = LogProcessor::new(engine, metrics.clone());
         let line = serde_json::json!({
             "CommandLine": "u1@h2",
             "users": (0..32).map(|i| format!("u{i}")).collect::<Vec<_>>(),
@@ -1335,11 +1360,17 @@ detection:
         })
         .to_string();
         let results = proc.process_batch_lines(std::slice::from_ref(&line), &identity_filter);
-        assert_eq!(results[0].detection_count(), 0);
+        assert_eq!(results[0].detection_count(), 1, "an undecided rule fires");
+        assert_eq!(
+            results[0][0].as_detection().unwrap().evaluation,
+            Some(rsigma_eval::Evaluation::UndecidedBudget)
+        );
+        assert_eq!(*metrics.0.lock().unwrap(), ["Pair"]);
         assert_eq!(proc.runtime_placeholder_budget_exceeded_total(), 1);
         proc.reload_rules().unwrap();
         proc.process_batch_lines(&[line], &identity_filter);
         assert_eq!(proc.runtime_placeholder_budget_exceeded_total(), 2);
+        assert_eq!(metrics.0.lock().unwrap().len(), 2);
     }
 
     #[test]

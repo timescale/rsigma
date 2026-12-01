@@ -39,6 +39,7 @@ fn detection(host: String) -> EvaluationResult {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("Host", serde_json::json!(host))],
             event: None,
+            evaluation: None,
         }),
     }
 }

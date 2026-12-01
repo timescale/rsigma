@@ -187,7 +187,9 @@ fn render_human(
         if i > 0 {
             println!();
         }
-        let verdict = if exp.matched {
+        let verdict = if exp.matched && exp.evaluation.is_some() {
+            p.green_bold("MATCH (undecided: step budget exhausted)")
+        } else if exp.matched {
             p.green_bold("MATCH")
         } else {
             p.red_bold("NO MATCH")
@@ -418,6 +420,7 @@ fn reason_str(reason: MatchReason) -> &'static str {
         MatchReason::CaseMismatch => "case mismatch",
         MatchReason::Existence => "existence check failed",
         MatchReason::NoKeywordMatch => "no keyword match",
+        MatchReason::BudgetExhausted => "step budget exhausted",
     }
 }
 

@@ -77,6 +77,20 @@ pub enum EvalError {
         /// The unresolved placeholder names, sorted.
         placeholders: Vec<String>,
     },
+
+    /// More filter rules apply to one rule than
+    /// [`MAX_FILTERS_PER_RULE`](crate::MAX_FILTERS_PER_RULE) allows.
+    #[error(
+        "rule '{rule}' has more than {limit} filters: filter '{filter}' is one too many",
+        limit = crate::MAX_FILTERS_PER_RULE
+    )]
+    TooManyFilters {
+        /// Id of the rule, or its title when it has none.
+        rule: String,
+        /// Id of the first filter over the limit, or its title when it has
+        /// none.
+        filter: String,
+    },
 }
 
 /// Format placeholder names as they appear in a rule: `%a%, %b%` for `a` and

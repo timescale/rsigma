@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rsigma_ir::{
-    IrCondition, IrDetection, IrDetectionItem, IrExpandPart, IrMatcher, IrNumber, IrPattern,
-    IrPatternPart, IrRule, IrStrOp, IrTimePart, NumericLiteral,
+    IrCondition, IrDetection, IrDetectionItem, IrEncoding, IrExpandPart, IrMatcher, IrNumber,
+    IrPattern, IrPatternPart, IrRule, IrStrOp, IrTimePart, NumericLiteral,
 };
 use rsigma_parser::ConditionExpr;
 
@@ -36,9 +36,11 @@ pub fn compile_to_compiled(ir: &IrRule) -> Result<CompiledRule> {
         .and_then(|v| v.as_str())
         == Some("true");
 
-    let reads_runtime_placeholders = detections
+    let windash_variants = ir
+        .detections
         .values()
-        .any(CompiledDetection::reads_runtime_placeholders);
+        .map(windash_variants)
+        .fold(0, u64::saturating_add);
 
     Ok(CompiledRule {
         title: ir.metadata.title.clone(),
@@ -53,8 +55,68 @@ pub fn compile_to_compiled(ir: &IrRule) -> Result<CompiledRule> {
         conditions,
         include_event,
         custom_attributes: Arc::new(ir.metadata.custom_attributes.clone()),
-        reads_runtime_placeholders,
+        filters: Vec::new(),
+        windash_variants,
     })
+}
+
+/// The string variants `|windash` expands the items of `detection` into,
+/// counted as [`rsigma_parser::validate::windash_variant_count`] counts them.
+pub(crate) fn windash_variants(detection: &IrDetection) -> u64 {
+    match detection {
+        IrDetection::AllOf(items) => items
+            .iter()
+            .map(|item| matcher_windash_variants(&item.matcher))
+            .fold(0, u64::saturating_add),
+        IrDetection::AnyOf(dets) | IrDetection::And(dets) => dets
+            .iter()
+            .map(windash_variants)
+            .fold(0, u64::saturating_add),
+        IrDetection::ArrayMatch { body, .. } => windash_variants(body),
+        IrDetection::Conditional { named, .. } => named
+            .values()
+            .map(windash_variants)
+            .fold(0, u64::saturating_add),
+        IrDetection::Keywords(_) => 0,
+    }
+}
+
+fn matcher_windash_variants(matcher: &IrMatcher) -> u64 {
+    match matcher {
+        IrMatcher::Encoded {
+            encodings, pattern, ..
+        } if encodings.contains(&IrEncoding::Windash) => {
+            let dashes: usize = pattern
+                .parts
+                .iter()
+                .map(|part| match part {
+                    IrPatternPart::Literal(text) => text
+                        .chars()
+                        .filter(|c| rsigma_parser::validate::WINDASH_CHARS.contains(c))
+                        .count(),
+                    IrPatternPart::WildcardMulti | IrPatternPart::WildcardSingle => 0,
+                })
+                .sum();
+            if dashes == 0 {
+                return 0;
+            }
+            let per_variant = if encodings.contains(&IrEncoding::Base64Offset) {
+                3
+            } else {
+                1
+            };
+            5u64.saturating_pow(u32::try_from(dashes).unwrap_or(u32::MAX))
+                .saturating_mul(per_variant)
+        }
+        IrMatcher::Not(inner) | IrMatcher::TimestampPart { inner, .. } => {
+            matcher_windash_variants(inner)
+        }
+        IrMatcher::AnyOf(children) | IrMatcher::AllOf(children) => children
+            .iter()
+            .map(matcher_windash_variants)
+            .fold(0, u64::saturating_add),
+        _ => 0,
+    }
 }
 
 /// Where a detection is evaluated: against the whole event, or against one

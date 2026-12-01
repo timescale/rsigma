@@ -46,6 +46,10 @@ pub trait MetricsHook: Send + Sync {
 
     /// A single detection rule matched. Labels enable per-rule Prometheus counters.
     fn on_detection_match_detail(&self, _rule_title: &str, _level: &str) {}
+    /// A detection fired with
+    /// [`Evaluation::UndecidedBudget`](rsigma_eval::Evaluation::UndecidedBudget):
+    /// the step budget left its rule or one of its filters undecided.
+    fn on_undecided_detection(&self, _rule_title: &str) {}
     /// A single correlation rule matched. Labels enable per-rule Prometheus counters.
     fn on_correlation_match_detail(
         &self,

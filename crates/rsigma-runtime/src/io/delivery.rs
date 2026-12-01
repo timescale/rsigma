@@ -1993,6 +1993,7 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![],
                 event: None,
+                evaluation: None,
             }),
         }
     }
