@@ -148,6 +148,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # yaml_serde's document iterator repeats a syntax error forever, so
+      # counting its items hangs on malformed YAML. Count with
+      # rsigma_parser::count_yaml_documents instead.
+      - name: Refuse counting a YAML document iterator
+        run: '! grep -rPzo --include="*.rs" "Deserializer::from_str\([^)]*\)\s*\.count\(\)" crates fuzz'
       - uses: $/.github/actions/setup-rust
         with:
           components: clippy
