@@ -345,6 +345,11 @@ path = "fuzz_targets/fuzz_draft_emit.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_emit_roundtrip"
+path = "fuzz_targets/fuzz_emit_roundtrip.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_terminal_escape"
 path = "fuzz_targets/fuzz_terminal_escape.rs"
 doc = false

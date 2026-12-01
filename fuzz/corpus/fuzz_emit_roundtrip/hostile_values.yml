@@ -1,0 +1,15 @@
+title: T
+logsource:
+    category: test
+detection:
+    selection:
+        a: b
+    condition: selection
+text: "a\nb\rc\u2028d\u0085e\x00f\x1b"
+quote: 'it''s: here # not a comment'
+typed: ['1.5', 'true', 'null', '~', '0x1F', '2026-01-01', '<<', '=']
+reserved:
+    title: other
+custom_attributes:
+    detection: kept
+    action: global

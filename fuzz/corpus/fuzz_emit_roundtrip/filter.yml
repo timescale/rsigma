@@ -1,0 +1,10 @@
+title: Drop
+logsource:
+    product: windows
+filter:
+    rules:
+        - a
+    selection:
+        User: SYSTEM
+    condition: selection
+tagged: !f%20g v
