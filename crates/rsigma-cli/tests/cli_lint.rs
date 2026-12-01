@@ -732,3 +732,33 @@ fn expand_without_placeholder_fix_round_trip() {
     let report = lint_json(&["rule.yml"], dir.path());
     assert_eq!(findings(&report, "expand_without_placeholder"), [7]);
 }
+
+#[cfg(unix)]
+#[test]
+fn lint_escapes_control_characters_in_file_paths() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("bad\u{1b}[2J.yml"), LINT_INVALID_LEVEL).unwrap();
+    std::fs::write(
+        dir.path().join("ok\u{1b}]0;pwned\u{7}.yml"),
+        LINT_VALID_RULE,
+    )
+    .unwrap();
+    let output = rsigma()
+        .args([
+            "rule",
+            "lint",
+            dir.path().to_str().unwrap(),
+            "--verbose",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains(['\u{1b}', '\u{7}']),
+        "raw control characters reached the terminal: {stdout:?}"
+    );
+    assert!(stdout.contains("bad\\x1b[2J.yml\n"), "{stdout}");
+    assert!(stdout.contains("ok\\x1b]0;pwned\\x07.yml OK"), "{stdout}");
+}

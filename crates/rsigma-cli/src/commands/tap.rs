@@ -9,16 +9,18 @@
 //! the trailing summary record (used for the stderr stats line) so the fixture
 //! replays cleanly with `rsigma engine eval -e @fixture.ndjson`.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 
 use clap::Args;
+use serde_json::Value;
 
 use crate::config;
 use crate::exit_code;
-use crate::output::OutputCtx;
+use crate::output::{OutputCtx, escape_controls, escape_json_for_terminal, stdout_is_terminal};
 
 #[derive(Args, Debug)]
 pub(crate) struct TapArgs {
@@ -83,7 +85,7 @@ pub(crate) fn cmd_tap(args: TapArgs, ctx: OutputCtx) {
         let body = resp.into_body().read_to_string().unwrap_or_default();
         eprintln!("tap failed: {url} returned HTTP {status}");
         if !body.trim().is_empty() {
-            eprintln!("{}", body.trim());
+            eprintln!("{}", escape_controls(body.trim()));
         }
         process::exit(exit_code::CONFIG_ERROR);
     }
@@ -100,33 +102,14 @@ pub(crate) fn cmd_tap(args: TapArgs, ctx: OutputCtx) {
     };
 
     let reader = BufReader::new(resp.into_body().into_reader());
-    let mut summary: Option<serde_json::Value> = None;
-    let mut written: u64 = 0;
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(e) => {
-                eprintln!("tap failed: error reading stream: {e}");
-                process::exit(exit_code::CONFIG_ERROR);
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        // The final line is a summary record; keep it out of the fixture.
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line)
-            && value.get("rsigma_tap_summary").is_some()
-        {
-            summary = Some(value);
-            continue;
-        }
-        if let Err(e) = writeln!(writer, "{line}") {
-            eprintln!("tap failed: error writing fixture: {e}");
+    let terminal = args.output.is_none() && stdout_is_terminal();
+    let (summary, written) = match copy_events(reader, &mut writer, terminal) {
+        Ok(copied) => copied,
+        Err(e) => {
+            eprintln!("tap failed: {e}");
             process::exit(exit_code::CONFIG_ERROR);
         }
-        written += 1;
-    }
+    };
 
     if let Err(e) = writer.flush() {
         eprintln!("tap failed: error flushing fixture: {e}");
@@ -135,6 +118,57 @@ pub(crate) fn cmd_tap(args: TapArgs, ctx: OutputCtx) {
 
     if ctx.show_stats() {
         print_stats(&args, summary.as_ref(), written);
+    }
+}
+
+/// Copy the captured events from `reader` to `out`, one per line, keeping the
+/// trailing summary record out. Returns the summary and the number of events
+/// written. With `terminal`, each line is written by [`for_terminal`].
+fn copy_events(
+    reader: impl BufRead,
+    out: &mut impl Write,
+    terminal: bool,
+) -> Result<(Option<Value>, u64), String> {
+    let mut summary = None;
+    let mut written: u64 = 0;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("error reading stream: {e}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed = serde_json::from_str::<Value>(&line).ok();
+        // The final line is a summary record; keep it out of the fixture.
+        if let Some(value) = parsed.as_ref()
+            && value.get("rsigma_tap_summary").is_some()
+        {
+            summary = parsed;
+            continue;
+        }
+        let shown = if terminal {
+            for_terminal(&line, parsed.is_some())
+        } else {
+            Cow::Borrowed(line.as_str())
+        };
+        writeln!(out, "{shown}").map_err(|e| format!("error writing fixture: {e}"))?;
+        written += 1;
+    }
+    Ok((summary, written))
+}
+
+/// `line` made inert for a terminal. A JSON line keeps its value: the
+/// characters JSON leaves raw that a terminal acts on become `\u` escapes, and
+/// control characters, which can only be whitespace between its tokens, become
+/// spaces. Any other line (a raw capture) has its control characters written as
+/// visible escapes.
+fn for_terminal(line: &str, is_json: bool) -> Cow<'_, str> {
+    if !is_json {
+        return escape_controls(line);
+    }
+    let escaped = escape_json_for_terminal(line);
+    if escaped.contains(|c: char| c.is_ascii_control()) {
+        Cow::Owned(escaped.replace(|c: char| c.is_ascii_control(), " "))
+    } else {
+        escaped
     }
 }
 
@@ -184,5 +218,57 @@ fn print_stats(args: &TapArgs, summary: Option<&serde_json::Value>, written: u64
         } else {
             eprintln!("replay: rsigma engine eval -r <rules> -e @{dest}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STREAM: &str = concat!(
+        "{\"msg\":\"a\u{9b}31m\u{202e}b\u{2028}c\"}\n",
+        "{\"msg\":\r\t\"plain\"}\n",
+        "\n",
+        "<13>Oct 11 host app: \u{1b}]0;pwned\u{7}\u{1b}[2J done\n",
+        "{\"rsigma_tap_summary\":{\"captured\":3,\"dropped\":0}}\n",
+    );
+
+    fn copy(terminal: bool) -> (String, Option<Value>, u64) {
+        let mut out = Vec::new();
+        let (summary, written) = copy_events(STREAM.as_bytes(), &mut out, terminal).unwrap();
+        (String::from_utf8(out).unwrap(), summary, written)
+    }
+
+    #[test]
+    fn a_terminal_gets_inert_lines() {
+        let (out, summary, written) = copy(true);
+        assert_eq!(written, 3);
+        assert!(summary.is_some());
+        let lines: Vec<&str> = out.lines().collect();
+        for line in &lines {
+            assert!(
+                matches!(escape_controls(line), Cow::Borrowed(_)),
+                "{line:?}"
+            );
+        }
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["msg"], "a\u{9b}31m\u{202e}b\u{2028}c");
+        assert_eq!(lines[1], "{\"msg\":  \"plain\"}");
+        assert_eq!(
+            lines[2],
+            "<13>Oct 11 host app: \\x1b]0;pwned\\x07\\x1b[2J done"
+        );
+    }
+
+    #[test]
+    fn a_file_or_pipe_gets_the_lines_unchanged() {
+        let (out, _, written) = copy(false);
+        assert_eq!(written, 3);
+        let expected: String = STREAM
+            .lines()
+            .filter(|l| !l.is_empty() && !l.contains("rsigma_tap_summary"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(out, expected);
     }
 }

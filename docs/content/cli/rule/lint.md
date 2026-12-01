@@ -39,7 +39,7 @@ The wire format and color resolution are controlled by the global `--output-form
 |------|---------|-------------|
 | `-v, --verbose` | off | Show details for all files, including those with zero findings. |
 
-The human-readable table renderer is the default when `--output-format` is unset; `rule lint` does not use the TTY-aware NDJSON fallback. When `--output-format` is set explicitly, the machine renderers take over:
+The human-readable table renderer is the default when `--output-format` is unset; `rule lint` does not use the TTY-aware NDJSON fallback. It writes control characters in messages and file paths (file headers, verbose `OK` lines, and `--fix` messages) as visible escapes such as `\x1b`, so a rule or file name cannot send escape sequences to the terminal. {{ added "unreleased" }} When `--output-format` is set explicitly, the machine renderers take over:
 
 | Format | What it emits |
 |--------|--------------|

@@ -10,6 +10,7 @@
 //! generation timestamp, so a bundle is fully determined by its inputs and the
 //! HTTP layer decides how (and how consistently) those snapshots are taken.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rsigma_eval::{RuleIdentity, RuleMetadataLookup};
@@ -315,15 +316,15 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
 
     out.push_str(&format!(
         "# Incident {}\n\n",
-        md::inline(&incident.incident_id)
+        md_inline(&incident.incident_id)
     ));
     out.push_str(&format!(
         "- Generated: {}\n",
-        md::inline(&bundle.generated_at)
+        md_inline(&bundle.generated_at)
     ));
-    out.push_str(&format!("- State: {}\n", md::inline(incident.state)));
+    out.push_str(&format!("- State: {}\n", md_inline(incident.state)));
     if let Some(level) = &incident.max_level {
-        out.push_str(&format!("- Highest severity: {}\n", md::inline(level)));
+        out.push_str(&format!("- Highest severity: {}\n", md_inline(level)));
     }
     out.push_str(&format!(
         "- Window: {} to {}\n",
@@ -337,7 +338,7 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
     if let Some(mode) = incident.sample_mode {
         out.push_str(&format!(
             "- Retained samples: {}\n",
-            md::inline(
+            md_inline(
                 &serde_json::to_value(mode)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_string))
@@ -355,8 +356,8 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
         for (selector, value) in &incident.group_by {
             out.push_str(&format!(
                 "- {}: {}\n",
-                md::code(selector),
-                md::inline(&scalar(value))
+                md_code(selector),
+                md_inline(&scalar(value))
             ));
         }
         out.push('\n');
@@ -369,13 +370,9 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|value| md::inline(&scalar(value)).into_owned())
+                .map(|value| md_inline(&scalar(value)))
                 .collect();
-            out.push_str(&format!(
-                "- {}: {}\n",
-                md::code(selector),
-                joined.join(", ")
-            ));
+            out.push_str(&format!("- {}: {}\n", md_code(selector), joined.join(", ")));
         }
         out.push('\n');
     }
@@ -398,8 +395,8 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
                 let entity = &entry.entity;
                 out.push_str(&format!(
                     "### {}: {}\n\n",
-                    md::inline(&entity.entity_type),
-                    md::inline(&entity.entity_value)
+                    md_inline(&entity.entity_type),
+                    md_inline(&entity.entity_value)
                 ));
                 out.push_str(&format!("- Score: {}\n", entity.score));
                 out.push_str(&format!("- Distinct tactics: {}\n", entity.tactic_count));
@@ -429,7 +426,7 @@ pub(super) fn render_markdown(bundle: &IncidentBundle) -> String {
 fn render_rule(out: &mut String, rule: &BundleRule) {
     out.push_str(&format!(
         "### {} ({} result{})\n\n",
-        md::code(&rule.key),
+        md_code(&rule.key),
         rule.count,
         if rule.count == 1 { "" } else { "s" }
     ));
@@ -451,6 +448,8 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
         RuleResolution::Unique => {}
     }
 
+    // The documentation comes from the loaded rule, not from events, so it is
+    // written in full.
     for document in &rule.documents {
         out.push_str(&format!("**{}**\n\n", md::inline(&document.identity.title)));
         if let Some(level) = document.level {
@@ -491,6 +490,33 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
             }
         }
     }
+}
+
+/// The longest incident or risk value, in bytes, written into a Markdown
+/// report. A longer value is cut at a character boundary and marked; the JSON
+/// rendering carries it in full.
+const MAX_VALUE_BYTES: usize = 4096;
+
+/// `value` cut to [`MAX_VALUE_BYTES`] and marked as truncated when longer.
+fn clip(value: &str) -> Cow<'_, str> {
+    if value.len() <= MAX_VALUE_BYTES {
+        return Cow::Borrowed(value);
+    }
+    let mut cut = MAX_VALUE_BYTES;
+    while !value.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Cow::Owned(format!("{}…(truncated)", &value[..cut]))
+}
+
+/// `value`, cut by [`clip`], as inline Markdown text.
+fn md_inline(value: &str) -> String {
+    md::inline(&clip(value)).into_owned()
+}
+
+/// `value`, cut by [`clip`], as a Markdown code span.
+fn md_code(value: &str) -> String {
+    md::code(&clip(value))
 }
 
 /// A section id rendered as a heading (`blind_spots` becomes `Blind spots`).
@@ -790,6 +816,89 @@ mod tests {
         incident.bundle_ready = Some(false);
         let bundle = build(incident, &metadata(), None, GENERATED_AT.to_string());
         assert!(render_markdown(&bundle).contains("group_wait"));
+    }
+
+    #[test]
+    fn large_incident_values_are_truncated_in_the_report() {
+        let braces = "{".repeat(1 << 20);
+        let mut incident = incident();
+        incident.incident_id = "f".repeat(1 << 20);
+        incident.group_by = serde_json::Map::from_iter([
+            ("match.User".to_string(), json!(braces)),
+            (
+                "s".repeat(1 << 20),
+                json!({ "nested": "x".repeat(1 << 20) }),
+            ),
+        ]);
+        incident.entities = serde_json::Map::from_iter([(
+            "match.Host".to_string(),
+            json!(["h".repeat(1 << 20), "short"]),
+        )]);
+        incident.rule_counts = BTreeMap::from([("k".repeat(1 << 20), 1)]);
+        let risk = [entity(&"y".repeat(1 << 20), &"v".repeat(1 << 20), 1)];
+        let mut bundle = build(incident, &metadata(), Some(&risk), GENERATED_AT.to_string());
+        bundle.risk = Some(vec![BundleRiskEntity {
+            matched_on: RiskMatch::GroupKey,
+            entity: risk[0].clone(),
+        }]);
+
+        let markdown = render_markdown(&bundle);
+        assert!(markdown.len() < 64 * 1024, "{} bytes", markdown.len());
+        assert_eq!(markdown.matches("…(truncated)").count(), 8);
+        assert!(markdown.contains("short"));
+        assert!(markdown.contains(&format!("{}…(truncated)\n", &braces[..MAX_VALUE_BYTES])));
+
+        let json = serde_json::to_string(&bundle).unwrap();
+        assert!(
+            json.contains(&braces),
+            "the JSON bundle keeps values in full"
+        );
+    }
+
+    #[test]
+    fn rule_documentation_is_written_in_full() {
+        let title = "t".repeat(1 << 16);
+        let tag = "g".repeat(1 << 16);
+        let strategy = "line\n".repeat(1 << 14);
+        let response = "r".repeat(1 << 16);
+        let RuleMetadataLookup::Unique(mut meta) = documented("rule-whoami", &title) else {
+            unreachable!()
+        };
+        meta.tags = vec![tag.clone()];
+        let mut attributes = (*meta.custom_attributes).clone();
+        attributes.insert("rsigma.ads.strategy".to_string(), json!(strategy));
+        attributes.insert("rsigma.ads.response".to_string(), json!([response]));
+        meta.custom_attributes = Arc::new(attributes);
+        let metadata =
+            BTreeMap::from([("rule-whoami".to_string(), RuleMetadataLookup::Unique(meta))]);
+        let event_value = "e".repeat(1 << 16);
+        let mut incident = incident();
+        incident.rule_counts = BTreeMap::from([("rule-whoami".to_string(), 1)]);
+        incident.group_by =
+            serde_json::Map::from_iter([("match.User".to_string(), json!(event_value))]);
+
+        let markdown = render_markdown(&build(incident, &metadata, None, GENERATED_AT.to_string()));
+        assert!(markdown.contains(&format!("**{title}**\n")));
+        assert!(markdown.contains(&format!("- Tags: {tag}\n")));
+        assert!(markdown.contains(&format!("*Strategy*\n\n{}\n\n", strategy.trim_end())));
+        assert!(markdown.contains(&format!("- {response}\n")));
+        assert!(markdown.contains(&format!(
+            "- `match.User`: {}…(truncated)\n",
+            &event_value[..MAX_VALUE_BYTES]
+        )));
+        assert!(!markdown.contains(&event_value));
+    }
+
+    #[test]
+    fn truncation_keeps_whole_characters() {
+        let value = format!("{}é{}", "a".repeat(MAX_VALUE_BYTES - 1), "b".repeat(10));
+        let clipped = clip(&value);
+        assert_eq!(
+            clipped,
+            format!("{}…(truncated)", "a".repeat(MAX_VALUE_BYTES - 1))
+        );
+        let exact = "a".repeat(MAX_VALUE_BYTES);
+        assert!(matches!(clip(&exact), Cow::Borrowed(_)));
     }
 
     // -- goldens ------------------------------------------------------------

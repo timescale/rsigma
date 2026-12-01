@@ -103,6 +103,8 @@ The stream is NDJSON: one event per line, followed by a final summary record the
 {"rsigma_tap_summary":{"captured":842,"dropped":3,"duration_ms":30000,"stage":"decoded"}}
 ```
 
+With `-o` unset and stdout a terminal, each line is made safe to show: a JSON line has the C1 controls, DEL, the Unicode line and paragraph separators, and the bidirectional controls written as `\uXXXX` escapes (it still parses to the same event), and any other line, as a `--stage raw` capture can produce, has its control characters written as visible escapes such as `\x1b`. A file or a pipe gets the lines exactly as captured. See [Output Formats](../../reference/output.md#control-characters). {{ added "unreleased" }}
+
 A non-zero `dropped` means the session buffer filled under load (or a redacting raw line failed to parse); the fixture has gaps. With `-o` and `--no-stats` unset, stderr also prints a one-line capture summary and a replay hint (`engine eval -e @<path>`, plus a reminder to match `--input-format`, `--jq`, and `--jsonpath` for `--stage raw`).
 
 ## Exit codes

@@ -20,7 +20,8 @@ use crate::commands::reports::CoverageReport;
 use crate::fsutil::{ProjectTarget, artifacts};
 use crate::output::ProjectOutput;
 use crate::output::{
-    DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, render_json, render_ndjson,
+    DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, escape_controls, render_json,
+    render_ndjson,
 };
 
 /// Which optional inputs contributed to this run (the two JSON reports are
@@ -244,7 +245,11 @@ impl Scorecard {
             println!("\n{} ({})", paint(&p, label), group.len());
             crate::output::render_table(&group);
             for r in &group {
-                println!("  {}: {}", p.dim(&r.rule_title), r.reason);
+                println!(
+                    "  {}: {}",
+                    p.dim(&escape_controls(&r.rule_title)),
+                    escape_controls(&r.reason)
+                );
             }
         }
     }

@@ -57,7 +57,7 @@ The Prometheus join inherits the caveat documented in [Metrics](../../reference/
 | `--config <PATH>` | unset | Load a specific YAML config file instead of running the discovery chain. |
 | `--dry-run` | off | Print the effective `scorecard` section and exit `0` without running. |
 
-The global `--output-format` applies: `table` (the TTY default) renders the human scorecard grouped by verdict under a summary header, `json` emits the single scorecard document, and `ndjson`/`csv`/`tsv` emit one row per rule.
+The global `--output-format` applies: `table` (the TTY default) renders the human scorecard grouped by verdict under a summary header, `json` emits the single scorecard document, and `ndjson`/`csv`/`tsv` emit one row per rule. The `table` view writes control characters in rule titles, reasons, and technique ids as visible escapes such as `\x1b`, in the table and in the reason lines under it, so a report cannot send escape sequences to the terminal. {{ added "unreleased" }}
 
 ## Verdict model
 
