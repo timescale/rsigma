@@ -610,6 +610,7 @@ mod tests {
                     matched_selections: vec![],
                     matched_fields: vec![],
                     event: None,
+                    evaluation: None,
                 }),
             };
             let err = enricher.enrich(&mut result).await.unwrap_err();
