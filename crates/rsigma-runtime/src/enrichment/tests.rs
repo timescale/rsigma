@@ -2441,29 +2441,39 @@ async fn a_call_that_waits_out_the_queue_timeout_is_shed_not_failed() {
     );
 }
 
-#[test]
-fn shed_marks_every_enricher_that_applies() {
-    let template =
-        |id: &str, kind| -> Box<dyn Enricher> { Box::new(template_enricher(id, kind, id, "x")) };
+#[tokio::test]
+async fn shed_marks_every_enricher_that_calls_out_and_applies() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pipeline = EnrichmentPipeline::new(
         vec![
-            template("det", EnricherKind::Detection),
-            template("cor", EnricherKind::Correlation),
+            Box::new(DeadUpstream {
+                id: "dead",
+                calls: calls.clone(),
+                scope: Scope::default(),
+            }),
+            Box::new(template_enricher(
+                "cor",
+                EnricherKind::Correlation,
+                "cor",
+                "x",
+            )),
         ],
         4,
     );
     let mut results = vec![detection_result(), correlation_result()];
     assert!(pipeline.applies_to(&results[0]));
-    pipeline.shed(&mut results, Duration::ZERO);
+    pipeline.shed(&mut results, Duration::ZERO).await;
     assert_eq!(
         results[0].enrichment_status,
-        BTreeMap::from([("det".to_string(), "shed")])
+        BTreeMap::from([("dead".to_string(), "shed")])
     );
+    assert!(results[0].header.enrichments.is_none());
+    assert!(results[1].enrichment_status.is_empty());
     assert_eq!(
-        results[1].enrichment_status,
-        BTreeMap::from([("cor".to_string(), "shed")])
+        results[1].header.enrichments.as_ref().unwrap()["cor"],
+        serde_json::json!("x")
     );
-    assert!(results.iter().all(|r| r.header.enrichments.is_none()));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let scoped = EnrichmentPipeline::new(
         vec![Box::new(DeadUpstream {
@@ -2557,20 +2567,19 @@ async fn status_recorded_in_enrichment_status() {
     );
 
     let pipeline = EnrichmentPipeline::new(
-        vec![Box::new(template_enricher(
-            "runbook",
-            EnricherKind::Detection,
-            "runbook",
-            "x",
-        ))],
+        vec![Box::new(DeadUpstream {
+            id: "dead",
+            calls: Arc::default(),
+            scope: Scope::default(),
+        })],
         4,
     );
     let mut results = vec![detection_result()];
-    pipeline.shed(&mut results, Duration::ZERO);
+    pipeline.shed(&mut results, Duration::ZERO).await;
     let json = serde_json::to_value(&results[0]).unwrap();
     assert_eq!(
         json["enrichment_status"],
-        serde_json::json!({"runbook": "shed"})
+        serde_json::json!({"dead": "shed"})
     );
     assert!(json.get("enrichments").is_none(), "{json}");
 

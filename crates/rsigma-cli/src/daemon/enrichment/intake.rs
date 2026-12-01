@@ -5,8 +5,9 @@
 //! enricher applies to never waits for one of those slots. Unless delivery
 //! is ordered, a batch that does need enrichment waits for a slot at most
 //! the pipeline's intake timeout (its `queue_timeout`, or the longest
-//! enricher timeout) and is then shed: delivered unenriched with status
-//! `shed` for each enricher that applies. When the waiting line is full,
+//! enricher timeout) and is then shed: delivered with status `shed` for each
+//! enricher that applies and calls out, after the enrichers that only read
+//! memory have run. When the waiting line is full,
 //! the batch that has waited longest is shed to make room, so intake never
 //! stops for enrichment. Ordered delivery keeps arrival order instead, so
 //! the sink stops taking batches while every slot is busy.
@@ -76,6 +77,8 @@ const WAITING_PER_SLOT: usize = 16;
 pub(crate) struct EnrichmentIntake<T> {
     running: Running<Delivery<T>>,
     waiting: VecDeque<Waiting<T>>,
+    /// Shed batches whose in-memory enrichers are still running.
+    shedding: FuturesUnordered<JoinHandle<Delivery<T>>>,
     /// Batches enriched at once.
     slots: usize,
     sleep: Option<Pin<Box<Sleep>>>,
@@ -90,6 +93,7 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
                 Running::AsCompleted(FuturesUnordered::new())
             },
             waiting: VecDeque::new(),
+            shedding: FuturesUnordered::new(),
             slots: 1,
             sleep: None,
         }
@@ -100,7 +104,7 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.running.len() == 0 && self.waiting.is_empty()
+        self.running.len() == 0 && self.waiting.is_empty() && self.shedding.is_empty()
     }
 
     /// Whether the sink should take another batch now, with `slots`
@@ -109,8 +113,7 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
         !self.ordered() || self.running.len() < slots
     }
 
-    /// Take a batch. Returns a batch ready for the sinks at once: this one
-    /// when nothing needs to enrich it, or the one shed to make room for it.
+    /// Take a batch. Returns it at once when nothing needs to enrich it.
     pub(crate) fn push(
         &mut self,
         pipeline: Option<Arc<EnrichmentPipeline>>,
@@ -141,11 +144,11 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
             self.spawn(pipeline, results, token);
             return None;
         }
-        let shed = if self.waiting.len() >= self.slots.saturating_mul(WAITING_PER_SLOT) {
-            self.waiting.pop_front().map(Self::shed)
-        } else {
-            None
-        };
+        if self.waiting.len() >= self.slots.saturating_mul(WAITING_PER_SLOT)
+            && let Some(oldest) = self.waiting.pop_front()
+        {
+            self.shed(oldest);
+        }
         let queued = Instant::now();
         self.waiting.push_back(Waiting {
             results,
@@ -154,10 +157,10 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
             pipeline,
             queued,
         });
-        shed
+        None
     }
 
-    fn shed(waiting: Waiting<T>) -> Delivery<T> {
+    fn shed(&mut self, waiting: Waiting<T>) {
         let Waiting {
             mut results,
             token,
@@ -165,16 +168,20 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
             queued,
             ..
         } = waiting;
-        pipeline.shed(&mut results, queued.elapsed());
-        Delivery {
-            results,
-            token,
-            enriched: true,
-        }
+        let waited = queued.elapsed();
+        self.shedding.push(tokio::spawn(async move {
+            pipeline.shed(&mut results, waited).await;
+            Delivery {
+                results,
+                token,
+                enriched: true,
+            }
+        }));
     }
 
     /// The next batch ready for the sinks: one whose enrichment finished, or
-    /// one shed after waiting out its intake timeout. Pends while there is
+    /// one shed after waiting out its intake timeout or to make room in the
+    /// waiting line. Pends while there is
     /// none. Cancel-safe.
     pub(crate) async fn next(&mut self) -> Result<Delivery<T>, JoinError> {
         poll_fn(|cx| self.poll_next(cx)).await
@@ -213,13 +220,17 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
             if let Poll::Ready(Some(done)) = self.running.poll_next(cx) {
                 return Poll::Ready(done);
             }
+            if let Poll::Ready(Some(done)) = Pin::new(&mut self.shedding).poll_next(cx) {
+                return Poll::Ready(done);
+            }
             let Some(deadline) = self.waiting.front().map(|w| w.deadline) else {
                 self.sleep = None;
                 return Poll::Pending;
             };
             if deadline <= Instant::now() {
                 let waiting = self.waiting.pop_front().expect("a waiting batch");
-                return Poll::Ready(Ok(Self::shed(waiting)));
+                self.shed(waiting);
+                continue;
             }
             let sleep = self
                 .sleep
@@ -342,8 +353,14 @@ mod tests {
             let batch = vec![detection("slow-rule", &format!("user-{i}"))];
             delivered.extend(intake.push(Some(pipeline.clone()), batch, i, slots));
         }
+        assert!(delivered.is_empty());
+        for _ in 0..16 {
+            delivered.push(intake.next().await.unwrap());
+        }
+        let mut made_room: Vec<usize> = delivered.iter().map(|d| d.token).collect();
+        made_room.sort_unstable();
         assert!(
-            delivered.iter().map(|d| d.token).eq(slots..slots + 16),
+            made_room.into_iter().eq(slots..slots + 16),
             "a full waiting line sheds the batches that waited longest"
         );
 
@@ -456,5 +473,143 @@ mod tests {
         assert_eq!((first.token, second.token), (0, 1));
         assert_eq!(owner(&first), Some(serde_json::json!("a")));
         assert!(intake.accepts(2));
+    }
+
+    fn field<'a>(result: &'a EvaluationResult, name: &str) -> Option<&'a serde_json::Value> {
+        result.header.enrichments.as_ref().and_then(|m| m.get(name))
+    }
+
+    fn runbook() -> Box<dyn Enricher> {
+        Box::new(rsigma_runtime::TemplateEnricher::new(
+            "runbook".into(),
+            EnricherKind::Detection,
+            "runbook".into(),
+            "https://wiki/${detection.rule.id}".into(),
+            Duration::from_secs(5),
+            rsigma_runtime::OnError::Skip,
+            Scope::default(),
+        ))
+    }
+
+    fn assets() -> Box<dyn Enricher> {
+        let cache = Arc::new(rsigma_runtime::SourceCache::new());
+        cache.store("assets", &serde_json::json!({"owner": "it"}));
+        Box::new(rsigma_runtime::LookupEnricher::new(
+            "assets".into(),
+            EnricherKind::Detection,
+            "assets".into(),
+            "assets".into(),
+            None,
+            None,
+            Duration::from_secs(5),
+            rsigma_runtime::OnError::Skip,
+            Scope::default(),
+            cache,
+        ))
+    }
+
+    /// Push `batches` single-detection batches of `rule` through an intake
+    /// with one slot and drain it.
+    async fn saturate(
+        pipeline: &Arc<EnrichmentPipeline>,
+        rules: impl Fn(usize) -> &'static str,
+        batches: usize,
+    ) -> Vec<Delivery<usize>> {
+        let mut intake = EnrichmentIntake::new(false);
+        let mut delivered = Vec::new();
+        for i in 0..batches {
+            let batch = vec![detection(rules(i), &format!("user-{i}"))];
+            delivered.extend(intake.push(Some(pipeline.clone()), batch, i, 1));
+        }
+        while !intake.is_empty() {
+            delivered.push(intake.next().await.unwrap());
+        }
+        assert_eq!(delivered.len(), batches);
+        delivered
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shed_keeps_template_and_lookup_fields() {
+        let timeout = Duration::from_secs(1);
+        let pipeline = Arc::new(EnrichmentPipeline::new(
+            vec![
+                Box::new(SlowUpstream {
+                    delay: timeout * 9 / 10,
+                    timeout,
+                    scope: Scope::default(),
+                    calls: Arc::default(),
+                }),
+                runbook(),
+                assets(),
+            ],
+            1,
+        ));
+        let delivered = saturate(&pipeline, |_| "slow-rule", 2 + WAITING_PER_SLOT + 8).await;
+        let shed: Vec<&EvaluationResult> = delivered
+            .iter()
+            .map(|d| &d.results[0])
+            .filter(|r| !r.enrichment_status.is_empty())
+            .collect();
+        assert!(!shed.is_empty(), "the saturated intake shed some batches");
+        for result in shed {
+            assert_eq!(
+                result.enrichment_status,
+                std::collections::BTreeMap::from([("slow".to_string(), "shed")]),
+                "only the enricher that calls out is shed"
+            );
+            assert_eq!(field(result, "owner"), None);
+            assert_eq!(
+                field(result, "runbook"),
+                Some(&serde_json::json!("https://wiki/slow-rule"))
+            );
+            assert_eq!(
+                field(result, "assets"),
+                Some(&serde_json::json!({"owner": "it"}))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_memory_only_batch_never_shed() {
+        let timeout = Duration::from_secs(1);
+        let pipeline = Arc::new(EnrichmentPipeline::new(
+            vec![
+                Box::new(SlowUpstream {
+                    delay: timeout * 9 / 10,
+                    timeout,
+                    scope: Scope::new(vec!["slow-rule".into()], vec![], vec![]).unwrap(),
+                    calls: Arc::default(),
+                }),
+                runbook(),
+                assets(),
+            ],
+            1,
+        ));
+        let rule = |i: usize| {
+            if i.is_multiple_of(2) {
+                "slow-rule"
+            } else {
+                "memory-rule"
+            }
+        };
+        let delivered = saturate(&pipeline, rule, 2 * (2 + WAITING_PER_SLOT + 8)).await;
+        assert!(
+            delivered
+                .iter()
+                .any(|d| d.results[0].enrichment_status.get("slow") == Some(&"shed")),
+            "the saturated intake shed some batches"
+        );
+        for delivery in delivered.iter().filter(|d| rule(d.token) == "memory-rule") {
+            let result = &delivery.results[0];
+            assert!(result.enrichment_status.is_empty(), "{result:?}");
+            assert_eq!(
+                field(result, "runbook"),
+                Some(&serde_json::json!("https://wiki/memory-rule"))
+            );
+            assert_eq!(
+                field(result, "assets"),
+                Some(&serde_json::json!({"owner": "it"}))
+            );
+        }
     }
 }
