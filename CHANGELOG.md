@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### The `command` enricher reads PowerShell parameters the way PowerShell does
+### The `command` enricher reads PowerShell parameters the way PowerShell does (#856)
 
 The `command` enricher's argv check read a PowerShell parameter only after an ASCII `-`, `--`, or `/`, as given. `pwsh` and `powershell` trim spaces from each argument and also read a parameter after an en dash, em dash, or horizontal bar (U+2013, U+2014, U+2015), so `["pwsh", " -Command", "${detection.fields.x}"]`, or the same argv with `Command` after an en dash, loaded with the reference read as an argument of a script named ` -Command`, while PowerShell ran the event value as a command. A script of `-` reads commands from stdin and leaves the parameters after it to PowerShell, so `["pwsh", "-File", "-", "-c", "${detection.fields.x}"]` loaded the same way. The check now trims each argument, reads every dash the leading-dash check already refuses as the start of a parameter, single or doubled, and keeps reading PowerShell's own parameters after a script of `-`, so these configs fail at load.
 
