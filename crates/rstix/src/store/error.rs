@@ -27,6 +27,13 @@ pub enum StoreError {
     /// Object id cannot be mapped to a file name inside the store root.
     #[error("object id `{0}` cannot be stored as a file name")]
     InvalidObjectId(String),
+    /// A query checked more objects and compared more indexed text than its
+    /// [`StixQuery::step_limit`](super::StixQuery::step_limit) allows.
+    #[error("store query exceeded its budget of {max} steps")]
+    Budget {
+        /// The step limit the query ran under.
+        max: u64,
+    },
     /// The stored form of an object would not load back under the store's parse options.
     #[error("object `{id}` would not load back from the store: {reason}")]
     NotReloadable {

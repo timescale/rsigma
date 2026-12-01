@@ -25,6 +25,11 @@ use super::{
 /// leading and trailing whitespace. Shorter terms match most of a store.
 pub const MIN_TEXT_SEARCH_CHARS: usize = 3;
 
+/// Most bytes a rendered `text_search` term (or a term derived from an
+/// `attack.t*` tag) may have. Longer terms fail the lookup before the store
+/// is queried.
+pub const MAX_TEXT_SEARCH_BYTES: usize = 1024;
+
 /// Store queries running on the blocking pool at once. A query that outlives
 /// its enricher's timeout keeps its slot until it finishes, so slow queries
 /// delay other STIX lookups (which then time out) rather than filling the
@@ -164,6 +169,15 @@ impl StixEnricher {
             }
             rendered
         };
+        if text_search.len() > MAX_TEXT_SEARCH_BYTES {
+            return Err(EnrichError {
+                enricher_id: self.id.clone(),
+                kind: EnrichErrorKind::Fetch(format!(
+                    "text_search term is {} bytes, longer than {MAX_TEXT_SEARCH_BYTES} bytes",
+                    text_search.len()
+                )),
+            });
+        }
 
         let mut query = StixQuery::new()
             .text_search(text_search)
@@ -426,6 +440,98 @@ mod tests {
                 message.contains(&format!("shorter than {MIN_TEXT_SEARCH_CHARS} characters")),
                 "{message}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_rendered_term_is_rejected_before_the_query() {
+        let store = Arc::new(CountingStore::default());
+        let lookup = enricher(
+            store.clone(),
+            search("${detection.fields.Ip}", TextMatch::Token),
+            Duration::from_secs(5),
+        );
+        let at_limit = "a".repeat(MAX_TEXT_SEARCH_BYTES);
+        let mut result = detection(vec![], "Ip", &at_limit);
+        let err = lookup.enrich(&mut result).await.unwrap_err();
+        assert!(
+            matches!(err.kind, EnrichErrorKind::Miss(_)),
+            "{:?}",
+            err.kind
+        );
+        assert_eq!(store.queries(), 1);
+
+        let too_long = format!("{at_limit}a");
+        let mut result = detection(vec![], "Ip", &too_long);
+        let err = lookup.enrich(&mut result).await.unwrap_err();
+        let EnrichErrorKind::Fetch(message) = &err.kind else {
+            panic!("expected a fetch error, got {:?}", err.kind);
+        };
+        assert!(
+            message.contains(&format!("longer than {MAX_TEXT_SEARCH_BYTES} bytes")),
+            "{message}"
+        );
+        assert_eq!(store.queries(), 1, "the store is not queried");
+
+        let technique = StixEnricherQuery {
+            stix_id: None,
+            text_search: None,
+            text_match: TextMatch::Token,
+            attack_technique: true,
+            type_filter: Vec::new(),
+            max_results: 1,
+        };
+        let lookup = enricher(store.clone(), technique, Duration::from_secs(5));
+        let tag = format!("attack.t1{}", "0".repeat(MAX_TEXT_SEARCH_BYTES));
+        let mut result = detection(vec![tag.as_str()], "Ip", "10.0.0.1");
+        let err = lookup.enrich(&mut result).await.unwrap_err();
+        assert!(
+            matches!(err.kind, EnrichErrorKind::Fetch(_)),
+            "{:?}",
+            err.kind
+        );
+        assert_eq!(store.queries(), 1);
+    }
+
+    /// An empty store that counts its queries.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryStore,
+        queries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn queries(&self) -> usize {
+            self.queries.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl StixStore for CountingStore {
+        fn upsert(&self, obj: &StixObject) -> Result<(), StoreError> {
+            self.inner.upsert(obj)
+        }
+        fn get(&self, id: &StixId) -> Result<Option<StixObject>, StoreError> {
+            self.inner.get(id)
+        }
+        fn get_all_versions(&self, id: &StixId) -> Result<Vec<StixObject>, StoreError> {
+            self.inner.get_all_versions(id)
+        }
+        fn query(&self, q: &StixQuery) -> Result<QueryResult, StoreError> {
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.query(q)
+        }
+        fn import_bundle(&self, bundle: &Bundle) -> Result<ImportReport, StoreError> {
+            self.inner.import_bundle(bundle)
+        }
+        fn import_objects(&self, objects: &[StixObject]) -> Result<ImportReport, StoreError> {
+            self.inner.import_objects(objects)
+        }
+        fn delete(&self, id: &StixId) -> Result<bool, StoreError> {
+            self.inner.delete(id)
+        }
+        fn export_bundle(&self, bundle_id: StixId) -> Result<Bundle, StoreError> {
+            self.inner.export_bundle(bundle_id)
         }
     }
 
