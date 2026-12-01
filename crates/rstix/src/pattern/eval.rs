@@ -703,15 +703,12 @@ impl Leaf<'_> {
             ComparisonOp::Matches => match (left, right) {
                 (FieldValue::Str(s), PatternConstant::String(re)) => {
                     let regex = security::matches_regex(re, &mut self.steps)?;
-                    let haystack = normalize::nfc(s);
-                    regex.charge(haystack.len(), &mut self.steps)?;
-                    regex.is_match(&haystack)
+                    regex.is_match(&normalize::nfc(s), &mut self.steps)?
                 }
                 (FieldValue::Bytes(b), PatternConstant::String(re)) => {
                     let regex = security::matches_regex(re, &mut self.steps)?;
                     let haystack: String = b.iter().map(|&b| b as char).collect();
-                    regex.charge(haystack.len(), &mut self.steps)?;
-                    regex.is_match(&haystack)
+                    regex.is_match(&haystack, &mut self.steps)?
                 }
                 _ => false,
             },

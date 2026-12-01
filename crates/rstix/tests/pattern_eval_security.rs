@@ -379,3 +379,137 @@ fn large_matches_regex_over_many_observations_stops_at_the_step_limit() {
         "one observation fits within the limit"
     );
 }
+
+/// `MATCHES` regexes from published STIX content (the OASIS elevator and
+/// slider idioms, the STIX 2.1 specification examples, the OASIS pattern
+/// validator tests, and the spuc pattern examples), plus common detection
+/// shapes with Unicode classes, large repetitions, and alternations, as
+/// written in a pattern (backslashes doubled).
+const REALISTIC_MATCHES: &[&str] = &[
+    r"^.+>-add GlobalSign.cer -c -s -r localMachine Root$",
+    r".+\\@example\\.com$",
+    r"^Final Report.+\\.exe$",
+    r"\\xd4\\xc3\\xb2\\xa1\\x02\\x00\\x04\\x00",
+    r"(?i)^.*powershell(\\.exe)?\\s+.*DownloadString.*$",
+    r"(?i)^.*cmd(\\.exe)?\\s+/c\\s+.*powershell(\\.exe)?\\s+.*-w\\s+hidden.*$",
+    r"(?i)^.*certutil(\\.exe)?\\s+.*-urlcache\\s+.*-f\\s+.*https?://.+\\s+.+\\.exe.*$",
+    r"(?i)^.*rundll32(\\.exe)?\\s+.*javascript:.*mshtml,RunHTMLApplication.*$",
+    r"^(?i)(cloudflare|google|microsoft).*$",
+    r"(?i)^/home/[^/]+/\\.ssh/?$",
+    r"^HKEY_LOCAL_MACHINE\\\\System\\\\CurrentControlSet\\\\Services\\\\.+$",
+    r"^svchost\\.[a-z0-9]{2,4}\\.exe$",
+    r"fp[a-zA-Z0-9]{44}\\.bin",
+    r"https?://example\\.(com|net)",
+    r"Saves installation files used for updates and repairs and is required for the downloading of Setup updates and Watson error reports.",
+    r"\\\\System32\\\\drivers",
+    r"\\\\WINDOWS",
+    r"services\\\\devfs\\\\dependondevice",
+    r"(?i)^.*\\\\(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32)\\.exe$",
+    r"[A-Za-z0-9+/]{100,}={0,2}",
+    r"(?i)(?:https?|ftp)://[^\\s/$.?#].[^\\s]*",
+    r"\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b",
+    r"(?i)\\b(?:invoke-(?:expression|webrequest|mimikatz)|iex)\\b",
+    r"\\w+@\\w+\\.\\w+",
+    r"(?i)-e(nc(odedcommand)?)?\\s+[A-Za-z0-9+/=]{20,}",
+    r"(?i)^[a-z]{12,32}\\.(com|net|org|info|biz|ru|cn)$",
+];
+
+/// Command-line-like ASCII text of `len` bytes, different for each `seed`.
+fn command_line_text(len: usize, seed: usize) -> String {
+    let words = [
+        "C:\\\\Windows\\\\System32\\\\svc.exe",
+        "-NoProfile",
+        "/c",
+        "https://cdn.example.org/a/b?x=1",
+        "Program",
+        "Files",
+        "update",
+        "--flag=value",
+        "report",
+    ];
+    let mut text = String::new();
+    let mut word = seed;
+    while text.len() < len {
+        text.push_str(words[word % words.len()]);
+        text.push(' ');
+        word = word.wrapping_mul(31).wrapping_add(7);
+    }
+    text.truncate(len);
+    while text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+fn mutexes(names: impl Iterator<Item = String>) -> Vec<rstix::model::sco::ScoObject> {
+    names
+        .enumerate()
+        .map(|(n, name)| {
+            parse_sco_json(&format!(
+                r#"{{"type":"mutex","spec_version":"2.1","id":"mutex--00000000-0000-4000-8000-{n:012x}","name":"{name}"}}"#
+            ))
+        })
+        .collect()
+}
+
+/// Realistic `MATCHES` regexes evaluate over the most observations a context
+/// may hold, each a 16 KiB string, within the default step limit, and over
+/// 1 KiB strings with non-ASCII text, where a Unicode word boundary sends
+/// the search to the fallback engine.
+#[test]
+fn realistic_matches_regexes_fit_the_default_step_limit() {
+    let ascii = mutexes((0..MAX_OBSERVATIONS).map(|n| command_line_text(16 << 10, n)));
+    let unicode = mutexes(
+        (0..MAX_OBSERVATIONS).map(|n| format!("{} Grüße aus München", command_line_text(1000, n))),
+    );
+    for scos in [&ascii, &unicode] {
+        let observations: Vec<TimestampedObservation<'_>> = scos
+            .iter()
+            .map(|sco| TimestampedObservation { sco, at: None })
+            .collect();
+        let ctx = ObservationContext::from_scos(&observations);
+        for regex in REALISTIC_MATCHES {
+            let pattern =
+                Pattern::parse(&format!("[mutex:name MATCHES '{regex}']")).expect("parse");
+            assert!(
+                pattern.evaluate(&ctx).is_ok(),
+                "{regex}: {:?}",
+                pattern.evaluate(&ctx)
+            );
+        }
+    }
+}
+
+/// A Unicode word boundary next to a non-ASCII byte makes the lazy DFA quit,
+/// so this regex is searched by the fallback engine in time proportional to
+/// the string times the regex, and still stops at the step limit.
+#[test]
+fn word_boundary_regex_over_non_ascii_observations_stops_at_the_step_limit() {
+    use rstix::pattern::MAX_EVAL_STEPS;
+
+    let positions = 2_000;
+    let regex = format!("[ab]*a{}\\\\b", "[ab]".repeat(positions));
+    let pattern = Pattern::parse(&format!("[mutex:name MATCHES '{regex}']")).expect("parse");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let scos = mutexes((0..MAX_OBSERVATIONS).map(|_| {
+        let tail: String = (0..positions)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if state & 1 == 1 { 'a' } else { 'b' }
+            })
+            .collect();
+        format!("{}{tail} \u{e9}", "b".repeat(2 * positions))
+    }));
+    let observations: Vec<TimestampedObservation<'_>> = scos
+        .iter()
+        .map(|sco| TimestampedObservation { sco, at: None })
+        .collect();
+    assert_eq!(
+        pattern.evaluate(&ObservationContext::from_scos(&observations)),
+        Err(PatternMatchError::StepLimitExceeded {
+            max: MAX_EVAL_STEPS
+        })
+    );
+}
