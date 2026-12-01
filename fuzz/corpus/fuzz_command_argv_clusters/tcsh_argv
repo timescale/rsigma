@@ -1,0 +1,4 @@
+tcsh
+-fc
+lookup $argv[1]
+${detection.fields.x}

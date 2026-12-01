@@ -1,0 +1,5 @@
+perl
+-e
+print @ARGV
+--
+${detection.fields.x}

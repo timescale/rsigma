@@ -1,0 +1,3 @@
+csh
+-fcb
+echo ${detection.fields.x}

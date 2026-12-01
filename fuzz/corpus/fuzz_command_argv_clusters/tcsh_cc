@@ -1,0 +1,4 @@
+tcsh
+-cc
+echo
+${detection.fields.x}
