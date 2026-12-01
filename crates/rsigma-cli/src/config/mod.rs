@@ -79,6 +79,7 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
 /// operator's own settings, such as its API guards, would otherwise run on
 /// defaults with only a warning nobody reads. `command` names the server
 /// in the message.
+#[cfg(any(feature = "daemon", feature = "mcp"))]
 pub(crate) fn refuse_skipped_operator_config(
     explicit: Option<&Path>,
     allowed: bool,
