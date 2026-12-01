@@ -13,7 +13,7 @@ use crate::model::ParseOptions;
 use super::TaxiiError;
 use super::address_filter::{self, AddressFilter, ProxyRoutes};
 use super::dns::DnsLookupOptions;
-use super::envelope::parse_envelope;
+use super::envelope::parse_envelope_page;
 use super::error::{parse_error_body, parse_retry_after};
 use super::media::{TAXII_ACCEPT, TAXII_CONTENT_TYPE, is_taxii_content_type};
 use super::retry::RetryPolicy;
@@ -297,13 +297,20 @@ impl TaxiiHttp {
     }
 
     /// Parse an envelope body on the blocking pool, so a large page does not
-    /// stall the async runtime, within the client's timeout.
-    pub async fn decode_envelope(&self, body: Vec<u8>) -> Result<TaxiiEnvelope, TaxiiError> {
+    /// stall the async runtime, within the client's timeout. `limit` is the
+    /// `limit` the request sent; a page with more than twice that many
+    /// objects is [`TaxiiError::OversizedPage`].
+    pub async fn decode_envelope(
+        &self,
+        body: Vec<u8>,
+        limit: Option<usize>,
+    ) -> Result<TaxiiEnvelope, TaxiiError> {
         let mut options = self.parse_options.clone();
         if let Some(deadline) = Instant::now().checked_add(self.parse_timeout) {
             options.deadline = Some(options.deadline.map_or(deadline, |set| set.min(deadline)));
         }
-        match tokio::task::spawn_blocking(move || parse_envelope(&body, &options)).await {
+        match tokio::task::spawn_blocking(move || parse_envelope_page(&body, &options, limit)).await
+        {
             Ok(result) => result,
             Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
             Err(err) => Err(TaxiiError::MalformedResponse {

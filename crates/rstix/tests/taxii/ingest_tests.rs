@@ -1,6 +1,9 @@
 use rstix::core::StixId;
 use rstix::store::{MemoryStore, StixStore};
-use rstix::taxii::{TaxiiFilter, ingest_collection};
+use rstix::taxii::{
+    IngestError, IngestOptions, TaxiiError, TaxiiFilter, ingest_collection,
+    ingest_collection_with_bundle_id,
+};
 use wiremock::Mock;
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 
@@ -214,4 +217,177 @@ async fn ingest_collection_stops_when_416_recovery_repeats_the_filter() {
             rstix::taxii::TaxiiError::RequestedRangeNotSatisfiable { .. }
         )
     ));
+}
+
+fn numbered_indicator(n: usize) -> serde_json::Value {
+    let mut indicator = minimal_indicator();
+    indicator["id"] = serde_json::json!(format!("indicator--00000000-0000-4000-8000-{n:012x}"));
+    indicator
+}
+
+/// Serves `per_page` new indicators per request and always has more,
+/// handing out cursor `n` for page `n`.
+#[derive(Clone)]
+struct EndlessPages {
+    per_page: usize,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl wiremock::Respond for EndlessPages {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let page: usize = request
+            .url
+            .query_pairs()
+            .find(|(key, _)| key == "next")
+            .and_then(|(_, value)| value.parse().ok())
+            .unwrap_or(0);
+        let objects: Vec<_> = (0..self.per_page)
+            .map(|n| numbered_indicator(page * self.per_page + n))
+            .collect();
+        taxii_json(
+            200,
+            serde_json::json!({ "more": true, "next": (page + 1).to_string(), "objects": objects }),
+        )
+    }
+}
+
+async fn endless_server(per_page: usize) -> (wiremock::MockServer, EndlessPages) {
+    let server = wiremock::MockServer::start().await;
+    let responder = EndlessPages {
+        per_page,
+        hits: Default::default(),
+    };
+    Mock::given(method("GET"))
+        .and(path(format!("{API_ROOT}collections/col1/objects/")))
+        .respond_with(responder.clone())
+        .mount(&server)
+        .await;
+    (server, responder)
+}
+
+async fn ingest_with(
+    server: &wiremock::MockServer,
+    store: &MemoryStore,
+    filter: TaxiiFilter,
+    options: IngestOptions,
+) -> Result<rstix::taxii::IngestReport, rstix::taxii::IngestError> {
+    ingest_collection_with_bundle_id(
+        &wiremock_client_no_preflight(server),
+        store,
+        &api_root_url(server),
+        "col1",
+        filter,
+        StixId::parse(rstix::taxii::DEFAULT_INGEST_BUNDLE_ID).unwrap(),
+        options,
+    )
+    .await
+}
+
+fn stored(store: &MemoryStore) -> usize {
+    store
+        .query(&rstix::store::StixQuery::new())
+        .expect("query")
+        .objects
+        .len()
+}
+
+#[tokio::test]
+async fn oversized_page_rejected() {
+    let (server, _) = endless_server(5).await;
+    let store = MemoryStore::new();
+    let err = ingest_with(
+        &server,
+        &store,
+        TaxiiFilter::new().limit(2),
+        IngestOptions::default(),
+    )
+    .await
+    .expect_err("five objects for a limit of two");
+    assert!(
+        matches!(
+            err,
+            IngestError::Taxii(TaxiiError::OversizedPage { count: 5, limit: 2 })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(stored(&store), 0, "the page is not imported");
+
+    let (server, _) = endless_server(4).await;
+    let err = ingest_with(
+        &server,
+        &store,
+        TaxiiFilter::new().limit(2),
+        IngestOptions::default().max_pages_per_sync(1),
+    )
+    .await
+    .expect_err("one page allowed");
+    assert!(
+        matches!(
+            err,
+            IngestError::Taxii(TaxiiError::SyncLimitExceeded { .. })
+        ),
+        "twice the limit is accepted: {err:?}"
+    );
+    assert_eq!(stored(&store), 4);
+}
+
+#[tokio::test]
+async fn ingest_stops_at_max_pages_per_sync() {
+    let (server, responder) = endless_server(1).await;
+    let store = MemoryStore::new();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        ingest_with(
+            &server,
+            &store,
+            TaxiiFilter::new().limit(1),
+            IngestOptions::default().max_pages_per_sync(3),
+        ),
+    )
+    .await
+    .expect("the page limit ends the ingest")
+    .expect_err("more pages than allowed");
+    assert!(
+        matches!(
+            err,
+            IngestError::Taxii(TaxiiError::SyncLimitExceeded {
+                max_pages: 3,
+                max_objects: rstix::taxii::DEFAULT_MAX_OBJECTS_PER_SYNC,
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(responder.hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(stored(&store), 3, "the pages fetched stay imported");
+}
+
+#[tokio::test]
+async fn ingest_stops_before_a_page_past_max_objects_per_sync() {
+    let (server, responder) = endless_server(2).await;
+    let store = MemoryStore::new();
+    let err = ingest_with(
+        &server,
+        &store,
+        TaxiiFilter::new().limit(2),
+        IngestOptions::default().max_objects_per_sync(5),
+    )
+    .await
+    .expect_err("more objects than allowed");
+    assert!(
+        matches!(
+            err,
+            IngestError::Taxii(TaxiiError::SyncLimitExceeded { max_objects: 5, .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(responder.hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(stored(&store), 4, "the third page would pass the limit");
+}
+
+#[test]
+fn ingest_options_default_limits() {
+    let options = IngestOptions::default();
+    assert_eq!(options.max_pages_per_sync, 10_000);
+    assert_eq!(options.max_objects_per_sync, 1_000_000);
 }

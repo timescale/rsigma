@@ -19,9 +19,14 @@ use super::{TaxiiClient, TaxiiError, TaxiiFilter};
 /// Synthetic bundle id for [`ingest_collection`] when no custom id is supplied.
 pub const DEFAULT_INGEST_BUNDLE_ID: &str = "bundle--00000000-0000-0000-0000-000000000001";
 
+/// Default [`IngestOptions::max_pages_per_sync`].
+pub const DEFAULT_MAX_PAGES_PER_SYNC: usize = 10_000;
+
+/// Default [`IngestOptions::max_objects_per_sync`].
+pub const DEFAULT_MAX_OBJECTS_PER_SYNC: usize = 1_000_000;
+
 /// Options controlling TAXII collection ingest.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "validate"), derive(Default))]
 pub struct IngestOptions {
     /// When set, each object is validated before import as a one-object synthetic [`Bundle`]
     /// (profile-dependent; [`Validator::producer_strict`] skips References).
@@ -30,15 +35,40 @@ pub struct IngestOptions {
     /// Skip store import for objects that fail validation (default: `true` when `validate` is enabled).
     #[cfg(feature = "validate")]
     pub reject_invalid_objects: bool,
+    /// Most objects pages one ingest fetches. A collection with more pages
+    /// fails with [`TaxiiError::SyncLimitExceeded`] once this many are
+    /// imported. Default [`DEFAULT_MAX_PAGES_PER_SYNC`].
+    pub max_pages_per_sync: usize,
+    /// Most objects one ingest receives. A page that would take the total
+    /// past it fails with [`TaxiiError::SyncLimitExceeded`] before it is
+    /// imported. Default [`DEFAULT_MAX_OBJECTS_PER_SYNC`].
+    pub max_objects_per_sync: usize,
 }
 
-#[cfg(feature = "validate")]
 impl Default for IngestOptions {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "validate")]
             validator: None,
+            #[cfg(feature = "validate")]
             reject_invalid_objects: true,
+            max_pages_per_sync: DEFAULT_MAX_PAGES_PER_SYNC,
+            max_objects_per_sync: DEFAULT_MAX_OBJECTS_PER_SYNC,
         }
+    }
+}
+
+impl IngestOptions {
+    /// Fetch at most `pages` objects pages in one ingest.
+    pub fn max_pages_per_sync(mut self, pages: usize) -> Self {
+        self.max_pages_per_sync = pages;
+        self
+    }
+
+    /// Receive at most `objects` objects in one ingest.
+    pub fn max_objects_per_sync(mut self, objects: usize) -> Self {
+        self.max_objects_per_sync = objects;
+        self
     }
 }
 
@@ -49,10 +79,7 @@ impl IngestOptions {
     /// Skips the References phase (TAXII pages are not closed bundles). Unresolved refs are
     /// audited after all pages via [`ImportReport::unresolved_references`].
     pub fn producer_strict() -> Self {
-        Self {
-            validator: Some(Validator::producer_strict()),
-            reject_invalid_objects: true,
-        }
+        Self::with_validator(Validator::producer_strict())
     }
 
     /// Validate each object with [`Validator::interop_strict`] at zero leniency.
@@ -62,17 +89,14 @@ impl IngestOptions {
     /// outbound refs fail closed). Not for paginated collection ingest — use
     /// [`Self::producer_strict`].
     pub fn interop_strict() -> Self {
-        Self {
-            validator: Some(Validator::interop_strict()),
-            reject_invalid_objects: true,
-        }
+        Self::with_validator(Validator::interop_strict())
     }
 
     /// Attach a custom validator profile.
     pub fn with_validator(validator: Validator) -> Self {
         Self {
             validator: Some(validator),
-            reject_invalid_objects: true,
+            ..Self::default()
         }
     }
 
@@ -149,6 +173,12 @@ pub enum IngestError {
 /// bounded by page size. After the full collection is imported, references are audited once
 /// against the store.
 ///
+/// An ingest fetches at most [`IngestOptions::max_pages_per_sync`] pages and
+/// receives at most [`IngestOptions::max_objects_per_sync`] objects; past
+/// either it fails with [`TaxiiError::SyncLimitExceeded`], keeping the pages
+/// already imported. A page with more than twice the filter's `limit`
+/// objects fails with [`TaxiiError::OversizedPage`].
+///
 /// Uses [`DEFAULT_INGEST_BUNDLE_ID`] as the conventional wrapper id when exporting the store
 /// with [`StixStore::export_bundle`]. For a custom id, call
 /// [`ingest_collection_with_bundle_id`].
@@ -188,12 +218,20 @@ pub async fn ingest_collection_with_bundle_id(
     let mut report = IngestReport::default();
     let mut ingested_ids = Vec::new();
     let mut page_index = 0usize;
+    let mut objects_received = 0usize;
     let mut server_cursor = false;
+    let limit_exceeded = || TaxiiError::SyncLimitExceeded {
+        max_pages: options.max_pages_per_sync,
+        max_objects: options.max_objects_per_sync,
+    };
 
     while !finished {
+        if page_index >= options.max_pages_per_sync {
+            return Err(limit_exceeded().into());
+        }
         let sent = filter.clone();
         match client
-            .fetch_objects_page(api_root_url, collection_id, &filter, server_cursor)
+            .fetch_objects_page(api_root_url, collection_id, &filter, server_cursor, true)
             .await
         {
             Ok((envelope, response)) => {
@@ -201,6 +239,10 @@ pub async fn ingest_collection_with_bundle_id(
                 let more = envelope.more;
                 let next = envelope.next.clone();
                 let page_empty = envelope.objects.is_empty();
+                objects_received = objects_received.saturating_add(envelope.objects.len());
+                if objects_received > options.max_objects_per_sync {
+                    return Err(limit_exceeded().into());
+                }
                 import_page(
                     store,
                     envelope,
@@ -286,6 +328,8 @@ fn merge_import_report(into: &mut ImportReport, page: ImportReport) {
     into.objects_added += page.objects_added;
     into.objects_updated += page.objects_updated;
     into.objects_deduplicated += page.objects_deduplicated;
+    into.versions_dropped += page.versions_dropped;
     into.fingerprint_conflicts
         .extend(page.fingerprint_conflicts);
+    into.marking_conflicts.extend(page.marking_conflicts);
 }

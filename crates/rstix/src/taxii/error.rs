@@ -220,6 +220,24 @@ pub enum TaxiiError {
         /// Configured object budget.
         max_objects: usize,
     },
+    /// An objects page held more than twice the `limit` the request asked for.
+    #[error("TAXII page has {count} objects, more than twice the requested limit of {limit}")]
+    OversizedPage {
+        /// Objects on the page.
+        count: usize,
+        /// `limit` the request sent.
+        limit: usize,
+    },
+    /// An ingest reached its page or object limit while the server still had more.
+    #[error(
+        "TAXII sync stopped at its limit of {max_pages} pages or {max_objects} objects while the collection had more"
+    )]
+    SyncLimitExceeded {
+        /// [`IngestOptions::max_pages_per_sync`](super::IngestOptions::max_pages_per_sync).
+        max_pages: usize,
+        /// [`IngestOptions::max_objects_per_sync`](super::IngestOptions::max_objects_per_sync).
+        max_objects: usize,
+    },
     /// A page did not advance `next` or `added_after`.
     #[error("TAXII pagination cursor did not advance")]
     RepeatedPaginationCursor,

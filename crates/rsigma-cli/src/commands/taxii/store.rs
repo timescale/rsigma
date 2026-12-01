@@ -60,7 +60,9 @@ struct ImportSummary {
     objects_added: usize,
     objects_updated: usize,
     objects_deduplicated: usize,
+    versions_dropped: usize,
     fingerprint_conflicts: usize,
+    marking_conflicts: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,7 +145,9 @@ pub fn cmd_taxii_store(args: TaxiiStoreArgs, ctx: OutputCtx) {
             objects_added: import_report.objects_added,
             objects_updated: import_report.objects_updated,
             objects_deduplicated: import_report.objects_deduplicated,
+            versions_dropped: import_report.versions_dropped,
             fingerprint_conflicts: import_report.fingerprint_conflicts.len(),
+            marking_conflicts: import_report.marking_conflicts.len(),
         },
         validation: ValidationSummary {
             objects_validated: validation.objects_validated,
@@ -162,6 +166,14 @@ pub fn cmd_taxii_store(args: TaxiiStoreArgs, ctx: OutputCtx) {
         StoreMetricRow::new(
             "objects_deduplicated",
             import_report.objects_deduplicated.to_string(),
+        ),
+        StoreMetricRow::new(
+            "versions_dropped",
+            import_report.versions_dropped.to_string(),
+        ),
+        StoreMetricRow::new(
+            "marking_conflicts",
+            import_report.marking_conflicts.len().to_string(),
         ),
         StoreMetricRow::new(
             "objects_validated",
@@ -187,6 +199,7 @@ pub fn cmd_taxii_store(args: TaxiiStoreArgs, ctx: OutputCtx) {
         }
     }
 
+    warn_marking_conflicts(&import_report.marking_conflicts);
     render_report(&ctx, &envelope, &rows);
 
     if args.strict && validation.objects_rejected > 0 {
@@ -203,14 +216,32 @@ pub(super) fn open_store(path: &Path, allow_custom: bool) -> FsStore {
                 eprintln!("failed to open store at {}: {err}", path.display());
                 process::exit(exit_code::CONFIG_ERROR);
             });
-    for skipped in store.load_report().skipped {
+    let report = store.load_report();
+    for skipped in &report.skipped {
         eprintln!(
             "warning: skipped store file {}: {}",
             skipped.path.display(),
             skipped.reason
         );
     }
+    if report.versions_dropped > 0 {
+        eprintln!(
+            "warning: left out {} stored versions past {} per object",
+            report.versions_dropped,
+            rstix::store::MAX_VERSIONS_PER_ID
+        );
+    }
+    warn_marking_conflicts(&report.marking_conflicts);
     store
+}
+
+/// Warn about each marking definition kept over a differing one with its id.
+pub(super) fn warn_marking_conflicts(ids: &[StixId]) {
+    for id in ids {
+        eprintln!(
+            "warning: kept the stored marking definition {id}; a different one with its id was not stored"
+        );
+    }
 }
 
 fn read_and_parse_bundle(
