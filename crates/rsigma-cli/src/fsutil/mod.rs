@@ -140,7 +140,8 @@ fn resolve_following(path: &Path, links: usize) -> Option<PathBuf> {
 /// Why `path`, a file a project config names for rsigma to write, may not be
 /// written inside `root`, or `None` when it may. The path is refused when it
 /// resolves outside `root`, when any directory or file name on the way down
-/// from `root` is version-control metadata (`.git`, `.hg`, `.svn`), or when
+/// from `root` is version-control metadata (see
+/// [`project_files::VCS_NAMES`]), or when
 /// it lies inside the repository a `.git` file points at (`gitdir:`, used by
 /// worktrees and submodules).
 pub(crate) fn project_write_refusal(path: &Path, root: &Path) -> Option<String> {

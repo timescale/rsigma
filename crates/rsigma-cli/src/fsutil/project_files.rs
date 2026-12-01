@@ -9,10 +9,26 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-/// Directory names that hold version-control metadata.
-const VCS_DIRS: [&str; 3] = [".git", ".hg", ".svn"];
+/// Names of the directories and files that hold version-control metadata
+/// (Git, Mercurial, Subversion, Jujutsu, Sapling, Bazaar, Darcs, Pijul,
+/// Fossil, and CVS). Fossil keeps its checkout state in the files
+/// `.fslckout` and `_FOSSIL_`.
+pub(crate) const VCS_NAMES: [&str; 11] = [
+    ".git",
+    ".hg",
+    ".svn",
+    ".jj",
+    ".sl",
+    ".bzr",
+    "_darcs",
+    ".pijul",
+    ".fslckout",
+    "_FOSSIL_",
+    "CVS",
+];
 
-/// Whether a path component names version-control metadata.
+/// Whether a path component, a directory or a file, names version-control
+/// metadata.
 ///
 /// The comparison ignores ASCII case, as case-insensitive filesystems do.
 /// Windows also opens `.git.`, `.git ` and `.git::$INDEX_ALLOCATION` as the
@@ -22,7 +38,7 @@ pub(crate) fn is_vcs_name(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     let name = name.split(':').next().unwrap_or_default();
     let name = name.trim_end_matches(['.', ' ']);
-    VCS_DIRS.iter().any(|vcs| name.eq_ignore_ascii_case(vcs))
+    VCS_NAMES.iter().any(|vcs| name.eq_ignore_ascii_case(vcs))
 }
 
 /// The directory a `.git` file names on its first line (`gitdir: <path>`),
@@ -279,10 +295,29 @@ mod tests {
             ".git.",
             ".git ",
             ".git::$INDEX_ALLOCATION",
+            ".jj",
+            ".sl",
+            ".BZR",
+            "_darcs",
+            ".pijul",
+            ".fslckout",
+            "_FOSSIL_",
+            "CVS",
+            "cvs.",
         ] {
             assert!(is_vcs_name(OsStr::new(name)), "{name}");
         }
-        for name in ["git", ".github", ".gitignore", "x.git", ".", ".."] {
+        for name in [
+            "git",
+            ".github",
+            ".gitignore",
+            "x.git",
+            ".",
+            "..",
+            ".jjx",
+            "darcs",
+            "_FOSSIL",
+        ] {
             assert!(!is_vcs_name(OsStr::new(name)), "{name}");
         }
     }

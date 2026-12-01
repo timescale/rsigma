@@ -532,11 +532,11 @@ fn validate_reports_semantic_errors_by_config_path() {
         ),
         (
             "convert.groups.b",
-            "convert groups 'a' and 'b' both write ./build/a.sql",
+            "convert groups 'a' and 'b' write the same file ./build/a.sql",
         ),
         (
             "convert.groups.c",
-            "convert groups 'a' and 'c' both write build/a.sql.manifest.json",
+            "convert groups 'a' and 'c' write the same file build/a.sql.manifest.json",
         ),
     ];
     assert_eq!(

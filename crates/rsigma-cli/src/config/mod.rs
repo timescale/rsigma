@@ -276,11 +276,13 @@ fn walk_up(
     }
 }
 
-/// Whether `dir` is the root of a checkout: it holds `.git` (a directory, or
-/// the file a worktree or submodule has), `.hg`, or `.svn`. Configuration
-/// above it belongs to whatever contains the checkout, not to the project.
+/// Whether `dir` is the root of a checkout: it holds version-control
+/// metadata (see [`crate::fsutil::project_files::VCS_NAMES`]), such as
+/// `.git` (a directory, or the file a worktree or submodule has) or Fossil's
+/// `.fslckout` file. Configuration above it belongs to whatever contains the
+/// checkout, not to the project.
 pub(crate) fn is_repository_root(dir: &Path) -> bool {
-    [".git", ".hg", ".svn"]
+    crate::fsutil::project_files::VCS_NAMES
         .iter()
         .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
 }
@@ -1826,6 +1828,82 @@ daemon:
     }
 
     #[test]
+    fn project_outputs_in_every_vcs_directory_are_ignored() {
+        const VCS: [&str; 11] = [
+            ".git",
+            ".hg",
+            ".svn",
+            ".jj",
+            ".sl",
+            ".bzr",
+            "_darcs",
+            ".pijul",
+            ".fslckout",
+            "_FOSSIL_",
+            "CVS",
+        ];
+        const KEYS: [(&str, &str); 6] = [
+            ("eval.output", "eval:\n  output: '{t}'\n"),
+            ("backtest.findings", "backtest:\n  findings: '{t}'\n"),
+            ("scorecard.report", "scorecard:\n  report: '{t}'\n"),
+            (
+                "convert.groups.g.output",
+                "convert:\n  groups:\n    g:\n      ruleset: r\n      target: test\n      output: '{t}'\n",
+            ),
+            (
+                "convert.defaults.output",
+                "convert:\n  defaults:\n    output: '{t}'\n",
+            ),
+            (
+                "rulesets.r.output",
+                "rulesets:\n  r:\n    sources: [rules]\n    output: '{t}'\n",
+            ),
+        ];
+        for vcs in VCS {
+            for existing in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let metadata = dir.path().join(vcs);
+                if existing {
+                    if matches!(vcs, ".fslckout" | "_FOSSIL_") {
+                        std::fs::write(&metadata, "").unwrap();
+                    } else {
+                        std::fs::create_dir(&metadata).unwrap();
+                    }
+                }
+                let targets = [metadata.clone(), metadata.join("out.txt")];
+                for (key, template) in KEYS {
+                    for target in &targets {
+                        let body = template.replace("{t}", &target.display().to_string());
+                        let path = write_config(dir.path(), "rsigma.yaml", &body);
+                        let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
+                        let keys: Vec<&str> = loaded
+                            .ignored_keys
+                            .iter()
+                            .map(|(_, k)| k.as_str())
+                            .collect();
+                        assert_eq!(keys, [key], "{} (exists: {existing})", target.display());
+                        let config = loaded.config;
+                        let kept = config.eval.and_then(|e| e.output).is_some()
+                            || config.backtest.and_then(|b| b.findings).is_some()
+                            || config.scorecard.and_then(|s| s.report).is_some()
+                            || config.rulesets.is_some_and(|r| r["r"].output.is_some())
+                            || config.convert.is_some_and(|c| {
+                                c.defaults.and_then(|d| d.output).is_some()
+                                    || c.groups.is_some_and(|g| g["g"].output.is_some())
+                            });
+                        assert!(!kept, "{key} = {}", target.display());
+                    }
+                }
+                let entries: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(entries.len(), 1 + usize::from(existing), "{entries:?}");
+            }
+        }
+    }
+
+    #[test]
     fn project_outputs_inside_a_gitdir_target_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("checkout/meta/hooks")).unwrap();
@@ -2208,10 +2286,17 @@ daemon:
             find_rsigmarc(&cwd, None, &probe),
             Some(dir.path().join(".rsigmarc"))
         );
-        for marker in [".git", ".hg", ".svn"] {
+        for marker in [
+            ".git", ".hg", ".svn", ".jj", ".sl", ".bzr", "_darcs", ".pijul", "CVS",
+        ] {
             std::fs::create_dir(checkout.join(marker)).unwrap();
             assert_eq!(find_rsigmarc(&cwd, None, &probe), None, "{marker}");
             std::fs::remove_dir(checkout.join(marker)).unwrap();
+        }
+        for marker in [".fslckout", "_FOSSIL_"] {
+            std::fs::write(checkout.join(marker), "").unwrap();
+            assert_eq!(find_rsigmarc(&cwd, None, &probe), None, "{marker}");
+            std::fs::remove_file(checkout.join(marker)).unwrap();
         }
         std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(find_rsigmarc(&cwd, None, &probe), None);
