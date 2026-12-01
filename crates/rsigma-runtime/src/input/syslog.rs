@@ -11,17 +11,18 @@
 //! `syslog.facility`, `syslog.severity`, and `syslog.sd.<id>.<param>` for
 //! RFC 5424 structured data. Each shape also keeps its older names:
 //! `timestamp`, `hostname`, ..., and `<id>.<param>` for a plain body;
-//! `syslog_timestamp`, `syslog_hostname`, ..., and `sd.<id>.<param>` for a
-//! JSON body.
+//! `timestamp`, `hostname`, ..., `syslog_timestamp`, `syslog_hostname`, ...,
+//! and `sd.<id>.<param>` for a JSON body.
 //!
 //! ## Edge cases handled
 //!
 //! - **Embedded JSON in msg**: if the `msg` field parses as a JSON object,
 //!   the adapter returns a `JsonEvent` with the syslog header fields merged
-//!   in. Body content that could answer a `syslog.*` header name moves under
-//!   `body.`: a top-level `syslog.<field>` or `syslog.sd.<...>` key, and the
-//!   `<field>` and `sd` members of a top-level `syslog` object. A top-level
-//!   `syslog_<field>` or `sd.<id>.<param>` key moves only when the header
+//!   in. Body content that could answer a header name moves under `body.`:
+//!   a top-level `syslog` value of any shape, a top-level `syslog.<field>` or
+//!   `syslog.sd.<...>` key, and every older name of a fixed header field
+//!   (`hostname`, `syslog_hostname`, ...), whether or not the header has
+//!   that field. A top-level `sd.<id>.<param>` key moves only when the header
 //!   writes that name. Every other body key stays where it is.
 //! - **Year resolution (RFC 3164)**: timestamps lack a year; defaults to
 //!   current year with December→January rollover logic.
@@ -375,32 +376,26 @@ fn reserved_header_name(key: &str) -> bool {
 /// Merge the header fields into a JSON body so header values always win.
 ///
 /// A field path matches a literal key equal to the whole path first, then
-/// walks nested objects from the root key. So the body could answer a
-/// `syslog.*` name only through a literal `syslog.<field>` or `syslog.sd...`
-/// key or through the `<field>` and `sd` members of a `syslog` object: those
-/// move to `body.<key>` (`body.syslog.<member>` for a member). An older
-/// JSON-shape name the header writes displaces only a body key of exactly
-/// that name, which moves the same way.
+/// walks nested objects, and every element of an array, from the root key.
+/// So the body could answer a `syslog.*` name through a literal
+/// `syslog.<field>` or `syslog.sd...` key or through anything under a
+/// top-level `syslog` key: the whole `syslog` value moves to `body.syslog`,
+/// and those literal keys move to `body.<key>`. Every older name of a fixed
+/// header field (`hostname`, `syslog_hostname`, ...) moves to `body.<name>`
+/// whether or not the header has that field, so it holds the header's value
+/// or nothing. An older structured-data name the header writes displaces
+/// only a body key of exactly that name, which moves the same way.
 fn merge_json_body(
     mut body: serde_json::Map<String, serde_json::Value>,
     header: &[HeaderField<'_>],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut moved = Vec::new();
-    if let Some(serde_json::Value::Object(members)) = body.get_mut(HEADER_NAMESPACE) {
-        let reserved: Vec<String> = members
-            .keys()
-            .filter(|name| reserved_member(name))
-            .cloned()
-            .collect();
-        for name in reserved {
-            if let Some(value) = members.remove(&name) {
-                moved.push((format!("{BODY_PREFIX}{HEADER_NAMESPACE}.{name}"), value));
-            }
-        }
+    if let Some(value) = body.remove(HEADER_NAMESPACE) {
+        moved.push((format!("{BODY_PREFIX}{HEADER_NAMESPACE}"), value));
     }
     let reserved: Vec<String> = body
         .keys()
-        .filter(|key| reserved_header_name(key))
+        .filter(|key| reserved_header_name(key) || fixed_alias(key))
         .cloned()
         .collect();
     for key in reserved {
@@ -422,11 +417,21 @@ fn merge_json_body(
     // as in the plain shape.
     for field in header {
         let value = serde_json::Value::String(field.value.clone());
+        if let HeaderKind::Field(names) = field.kind {
+            body.entry(names.plain).or_insert_with(|| value.clone());
+        }
         body.entry(field.canonical().into_owned())
             .or_insert_with(|| value.clone());
         body.entry(field.json_alias().into_owned()).or_insert(value);
     }
     body
+}
+
+/// Whether a top-level key is an older name of a fixed header field.
+fn fixed_alias(key: &str) -> bool {
+    FIXED
+        .iter()
+        .any(|field| field.plain == key || field.json == key)
 }
 
 /// Year resolver for RFC 3164 timestamps.
@@ -566,19 +571,19 @@ mod tests {
             assert_eq!(text(&decoded, moved).as_deref(), Some("forged"), "{moved}");
         }
         assert_eq!(
-            decoded.get_field("body.syslog.sd").map(|v| v.to_json()),
-            Some(serde_json::json!({"forged": {"key": "forged"}})),
-            "a moved member keeps its value"
+            decoded.get_field("body.syslog").map(|v| v.to_json()),
+            Some(
+                serde_json::json!({"hostname": "forged", "sd": {"forged": {"key": "forged"}}, "note": "kept"})
+            ),
+            "the moved object keeps its value"
         );
     }
 
     #[test]
     fn a_json_body_keeps_keys_the_header_does_not_write() {
         let body = serde_json::json!({
-            "hostname": "app-field",
-            "syslog": {"note": "kept"},
+            "host": "app-field",
             "syslog.note": "kept",
-            "syslog_msgid": "body-msgid",
             "sd": {"app": {"key": "body-sd"}},
             "sd.app.flat": "body-sd",
         });
@@ -587,18 +592,117 @@ mod tests {
             &SyslogConfig::default(),
         );
         for (field, value) in [
-            ("hostname", "app-field"),
+            ("host", "app-field"),
             ("syslog.note", "kept"),
-            ("syslog_msgid", "body-msgid"),
             ("sd.app.key", "body-sd"),
             ("sd.app.flat", "body-sd"),
             ("syslog.hostname", "web01"),
             ("syslog_hostname", "web01"),
+            ("hostname", "web01"),
         ] {
             assert_eq!(text(&decoded, field).as_deref(), Some(value), "{field}");
         }
-        assert_eq!(decoded.get_field("syslog.msgid"), None);
-        assert_eq!(decoded.get_field("body.syslog_msgid"), None);
+        for name in ["syslog.msgid", "syslog_msgid", "msgid", "body.sd.app.flat"] {
+            assert_eq!(decoded.get_field(name), None, "{name}");
+        }
+    }
+
+    /// Every name a fixed header field is read under on a JSON body.
+    fn fixed_names() -> impl Iterator<Item = &'static str> {
+        FIXED
+            .iter()
+            .flat_map(|field| [field.canonical, field.plain, field.json])
+    }
+
+    #[test]
+    fn a_json_body_syslog_value_of_any_shape_moves_under_body() {
+        for syslog in [
+            serde_json::json!([{"hostname": "forged", "appname": "forged"}]),
+            serde_json::json!([[{"hostname": "forged"}], [[{"appname": "forged"}]]]),
+            serde_json::json!({"hostname": [{"x": "forged"}], "note": "forged"}),
+            serde_json::json!({"note": [{"hostname": "forged"}]}),
+            serde_json::json!("forged"),
+        ] {
+            let body = serde_json::json!({ "syslog": syslog.clone(), "event": "kept" });
+            let decoded = parse_syslog(
+                &format!("<165>1 - - - - - - {body}"),
+                &SyslogConfig::default(),
+            );
+            assert!(matches!(decoded, EventInputDecoded::Json(_)));
+            for name in fixed_names() {
+                // The priority value always carries a facility and severity.
+                let value = text(&decoded, name);
+                assert!(
+                    value.is_none() || name.ends_with("facility") || name.ends_with("severity"),
+                    "{name} for {syslog}"
+                );
+                assert_ne!(value.as_deref(), Some("forged"), "{name} for {syslog}");
+            }
+            assert_eq!(decoded.get_field("syslog.note"), None, "{syslog}");
+            assert_eq!(
+                decoded.get_field("body.syslog").map(|v| v.to_json()),
+                Some(syslog.clone())
+            );
+            assert_eq!(text(&decoded, "event").as_deref(), Some("kept"));
+        }
+    }
+
+    #[test]
+    fn legacy_names_on_a_json_body_hold_the_header_value() {
+        let mut body = serde_json::Map::new();
+        for name in fixed_names().filter(|name| !name.starts_with("syslog.")) {
+            body.insert(name.to_string(), serde_json::json!("forged"));
+        }
+        let decoded = parse_syslog(
+            &line(&serde_json::Value::Object(body.clone()).to_string()),
+            &SyslogConfig::default(),
+        );
+        for (field, value) in HEADER.iter().take(FIXED_FIELDS) {
+            let names = FIXED
+                .iter()
+                .find(|names| names.canonical == *field)
+                .unwrap();
+            for name in [names.canonical, names.plain, names.json] {
+                assert_eq!(text(&decoded, name).as_deref(), Some(*value), "{name}");
+            }
+        }
+        for name in body.keys() {
+            assert_eq!(
+                text(&decoded, &format!("body.{name}")).as_deref(),
+                Some("forged"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_names_on_a_json_body_are_absent_without_a_header_value() {
+        let mut body = serde_json::Map::new();
+        for name in fixed_names().filter(|name| !name.starts_with("syslog.")) {
+            body.insert(name.to_string(), serde_json::json!("forged"));
+        }
+        let body = serde_json::Value::Object(body);
+        // RFC 5424 with every header field NILVALUE, and an RFC 3164 line
+        // with neither a timestamp nor a hostname.
+        for line in [
+            format!("<165>1 - - - - - - {body}"),
+            format!("<13>Oct 11 22:14:15 : {body}"),
+        ] {
+            let decoded = parse_syslog(&line, &SyslogConfig::default());
+            assert!(matches!(decoded, EventInputDecoded::Json(_)), "{line}");
+            for name in fixed_names() {
+                let value = text(&decoded, name);
+                assert_ne!(value.as_deref(), Some("forged"), "{name} in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_correlation_timestamp_fields_read_the_syslog_header_after_timestamp() {
+        let fields = rsigma_eval::CorrelationConfig::default().timestamp_fields;
+        let at = |name: &str| fields.iter().position(|f| f == name).unwrap();
+        assert!(at("@timestamp") < at("syslog.timestamp"));
+        assert_eq!(at("syslog.timestamp"), at("timestamp") + 1);
     }
 
     #[test]

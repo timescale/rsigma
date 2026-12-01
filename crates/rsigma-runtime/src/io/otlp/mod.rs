@@ -2,7 +2,8 @@ mod convert;
 mod sink;
 
 pub use convert::{
-    LogRecordConverter, OtlpLimits, RejectedRecords, count_log_records, count_log_records_json,
+    LogRecordConverter, OtlpLimits, RejectedRecords, RequestCounts, count_log_records,
+    count_log_records_json, count_request, count_request_json, element_count,
     evaluation_results_to_logs_request, log_record_count, logs_request_to_raw_events,
     logs_request_to_raw_events_for,
 };

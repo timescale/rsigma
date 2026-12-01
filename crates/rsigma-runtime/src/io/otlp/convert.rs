@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use opentelemetry_proto::tonic::{
     collector::logs::v1::ExportLogsServiceRequest,
     common::v1::{AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, any_value},
@@ -55,52 +58,155 @@ impl RejectedRecords {
     }
 }
 
+/// Log records and repeated elements counted in an encoded
+/// `ExportLogsServiceRequest`.
+///
+/// An element is one item of a repeated field: a `ResourceLogs`, `ScopeLogs`,
+/// or `LogRecord`, a resource, scope, or record attribute, a resource entity
+/// reference or one of its keys, and every item of an array or key-value
+/// list value at any depth. Each one decodes into its own allocation however
+/// few bytes encode it, so the element count bounds what decoding a request
+/// costs beyond its size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestCounts {
+    /// Log records in the request.
+    pub records: usize,
+    /// Repeated elements in the request, log records included.
+    pub elements: usize,
+}
+
 /// Count the log records in an encoded `ExportLogsServiceRequest` without
 /// decoding it, so a request with too many can be refused before decoding
 /// allocates them all.
 ///
-/// Walks only the `resource_logs`, `scope_logs`, and `log_records` framing.
-/// Returns `None` when that framing is malformed. For a request that decodes,
+/// Returns `None` when the framing is malformed. For a request that decodes,
 /// the count equals the number of decoded records.
 pub fn count_log_records(request: &[u8]) -> Option<usize> {
-    let mut count = 0usize;
-    for_each_message(request, 1, &mut |resource_logs| {
-        for_each_message(resource_logs, 2, &mut |scope_logs| {
-            for_each_message(scope_logs, 2, &mut |_| {
-                count += 1;
-                Some(())
-            })
-        })
-    })?;
-    Some(count)
+    count_request(request).map(|counts| counts.records)
 }
 
-/// Call `f` with the payload of every length-delimited occurrence of field
-/// `field` in one protobuf message, skipping every other field.
-fn for_each_message(
-    mut buf: &[u8],
-    field: u64,
-    f: &mut dyn FnMut(&[u8]) -> Option<()>,
-) -> Option<()> {
-    // Field numbers of the groups being skipped, innermost last.
-    let mut groups: Vec<u64> = Vec::new();
+/// Count the log records and repeated elements in an encoded
+/// `ExportLogsServiceRequest` without decoding it, so a request with too
+/// many can be refused before decoding allocates them all.
+///
+/// Walks only the message fields that lead to a repeated element and skips
+/// every other field. Returns `None` when that framing is malformed or nests
+/// deeper than decoding allows. For a request that decodes, the record count
+/// equals the number of decoded records and the element count is at least
+/// [`element_count`] of the decoded request.
+pub fn count_request(request: &[u8]) -> Option<RequestCounts> {
+    /// Deeper than prost's decode recursion limit, so a request this walk
+    /// gives up on does not decode either.
+    const MAX_DEPTH: usize = 128;
+
+    struct Frame<'a> {
+        kind: Wire,
+        buf: &'a [u8],
+        groups: Vec<u64>,
+    }
+
+    let mut counts = RequestCounts::default();
+    let mut stack = vec![Frame {
+        kind: Wire::Request,
+        buf: request,
+        groups: Vec::new(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some((number, payload)) = next_delimited(&mut frame.buf, &mut frame.groups)? else {
+            stack.pop();
+            continue;
+        };
+        let Some((child, element)) = frame.kind.field(number) else {
+            continue;
+        };
+        if element {
+            counts.elements = counts.elements.saturating_add(1);
+        }
+        if let Some(kind) = child {
+            if matches!(kind, Wire::LogRecord) {
+                counts.records = counts.records.saturating_add(1);
+            }
+            if stack.len() >= MAX_DEPTH {
+                return None;
+            }
+            stack.push(Frame {
+                kind,
+                buf: payload,
+                groups: Vec::new(),
+            });
+        }
+    }
+    Some(counts)
+}
+
+/// A message on the path from the request to a repeated element.
+#[derive(Clone, Copy)]
+enum Wire {
+    Request,
+    ResourceLogs,
+    Resource,
+    EntityRef,
+    ScopeLogs,
+    Scope,
+    LogRecord,
+    KeyValue,
+    AnyValue,
+    ArrayValue,
+    KeyValueList,
+}
+
+impl Wire {
+    /// What length-delimited field `number` of this message holds: the
+    /// message it decodes into (`None` for a string), and whether it is one
+    /// item of a repeated field. `None` for a field off every path.
+    fn field(self, number: u64) -> Option<(Option<Wire>, bool)> {
+        use Wire::*;
+        Some(match (self, number) {
+            (Request, 1) => (Some(ResourceLogs), true),
+            (ResourceLogs, 1) => (Some(Resource), false),
+            (ResourceLogs, 2) => (Some(ScopeLogs), true),
+            (Resource, 1) => (Some(KeyValue), true),
+            (Resource, 3) => (Some(EntityRef), true),
+            (EntityRef, 3 | 4) => (None, true),
+            (ScopeLogs, 1) => (Some(Scope), false),
+            (ScopeLogs, 2) => (Some(LogRecord), true),
+            (Scope, 3) => (Some(KeyValue), true),
+            (LogRecord, 5) => (Some(AnyValue), false),
+            (LogRecord, 6) => (Some(KeyValue), true),
+            (KeyValue, 2) => (Some(AnyValue), false),
+            (AnyValue, 5) => (Some(ArrayValue), false),
+            (AnyValue, 6) => (Some(KeyValueList), false),
+            (ArrayValue, 1) => (Some(AnyValue), true),
+            (KeyValueList, 1) => (Some(KeyValue), true),
+            _ => return None,
+        })
+    }
+}
+
+/// The next length-delimited field outside any group in one protobuf
+/// message, skipping every other field: `Some(Some((number, payload)))`,
+/// `Some(None)` at the end of the message, and `None` when it is malformed.
+fn next_delimited<'a>(
+    buf: &mut &'a [u8],
+    groups: &mut Vec<u64>,
+) -> Option<Option<(u64, &'a [u8])>> {
     while !buf.is_empty() {
-        let key = read_varint(&mut buf)?;
+        let key = read_varint(buf)?;
         let number = key >> 3;
         if number == 0 {
             return None;
         }
         match key & 7 {
             0 => {
-                read_varint(&mut buf)?;
+                read_varint(buf)?;
             }
-            1 => buf = buf.get(8..)?,
+            1 => *buf = buf.get(8..)?,
             2 => {
-                let len = usize::try_from(read_varint(&mut buf)?).ok()?;
+                let len = usize::try_from(read_varint(buf)?).ok()?;
                 let payload = buf.get(..len)?;
-                buf = &buf[len..];
-                if groups.is_empty() && number == field {
-                    f(payload)?;
+                *buf = &buf[len..];
+                if groups.is_empty() {
+                    return Some(Some((number, payload)));
                 }
             }
             3 => groups.push(number),
@@ -109,11 +215,11 @@ fn for_each_message(
                     return None;
                 }
             }
-            5 => buf = buf.get(4..)?,
+            5 => *buf = buf.get(4..)?,
             _ => return None,
         }
     }
-    groups.is_empty().then_some(())
+    groups.is_empty().then_some(None)
 }
 
 fn read_varint(buf: &mut &[u8]) -> Option<u64> {
@@ -127,6 +233,51 @@ fn read_varint(buf: &mut &[u8]) -> Option<u64> {
         }
     }
     None
+}
+
+/// The repeated elements in a decoded request, counted as
+/// [`RequestCounts::elements`] counts them.
+pub fn element_count(request: &ExportLogsServiceRequest) -> usize {
+    fn attributes<'a>(attrs: &'a [KeyValue], count: &mut usize, values: &mut Vec<&'a AnyValue>) {
+        *count = count.saturating_add(attrs.len());
+        values.extend(attrs.iter().filter_map(|kv| kv.value.as_ref()));
+    }
+
+    let mut count = 0usize;
+    let mut values: Vec<&AnyValue> = Vec::new();
+    for resource_logs in &request.resource_logs {
+        count = count.saturating_add(1 + resource_logs.scope_logs.len());
+        if let Some(resource) = &resource_logs.resource {
+            attributes(&resource.attributes, &mut count, &mut values);
+            for entity in &resource.entity_refs {
+                count =
+                    count.saturating_add(1 + entity.id_keys.len() + entity.description_keys.len());
+            }
+        }
+        for scope_logs in &resource_logs.scope_logs {
+            if let Some(scope) = &scope_logs.scope {
+                attributes(&scope.attributes, &mut count, &mut values);
+            }
+            count = count.saturating_add(scope_logs.log_records.len());
+            for record in &scope_logs.log_records {
+                values.extend(record.body.as_ref());
+                attributes(&record.attributes, &mut count, &mut values);
+            }
+        }
+    }
+    while let Some(value) = values.pop() {
+        match &value.value {
+            Some(any_value::Value::ArrayValue(array)) => {
+                count = count.saturating_add(array.values.len());
+                values.extend(&array.values);
+            }
+            Some(any_value::Value::KvlistValue(kvlist)) => {
+                attributes(&kvlist.values, &mut count, &mut values);
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Count the log records in an OTLP/JSON `ExportLogsServiceRequest` without
@@ -143,6 +294,70 @@ pub fn count_log_records_json(request: &[u8]) -> Option<usize> {
     let count = json_count::Level::Request.deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(count)
+}
+
+/// Count the log records and repeated elements in an OTLP/JSON
+/// `ExportLogsServiceRequest` without decoding it into records.
+///
+/// Records are counted as [`count_log_records_json`] counts them. Every item
+/// of every array in the body counts as an element, since a repeated field
+/// decodes only from an array; strings are skipped without being decoded or
+/// checked, as decoding skips the values of fields it ignores. Returns `None`
+/// when the body is not valid JSON. For a request that decodes, both counts
+/// are at least those of the decoded request.
+pub fn count_request_json(request: &[u8]) -> Option<RequestCounts> {
+    Some(RequestCounts {
+        records: count_log_records_json(request)?,
+        elements: json_array_items(request),
+    })
+}
+
+/// The items of every array in a JSON text, counted from its bytes: one for
+/// the first value in an array and one for each comma at its level.
+fn json_array_items(json: &[u8]) -> usize {
+    // Per open container: `Some(empty)` for an array, `None` for an object.
+    let mut open: Vec<Option<bool>> = Vec::new();
+    let mut count = 0usize;
+    let mut bytes = json.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\r' | b':' => continue,
+            b']' | b'}' => {
+                open.pop();
+                continue;
+            }
+            b',' => {
+                if let Some(Some(_)) = open.last() {
+                    count = count.saturating_add(1);
+                }
+                continue;
+            }
+            b'"' => {
+                while let Some(&byte) = bytes.next() {
+                    match byte {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(Some(empty)) = open.last_mut()
+            && *empty
+        {
+            count = count.saturating_add(1);
+            *empty = false;
+        }
+        match byte {
+            b'[' => open.push(Some(true)),
+            b'{' => open.push(None),
+            _ => {}
+        }
+    }
+    count
 }
 
 mod json_count {
@@ -374,7 +589,8 @@ pub fn log_record_count(request: &ExportLogsServiceRequest) -> usize {
 /// within [`OtlpLimits`].
 ///
 /// The resource attributes of each `ResourceLogs` are converted and measured
-/// once and copied into its events; when they alone are larger than
+/// once, a repeated key counted once with its last value, and copied into
+/// its events; when they alone are larger than
 /// [`OtlpLimits::max_record_bytes`], every record under them is rejected
 /// without building its event. Any other record whose event would be larger
 /// is rejected, mostly before its event is built. Every byte built, for
@@ -400,8 +616,9 @@ pub struct LogRecordConverter<'a> {
 /// The resource attributes of one `ResourceLogs`, converted once for all of
 /// its records.
 struct PreparedResource {
-    /// `resource.`-prefixed attributes, or `None` when they alone exceed the
-    /// per-record limit, so every record under them is rejected.
+    /// `resource.`-prefixed attributes, each key once, or `None` when they
+    /// alone exceed the per-record limit, so every record under them is
+    /// rejected.
     attributes: Option<Vec<(String, Value)>>,
     /// The bytes the attributes add to an event: exact once they are built,
     /// a lower bound when they were rejected without building them.
@@ -534,24 +751,38 @@ impl<'a> LogRecordConverter<'a> {
             .as_ref()
             .map(|r| &r.attributes[..])
             .unwrap_or_default();
-        let estimate = attributes_len(attrs, "resource.".len());
+        // A repeated key keeps its first position and its last value, as
+        // inserting each copy into the event would.
+        let mut distinct: Vec<(&str, &AnyValue)> = Vec::new();
+        let mut positions: HashMap<&str, usize> = HashMap::new();
+        for kv in attrs {
+            if let Some(v) = &kv.value {
+                match positions.entry(kv.key.as_str()) {
+                    Entry::Occupied(slot) => distinct[*slot.get()].1 = v,
+                    Entry::Vacant(slot) => {
+                        slot.insert(distinct.len());
+                        distinct.push((kv.key.as_str(), v));
+                    }
+                }
+            }
+        }
+        let estimate = distinct.iter().fold(0usize, |len, (key, value)| {
+            len.saturating_add("resource.".len() + key.len() + 4 + any_value_len(value))
+        });
         if estimate > self.limits.max_record_bytes {
             return PreparedResource {
                 attributes: None,
                 bytes: estimate,
             };
         }
-        let mut attributes = Vec::with_capacity(attrs.len());
-        let mut bytes = 0usize;
-        for kv in attrs {
-            if let Some(v) = &kv.value {
-                let key = format!("resource.{}", kv.key);
-                let value = any_value_to_json(v);
-                // `"key":value,`
-                bytes = bytes.saturating_add(json_len(&key) + json_len(&value) + 2);
-                attributes.push((key, value));
-            }
-        }
+        let attributes: Vec<(String, Value)> = distinct
+            .into_iter()
+            .map(|(key, value)| (format!("resource.{key}"), any_value_to_json(value)))
+            .collect();
+        // `"key":value,`
+        let bytes = attributes.iter().fold(0usize, |bytes, (key, value)| {
+            bytes.saturating_add(json_len(key) + json_len(value) + 2)
+        });
         self.spent_bytes = self.spent_bytes.saturating_add(bytes);
         PreparedResource {
             attributes: (bytes <= self.limits.max_record_bytes).then_some(attributes),
@@ -591,18 +822,17 @@ fn record_len(record: &LogRecord, scope: Option<&InstrumentationScope>) -> usize
         len = len.saturating_add(any_value_len(body) + "\"body\":,".len());
     }
     len += record.trace_id.len() * 2 + record.span_id.len() * 2;
-    len = len.saturating_add(attributes_len(&record.attributes, 0));
+    len = len.saturating_add(attributes_len(&record.attributes));
     if let Some(scope) = scope {
         len += scope.name.len() + scope.version.len();
     }
     len
 }
 
-/// A lower bound on the bytes `"key":value,` pairs add to an event, with
-/// `prefix` extra bytes on every key.
-fn attributes_len(attrs: &[KeyValue], prefix: usize) -> usize {
+/// A lower bound on the bytes `"key":value,` pairs add to an event.
+fn attributes_len(attrs: &[KeyValue]) -> usize {
     attrs.iter().fold(0usize, |len, kv| match &kv.value {
-        Some(v) => len.saturating_add(prefix + kv.key.len() + 4 + any_value_len(v)),
+        Some(v) => len.saturating_add(kv.key.len() + 4 + any_value_len(v)),
         None => len,
     })
 }
@@ -618,7 +848,7 @@ fn any_value_len(value: &AnyValue) -> usize {
             .iter()
             .fold(2usize, |len, v| len.saturating_add(any_value_len(v) + 1)),
         Some(any_value::Value::KvlistValue(kvlist)) => {
-            attributes_len(&kvlist.values, 0).saturating_add(2)
+            attributes_len(&kvlist.values).saturating_add(2)
         }
         Some(any_value::Value::BytesValue(bytes)) => bytes.len() * 2 + 2,
         Some(any_value::Value::StringValueStrindex(_)) | None => 4,
@@ -682,13 +912,12 @@ fn log_record_to_json(
 
     // Body map entries, then attributes, under their own names unless they
     // collide with a record, resource, or scope field.
-    let written = RecordKeys::of(&map);
     if let Some(any_value::Value::KvlistValue(kvlist)) =
         record.body.as_ref().and_then(|b| b.value.as_ref())
     {
-        insert_content(&mut map, &kvlist.values, written);
+        insert_content(&mut map, &kvlist.values);
     }
-    insert_content(&mut map, &record.attributes, written);
+    insert_content(&mut map, &record.attributes);
 
     // Resource attributes (prefixed with "resource.")
     for (key, value) in resource_attrs {
@@ -713,6 +942,7 @@ fn log_record_to_json(
 
 /// Record fields a body map or attribute key can collide with, and
 /// `@timestamp`, which the correlation engine reads before `timestamp`.
+/// They are reserved whether or not the record writes them.
 const RECORD_KEYS: [&str; 8] = [
     "timestamp",
     "observed_timestamp",
@@ -727,20 +957,6 @@ const RECORD_KEYS: [&str; 8] = [
 /// Prefix for a body or attribute key that would otherwise collide with a
 /// field the record, its resource, or its scope writes.
 const CONTENT_PREFIX: &str = "attr.";
-
-/// Which of [`RECORD_KEYS`] the record writes.
-#[derive(Clone, Copy)]
-struct RecordKeys([bool; RECORD_KEYS.len()]);
-
-impl RecordKeys {
-    /// The record keys in `map`, before any content is added. `@timestamp`
-    /// counts as written with `timestamp`, since it would shadow it.
-    fn of(map: &Map<String, Value>) -> Self {
-        let mut written = RECORD_KEYS.map(|key| map.contains_key(key));
-        written[RECORD_KEYS.len() - 1] = written[0];
-        RecordKeys(written)
-    }
-}
 
 /// Whether `value`, under a top-level key, can answer a path below that key:
 /// a field path walks maps and every element of an array.
@@ -760,17 +976,17 @@ fn has_members(value: &AnyValue, member: &dyn Fn(&str) -> bool) -> bool {
 /// its resource, or its scope writes, and so moves under `attr.`:
 ///
 /// - a record field (`timestamp`, `observed_timestamp`, `severity_number`,
-///   `severity_text`, `trace_id`, `span_id`, `body`) the record writes, and
-///   `@timestamp` when the record writes `timestamp`;
+///   `severity_text`, `trace_id`, `span_id`, `body`) or `@timestamp`, even
+///   when the record leaves that field unset;
 /// - any `resource.<x>` key, and a `resource` map (or an array holding one),
 ///   since resource attributes may have any name;
 /// - `scope.name` and `scope.version`, and a `scope` map with a `name` or
 ///   `version` member (or an array holding one).
 ///
 /// Every other key keeps its name, `resource` and `scope` scalars included.
-fn collides(key: &str, value: &AnyValue, written: RecordKeys) -> bool {
-    if let Some(i) = RECORD_KEYS.iter().position(|k| *k == key) {
-        return written.0[i];
+fn collides(key: &str, value: &AnyValue) -> bool {
+    if RECORD_KEYS.contains(&key) {
+        return true;
     }
     match key {
         "resource" => has_members(value, &|_| true),
@@ -782,10 +998,10 @@ fn collides(key: &str, value: &AnyValue, written: RecordKeys) -> bool {
 
 /// Insert body map entries or attributes, moving colliding keys under
 /// `attr.`.
-fn insert_content(map: &mut Map<String, Value>, entries: &[KeyValue], written: RecordKeys) {
+fn insert_content(map: &mut Map<String, Value>, entries: &[KeyValue]) {
     for kv in entries {
         if let Some(v) = &kv.value {
-            let key = if collides(&kv.key, v, written) {
+            let key = if collides(&kv.key, v) {
                 format!("{CONTENT_PREFIX}{}", kv.key)
             } else {
                 kv.key.clone()
@@ -1208,9 +1424,8 @@ mod tests {
         }
         for key in RESERVED_CONTENT_KEYS {
             match key {
-                // The record's body is a map, so it writes no `body`, and a
-                // `resource` scalar cannot answer a resource attribute path.
-                "body" | "resource" => {
+                // A `resource` scalar cannot answer a resource attribute path.
+                "resource" => {
                     assert_eq!(json[key], format!("attr:{key}"), "{key}");
                     assert!(json.get(format!("attr.{key}")).is_none(), "{key}");
                 }
@@ -1286,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn content_keeps_names_the_record_does_not_write() {
+    fn content_keeps_names_that_no_field_writes() {
         let request = make_request(
             vec![],
             Some(InstrumentationScope {
@@ -1311,10 +1526,13 @@ mod tests {
         );
         let events = logs_request_to_raw_events(&request);
         let json: Value = serde_json::from_str(&events[0].payload).unwrap();
+        for key in ["trace_id", "timestamp", "@timestamp"] {
+            assert!(json.get(key).is_none(), "{key} is reserved for the record");
+        }
         for (key, value) in [
-            ("trace_id", "from-app"),
-            ("timestamp", "2024-01-01T00:00:00Z"),
-            ("@timestamp", "2024-01-01T00:00:00Z"),
+            ("attr.trace_id", "from-app"),
+            ("attr.timestamp", "2024-01-01T00:00:00Z"),
+            ("attr.@timestamp", "2024-01-01T00:00:00Z"),
             ("severity_text", "ERROR"),
             ("attr.severity_text", "forged"),
             ("body", "a line"),
@@ -1726,6 +1944,173 @@ mod tests {
         assert_eq!(count_log_records_json(b"{\"resourceLogs\":["), None);
     }
 
+    /// A request with an item in every repeated field the element count
+    /// covers.
+    fn every_repeated_field() -> ExportLogsServiceRequest {
+        use opentelemetry_proto::tonic::common::v1::EntityRef;
+
+        let nested = AnyValue {
+            value: Some(any_value::Value::ArrayValue(ArrayValue {
+                values: vec![
+                    int_val(1),
+                    AnyValue {
+                        value: Some(any_value::Value::KvlistValue(KeyValueList {
+                            values: vec![kv("a", string_val("x")), kv("b", bool_val(true))],
+                        })),
+                    },
+                ],
+            })),
+        };
+        ExportLogsServiceRequest {
+            resource_logs: vec![
+                ResourceLogs {
+                    resource: Some(Resource {
+                        attributes: vec![
+                            kv("host.name", string_val("h")),
+                            kv("deep", nested.clone()),
+                        ],
+                        entity_refs: vec![EntityRef {
+                            r#type: "host".into(),
+                            id_keys: vec!["host.id".into(), "host.name".into()],
+                            description_keys: vec!["host.arch".into()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    scope_logs: vec![
+                        ScopeLogs {
+                            scope: Some(InstrumentationScope {
+                                name: "s".into(),
+                                attributes: vec![kv("scope.attr", int_val(1))],
+                                ..Default::default()
+                            }),
+                            log_records: vec![
+                                LogRecord {
+                                    body: Some(nested.clone()),
+                                    attributes: vec![kv("k", nested)],
+                                    ..Default::default()
+                                },
+                                LogRecord::default(),
+                            ],
+                            ..Default::default()
+                        },
+                        ScopeLogs::default(),
+                    ],
+                    ..Default::default()
+                },
+                ResourceLogs::default(),
+            ],
+        }
+    }
+
+    #[test]
+    fn element_counts_match_the_decoded_request() {
+        use prost::Message;
+
+        let request = every_repeated_field();
+        // 2 ResourceLogs, 2 ScopeLogs, 2 records, 2 resource attributes,
+        // 1 entity reference with 3 keys, 1 scope attribute, 1 record
+        // attribute, and 4 items under each of the 3 nested values.
+        let expected = 2 + 2 + 2 + 2 + 4 + 1 + 1 + 3 * 4;
+        assert_eq!(element_count(&request), expected);
+        let counts = RequestCounts {
+            records: 2,
+            elements: expected,
+        };
+        assert_eq!(count_request(&request.encode_to_vec()), Some(counts));
+        let json = serde_json::to_vec(&request).unwrap();
+        let decoded: ExportLogsServiceRequest = serde_json::from_slice(&json).unwrap();
+        assert_eq!(element_count(&decoded), expected);
+        assert_eq!(count_request_json(&json), Some(counts));
+    }
+
+    #[test]
+    fn empty_resources_count_as_elements_before_decoding() {
+        use prost::Message;
+
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs::default(); 300_000],
+        };
+        let encoded = request.encode_to_vec();
+        assert!(encoded.len() <= 4 * 1024 * 1024);
+        let counts = count_request(&encoded).unwrap();
+        assert_eq!(counts.records, 0);
+        assert_eq!(counts.elements, 300_000);
+        let json = format!("{{\"resourceLogs\":[{}{{}}]}}", "{},".repeat(299_999));
+        assert!(json.len() <= 4 * 1024 * 1024);
+        assert_eq!(
+            count_request_json(json.as_bytes()).unwrap().elements,
+            300_000
+        );
+    }
+
+    #[test]
+    fn the_json_element_count_includes_arrays_it_skips() {
+        let body = br#"{"extra": [[1, 2], {"x": [3]}], "resourceLogs": [{"scopeLogs": [{"logRecords": [{"attributes": [{}, {}]}]}]}]}"#;
+        assert_eq!(
+            count_request_json(body),
+            Some(RequestCounts {
+                records: 1,
+                elements: 5 + 5,
+            })
+        );
+    }
+
+    #[test]
+    fn the_json_element_count_skips_strings_unchecked_as_decoding_does() {
+        // An ignored field may hold bytes that are not UTF-8, which decoding
+        // skips; brackets, commas, and escaped quotes inside strings are not
+        // structure.
+        let mut body = br#"{"resourceLogs":[{"scope\u009cogs":[{"l"#.to_vec();
+        body.extend_from_slice(&[0xfe, 0xff, 0xff, 0xf8]);
+        body.extend_from_slice(br#"og":[{},{},{}],"s":"[1,\"2\",[3]]"}]}]}"#);
+        let decoded: ExportLogsServiceRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(log_record_count(&decoded), 0);
+        assert_eq!(
+            count_request_json(&body),
+            Some(RequestCounts {
+                records: 0,
+                elements: 1 + 1 + 3,
+            })
+        );
+    }
+
+    #[test]
+    fn json_array_items_counts_every_item_once() {
+        for (json, items) in [
+            ("[]", 0),
+            ("[ ]", 0),
+            ("[1]", 1),
+            ("[1, 2, 3]", 3),
+            ("[true,false,null]", 3),
+            ("[[], [[]], {}]", 4),
+            (r#"{"a": [1, {"b": [2, 3]}], "c": "[,,]"}"#, 4),
+            (r#"["a\",b", "c"]"#, 2),
+            ("[-1.5e3, 0]", 2),
+        ] {
+            assert_eq!(json_array_items(json.as_bytes()), items, "{json}");
+        }
+    }
+
+    #[test]
+    fn the_protobuf_count_gives_up_past_the_decode_depth() {
+        use prost::Message;
+
+        let encode = |depth| {
+            make_request(
+                vec![],
+                None,
+                vec![LogRecord {
+                    attributes: vec![kv("deep", nested_array(depth))],
+                    ..Default::default()
+                }],
+            )
+            .encode_to_vec()
+        };
+        assert!(count_request(&encode(45)).is_some());
+        assert_eq!(count_request(&encode(200)), None);
+    }
+
     #[test]
     fn the_protobuf_count_skips_unknown_fields_and_groups() {
         use prost::Message;
@@ -1984,6 +2369,146 @@ mod tests {
             .map(|step| step.is_some())
             .collect();
         assert_eq!(steps, [true, false, true]);
+    }
+
+    /// The flattened event of one record whose body map holds `key`, with
+    /// the record's own fields left unset.
+    fn event_with_body_key(key: &str) -> Value {
+        let request = make_request(
+            vec![],
+            None,
+            vec![LogRecord {
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::KvlistValue(KeyValueList {
+                        values: vec![kv(key, string_val("from-body"))],
+                    })),
+                }),
+                ..Default::default()
+            }],
+        );
+        let events = logs_request_to_raw_events(&request);
+        serde_json::from_str(&events[0].payload).unwrap()
+    }
+
+    #[test]
+    fn unset_observed_timestamp_body_key_moves_to_attr() {
+        let json = event_with_body_key("observed_timestamp");
+        assert_eq!(json["attr.observed_timestamp"], "from-body");
+        assert!(json.get("observed_timestamp").is_none(), "{json}");
+    }
+
+    #[test]
+    fn unset_trace_id_body_key_moves_to_attr() {
+        let json = event_with_body_key("trace_id");
+        assert_eq!(json["attr.trace_id"], "from-body");
+        assert!(json.get("trace_id").is_none(), "{json}");
+    }
+
+    #[test]
+    fn unset_span_id_body_key_moves_to_attr() {
+        let json = event_with_body_key("span_id");
+        assert_eq!(json["attr.span_id"], "from-body");
+        assert!(json.get("span_id").is_none(), "{json}");
+    }
+
+    #[test]
+    fn unset_severity_text_body_key_moves_to_attr() {
+        let json = event_with_body_key("severity_text");
+        assert_eq!(json["attr.severity_text"], "from-body");
+        assert!(json.get("severity_text").is_none(), "{json}");
+    }
+
+    #[test]
+    fn every_record_key_is_reserved_when_the_record_leaves_it_unset() {
+        for key in RECORD_KEYS {
+            let json = event_with_body_key(key);
+            assert_eq!(json[format!("attr.{key}")], "from-body", "{key}");
+            assert!(json.get(key).is_none(), "{key}: {json}");
+        }
+    }
+
+    /// A request whose one resource repeats `service.name` `copies` times,
+    /// the last copy holding `last`, over `records` records.
+    fn repeated_resource_key(
+        copies: usize,
+        last: &str,
+        records_n: usize,
+    ) -> ExportLogsServiceRequest {
+        let mut attrs: Vec<KeyValue> = (0..copies.saturating_sub(1))
+            .map(|i| kv("service.name", string_val(&format!("copy-{i}"))))
+            .collect();
+        attrs.push(kv("service.name", string_val(last)));
+        make_request(attrs, None, records(records_n))
+    }
+
+    #[test]
+    fn duplicate_resource_keys_are_collapsed_once() {
+        let repeated = repeated_resource_key(1000, "svc", 1);
+        let single = repeated_resource_key(1, "svc", 1);
+        let mut converter = LogRecordConverter::new(&repeated, None, OtlpLimits::default());
+        let events: Vec<RawEvent> = converter.by_ref().collect();
+        let mut reference = LogRecordConverter::new(&single, None, OtlpLimits::default());
+        let expected: Vec<RawEvent> = reference.by_ref().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload, expected[0].payload);
+        let json: Value = serde_json::from_str(&events[0].payload).unwrap();
+        assert_eq!(json["resource.service.name"], "svc", "the last copy wins");
+        assert_eq!(
+            converter.spent_bytes(),
+            reference.spent_bytes(),
+            "the repeated key is charged once"
+        );
+    }
+
+    #[test]
+    fn duplicate_resource_keys_keep_the_first_position() {
+        let request = make_request(
+            vec![
+                kv("a", string_val("1")),
+                kv("b", string_val("2")),
+                kv("a", string_val("3")),
+            ],
+            None,
+            records(1),
+        );
+        let mut converter = LogRecordConverter::new(&request, None, OtlpLimits::default());
+        converter.next_record();
+        let prepared = converter.prepared.as_ref().unwrap();
+        let attributes = prepared.attributes.as_deref().unwrap();
+        assert_eq!(
+            attributes,
+            [
+                ("resource.a".to_string(), Value::from("3")),
+                ("resource.b".to_string(), Value::from("2")),
+            ]
+        );
+    }
+
+    #[test]
+    fn max_same_key_attrs_with_max_records_is_cut_by_budget() {
+        let limits = OtlpLimits::default();
+        // Enough small copies that, counted once each, they alone would pass
+        // the record limit, and a last copy large enough that the events of
+        // every record together pass the request budget.
+        let copies = limits.max_record_bytes / 16;
+        let last = "v".repeat(64 * 1024);
+        let request = repeated_resource_key(copies, &last, limits.max_records);
+        let mut converter = LogRecordConverter::new(&request, None, limits);
+        let mut accepted = 0u64;
+        for event in converter.by_ref() {
+            assert!(event.payload.len() < 2 * last.len());
+            accepted += 1;
+        }
+        let rejected = converter.rejected();
+        assert!(accepted > 0);
+        assert_eq!(rejected.too_large, 0, "{rejected:?}");
+        assert!(rejected.over_budget > 0, "{rejected:?}");
+        assert_eq!(accepted + rejected.over_budget, limits.max_records as u64);
+        assert!(
+            converter.spent_bytes() <= limits.max_request_bytes + limits.max_record_bytes,
+            "{} bytes built",
+            converter.spent_bytes()
+        );
     }
 
     #[test]

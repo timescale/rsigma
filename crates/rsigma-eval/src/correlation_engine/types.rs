@@ -233,6 +233,7 @@ impl Default for CorrelationConfig {
             timestamp_fields: vec![
                 "@timestamp".to_string(),
                 "timestamp".to_string(),
+                "syslog.timestamp".to_string(),
                 "EventTime".to_string(),
                 "TimeCreated".to_string(),
                 "eventTime".to_string(),
