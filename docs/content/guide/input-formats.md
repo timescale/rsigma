@@ -241,7 +241,7 @@ LogRecord fields are flattened into a JSON event:
 
 Key-value map bodies are flattened to top-level fields so a Sigma rule against `EventID` works against an OTLP log whose `body` is `{"EventID": 4625, ...}`.
 
-A body map key or attribute that collides with a field the record writes, with a resource attribute path, or with `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a resource or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "unreleased" }}
+A body map key or attribute that names a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`, even when the record leaves that field unset), a resource attribute path, or `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a record, resource, or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "unreleased" }}
 
 Build with `daemon-otlp`:
 

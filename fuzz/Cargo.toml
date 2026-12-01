@@ -14,6 +14,7 @@ rsigma-eval = { path = "../crates/rsigma-eval" }
 rsigma-convert = { path = "../crates/rsigma-convert" }
 rsigma-runtime = { path = "../crates/rsigma-runtime", features = ["logfmt", "cef", "otlp", "mmdb-enrich", "dns-enrich", "stix-source"] }
 prost = "0.14"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "with-serde"] }
 serde = "1"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

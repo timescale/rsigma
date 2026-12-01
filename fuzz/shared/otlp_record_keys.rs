@@ -1,8 +1,9 @@
 //! Shared by the OTLP fuzz targets: a flattened log record's metadata keys
 //! hold the record's, its resource's, and its scope's values, and the body
-//! and attributes can neither replace them nor answer a resource or scope
-//! path the record lacks.
+//! and attributes can neither replace them nor stand in for a record field,
+//! resource path, or scope path the record lacks.
 
+use opentelemetry_proto::tonic::common::v1::any_value;
 use rsigma_runtime::{ExportLogsServiceRequest, LogRecordConverter};
 use serde_json::Value;
 
@@ -68,19 +69,24 @@ pub fn settle_and_check(
                         "scope answers a scope path"
                     );
                 }
-                // A record field the record writes holds the record's value.
+                // A record field holds the record's value, and is absent
+                // when the record leaves it unset.
                 let expect = |key: &str, value: Option<Value>| {
-                    if let Some(value) = value {
-                        assert_eq!(map.get(key), Some(&value), "{key}");
-                    }
+                    assert_eq!(map.get(key), value.as_ref(), "{key}");
                 };
-                if record.time_unix_nano != 0 {
-                    assert!(map.contains_key("timestamp"));
-                    assert!(!map.contains_key("@timestamp"), "@timestamp shadows the record");
-                }
-                if record.observed_time_unix_nano != 0 {
-                    assert!(map.contains_key("observed_timestamp"));
-                }
+                assert_eq!(map.contains_key("timestamp"), record.time_unix_nano != 0);
+                assert!(
+                    !map.contains_key("@timestamp"),
+                    "@timestamp shadows the record"
+                );
+                assert_eq!(
+                    map.contains_key("observed_timestamp"),
+                    record.observed_time_unix_nano != 0
+                );
+                let plain_body = record.body.as_ref().is_some_and(|body| {
+                    !matches!(body.value, Some(any_value::Value::KvlistValue(_)) | None)
+                });
+                assert_eq!(map.contains_key("body"), plain_body, "body");
                 expect(
                     "severity_number",
                     (record.severity_number != 0).then(|| record.severity_number.into()),

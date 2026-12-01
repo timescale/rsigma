@@ -11,6 +11,9 @@
 //! - a request body that stalls for longer than the read timeout fails;
 //! - HTTP/2 connections are pinged so dead peers are dropped.
 //!
+//! Every request carries the peer address the listener reported as an
+//! [`axum::extract::ConnectInfo`] extension.
+//!
 //! Responses are not time-limited, so streaming endpoints keep working.
 
 use std::future::Future;
@@ -78,6 +81,7 @@ impl ServeLimits {
 pub async fn serve<L, F>(mut listener: L, router: Router, limits: ServeLimits, shutdown: F)
 where
     L: Listener,
+    L::Addr: Clone + Sync + 'static,
     F: Future<Output = ()> + Send,
 {
     let permits = Arc::new(Semaphore::new(limits.max_connections.max(1)));
@@ -105,14 +109,17 @@ where
                 Err(_) => break,
             },
         };
-        let (io, _addr) = tokio::select! {
+        let (io, addr) = tokio::select! {
             biased;
             () = &mut shutdown => break,
             conn = listener.accept() => conn,
         };
         let io = TokioIo::new(FirstReadDeadline::new(io, read_timeout));
         let service = TowerToHyperService::new(router.clone().map_request(
-            move |request: hyper::Request<Incoming>| {
+            move |mut request: hyper::Request<Incoming>| {
+                request
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(addr.clone()));
                 request.map(|body| TimeoutBody::new(read_timeout, body))
             },
         ));

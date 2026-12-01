@@ -237,12 +237,10 @@ struct AppState {
     /// Limits on how far one OTLP request may expand.
     #[cfg(feature = "daemon-otlp")]
     otlp_limits: rsigma_runtime::OtlpLimits,
-    /// Request slots shared by both OTLP transports.
+    /// Request slots and receive and decode budgets shared by both OTLP
+    /// transports.
     #[cfg(feature = "daemon-otlp")]
-    otlp_permits: Arc<tokio::sync::Semaphore>,
-    /// Bytes of OTLP bodies being received, shared by both transports.
-    #[cfg(feature = "daemon-otlp")]
-    otlp_receiving: Arc<tokio::sync::Semaphore>,
+    otlp_budgets: super::otlp::OtlpBudgets,
     /// The daemon-wide source registry for API endpoints.
     source_registry: Arc<rsigma_runtime::sources::registry::DaemonSourceRegistry>,
     /// Opt-in field observer. `Some` when the daemon was started with
@@ -1626,15 +1624,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         }));
     }
 
-    // One set of request slots for both OTLP transports.
+    // One set of request slots and budgets for both OTLP transports.
     #[cfg(feature = "daemon-otlp")]
-    let otlp_permits = Arc::new(tokio::sync::Semaphore::new(
-        super::otlp::MAX_CONCURRENT_REQUESTS,
-    ));
-    #[cfg(feature = "daemon-otlp")]
-    let otlp_receiving = Arc::new(tokio::sync::Semaphore::new(
-        super::otlp::MAX_RECEIVING_BYTES,
-    ));
+    let otlp_budgets = super::otlp::OtlpBudgets::new();
 
     let app_state = AppState {
         processor: processor.clone(),
@@ -1650,9 +1642,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         #[cfg(feature = "daemon-otlp")]
         otlp_limits: config.otlp_limits,
         #[cfg(feature = "daemon-otlp")]
-        otlp_permits: otlp_permits.clone(),
-        #[cfg(feature = "daemon-otlp")]
-        otlp_receiving: otlp_receiving.clone(),
+        otlp_budgets: otlp_budgets.clone(),
         source_registry,
         field_observer: field_observer.clone(),
         schema_observer: schema_observer.clone(),
@@ -1827,8 +1817,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 tenancy: config.tenancy.enabled,
             },
             config.api_auth.clone(),
-            otlp_permits,
-            otlp_receiving,
+            otlp_budgets,
         );
         tonic::service::Routes::from(app).add_service(grpc_service)
     };
@@ -6225,13 +6214,17 @@ async fn ingest_events(
 /// transparently decompressed. A request with more log records than
 /// `OtlpLimits::max_records` is refused, before it is decoded and again from
 /// the decoded request, and records rejected during conversion are reported
-/// as a partial success. Decoding runs on the blocking pool once the whole
-/// body has arrived; the request then waits up to `otlp::SLOT_WAIT` for one
-/// of the shared OTLP slots and is refused with 503 when none frees up.
+/// as a partial success. The body must arrive within
+/// `otlp::MAX_RECEIVE_TIME` (else 408) and within its peer's share of the
+/// receive budget. Decoding runs on the blocking pool once the whole body has
+/// arrived and a decode slot and decoded-bytes budget are free; the request
+/// then waits up to `otlp::SLOT_WAIT` for one of the shared OTLP slots and is
+/// refused with 503 when none frees up.
 #[cfg(feature = "daemon-otlp")]
 async fn otlp_http_logs(
     State(state): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
+    connect: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Response {
@@ -6277,8 +6270,13 @@ async fn otlp_http_logs(
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
+        let peer = super::otlp::peer_key(
+            identity.as_ref().map(|e| &e.0),
+            connect.map(|Extension(info)| info.0),
+        );
+        let budgets = &state.otlp_budgets;
         let (body, receiving) =
-            match super::otlp::read_body(body, content_length, &state.otlp_receiving).await {
+            match super::otlp::read_body(body, content_length, budgets, peer).await {
                 Ok(read) => read,
                 Err(refusal) => return otlp_body_refusal(&state.metrics, refusal),
             };
@@ -6287,34 +6285,15 @@ async fn otlp_http_logs(
             .get(axum::http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok())
             == Some("gzip");
-        let decode_metrics = state.metrics.clone();
-        #[allow(clippy::result_large_err)]
-        let decoded = tokio::task::spawn_blocking(move || {
-            decode_otlp_http(&body, gzip, is_proto, limits, &decode_metrics)
-        })
-        .await;
+        let decoded = otlp_decode_http(budgets, body, gzip, is_proto, limits, &state.metrics).await;
         drop(receiving);
-        let request = match decoded {
-            Ok(Ok(request)) => request,
-            Ok(Err(response)) => return response,
-            Err(e) => {
-                tracing::error!(error = %e, "OTLP decode task failed");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
+        let (request, decode) = match decoded {
+            Ok(decoded) => decoded,
+            Err(response) => return response,
         };
 
-        let Some(_slot) = super::otlp::acquire_slot(&state.otlp_permits).await else {
-            state
-                .metrics
-                .otlp_errors
-                .with_label_values(&["http", "busy"])
-                .inc();
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "1")],
-                Json(serde_json::json!({ "error": super::otlp::busy_message() })),
-            )
-                .into_response();
+        let Some(_slot) = super::otlp::acquire_slot(&budgets.permits).await else {
+            return otlp_busy(&state.metrics);
         };
 
         state
@@ -6346,6 +6325,7 @@ async fn otlp_http_logs(
             )
                 .into_response();
         };
+        drop(decode);
         tracing::debug!(record_count = forwarded.accepted, "OTLP logs ingested");
 
         let partial = super::otlp::partial_success(forwarded.rejected, &limits);
@@ -6380,6 +6360,61 @@ async fn otlp_http_logs(
     .await
 }
 
+/// The response to an OTLP/HTTP request refused because a slot or budget
+/// stayed busy.
+#[cfg(feature = "daemon-otlp")]
+fn otlp_busy(metrics: &Metrics) -> Response {
+    metrics
+        .otlp_errors
+        .with_label_values(&["http", "busy"])
+        .inc();
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        Json(serde_json::json!({ "error": super::otlp::busy_message() })),
+    )
+        .into_response()
+}
+
+/// Decode an OTLP/HTTP body on the blocking pool within a decode slot and
+/// the decoded-bytes budget, returning the request with the decoded bytes it
+/// holds, or the error response that refuses it.
+#[cfg(feature = "daemon-otlp")]
+async fn otlp_decode_http(
+    budgets: &super::otlp::OtlpBudgets,
+    body: prost::bytes::Bytes,
+    gzip: bool,
+    is_proto: bool,
+    limits: rsigma_runtime::OtlpLimits,
+    metrics: &Arc<Metrics>,
+) -> Result<
+    (
+        rsigma_runtime::ExportLogsServiceRequest,
+        super::otlp::DecodePermits,
+    ),
+    Response,
+> {
+    let Some(mut decode) = budgets.acquire_decode().await else {
+        return Err(otlp_busy(metrics));
+    };
+    let decode_metrics = metrics.clone();
+    let decode_budgets = budgets.clone();
+    #[allow(clippy::result_large_err)]
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_budgets.decode(|| decode_otlp_http(&body, gzip, is_proto, limits, &decode_metrics))
+    })
+    .await;
+    decode.decoded();
+    match decoded {
+        Ok(Ok(request)) => Ok((request, decode)),
+        Ok(Err(response)) => Err(response),
+        Err(e) => {
+            tracing::error!(error = %e, "OTLP decode task failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
 /// The response to an OTLP/HTTP body that was not read.
 #[cfg(feature = "daemon-otlp")]
 fn otlp_body_refusal(metrics: &Metrics, refusal: super::otlp::BodyRefusal) -> Response {
@@ -6407,6 +6442,14 @@ fn otlp_body_refusal(metrics: &Metrics, refusal: super::otlp::BodyRefusal) -> Re
             )
                 .into_response(),
         ),
+        BodyRefusal::Timeout => (
+            "receive_timeout",
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({ "error": super::otlp::receive_timeout_message() })),
+            )
+                .into_response(),
+        ),
         BodyRefusal::Read(error) => (
             "body_read",
             (
@@ -6425,8 +6468,10 @@ fn otlp_body_refusal(metrics: &Metrics, refusal: super::otlp::BodyRefusal) -> Re
 
 /// Decompress, count, and decode an OTLP/HTTP body, or the error response
 /// that refuses it. Refuses a request with more than
-/// `OtlpLimits::max_records` records before decoding it, and again after,
-/// so an encoding the count reads differently cannot slip past the limit.
+/// `OtlpLimits::max_records` records or more than
+/// `otlp::MAX_ELEMENTS_PER_REQUEST` repeated elements before decoding it,
+/// and again after, so an encoding the count reads differently cannot slip
+/// past either limit.
 #[cfg(feature = "daemon-otlp")]
 #[allow(clippy::result_large_err)]
 fn decode_otlp_http(
@@ -6450,6 +6495,16 @@ fn decode_otlp_http(
             serde_json::json!({
                 "error": super::otlp::too_many_records_message(records, limits.max_records),
                 "max_records": limits.max_records,
+            }),
+        )
+    };
+    let too_many_elements = |elements: usize| {
+        error(
+            "too_many_elements",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": super::otlp::too_many_elements_message(elements),
+                "max_elements": super::otlp::MAX_ELEMENTS_PER_REQUEST,
             }),
         )
     };
@@ -6482,14 +6537,17 @@ fn decode_otlp_http(
     };
 
     let counted = if is_proto {
-        rsigma_runtime::count_log_records(body)
+        rsigma_runtime::count_request(body)
     } else {
-        rsigma_runtime::count_log_records_json(body)
+        rsigma_runtime::count_request_json(body)
     };
-    if let Some(records) = counted
-        && records > limits.max_records
-    {
-        return Err(too_many(records));
+    if let Some(counts) = counted {
+        if counts.records > limits.max_records {
+            return Err(too_many(counts.records));
+        }
+        if counts.elements > super::otlp::MAX_ELEMENTS_PER_REQUEST {
+            return Err(too_many_elements(counts.elements));
+        }
     }
 
     let request = if is_proto {
@@ -6513,6 +6571,10 @@ fn decode_otlp_http(
     let records = rsigma_runtime::log_record_count(&request);
     if records > limits.max_records {
         return Err(too_many(records));
+    }
+    let elements = rsigma_runtime::element_count(&request);
+    if elements > super::otlp::MAX_ELEMENTS_PER_REQUEST {
+        return Err(too_many_elements(elements));
     }
     Ok(request)
 }
@@ -6727,6 +6789,108 @@ mod tests {
         fn corrupt_stream_is_io_error() {
             let err = otlp_gunzip_bounded(b"not gzip", 1024).unwrap_err();
             assert!(matches!(err, OtlpDecompressError::Io(_)));
+        }
+    }
+
+    #[cfg(feature = "daemon-otlp")]
+    mod otlp_http_decode {
+        use std::sync::Arc;
+
+        use axum::http::StatusCode;
+        use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
+        use prost::Message;
+
+        use super::super::{Metrics, decode_otlp_http, otlp_decode_http};
+        use crate::daemon::otlp::{MAX_CONCURRENT_DECODES, MAX_ELEMENTS_PER_REQUEST, OtlpBudgets};
+
+        fn empty_resources(n: usize) -> rsigma_runtime::ExportLogsServiceRequest {
+            rsigma_runtime::ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs::default(); n],
+            }
+        }
+
+        fn too_many_elements(metrics: &Metrics) -> u64 {
+            metrics
+                .otlp_errors
+                .with_label_values(&["http", "too_many_elements"])
+                .get()
+        }
+
+        #[test]
+        fn rejects_request_with_many_empty_resources() {
+            let protobuf = empty_resources(300_000).encode_to_vec();
+            let json = format!("{{\"resourceLogs\":[{}{{}}]}}", "{},".repeat(299_999));
+            for (body, is_proto) in [(protobuf, true), (json.into_bytes(), false)] {
+                assert!(body.len() <= crate::daemon::otlp::MAX_DECODED_BYTES);
+                let metrics = Metrics::new();
+                let refused = decode_otlp_http(
+                    &body,
+                    false,
+                    is_proto,
+                    rsigma_runtime::OtlpLimits::default(),
+                    &metrics,
+                )
+                .unwrap_err();
+                assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                assert_eq!(too_many_elements(&metrics), 1);
+                assert_eq!(
+                    metrics
+                        .otlp_errors
+                        .with_label_values(&["http", "decode"])
+                        .get(),
+                    0,
+                    "refused before it is decoded"
+                );
+            }
+        }
+
+        #[test]
+        fn a_body_within_the_element_limit_decodes() {
+            let body = empty_resources(MAX_ELEMENTS_PER_REQUEST).encode_to_vec();
+            let metrics = Metrics::new();
+            let request = decode_otlp_http(
+                &body,
+                false,
+                true,
+                rsigma_runtime::OtlpLimits::default(),
+                &metrics,
+            )
+            .unwrap();
+            assert_eq!(request.resource_logs.len(), MAX_ELEMENTS_PER_REQUEST);
+            assert_eq!(too_many_elements(&metrics), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decodes_are_bounded_by_decoding_semaphore() {
+            let budgets = OtlpBudgets::new();
+            budgets.stretch_decodes(50);
+            let metrics = Arc::new(Metrics::new());
+            let body = prost::bytes::Bytes::from(empty_resources(1).encode_to_vec());
+            let decodes: Vec<_> = (0..10)
+                .map(|_| {
+                    let (budgets, metrics, body) = (budgets.clone(), metrics.clone(), body.clone());
+                    tokio::spawn(async move {
+                        otlp_decode_http(
+                            &budgets,
+                            body,
+                            false,
+                            true,
+                            rsigma_runtime::OtlpLimits::default(),
+                            &metrics,
+                        )
+                        .await
+                        .map(|(request, _)| request.resource_logs.len())
+                    })
+                })
+                .collect();
+            for decode in decodes {
+                assert_eq!(decode.await.unwrap().ok(), Some(1));
+            }
+            let peak = budgets.peak_decodes();
+            assert!(
+                (1..=MAX_CONCURRENT_DECODES).contains(&peak),
+                "{peak} decodes ran at once"
+            );
         }
     }
 
