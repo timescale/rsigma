@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Project config files cannot unlock overwrites, reach network paths, or pick between two config files; servers refuse to start without the operator's config
+### Project config files cannot unlock overwrites, reach network paths, or pick between two config files; servers refuse to start without the operator's config (#849)
 
 A `backend build` manifest or a `ruleset build` lockfile in the checkout counted as proof that the files around it were an earlier build's output, so a repository could commit `src/main.rs.manifest.json` and have `backend build` replace `src/main.rs`, or commit a `ruleset.lock.json` and have `ruleset build` replace and delete any `.yml` file in that directory's `rules/`, `correlations/`, and `filters/`. Neither file is evidence any more. rsigma records the SHA-256 of every file it writes at a path a project file chose in an artifact registry in the user's state directory (`$XDG_STATE_HOME/rsigma/artifacts`, created private to the user), and both commands replace or remove an existing file only when its record still matches. Both check every file before touching any, so a refused build changes nothing, and a file that already holds what the build would write is recorded as it is. A committed output rebuilt in a fresh checkout, such as in CI, now needs the new `backend build --overwrite-untracked`, `ruleset build --force`, or `global.allow_project_overwrite: true` once; an explicit `--config` file is an operator layer and is not affected.
 
