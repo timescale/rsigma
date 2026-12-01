@@ -124,6 +124,8 @@ jobs:
             max_len: 65536
           - target: fuzz_alert_pipeline_snapshot
             max_len: 65536
+          - target: fuzz_risk_snapshot
+            max_len: 65536
           - target: fuzz_enrichers_config
             max_len: 65536
           - target: fuzz_command_argv

@@ -1,0 +1,1 @@
+{"version": 2, "entities": [{"entity_type": "user", "entity_value": "legacy", "last_seen": 1767225600, "contributions": [{"ts": 1767225590, "score": 30, "tactics": ["execution"], "rule": "r1"}]}]}

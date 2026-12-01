@@ -1,0 +1,1 @@
+{"matchers": [{"selector": "rule", "op": "=", "value": "r1"}, {"selector": "match.CommandLine", "op": "=~", "value": "x.*"}, {"selector": "match.User", "op": "!~", "value": "admin"}], "ends_at": "2026-01-01T01:00:00Z", "tenant": "tenant-a"}
