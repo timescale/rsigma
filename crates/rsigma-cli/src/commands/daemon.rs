@@ -30,6 +30,12 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
+    /// Start even when config discovery skipped the system or user config
+    /// file because another account could have written it. Without this
+    /// flag the daemon refuses to run without the operator's own settings.
+    #[arg(long = "allow-skipped-config")]
+    pub allow_skipped_config: bool,
+
     /// Path to a Sigma rule file or directory of rules.
     /// Required unless supplied via `daemon.rules` in the config file.
     #[arg(short, long)]
@@ -842,6 +848,11 @@ pub(crate) fn cmd_daemon(
         config::print_dry_run("daemon", &base);
         return;
     }
+    config::refuse_skipped_operator_config(
+        args.config.as_deref(),
+        args.allow_skipped_config,
+        "engine daemon",
+    );
     // Resolve the config-file-only tap / tail tuning keys (and the
     // `--enable-*` flags) before `base` is moved into `apply_daemon_config`.
     let tap = resolve_tap_settings(&base, args.enable_tap);
@@ -902,6 +913,7 @@ pub(crate) fn cmd_daemon(
     let DaemonArgs {
         config,
         dry_run: _,
+        allow_skipped_config: _,
         rules: rules_opt,
         rulesets: _,
         ruleset_entries,

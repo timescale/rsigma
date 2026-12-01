@@ -4755,6 +4755,7 @@ dependencies = [
  "flate2",
  "hashbrown 0.17.1",
  "ipnet",
+ "libc",
  "log",
  "proptest",
  "rand 0.10.4",

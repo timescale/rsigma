@@ -1,7 +1,6 @@
 //! Checks on files a project checkout supplies: version-control metadata,
-//! `gitdir:` pointers, the manifests and lockfiles that mark an earlier
-//! build's output, and the content of the result, findings, and report files
-//! earlier runs wrote.
+//! `gitdir:` pointers, and the content of the result, findings, and report
+//! files earlier runs wrote.
 //!
 //! Std and `serde_json` only, so the fuzz workspace includes this file by
 //! path.
@@ -9,10 +8,26 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-/// Directory names that hold version-control metadata.
-const VCS_DIRS: [&str; 3] = [".git", ".hg", ".svn"];
+/// Names of the directories and files that hold version-control metadata
+/// (Git, Mercurial, Subversion, Jujutsu, Sapling, Bazaar, Darcs, Pijul,
+/// Fossil, and CVS). Fossil keeps its checkout state in the files
+/// `.fslckout` and `_FOSSIL_`.
+pub(crate) const VCS_NAMES: [&str; 11] = [
+    ".git",
+    ".hg",
+    ".svn",
+    ".jj",
+    ".sl",
+    ".bzr",
+    "_darcs",
+    ".pijul",
+    ".fslckout",
+    "_FOSSIL_",
+    "CVS",
+];
 
-/// Whether a path component names version-control metadata.
+/// Whether a path component, a directory or a file, names version-control
+/// metadata.
 ///
 /// The comparison ignores ASCII case, as case-insensitive filesystems do.
 /// Windows also opens `.git.`, `.git ` and `.git::$INDEX_ALLOCATION` as the
@@ -22,7 +37,7 @@ pub(crate) fn is_vcs_name(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     let name = name.split(':').next().unwrap_or_default();
     let name = name.trim_end_matches(['.', ' ']);
-    VCS_DIRS.iter().any(|vcs| name.eq_ignore_ascii_case(vcs))
+    VCS_NAMES.iter().any(|vcs| name.eq_ignore_ascii_case(vcs))
 }
 
 /// The directory a `.git` file names on its first line (`gitdir: <path>`),
@@ -32,43 +47,6 @@ pub(crate) fn parse_gitdir_pointer(contents: &[u8]) -> Option<PathBuf> {
     let line = std::str::from_utf8(line).ok()?;
     let target = line.strip_prefix("gitdir:")?.trim();
     (!target.is_empty()).then(|| PathBuf::from(target))
-}
-
-/// Whether `contents` is a manifest `backend build` wrote: a JSON object with
-/// a numeric `manifest_version`, a string `group` and `output`, and a `rules`
-/// list. The file next to one is an earlier build's query output, whichever
-/// group or path produced it.
-pub(crate) fn is_manifest(contents: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(contents) else {
-        return false;
-    };
-    value
-        .get("manifest_version")
-        .is_some_and(serde_json::Value::is_u64)
-        && value.get("group").is_some_and(serde_json::Value::is_string)
-        && value
-            .get("output")
-            .is_some_and(serde_json::Value::is_string)
-        && value.get("rules").is_some_and(serde_json::Value::is_array)
-}
-
-/// Whether `contents` is a lockfile `ruleset build` wrote: a JSON object with
-/// a numeric `lock_version`, a string `ruleset`, and a `documents` list. The
-/// directory holding one is an earlier build's output, under whichever
-/// ruleset name built it.
-pub(crate) fn is_lockfile(contents: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(contents) else {
-        return false;
-    };
-    value
-        .get("lock_version")
-        .is_some_and(serde_json::Value::is_u64)
-        && value
-            .get("ruleset")
-            .is_some_and(serde_json::Value::is_string)
-        && value
-            .get("documents")
-            .is_some_and(serde_json::Value::is_array)
 }
 
 /// How much of an existing output [`holds_rsigma_results`] reads. A file
@@ -279,10 +257,29 @@ mod tests {
             ".git.",
             ".git ",
             ".git::$INDEX_ALLOCATION",
+            ".jj",
+            ".sl",
+            ".BZR",
+            "_darcs",
+            ".pijul",
+            ".fslckout",
+            "_FOSSIL_",
+            "CVS",
+            "cvs.",
         ] {
             assert!(is_vcs_name(OsStr::new(name)), "{name}");
         }
-        for name in ["git", ".github", ".gitignore", "x.git", ".", ".."] {
+        for name in [
+            "git",
+            ".github",
+            ".gitignore",
+            "x.git",
+            ".",
+            "..",
+            ".jjx",
+            "darcs",
+            "_FOSSIL",
+        ] {
             assert!(!is_vcs_name(OsStr::new(name)), "{name}");
         }
     }
@@ -300,24 +297,6 @@ mod tests {
         assert_eq!(parse_gitdir_pointer(b"gitdir:   \n"), None);
         assert_eq!(parse_gitdir_pointer(b"ref: refs/heads/main\n"), None);
         assert_eq!(parse_gitdir_pointer(b""), None);
-    }
-
-    #[test]
-    fn manifests_and_lockfiles_are_recognized() {
-        let manifest = br#"{"manifest_version":1,"group":"g","output":"build/q.sql","rules":[]}"#;
-        assert!(is_manifest(manifest));
-        assert!(!is_manifest(
-            br#"{"group":"g","output":"build/q.sql","rules":[]}"#
-        ));
-        assert!(!is_manifest(
-            br#"{"manifest_version":1,"group":"g","output":"q"}"#
-        ));
-        assert!(!is_manifest(b"not json"));
-
-        let lock = br#"{"lock_version":1,"ruleset":"local","documents":[]}"#;
-        assert!(is_lockfile(lock));
-        assert!(!is_lockfile(br#"{"lock_version":1,"ruleset":"local"}"#));
-        assert!(!is_lockfile(b"{}"));
     }
 
     const DETECTION: &str = r#"{"rule_title":"Whoami","rule_id":"x","level":"low","tags":[],"matched_selections":["selection"],"matched_fields":[]}"#;

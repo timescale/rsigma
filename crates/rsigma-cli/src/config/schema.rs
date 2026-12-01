@@ -106,6 +106,9 @@ pub(crate) struct ProjectOrigin {
     pub backtest_findings: Option<PathBuf>,
     /// `scorecard.report`.
     pub scorecard_report: Option<PathBuf>,
+    /// `mcp.lint_config`, whose pipeline files `mcp serve` keeps inside
+    /// the project.
+    pub mcp_lint_config: Option<PathBuf>,
     /// Named rulesets a project file defined.
     pub rulesets: BTreeMap<String, PathBuf>,
 }
@@ -144,6 +147,14 @@ impl ProjectOrigin {
                     .scorecard
                     .as_ref()
                     .is_some_and(|s| s.report.is_some()),
+            ),
+            mcp_lint_config: pick(
+                self.mcp_lint_config,
+                over.mcp_lint_config,
+                over_config
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|m| m.lint_config.is_some()),
             ),
             rulesets,
         }
@@ -1120,10 +1131,12 @@ impl ConvertPartial {
         }
     }
 
-    /// Groups whose query output or manifest lands on a path another group
-    /// already writes, as `(group, message)` in group name order.
+    /// Groups whose query output or manifest is the same file another group
+    /// already writes, as `(group, message)` in group name order. Paths are
+    /// compared by the file they name: after `.` and `..`, through symlinks,
+    /// and ignoring ASCII case where the filesystem usually does.
     pub(crate) fn output_collisions(&self) -> Vec<(String, String)> {
-        let mut claimed: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut claimed: BTreeMap<std::ffi::OsString, String> = BTreeMap::new();
         let mut collisions = Vec::new();
         for (name, group) in self.groups.iter().flatten() {
             let Some(output) = self.effective(group).output else {
@@ -1131,15 +1144,12 @@ impl ConvertPartial {
             };
             let manifest = manifest_path(&output);
             for path in [output, manifest] {
-                let key: PathBuf = path
-                    .components()
-                    .filter(|component| *component != std::path::Component::CurDir)
-                    .collect();
+                let key = physical_key(&path);
                 if let Some(owner) = claimed.get(&key) {
                     collisions.push((
                         name.clone(),
                         format!(
-                            "convert groups '{owner}' and '{name}' both write {}",
+                            "convert groups '{owner}' and '{name}' write the same file {}",
                             path.display()
                         ),
                     ));
@@ -1150,6 +1160,20 @@ impl ConvertPartial {
             }
         }
         collisions
+    }
+}
+
+/// The file `path` names, as a comparable key: its physical location (see
+/// [`crate::fsutil::resolve`]), in ASCII lowercase on macOS and Windows,
+/// whose filesystems ignore case by default.
+fn physical_key(path: &Path) -> std::ffi::OsString {
+    let real = crate::fsutil::resolve(path)
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| path.to_path_buf());
+    if cfg!(any(target_os = "macos", windows)) {
+        real.as_os_str().to_ascii_lowercase()
+    } else {
+        real.into_os_string()
     }
 }
 
@@ -2016,5 +2040,51 @@ mod tests {
         assert_eq!(metadata["time_window"], serde_json::json!("1h"));
         assert_eq!(metadata["nested"], serde_json::json!({"owner": "soc"}));
         assert!(!metadata.contains_key("rule_group"));
+    }
+
+    fn collisions(outputs: [String; 2]) -> Vec<(String, String)> {
+        let yaml = format!(
+            "convert:\n  groups:\n    a:\n      output: '{}'\n    b:\n      output: '{}'\n",
+            outputs[0], outputs[1]
+        );
+        let config: RsigmaConfigPartial = yaml_serde::from_str(&yaml).expect("parses convert");
+        config.convert.unwrap().output_collisions()
+    }
+
+    #[test]
+    fn two_groups_same_physical_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let found = collisions([format!("{root}/./x.sql"), format!("{root}/sub/../x.sql")]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "b");
+        assert!(
+            found[0]
+                .1
+                .starts_with("convert groups 'a' and 'b' write the same file "),
+            "{found:?}"
+        );
+
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("alias")).unwrap();
+            let found = collisions([format!("{root}/real/q.sql"), format!("{root}/alias/q.sql")]);
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+        let found = collisions([
+            format!("{root}/x.sql.manifest.json"),
+            format!("{root}/x.sql"),
+        ]);
+        assert_eq!(
+            found.len(),
+            1,
+            "an output on another group's manifest: {found:?}"
+        );
+        if cfg!(any(target_os = "macos", windows)) {
+            let found = collisions([format!("{root}/real/Q.sql"), format!("{root}/REAL/q.sql")]);
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+        assert!(collisions([format!("{root}/a.sql"), format!("{root}/b.sql")]).is_empty());
     }
 }

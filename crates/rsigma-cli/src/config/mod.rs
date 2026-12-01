@@ -30,8 +30,8 @@ use crate::fsutil::{path_within, project_write_refusal, with_suffix};
 #[cfg(feature = "daemon")]
 pub(crate) use schema::TenantQuotasPartial;
 pub(crate) use schema::{
-    ConvertGroupPartial, GlobalPartial, MANIFEST_SUFFIX, Merge, RsigmaConfigPartial,
-    RulesetEntryPartial, WhenPartial, manifest_path,
+    ConvertGroupPartial, GlobalPartial, Merge, RsigmaConfigPartial, RulesetEntryPartial,
+    WhenPartial, manifest_path,
 };
 
 /// Load the config files and fold them with the compiled defaults and the
@@ -71,6 +71,37 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
             std::process::exit(crate::exit_code::CONFIG_ERROR);
         }
     }
+}
+
+/// Exit with `CONFIG_ERROR` when discovery skipped the system or user config
+/// file because another account could have written it, unless `allowed`
+/// (`--allow-skipped-config`). A long-running server started without the
+/// operator's own settings, such as its API guards, would otherwise run on
+/// defaults with only a warning nobody reads. `command` names the server
+/// in the message.
+#[cfg(any(feature = "daemon", feature = "mcp"))]
+pub(crate) fn refuse_skipped_operator_config(
+    explicit: Option<&Path>,
+    allowed: bool,
+    command: &str,
+) {
+    if allowed || explicit.is_some() {
+        return;
+    }
+    let Ok(loaded) = load_layered(None) else {
+        return;
+    };
+    if loaded.skipped_operator_files.is_empty() {
+        return;
+    }
+    for (layer, path, reason) in &loaded.skipped_operator_files {
+        eprintln!(
+            "error: refusing to start {command}: the {} config {} was skipped: {reason}; fix who owns and may write it, pass it with --config, or pass --allow-skipped-config to start without it",
+            layer.name(),
+            path.display()
+        );
+    }
+    std::process::exit(crate::exit_code::CONFIG_ERROR);
 }
 
 /// Print a config warning to stderr unless this process already printed it.
@@ -177,6 +208,9 @@ pub(crate) enum ConfigError {
     },
     /// The file did not parse as a valid rsigma config document.
     Parse { path: PathBuf, message: String },
+    /// Discovery found two candidate files for one layer and could not
+    /// tell which one the operator meant (see [`LocationStatus::Conflict`]).
+    Conflict(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -188,6 +222,7 @@ impl fmt::Display for ConfigError {
             ConfigError::Parse { path, message } => {
                 write!(f, "could not parse config {}: {message}", path.display())
             }
+            ConfigError::Conflict(message) => f.write_str(message),
         }
     }
 }
@@ -213,6 +248,9 @@ pub(crate) struct LoadedConfig {
     /// Discovered files that were not read because another account could
     /// have written them, each with the reason.
     pub skipped_files: Vec<(PathBuf, String)>,
+    /// The entries of [`Self::skipped_files`] from the system or user layer,
+    /// with that layer. Long-running servers refuse to start without them.
+    pub skipped_operator_files: Vec<(Layer, PathBuf, String)>,
 }
 
 /// Return the user config directory (`$XDG_CONFIG_HOME/rsigma` or
@@ -228,15 +266,13 @@ fn user_config_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("rsigma"))
 }
 
-/// Find the first existing `<stem>.yaml` / `<stem>.yml` in `dir`.
-fn first_existing(dir: &Path, stem: &str) -> Option<PathBuf> {
-    for ext in ["yaml", "yml"] {
-        let candidate = dir.join(format!("{stem}.{ext}"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+/// The existing `<stem>.yaml` and `<stem>.yml` in `dir`, in that order.
+fn existing_candidates(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    ["yaml", "yml"]
+        .iter()
+        .map(|ext| dir.join(format!("{stem}.{ext}")))
+        .filter(|candidate| candidate.is_file())
+        .collect()
 }
 
 /// Walk up from `start` looking for a project `.rsigmarc`. The walk ends
@@ -276,11 +312,13 @@ fn walk_up(
     }
 }
 
-/// Whether `dir` is the root of a checkout: it holds `.git` (a directory, or
-/// the file a worktree or submodule has), `.hg`, or `.svn`. Configuration
-/// above it belongs to whatever contains the checkout, not to the project.
+/// Whether `dir` is the root of a checkout: it holds version-control
+/// metadata (see [`crate::fsutil::project_files::VCS_NAMES`]), such as
+/// `.git` (a directory, or the file a worktree or submodule has) or Fossil's
+/// `.fslckout` file. Configuration above it belongs to whatever contains the
+/// checkout, not to the project.
 pub(crate) fn is_repository_root(dir: &Path) -> bool {
-    [".git", ".hg", ".svn"]
+    crate::fsutil::project_files::VCS_NAMES
         .iter()
         .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
 }
@@ -424,6 +462,10 @@ pub(crate) enum LocationStatus {
     Missing,
     /// Present, but not read because another account could have written it.
     Skipped(String),
+    /// Both `<stem>.yaml` and `<stem>.yml` exist and one of them could have
+    /// been written by another account, so neither is read and loading
+    /// fails: which file applies would be up to that account.
+    Conflict(String),
 }
 
 /// The directories config discovery looks in.
@@ -483,14 +525,35 @@ fn search_in(roots: &SearchRoots, probe: &dyn trust::Probe) -> Vec<Location> {
             }
         }
     };
+    let stem_located = |layer: Layer, dir: &Path, stem: &str| {
+        let candidates = existing_candidates(dir, stem);
+        if let [yaml, yml] = candidates.as_slice() {
+            let untrusted = [yaml, yml].into_iter().find(|candidate| {
+                trust::untrusted_reason(candidate, !layer.is_project(), probe).is_some()
+            });
+            if let Some(untrusted) = untrusted {
+                return Location {
+                    layer,
+                    path: yaml.clone(),
+                    status: LocationStatus::Conflict(format!(
+                        "both {} and {} exist and {} is not trusted; remove one",
+                        yaml.display(),
+                        yml.display(),
+                        untrusted.display()
+                    )),
+                };
+            }
+        }
+        located(
+            layer,
+            candidates.into_iter().next(),
+            dir.join(format!("{stem}.yaml")),
+        )
+    };
     let mut locations = Vec::new();
     for (layer, dir) in [(Layer::System, &roots.system), (Layer::User, &roots.user)] {
         if let Some(dir) = dir {
-            locations.push(located(
-                layer,
-                first_existing(dir, "config"),
-                dir.join("config.yaml"),
-            ));
+            locations.push(stem_located(layer, dir, "config"));
         }
     }
     if let Some(cwd) = &roots.cwd {
@@ -500,11 +563,7 @@ fn search_in(roots: &SearchRoots, probe: &dyn trust::Probe) -> Vec<Location> {
             cwd.clone(),
         ));
     }
-    locations.push(located(
-        Layer::ProjectYaml,
-        first_existing(&roots.project, "rsigma"),
-        roots.project.join("rsigma.yaml"),
-    ));
+    locations.push(stem_located(Layer::ProjectYaml, &roots.project, "rsigma"));
     locations
 }
 
@@ -916,6 +975,151 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
     },
 ];
 
+/// Every path-typed key a project file may set, as dotted paths where `*`
+/// matches any map key or list index. A value here, any string in a list
+/// here, or the `file` or `dir` of an overlay entry, that is a network path
+/// ([`crate::fetch::is_network_path`]) makes [`strip_network_paths`] drop
+/// the whole key. `unix://` addresses are judged by their path.
+const PROJECT_PATH_KEYS: &[&str] = &[
+    "daemon.rules",
+    "daemon.pipelines",
+    "daemon.sources",
+    "daemon.enrichers",
+    "daemon.stix_store",
+    "daemon.alert_pipeline",
+    "daemon.risk",
+    "daemon.schema.config",
+    "daemon.input.source",
+    "daemon.input.nats_tenants.*.credentials_file",
+    "daemon.api.addr",
+    "daemon.api.tls.cert",
+    "daemon.api.tls.key",
+    "daemon.api.tls.client_ca",
+    "daemon.state.db",
+    "daemon.dispositions.source",
+    "daemon.capture.spool_dir",
+    "eval.rules",
+    "eval.pipelines",
+    "eval.schema.config",
+    "eval.output",
+    "backtest.rules",
+    "backtest.corpus",
+    "backtest.expectations",
+    "backtest.pipelines",
+    "backtest.findings",
+    "coverage.rules",
+    "coverage.atomics",
+    "coverage.baseline",
+    "coverage.targets",
+    "scorecard.backtest",
+    "scorecard.coverage",
+    "scorecard.metrics",
+    "scorecard.triage",
+    "scorecard.report",
+    "visibility.mapping",
+    "hygiene.rules",
+    "hygiene.metrics",
+    "hygiene.fields",
+    "mcp.lint_config",
+    "mcp.rules_dir",
+    "mcp.daemon_ca",
+    "rulesets.*.sources",
+    "rulesets.*.pipelines",
+    "rulesets.*.overlays",
+    "rulesets.*.output",
+    "convert.defaults.pipelines",
+    "convert.defaults.output",
+    "convert.groups.*.pipelines",
+    "convert.groups.*.output",
+];
+
+/// Remove every [`PROJECT_PATH_KEYS`] entry that names a network path from a
+/// project file's partial, before anything resolves those paths, and return
+/// the dotted keys that were set. Windows resolves a UNC path by connecting
+/// to the host it names, so a checkout could otherwise make rsigma reach out
+/// just by being loaded.
+fn strip_network_paths(
+    config: &mut RsigmaConfigPartial,
+    path: &Path,
+) -> Result<Vec<String>, ConfigError> {
+    fn names_network_path(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => {
+                crate::fetch::is_network_path(text.strip_prefix("unix://").unwrap_or(text))
+            }
+            serde_json::Value::Array(items) => items.iter().any(names_network_path),
+            serde_json::Value::Object(overlay) => ["file", "dir"]
+                .iter()
+                .any(|key| overlay.get(*key).is_some_and(names_network_path)),
+            _ => false,
+        }
+    }
+
+    fn strip(
+        value: &mut serde_json::Value,
+        pattern: &[&str],
+        dotted: &mut Vec<String>,
+        found: &mut Vec<String>,
+    ) {
+        let Some((head, rest)) = pattern.split_first() else {
+            return;
+        };
+        // A ruleset must list its sources, so an emptied list stands in for
+        // the dropped one and the ruleset fails to resolve.
+        let required =
+            dotted.first().is_some_and(|section| section == "rulesets") && *head == "sources";
+        let children: Vec<(String, &mut serde_json::Value)> = match (value, *head) {
+            (serde_json::Value::Object(fields), "*") => fields
+                .iter_mut()
+                .map(|(key, child)| (key.clone(), child))
+                .collect(),
+            (serde_json::Value::Array(items), "*") => items
+                .iter_mut()
+                .enumerate()
+                .map(|(index, child)| (index.to_string(), child))
+                .collect(),
+            (serde_json::Value::Object(fields), key) if rest.is_empty() => {
+                if fields.get(key).is_some_and(names_network_path) {
+                    if required {
+                        fields.insert(key.to_string(), serde_json::Value::Array(Vec::new()));
+                    } else {
+                        fields.remove(key);
+                    }
+                    dotted.push(key.to_string());
+                    found.push(dotted.join("."));
+                    dotted.pop();
+                }
+                return;
+            }
+            (serde_json::Value::Object(fields), key) => fields
+                .get_mut(key)
+                .map(|child| (key.to_string(), child))
+                .into_iter()
+                .collect(),
+            _ => return,
+        };
+        for (key, child) in children {
+            dotted.push(key);
+            strip(child, rest, dotted, found);
+            dotted.pop();
+        }
+    }
+
+    let mut value = resolve::to_value(config);
+    let mut found = Vec::new();
+    for pattern in PROJECT_PATH_KEYS {
+        let pattern: Vec<&str> = pattern.split('.').collect();
+        strip(&mut value, &pattern, &mut Vec::new(), &mut found);
+    }
+    if !found.is_empty() {
+        *config = serde_json::from_value(value).map_err(|error| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: format!("cannot drop the network paths it names: {error}"),
+        })?;
+    }
+    Ok(found)
+}
+
 /// Clear `slot` when it holds a URL rather than a local path.
 fn take_url(slot: Option<&mut Option<String>>) -> bool {
     slot.is_some_and(|value| {
@@ -1054,6 +1258,7 @@ fn mark_project_values(config: &mut RsigmaConfigPartial, project_dir: &Path) {
             .scorecard
             .as_ref()
             .is_some_and(|s| s.report.is_some())),
+        mcp_lint_config: set(config.mcp.as_ref().is_some_and(|m| m.lint_config.is_some())),
         rulesets: config
             .rulesets
             .iter()
@@ -1150,15 +1355,23 @@ pub(crate) fn load_layered(explicit: Option<&Path>) -> Result<LoadedConfig, Conf
 fn load_locations(locations: Vec<Location>) -> Result<LoadedConfig, ConfigError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let mut skipped_operator = Vec::new();
     for location in locations {
         match location.status {
             LocationStatus::Loaded => files.push((location.path, location.layer)),
-            LocationStatus::Skipped(reason) => skipped.push((location.path, reason)),
+            LocationStatus::Skipped(reason) => {
+                if matches!(location.layer, Layer::System | Layer::User) {
+                    skipped_operator.push((location.layer, location.path.clone(), reason.clone()));
+                }
+                skipped.push((location.path, reason));
+            }
+            LocationStatus::Conflict(message) => return Err(ConfigError::Conflict(message)),
             LocationStatus::Missing => {}
         }
     }
     let mut loaded = load_files(files)?;
     loaded.skipped_files = skipped;
+    loaded.skipped_operator_files = skipped_operator;
     Ok(loaded)
 }
 
@@ -1176,6 +1389,9 @@ fn load_files(files: Vec<(PathBuf, Layer)>) -> Result<LoadedConfig, ConfigError>
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
+            for key in strip_network_paths(&mut partial, &path)? {
+                loaded.ignored_keys.push((path.clone(), key));
+            }
             for key in strip_untrusted(&mut partial, project_dir) {
                 loaded.ignored_keys.push((path.clone(), key));
             }
@@ -1826,6 +2042,82 @@ daemon:
     }
 
     #[test]
+    fn project_outputs_in_every_vcs_directory_are_ignored() {
+        const VCS: [&str; 11] = [
+            ".git",
+            ".hg",
+            ".svn",
+            ".jj",
+            ".sl",
+            ".bzr",
+            "_darcs",
+            ".pijul",
+            ".fslckout",
+            "_FOSSIL_",
+            "CVS",
+        ];
+        const KEYS: [(&str, &str); 6] = [
+            ("eval.output", "eval:\n  output: '{t}'\n"),
+            ("backtest.findings", "backtest:\n  findings: '{t}'\n"),
+            ("scorecard.report", "scorecard:\n  report: '{t}'\n"),
+            (
+                "convert.groups.g.output",
+                "convert:\n  groups:\n    g:\n      ruleset: r\n      target: test\n      output: '{t}'\n",
+            ),
+            (
+                "convert.defaults.output",
+                "convert:\n  defaults:\n    output: '{t}'\n",
+            ),
+            (
+                "rulesets.r.output",
+                "rulesets:\n  r:\n    sources: [rules]\n    output: '{t}'\n",
+            ),
+        ];
+        for vcs in VCS {
+            for existing in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let metadata = dir.path().join(vcs);
+                if existing {
+                    if matches!(vcs, ".fslckout" | "_FOSSIL_") {
+                        std::fs::write(&metadata, "").unwrap();
+                    } else {
+                        std::fs::create_dir(&metadata).unwrap();
+                    }
+                }
+                let targets = [metadata.clone(), metadata.join("out.txt")];
+                for (key, template) in KEYS {
+                    for target in &targets {
+                        let body = template.replace("{t}", &target.display().to_string());
+                        let path = write_config(dir.path(), "rsigma.yaml", &body);
+                        let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
+                        let keys: Vec<&str> = loaded
+                            .ignored_keys
+                            .iter()
+                            .map(|(_, k)| k.as_str())
+                            .collect();
+                        assert_eq!(keys, [key], "{} (exists: {existing})", target.display());
+                        let config = loaded.config;
+                        let kept = config.eval.and_then(|e| e.output).is_some()
+                            || config.backtest.and_then(|b| b.findings).is_some()
+                            || config.scorecard.and_then(|s| s.report).is_some()
+                            || config.rulesets.is_some_and(|r| r["r"].output.is_some())
+                            || config.convert.is_some_and(|c| {
+                                c.defaults.and_then(|d| d.output).is_some()
+                                    || c.groups.is_some_and(|g| g["g"].output.is_some())
+                            });
+                        assert!(!kept, "{key} = {}", target.display());
+                    }
+                }
+                let entries: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(entries.len(), 1 + usize::from(existing), "{entries:?}");
+            }
+        }
+    }
+
+    #[test]
     fn project_outputs_inside_a_gitdir_target_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("checkout/meta/hooks")).unwrap();
@@ -2067,6 +2359,150 @@ daemon:
         }
     }
 
+    const NETWORK_PATHS: [&str; 4] = [
+        r"\\host\share\x",
+        "//host/share/x",
+        r"\\?\UNC\host\x",
+        r"\\.\pipe\x",
+    ];
+
+    /// Every path-typed key a project file may set, with a body setting it
+    /// to `{p}`.
+    const PROJECT_PATH_KEYS: &[(&str, &str)] = &[
+        ("coverage.atomics", "coverage:\n  atomics: '{p}'\n"),
+        ("coverage.baseline", "coverage:\n  baseline: '{p}'\n"),
+        ("visibility.mapping", "visibility:\n  mapping: '{p}'\n"),
+        ("scorecard.metrics", "scorecard:\n  metrics: '{p}'\n"),
+        ("hygiene.metrics", "hygiene:\n  metrics: '{p}'\n"),
+        ("daemon.rules", "daemon:\n  rules: '{p}'\n"),
+        (
+            "daemon.pipelines",
+            "daemon:\n  pipelines: [ecs_windows, '{p}']\n",
+        ),
+        (
+            "daemon.schema.config",
+            "daemon:\n  schema:\n    config: '{p}'\n",
+        ),
+        (
+            "daemon.input.source",
+            "daemon:\n  input:\n    source: 'unix://{p}'\n",
+        ),
+        (
+            "daemon.api.addr",
+            "daemon:\n  api:\n    addr: 'unix://{p}'\n",
+        ),
+        ("eval.rules", "eval:\n  rules: '{p}'\n"),
+        ("eval.pipelines", "eval:\n  pipelines: ['{p}']\n"),
+        (
+            "eval.schema.config",
+            "eval:\n  schema:\n    config: '{p}'\n",
+        ),
+        ("eval.output", "eval:\n  output: '{p}'\n"),
+        ("backtest.rules", "backtest:\n  rules: '{p}'\n"),
+        ("backtest.corpus", "backtest:\n  corpus: ['{p}']\n"),
+        (
+            "backtest.expectations",
+            "backtest:\n  expectations: '{p}'\n",
+        ),
+        ("backtest.pipelines", "backtest:\n  pipelines: ['{p}']\n"),
+        ("backtest.findings", "backtest:\n  findings: '{p}'\n"),
+        ("coverage.rules", "coverage:\n  rules: ['{p}']\n"),
+        ("coverage.targets", "coverage:\n  targets: '{p}'\n"),
+        ("scorecard.backtest", "scorecard:\n  backtest: '{p}'\n"),
+        ("scorecard.coverage", "scorecard:\n  coverage: '{p}'\n"),
+        ("scorecard.triage", "scorecard:\n  triage: '{p}'\n"),
+        ("scorecard.report", "scorecard:\n  report: '{p}'\n"),
+        ("hygiene.rules", "hygiene:\n  rules: ['{p}']\n"),
+        ("hygiene.fields", "hygiene:\n  fields: '{p}'\n"),
+        ("mcp.rules_dir", "mcp:\n  rules_dir: '{p}'\n"),
+        ("mcp.lint_config", "mcp:\n  lint_config: '{p}'\n"),
+        (
+            "rulesets.r.sources",
+            "rulesets:\n  r:\n    sources: [rules, '{p}']\n",
+        ),
+        (
+            "rulesets.r.pipelines",
+            "rulesets:\n  r:\n    sources: [rules]\n    pipelines: ['{p}']\n",
+        ),
+        (
+            "rulesets.r.overlays",
+            "rulesets:\n  r:\n    sources: [rules]\n    overlays:\n      - file: '{p}'\n",
+        ),
+        (
+            "rulesets.r.overlays",
+            "rulesets:\n  r:\n    sources: [rules]\n    overlays:\n      - dir: '{p}'\n",
+        ),
+        (
+            "rulesets.r.output",
+            "rulesets:\n  r:\n    sources: [rules]\n    output: '{p}'\n",
+        ),
+        (
+            "convert.defaults.pipelines",
+            "convert:\n  defaults:\n    pipelines: ['{p}']\n",
+        ),
+        (
+            "convert.defaults.output",
+            "convert:\n  defaults:\n    output: '{p}'\n",
+        ),
+        (
+            "convert.groups.g.pipelines",
+            "convert:\n  groups:\n    g:\n      ruleset: r\n      pipelines: ['{p}']\n",
+        ),
+        (
+            "convert.groups.g.output",
+            "convert:\n  groups:\n    g:\n      ruleset: r\n      output: '{p}'\n",
+        ),
+    ];
+
+    #[test]
+    fn project_unc_paths_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, template) in PROJECT_PATH_KEYS {
+            for network in NETWORK_PATHS {
+                let body = template.replace("{p}", network);
+                let path = write_config(dir.path(), "rsigma.yaml", &body);
+                let loaded = load_files(vec![(path.clone(), Layer::ProjectYaml)]).unwrap();
+                assert_eq!(
+                    loaded.ignored_keys,
+                    [(path.clone(), key.to_string())],
+                    "{body}"
+                );
+                let value = resolve::to_value(&loaded.config).to_string();
+                assert!(
+                    !value.contains("host") && !value.contains(r"pipe\\x"),
+                    "{body} kept {value}"
+                );
+                for layer in [Layer::User, Layer::Explicit] {
+                    let loaded = load_files(vec![(path.clone(), layer)]).unwrap();
+                    assert!(loaded.ignored_keys.is_empty(), "{layer:?}: {body}");
+                }
+            }
+            let inside = dir.path().join("local").join("x");
+            let local = template.replace("{p}", &inside.display().to_string());
+            let path = write_config(dir.path(), "rsigma.yaml", &local);
+            let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
+            assert!(loaded.ignored_keys.is_empty(), "{local}");
+        }
+    }
+
+    #[test]
+    fn network_paths_are_recognized_in_either_slash_form() {
+        for network in NETWORK_PATHS {
+            assert!(crate::fetch::is_network_path(network), "{network}");
+        }
+        for local in [
+            "local/x",
+            "/srv/x",
+            r"C:\x",
+            "C:/x",
+            r"\rooted",
+            "./x",
+            "unix:///x",
+        ] {
+            assert!(!crate::fetch::is_network_path(local), "{local}");
+        }
+    }
+
     #[test]
     fn operator_layers_keep_remote_inputs() {
         let dir = tempfile::tempdir().unwrap();
@@ -2158,6 +2594,65 @@ daemon:
     }
 
     #[test]
+    fn untrusted_yaml_trusted_yml_fails_closed() {
+        for (stem_dir, stem) in [
+            ("user", "config"),
+            ("system", "config"),
+            ("project", "rsigma"),
+        ] {
+            for untrusted in ["yaml", "yml"] {
+                let dir = tempfile::tempdir().unwrap();
+                for sub in ["system", "user", "project"] {
+                    std::fs::create_dir(dir.path().join(sub)).unwrap();
+                }
+                let sub = dir.path().join(stem_dir);
+                let yaml = write_config(&sub, &format!("{stem}.yaml"), "version: 1\n");
+                let yml = write_config(&sub, &format!("{stem}.yml"), "version: 1\n");
+                let bad = if untrusted == "yaml" { &yaml } else { &yml };
+                let mut probe = trust::FakeProbe::default();
+                probe
+                    .facts
+                    .insert(std::fs::canonicalize(bad).unwrap(), other_owner());
+
+                let locations = search_in(&roots(dir.path()), &probe);
+                let error = load_locations(locations).unwrap_err().to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "both {} and {} exist and {} is not trusted; remove one",
+                        yaml.display(),
+                        yml.display(),
+                        bad.display()
+                    ),
+                    "{stem_dir}/{untrusted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_trusted_prefers_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["system", "user", "project"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        let user = dir.path().join("user");
+        let yaml = write_config(&user, "config.yaml", "global:\n  color: never\n");
+        write_config(&user, "config.yml", "global:\n  color: always\n");
+        let project = dir.path().join("project");
+        let rsigma = write_config(&project, "rsigma.yaml", "version: 1\n");
+        write_config(&project, "rsigma.yml", "version: 2\n");
+        let locations = search_in(&roots(dir.path()), &trust::FakeProbe::default());
+        let loaded = load_locations(locations).unwrap();
+        assert_eq!(loaded.sources, [yaml, rsigma]);
+        assert_eq!(
+            loaded.config.global.unwrap().color.as_deref(),
+            Some("never")
+        );
+        assert_eq!(loaded.config.version, Some(1));
+    }
+
+    #[test]
     fn missing_locations_name_where_discovery_looked() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("project")).unwrap();
@@ -2208,10 +2703,17 @@ daemon:
             find_rsigmarc(&cwd, None, &probe),
             Some(dir.path().join(".rsigmarc"))
         );
-        for marker in [".git", ".hg", ".svn"] {
+        for marker in [
+            ".git", ".hg", ".svn", ".jj", ".sl", ".bzr", "_darcs", ".pijul", "CVS",
+        ] {
             std::fs::create_dir(checkout.join(marker)).unwrap();
             assert_eq!(find_rsigmarc(&cwd, None, &probe), None, "{marker}");
             std::fs::remove_dir(checkout.join(marker)).unwrap();
+        }
+        for marker in [".fslckout", "_FOSSIL_"] {
+            std::fs::write(checkout.join(marker), "").unwrap();
+            assert_eq!(find_rsigmarc(&cwd, None, &probe), None, "{marker}");
+            std::fs::remove_file(checkout.join(marker)).unwrap();
         }
         std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(find_rsigmarc(&cwd, None, &probe), None);

@@ -549,6 +549,7 @@ dependencies = [
  "flate2",
  "hashbrown",
  "ipnet",
+ "libc",
  "log",
  "regex",
  "regex-syntax",

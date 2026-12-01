@@ -6,7 +6,9 @@
 //! directory holding `secret.yml`. A path that resolves inside must stay
 //! inside the root, and for any path prefix, asking for `secret.yml` and for a
 //! name that exists nowhere must give the same answer, so a caller cannot
-//! learn which files exist outside the root. Unix only.
+//! learn which files exist outside the root. A path that names a network
+//! share or device by its form (two leading slashes of either kind) must
+//! escape. Unix only.
 //!
 //! The confinement module is std-only, so it is included here by source path.
 
@@ -63,6 +65,9 @@ fuzz_target!(|data: &[u8]| {
         let result = confine::confine(prefix, &tree.root);
         if let confine::Confined::Inside(path) = &result {
             assert!(path.starts_with(&canonical_root), "{prefix:?}: {path:?}");
+        }
+        if prefix.replace('/', "\\").starts_with("\\\\") {
+            assert_eq!(kind(&result), "escapes", "{prefix:?}");
         }
         let join = |name: &str| {
             if prefix.is_empty() || prefix.ends_with('/') {

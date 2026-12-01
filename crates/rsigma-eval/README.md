@@ -112,7 +112,7 @@ A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine
 | Function | Description |
 |----------|-------------|
 | `parse_pipeline(yaml: &str)` | Parse a pipeline from a YAML string |
-| `parse_pipeline_file(path: &Path)` | Parse a pipeline from a YAML file |
+| `parse_pipeline_file(path: &Path)` | Parse a pipeline from a YAML file: a regular file of at most `MAX_PIPELINE_FILE_BYTES` (1 MiB); a FIFO, device, or directory is refused without being read |
 | `parse_sources_file(path: &Path)` | Parse a standalone source YAML file (top-level `sources:` list). Unknown keys, keys that do not apply to a source's type, and unknown `format`, `on_error`, and `refresh` values are errors |
 | `parse_sources_dir(dir: &Path)` | Parse all `*.yml`/`*.yaml` source files in a directory, each real file once, refusing links out of it |
 | `parse_sources_dir_with(dir: &Path, follow_external_links: bool)` | The same, optionally following links out of the directory |

@@ -67,6 +67,8 @@ rsigma engine eval -r rules/ -p crates/rsigma-eval/pipelines/udm_events.yml -e @
 
 The argument is first checked against [builtin pipelines](#builtin-pipelines). If no match, it is treated as a file path. Multiple pipelines are sorted by `priority` and applied in sequence.
 
+A pipeline file must be a regular file (a symlink to one is fine) of at most 1 MiB. A FIFO, a device such as `/dev/zero`, or a directory fails with `not a regular file`, and a larger file with `pipeline file larger than 1 MiB`, without being read. {{ added "unreleased" }}
+
 Shipped path-only YAML under [`crates/rsigma-eval/pipelines/`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-eval/pipelines) includes [`gcp_audit.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/gcp_audit.yml), [`cim_events.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/cim_events.yml), [`ocsf_events.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/ocsf_events.yml), and [`falcon_windows.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/falcon_windows.yml). Pass the file path; those names are not in `builtin_names()`. See [Canonicalizing Pipelines](../reference/canonicalizing-pipelines.md) and [Builtin Pipelines](../reference/builtin-pipelines.md). {{ added "0.27.0" }} The same directory also ships [`udm_events.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/udm_events.yml) (Google SecOps UDM nested JSON for eval). {{ added "0.28.0" }}
 
 ## Builtin pipelines

@@ -72,6 +72,7 @@ Rules that fail to parse are logged, left out of the loaded rule set, and counte
 |------|---------|-------------|
 | `--config <PATH>` | unset | Load a specific YAML config file instead of running the [discovery chain](../../reference/configuration.md#discovery). CLI flags still take precedence over file values. Unlike a discovered `./rsigma.yaml` or `.rsigmarc`, this file may set sources, enrichers, sinks, webhooks, API auth, and the other keys listed in [Project config trust](../../reference/configuration.md#project-config-trust). {{ added "0.27.0" }} |
 | `--dry-run` | off | Print the effective `daemon` section (defaults < file < env) and exit `0` without binding any port. |
+| `--allow-skipped-config` | off | Start even when config discovery skipped the system or user config file because another account could have written it. Without it the daemon exits with code 3 rather than run without the operator's settings, such as its API guards (see [File ownership](../../reference/configuration.md#file-ownership)). Flag only. {{ added "unreleased" }} |
 
 ### Event input
 
@@ -636,7 +637,7 @@ End of input is held open, but a read error is not: the daemon marks itself not 
 |------|---------|
 | `0` | Normal shutdown (including `--dry-run`). |
 | `2` | Initial rules could not be loaded or compiled, including rules with runtime placeholders under `--runtime-placeholders reject`. {{ added "unreleased" }} |
-| `3` | Configuration error: missing `--rules`/`daemon.rules`, bad `-p`, malformed `--suppress`, invalid `--input` URL, TLS/auth/audit misconfiguration, and similar startup failures. In a stdin batch run, also stored state that cannot be restored. {{ added "0.28.0" }} |
+| `3` | Configuration error: missing `--rules`/`daemon.rules`, bad `-p`, malformed `--suppress`, invalid `--input` URL, TLS/auth/audit misconfiguration, and similar startup failures. In a stdin batch run, also stored state that cannot be restored. {{ added "0.28.0" }} Also a system or user config file that discovery skipped, without `--allow-skipped-config`. {{ added "unreleased" }} |
 | `4` | `RUNTIME_ERROR`: a stdin batch run that did not complete cleanly, because a signal stopped it before end of input, a stdin read failed, output reached neither a sink nor the DLQ, the final state save failed, or a pipeline task panicked. {{ added "0.28.0" }} Also a stream-mode stdin daemon whose stdin read failed. {{ added "unreleased" }} |
 
 ## See also

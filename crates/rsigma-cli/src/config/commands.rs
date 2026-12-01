@@ -803,6 +803,7 @@ fn cmd_path(args: PathArgs, ctx: OutputCtx) {
                 LocationStatus::Loaded => ("loaded", None),
                 LocationStatus::Missing => ("missing", None),
                 LocationStatus::Skipped(reason) => ("skipped", Some(reason)),
+                LocationStatus::Conflict(reason) => ("conflict", Some(reason)),
             };
             json!({
                 "layer": location.layer.name(),
@@ -829,6 +830,7 @@ fn describe_location(location: &Location) -> String {
         LocationStatus::Loaded => "loaded".to_string(),
         LocationStatus::Missing => "not found".to_string(),
         LocationStatus::Skipped(reason) => format!("skipped: {reason}"),
+        LocationStatus::Conflict(reason) => format!("refused: {reason}"),
     };
     format!("{:<12} {what} ({status})", location.layer.name())
 }

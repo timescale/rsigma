@@ -10,6 +10,9 @@ use rsigma_parser::{
 };
 use serde_json::{Value, json};
 
+use std::path::PathBuf;
+
+use crate::confine::Confined;
 use crate::input::{ensure_no_symlinks, resolve_confined_path};
 
 use super::RsigmaMcp;
@@ -103,9 +106,11 @@ impl RsigmaMcp {
         }))
     }
 
-    /// The pipelines named by the server's lint config `pipelines:` list. The
-    /// config is the operator's, so its paths are not confined to the rules
-    /// root.
+    /// The pipelines named by the server's lint config `pipelines:` list.
+    /// Relative paths resolve against the working directory. With a
+    /// [lint pipeline root](RsigmaMcp::lint_pipeline_root), each file must
+    /// lie inside it, and one outside gets the same error whether it exists
+    /// or not.
     fn lint_pipelines(&self) -> Result<Vec<rsigma_eval::Pipeline>, McpError> {
         let mut pipelines = Vec::new();
         for spec in &self.lint_config().pipelines {
@@ -113,13 +118,41 @@ impl RsigmaMcp {
                 Some(result) => {
                     result.map_err(|e| invalid(format!("builtin pipeline '{spec}': {e}")))?
                 }
-                None => rsigma_eval::parse_pipeline_file(std::path::Path::new(spec))
+                None => rsigma_eval::parse_pipeline_file(&self.lint_pipeline_path(spec)?)
                     .map_err(|e| invalid(format!("lint config pipeline '{spec}': {e}")))?,
             };
             pipelines.push(pipeline);
         }
         pipelines.sort_by_key(|p| p.priority);
         Ok(pipelines)
+    }
+
+    /// Where the lint config pipeline `spec` is read from, refusing a path
+    /// outside the lint pipeline root.
+    fn lint_pipeline_path(&self, spec: &str) -> Result<PathBuf, McpError> {
+        let Some(root) = self.lint_pipeline_root() else {
+            return Ok(PathBuf::from(spec));
+        };
+        let outside = || {
+            invalid(format!(
+                "lint config pipeline '{spec}' is outside the allowed root"
+            ))
+        };
+        if crate::confine::lexically_foreign(spec, root) {
+            return Err(outside());
+        }
+        let absolute = std::path::absolute(spec).map_err(|_| outside())?;
+        match crate::confine::confine(&absolute.to_string_lossy(), root) {
+            Confined::Inside(path) => Ok(path),
+            Confined::Missing => Err(invalid(format!(
+                "lint config pipeline '{spec}': cannot read file: no such file or directory"
+            ))),
+            Confined::Escapes => Err(outside()),
+            Confined::RootUnreadable(error) => Err(invalid(format!(
+                "cannot resolve the lint pipeline root '{}': {error}",
+                root.display()
+            ))),
+        }
     }
 }
 
@@ -176,6 +209,74 @@ mod tests {
             .cloned()
             .expect("unresolved_placeholder finding");
         assert_eq!(finding["line"], 8, "{finding}");
+    }
+
+    const PIPELINE: &str = "name: P\nvars:\n  known: [x]\ntransformations: []\n";
+
+    fn lint_with_pipeline(
+        root: Option<&std::path::Path>,
+        project: Option<&std::path::Path>,
+        spec: &str,
+    ) -> Result<serde_json::Value, String> {
+        let config = rsigma_parser::LintConfig {
+            pipelines: vec![spec.to_string()],
+            ..Default::default()
+        };
+        crate::RsigmaMcp::new(root.map(Into::into), config, false)
+            .with_lint_config_root(project.map(Into::into))
+            .run_lint_rules(src(VALID_RULE))
+            .map_err(|error| error.message.to_string())
+    }
+
+    #[test]
+    fn outside_path_same_response_exists_or_not() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("inside.yml"), PIPELINE).unwrap();
+        std::fs::write(parent.path().join("secret.yml"), "password: hunter2\n").unwrap();
+        let outside = |name: &str| parent.path().join(name).display().to_string();
+
+        for (rules_dir, project) in [(Some(root.as_path()), None), (None, Some(root.as_path()))] {
+            let error = |spec: &str| {
+                lint_with_pipeline(rules_dir, project, spec)
+                    .unwrap_err()
+                    .replace(spec, "SPEC")
+            };
+            let exists = error(&outside("secret.yml"));
+            assert_eq!(exists, error(&outside("missing.yml")));
+            assert_eq!(exists, error(&format!("{}/../secret.yml", root.display())));
+            assert_eq!(exists, error(r"\\host\share\p.yml"));
+            assert_eq!(
+                exists,
+                "lint config pipeline 'SPEC' is outside the allowed root"
+            );
+            assert!(!exists.contains("hunter2") && !exists.contains("os error"));
+
+            let inside = root.join("inside.yml").display().to_string();
+            assert!(lint_with_pipeline(rules_dir, project, &inside).is_ok());
+            let missing = root.join("missing.yml").display().to_string();
+            assert!(
+                lint_with_pipeline(rules_dir, project, &missing)
+                    .unwrap_err()
+                    .ends_with("cannot read file: no such file or directory")
+            );
+        }
+
+        assert!(
+            lint_with_pipeline(None, None, &outside("secret.yml")).is_ok(),
+            "an operator's lint config on an unconfined server reads any path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_zero_rejected() {
+        let error = lint_with_pipeline(None, None, "/dev/zero").unwrap_err();
+        assert_eq!(
+            error,
+            "lint config pipeline '/dev/zero': pipeline error: not a regular file"
+        );
     }
 
     #[test]
