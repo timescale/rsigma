@@ -1509,16 +1509,6 @@ impl RuleIdentities {
             (Some(RuleTenants::Only(tenants)), Some(tenant)) => tenants.contains(tenant),
         }
     }
-
-    /// Number of distinct rule identities.
-    pub fn len(&self) -> usize {
-        self.rules.len()
-    }
-
-    /// Whether no rule is loaded.
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
-    }
 }
 
 /// Re-read and parse all pipeline files from disk, sorted by priority.

@@ -1444,19 +1444,15 @@ mod tests {
     #[test]
     fn long_value_never_muted() {
         let api = |op: MatchOp, regex: &str| {
-            let spec = scoped(vec![matcher("match.Big", op, regex)]);
-            Silence::build_api(
-                SilenceSpec {
-                    matchers: vec![
-                        matcher("rule", MatchOp::Eq, "rule-1"),
-                        spec.matchers[1].clone(),
-                    ],
-                    ..spec
-                },
-                &SilenceLimits::default(),
-                NOW,
-            )
-            .unwrap()
+            let spec = SilenceSpec {
+                matchers: vec![
+                    matcher("rule", MatchOp::Eq, "rule-1"),
+                    matcher("match.Big", op, regex),
+                ],
+                ends_at: Some("2026-01-01T01:00:00Z".to_string()),
+                ..Default::default()
+            };
+            Silence::build_api(spec, &SilenceLimits::default(), NOW).unwrap()
         };
         let at_limit = "x".repeat(MAX_SILENCE_REGEX_SUBJECT_BYTES);
         let over = "x".repeat(MAX_SILENCE_REGEX_SUBJECT_BYTES + 1);
