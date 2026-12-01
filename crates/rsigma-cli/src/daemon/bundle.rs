@@ -448,13 +448,19 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
         RuleResolution::Unique => {}
     }
 
+    // The documentation comes from the loaded rule, not from events, so it is
+    // written in full.
     for document in &rule.documents {
-        out.push_str(&format!("**{}**\n\n", md_inline(&document.identity.title)));
+        out.push_str(&format!("**{}**\n\n", md::inline(&document.identity.title)));
         if let Some(level) = document.level {
             out.push_str(&format!("- Level: {}\n", level.as_str()));
         }
         if !document.tags.is_empty() {
-            let tags: Vec<String> = document.tags.iter().map(|tag| md_inline(tag)).collect();
+            let tags: Vec<String> = document
+                .tags
+                .iter()
+                .map(|tag| md::inline(tag).into_owned())
+                .collect();
             out.push_str(&format!("- Tags: {}\n", tags.join(", ")));
         }
         out.push('\n');
@@ -470,14 +476,14 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
             out.push_str(&format!("*{}*\n\n", heading(section.id)));
             match content {
                 AdsContent::Text(text) => {
-                    let paragraphs = md_text(text);
+                    let paragraphs = md::text(text);
                     if !paragraphs.is_empty() {
                         out.push_str(&format!("{paragraphs}\n\n"));
                     }
                 }
                 AdsContent::List(items) => {
                     for item in items {
-                        out.push_str(&format!("- {}\n", md_inline(item)));
+                        out.push_str(&format!("- {}\n", md::inline(item)));
                     }
                     out.push('\n');
                 }
@@ -486,9 +492,9 @@ fn render_rule(out: &mut String, rule: &BundleRule) {
     }
 }
 
-/// The longest value, in bytes, written into a Markdown report. A longer value
-/// is cut at a character boundary and marked; the JSON rendering carries it in
-/// full.
+/// The longest incident or risk value, in bytes, written into a Markdown
+/// report. A longer value is cut at a character boundary and marked; the JSON
+/// rendering carries it in full.
 const MAX_VALUE_BYTES: usize = 4096;
 
 /// `value` cut to [`MAX_VALUE_BYTES`] and marked as truncated when longer.
@@ -511,11 +517,6 @@ fn md_inline(value: &str) -> String {
 /// `value`, cut by [`clip`], as a Markdown code span.
 fn md_code(value: &str) -> String {
     md::code(&clip(value))
-}
-
-/// `value`, cut by [`clip`], as Markdown paragraphs.
-fn md_text(value: &str) -> String {
-    md::text(&clip(value))
 }
 
 /// A section id rendered as a heading (`blind_spots` becomes `Blind spots`).
@@ -818,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn large_values_are_truncated_in_the_report() {
+    fn large_incident_values_are_truncated_in_the_report() {
         let braces = "{".repeat(1 << 20);
         let mut incident = incident();
         incident.incident_id = "f".repeat(1 << 20);
@@ -834,31 +835,16 @@ mod tests {
             json!(["h".repeat(1 << 20), "short"]),
         )]);
         incident.rule_counts = BTreeMap::from([("k".repeat(1 << 20), 1)]);
-        let RuleMetadataLookup::Unique(mut meta) = documented("k", &"t".repeat(1 << 20)) else {
-            unreachable!()
-        };
-        meta.tags = vec!["g".repeat(1 << 20)];
-        let mut attributes = (*meta.custom_attributes).clone();
-        attributes.insert(
-            "rsigma.ads.strategy".to_string(),
-            json!("line\n".repeat(1 << 18)),
-        );
-        attributes.insert(
-            "rsigma.ads.response".to_string(),
-            json!(["r".repeat(1 << 20)]),
-        );
-        meta.custom_attributes = Arc::new(attributes);
-        let metadata = BTreeMap::from([("k".repeat(1 << 20), RuleMetadataLookup::Unique(meta))]);
         let risk = [entity(&"y".repeat(1 << 20), &"v".repeat(1 << 20), 1)];
-        let mut bundle = build(incident, &metadata, Some(&risk), GENERATED_AT.to_string());
+        let mut bundle = build(incident, &metadata(), Some(&risk), GENERATED_AT.to_string());
         bundle.risk = Some(vec![BundleRiskEntity {
             matched_on: RiskMatch::GroupKey,
             entity: risk[0].clone(),
         }]);
 
         let markdown = render_markdown(&bundle);
-        assert!(markdown.len() < 128 * 1024, "{} bytes", markdown.len());
-        assert_eq!(markdown.matches("…(truncated)").count(), 12);
+        assert!(markdown.len() < 64 * 1024, "{} bytes", markdown.len());
+        assert_eq!(markdown.matches("…(truncated)").count(), 8);
         assert!(markdown.contains("short"));
         assert!(markdown.contains(&format!("{}…(truncated)\n", &braces[..MAX_VALUE_BYTES])));
 
@@ -867,6 +853,40 @@ mod tests {
             json.contains(&braces),
             "the JSON bundle keeps values in full"
         );
+    }
+
+    #[test]
+    fn rule_documentation_is_written_in_full() {
+        let title = "t".repeat(1 << 16);
+        let tag = "g".repeat(1 << 16);
+        let strategy = "line\n".repeat(1 << 14);
+        let response = "r".repeat(1 << 16);
+        let RuleMetadataLookup::Unique(mut meta) = documented("rule-whoami", &title) else {
+            unreachable!()
+        };
+        meta.tags = vec![tag.clone()];
+        let mut attributes = (*meta.custom_attributes).clone();
+        attributes.insert("rsigma.ads.strategy".to_string(), json!(strategy));
+        attributes.insert("rsigma.ads.response".to_string(), json!([response]));
+        meta.custom_attributes = Arc::new(attributes);
+        let metadata =
+            BTreeMap::from([("rule-whoami".to_string(), RuleMetadataLookup::Unique(meta))]);
+        let event_value = "e".repeat(1 << 16);
+        let mut incident = incident();
+        incident.rule_counts = BTreeMap::from([("rule-whoami".to_string(), 1)]);
+        incident.group_by =
+            serde_json::Map::from_iter([("match.User".to_string(), json!(event_value))]);
+
+        let markdown = render_markdown(&build(incident, &metadata, None, GENERATED_AT.to_string()));
+        assert!(markdown.contains(&format!("**{title}**\n")));
+        assert!(markdown.contains(&format!("- Tags: {tag}\n")));
+        assert!(markdown.contains(&format!("*Strategy*\n\n{}\n\n", strategy.trim_end())));
+        assert!(markdown.contains(&format!("- {response}\n")));
+        assert!(markdown.contains(&format!(
+            "- `match.User`: {}…(truncated)\n",
+            &event_value[..MAX_VALUE_BYTES]
+        )));
+        assert!(!markdown.contains(&event_value));
     }
 
     #[test]

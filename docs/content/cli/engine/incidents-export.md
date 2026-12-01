@@ -69,7 +69,7 @@ rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 \
   --output incident-f8bcd62a.md
 ```
 
-The report cuts any value longer than 4 KiB and ends it with `…(truncated)`; the JSON format carries every value in full. {{ added "unreleased" }}
+The report cuts any incident or risk entity value longer than 4 KiB, such as a grouping value taken from an event, and ends it with `…(truncated)`. Rule titles, tags, and ADS documentation are written in full, and the JSON format carries every value in full. {{ added "unreleased" }}
 
 ### A remote TLS daemon
 
