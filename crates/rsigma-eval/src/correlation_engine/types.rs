@@ -122,6 +122,10 @@ pub struct CorrelationConfig {
     /// Maximum number of state entries (across all correlations and groups)
     /// before aggressive eviction is triggered. Prevents unbounded memory growth.
     ///
+    /// Absence groups with a pending obligation or an armed deadman are never
+    /// evicted and do not count here: [`Self::max_absence_entries`] bounds
+    /// them.
+    ///
     /// Default: 100_000.
     pub max_state_entries: usize,
 
@@ -192,8 +196,11 @@ pub struct CorrelationConfig {
     pub max_state_entries_per_tenant: Option<usize>,
 
     /// Maximum number of absence groups with a pending obligation or an armed
-    /// deadman across all tenants. A hit that would make a group pending at the
-    /// cap is refused and counted, so pending deadlines are never evicted.
+    /// deadman across all tenants. At the cap, a group that would fire sooner
+    /// replaces the pending group that fires last; otherwise the hit is
+    /// refused and counted. These groups do not count toward
+    /// [`Self::max_state_entries`], which this must not exceed (see
+    /// [`Self::validate`]).
     ///
     /// Default: 100_000.
     pub max_absence_entries: usize,
@@ -214,6 +221,23 @@ pub struct CorrelationConfig {
     /// clock. Either way no window, session, or suppression is anchored in
     /// the future. Default: 300.
     pub max_future_skew: u64,
+}
+
+impl CorrelationConfig {
+    /// Check the settings that only make sense together.
+    ///
+    /// Pending absence groups are bounded by `max_absence_entries` beside the
+    /// `max_state_entries` other windows, so a larger absence cap would let
+    /// them outgrow every other kind of state.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        if self.max_absence_entries > self.max_state_entries {
+            return Err(crate::error::EvalError::CorrelationError(format!(
+                "max_absence_entries ({}) must not be larger than max_state_entries ({})",
+                self.max_absence_entries, self.max_state_entries
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Key identifying one correlation window: tenant, correlation index, and the

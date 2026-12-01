@@ -1311,3 +1311,25 @@ fn eval_deadman_does_not_fire_for_a_host_alive_at_the_end() {
         "{output}"
     );
 }
+
+#[test]
+fn eval_refuses_an_absence_cap_above_the_state_cap() {
+    let rule = temp_file(".yml", CORRELATION_RULES);
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--max-state-entries",
+            "1000",
+            "--max-absence-entries",
+            "1001",
+        ])
+        .write_stdin("{}\n")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains(
+            "max_absence_entries (1001) must not be larger than max_state_entries (1000)",
+        ));
+}

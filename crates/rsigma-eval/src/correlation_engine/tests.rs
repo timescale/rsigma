@@ -6999,7 +6999,11 @@ fn stalest_eviction_drops_absence_groups_without_a_deadline() {
     for i in 0..50 {
         hit(&mut engine, "b", &format!("user{i}"), 101 + i);
     }
-    assert!(engine.state_count() <= 10, "{}", engine.state_count());
+    assert!(
+        engine.state_count() - engine.absence_pending() <= 10,
+        "{}",
+        engine.state_count()
+    );
     assert_eq!(obligations(&engine, "Missing", "alice").len(), 1);
     assert_eq!(engine.absence_pending(), 1);
 }
@@ -7356,4 +7360,177 @@ correlation:
         json!({"action": "transfer", "User": "alice", "Bytes": "7"}),
     ];
     assert_eq!(first_parent_firing(yaml, &events), Some((2, 1.0)));
+}
+
+// =========================================================================
+// Pending absence groups and the state caps
+// =========================================================================
+
+/// Captures `log` warnings per thread, so a test sees only its own.
+mod warnings {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CAPTURED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                CAPTURED.with(|c| c.borrow_mut().push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Install the capturing logger once and clear this thread's warnings.
+    pub(super) fn start() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            if log::set_logger(&Capture).is_ok() {
+                log::set_max_level(log::LevelFilter::Warn);
+            }
+        });
+        CAPTURED.with(|c| c.borrow_mut().clear());
+    }
+
+    pub(super) fn take() -> Vec<String> {
+        CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
+/// `TEMPORAL` plus an `event_count` correlation on `c` that fires on its
+/// second hit.
+fn absence_and_pair() -> String {
+    format!(
+        "{TEMPORAL}---
+title: Pair
+correlation:
+    type: event_count
+    rules: [c]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 2
+"
+    )
+}
+
+/// Open four pending absence groups, then hit `Pair` for carol, dave, and
+/// carol again, returning whether the third hit fired.
+fn pair_fires_after_pending_groups(
+    engine: &mut CorrelationEngine,
+    tenant: Option<&TenantId>,
+) -> bool {
+    let mut send = |action: &str, user: &str, ts: i64| {
+        let event = json!({"Action": action, "User": user});
+        engine.process_event_at_for_tenant(&JsonEvent::borrow(&event), ts, tenant)
+    };
+    for user in ["u0", "u1", "u2", "u3"] {
+        send("a", user, 100);
+    }
+    send("c", "carol", 101);
+    send("c", "dave", 102);
+    send("c", "carol", 103)
+        .iter()
+        .any(|r| r.header.rule_title == "Pair")
+}
+
+#[test]
+fn pending_absence_at_cap_does_not_sweep_windows() {
+    warnings::start();
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries: 4,
+            max_absence_entries: 4,
+            ..CorrelationConfig::default()
+        },
+    );
+    assert!(pair_fires_after_pending_groups(&mut engine, None));
+    assert_eq!(engine.absence_pending(), 4);
+    assert_eq!(engine.take_cap_evictions(), 0);
+    assert_eq!(warnings::take(), Vec::<String>::new());
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn pending_absence_at_tenant_quota_does_not_sweep_windows() {
+    warnings::start();
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries_per_tenant: Some(4),
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t1").unwrap();
+    assert!(pair_fires_after_pending_groups(&mut engine, Some(&tenant)));
+    assert_eq!(engine.absence_pending(), 4);
+    assert_eq!(engine.take_tenant_quota_evictions(), 0);
+    assert_eq!(warnings::take(), Vec::<String>::new());
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_full_tenant_still_makes_room_for_an_absence_group() {
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries_per_tenant: Some(2),
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t1").unwrap();
+    for (action, user, ts) in [("c", "carol", 100), ("c", "dave", 101), ("a", "alice", 102)] {
+        let event = json!({"Action": action, "User": user});
+        engine.process_event_at_for_tenant(&JsonEvent::borrow(&event), ts, Some(&tenant));
+    }
+    assert_eq!(engine.absence_pending(), 1);
+    assert_eq!(engine.take_absence_counters().refused_tenant_quota, 0);
+    assert_eq!(engine.take_tenant_quota_evictions(), 1);
+}
+
+#[test]
+fn windows_are_still_capped_beside_pending_absence_groups() {
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries: 10,
+            max_absence_entries: 10,
+            ..CorrelationConfig::default()
+        },
+    );
+    for i in 0..4 {
+        hit(&mut engine, "a", &format!("u{i}"), 100);
+    }
+    for i in 0..30 {
+        hit(&mut engine, "c", &format!("w{i}"), 100 + i);
+    }
+    assert_eq!(engine.absence_pending(), 4);
+    assert!(engine.state_count() - engine.absence_pending() <= 10);
+    assert!(engine.take_cap_evictions() > 0);
+}
+
+#[test]
+fn absence_cap_above_state_cap_is_rejected() {
+    let config = |absence, state| CorrelationConfig {
+        max_absence_entries: absence,
+        max_state_entries: state,
+        ..CorrelationConfig::default()
+    };
+    let err = config(11, 10).validate().unwrap_err().to_string();
+    assert!(
+        err.contains("max_absence_entries (11) must not be larger than max_state_entries (10)"),
+        "{err}"
+    );
+    assert!(config(10, 10).validate().is_ok());
+    assert!(CorrelationConfig::default().validate().is_ok());
 }

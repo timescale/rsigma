@@ -187,6 +187,23 @@ impl WindowState {
         }
     }
 
+    /// The earliest deadline of a pending obligation or the armed deadman,
+    /// before any grace, or `None` when the group has neither.
+    pub fn next_fire_at(&self) -> Option<i64> {
+        match self {
+            WindowState::Absence {
+                obligations,
+                deadman,
+                ..
+            } => obligations
+                .iter()
+                .map(|o| o.deadline)
+                .chain(deadman.iter().map(|d| d.deadline))
+                .min(),
+            _ => None,
+        }
+    }
+
     /// The interval of the most recently fired obligation, if one has fired.
     pub fn last_fired(&self) -> Option<(i64, i64)> {
         match self {
@@ -427,7 +444,8 @@ impl WindowState {
     /// Bring restored state in line with what live processing produces:
     /// drop entries after `drop_after`, clamp entries after `clamp_to` down to
     /// it, and order every deque by timestamp. State from an older release or
-    /// another host may break any of these.
+    /// another host may break any of these. Absence obligations and deadmen
+    /// are judged by the hits that opened them, and keep their deadlines.
     pub(crate) fn bound_restored(&mut self, clamp_to: i64, drop_after: i64) {
         fn bound<T>(
             deque: &mut VecDeque<T>,
@@ -479,21 +497,20 @@ impl WindowState {
                     *ts = (*ts).min(clamp_to);
                     true
                 });
-                obligations.retain(|o| o.deadline <= drop_after);
+                // A deadline lies `timespan` past the hits that opened it, so
+                // only those hits are bounded; the deadline and its cancel
+                // window stay where the live engine put them.
+                obligations.retain(|o| o.s_max <= drop_after);
                 for o in obligations.iter_mut() {
-                    o.key = o.key.min(clamp_to);
                     o.s_min = o.s_min.min(clamp_to);
                     o.s_max = o.s_max.min(clamp_to);
-                    o.cancel_lo = o.cancel_lo.min(clamp_to);
-                    o.deadline = o.deadline.min(clamp_to);
                 }
                 obligations.make_contiguous().sort_by_key(|o| o.key);
                 if let Some(d) = deadman {
-                    if d.deadline > drop_after {
+                    if d.last_heartbeat > drop_after {
                         *deadman = None;
                     } else {
                         d.last_heartbeat = d.last_heartbeat.min(clamp_to);
-                        d.deadline = d.deadline.min(clamp_to);
                     }
                 }
                 if let Some((lo, hi)) = last_fired {
