@@ -10,8 +10,6 @@ use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use futures_util::StreamExt;
-use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use rsigma_eval::{
     CorrelationConfig, MatchDetailLevel, OnUnknown, Pipeline, ProcessResult, RoutingPlan, TenantId,
     load_schema_config,
@@ -30,6 +28,7 @@ use rsigma_runtime::{
 use super::auth::AuthIdentity;
 use super::batch;
 use super::bundle::BundleFormat;
+use super::enrichment::intake::EnrichmentIntake;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
@@ -3020,9 +3019,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         // Enrichment runs in its own tasks, so a slow enricher holds up
         // neither the tick below nor, unless the enrichers ask for ordered
         // delivery, the batches behind it: each batch is delivered, and its
-        // events acknowledged, as soon as its own enrichment finishes. The
-        // results of one batch keep their order.
-        let mut enriching = EnrichingBatches::new(false);
+        // events acknowledged, as soon as its own enrichment finishes. A
+        // batch no enricher applies to skips enrichment, and one that waits
+        // too long for an enrichment slot is shed. The results of one batch
+        // keep their order.
+        let mut enriching = EnrichmentIntake::new(false);
         let mut input_open = true;
         loop {
             if !input_open && enriching.is_empty() {
@@ -3034,54 +3035,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 current.map_or(1, |p| pending_enrichment_batches(p.max_concurrent()));
             let ordered = current.is_some_and(|p| p.ordered_delivery());
             if enriching.is_empty() && enriching.ordered() != ordered {
-                enriching = EnrichingBatches::new(ordered);
+                enriching = EnrichmentIntake::new(ordered);
             }
             let ready = tokio::select! {
-                maybe = sink_rx.recv(), if input_open && enriching.len() < max_enriching => {
-                    match maybe {
-                        None => {
-                            input_open = false;
-                            None
-                        }
-                        Some((result, ack_tokens)) => {
-                            sink_metrics.on_output_queue_depth_change(-1);
-                            let pipeline = enrichment_swap_for_sink
-                                .load_full()
-                                .as_ref()
-                                .clone()
-                                .filter(|p| !p.is_empty());
-                            match pipeline {
-                                None if !enriching.ordered() || enriching.is_empty() => {
-                                    Some((result, ack_tokens, false))
-                                }
-                                None => {
-                                    enriching.push(tokio::spawn(async move {
-                                        (result, ack_tokens, false)
-                                    }));
-                                    None
-                                }
-                                Some(pipeline) => {
-                                    enriching.push(tokio::spawn(async move {
-                                        let mut result = result;
-                                        pipeline.run(&mut result).await;
-                                        (result, ack_tokens, true)
-                                    }));
-                                    None
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(done) = enriching.next() => match done {
-                    Ok(ready) => Some(ready),
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            "Enrichment task failed; its results were not delivered or acknowledged"
-                        );
-                        None
-                    }
-                },
+                // The tick first, so it is never starved, then finished
+                // batches before new ones, so a fast pipeline drains its
+                // slots before the intake fills them again.
+                biased;
                 _ = alert_tick.tick() => {
                     // Emit any due dedup repeat/resolved records and incident
                     // emissions. These are synthetic (no input event): dedup
@@ -3158,6 +3118,35 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         risk_layer.tick(&mut st, now, risk_metrics.as_ref());
                     }
                     None
+                }
+                done = enriching.next() => match done {
+                    Ok(ready) => Some((ready.results, ready.token, ready.enriched)),
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            "Enrichment task failed; its results were not delivered or acknowledged"
+                        );
+                        None
+                    }
+                },
+                maybe = sink_rx.recv(), if input_open && enriching.accepts(max_enriching) => {
+                    match maybe {
+                        None => {
+                            input_open = false;
+                            None
+                        }
+                        Some((result, ack_tokens)) => {
+                            sink_metrics.on_output_queue_depth_change(-1);
+                            let pipeline = enrichment_swap_for_sink
+                                .load_full()
+                                .as_ref()
+                                .clone()
+                                .filter(|p| !p.is_empty());
+                            enriching
+                                .push(pipeline, result, ack_tokens, max_enriching)
+                                .map(|ready| (ready.results, ready.token, ready.enriched))
+                        }
+                    }
                 }
             };
             let Some((mut result, ack_tokens, enriched)) = ready else {
@@ -6079,57 +6068,12 @@ fn ingest_tenant(
     })
 }
 
-/// Batches being enriched off the sink loop, handed back in arrival order
-/// or as each finishes.
-enum EnrichingBatches<T> {
-    Ordered(FuturesOrdered<tokio::task::JoinHandle<T>>),
-    AsCompleted(FuturesUnordered<tokio::task::JoinHandle<T>>),
-}
-
-impl<T> EnrichingBatches<T> {
-    fn new(ordered: bool) -> Self {
-        if ordered {
-            Self::Ordered(FuturesOrdered::new())
-        } else {
-            Self::AsCompleted(FuturesUnordered::new())
-        }
-    }
-
-    fn ordered(&self) -> bool {
-        matches!(self, Self::Ordered(_))
-    }
-
-    fn push(&mut self, task: tokio::task::JoinHandle<T>) {
-        match self {
-            Self::Ordered(queue) => queue.push_back(task),
-            Self::AsCompleted(queue) => queue.push(task),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Ordered(queue) => queue.len(),
-            Self::AsCompleted(queue) => queue.len(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    async fn next(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
-        match self {
-            Self::Ordered(queue) => queue.next().await,
-            Self::AsCompleted(queue) => queue.next().await,
-        }
-    }
-}
-
 /// Batches the sink enriches at once for a pipeline with
-/// `max_concurrent` permits. Batches waiting on a slow enricher's share of
-/// the permits stay under the timeouts and the circuit breaker, so the
-/// headroom over the permit count keeps batches that need other enrichers
-/// flowing while they wait.
+/// `max_concurrent` permits, and batches that may wait for one of those
+/// slots. Batches waiting on a slow enricher's share of the permits stay
+/// under the timeouts and the circuit breaker, so the headroom over the
+/// permit count keeps batches that need other enrichers flowing while they
+/// wait.
 fn pending_enrichment_batches(max_concurrent: usize) -> usize {
     max_concurrent.saturating_mul(4).max(64)
 }
