@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Risk snapshots restore entity by entity, silences stay cheap to match with a regex budget per tenant, and tenants cannot probe other tenants' rules or crowd out audit rows
+### Risk snapshots restore entity by entity, silences stay cheap to match with a regex budget per tenant, and tenants cannot probe other tenants' rules or crowd out audit rows (#847)
 
 The risk layer kept `include: results` contributions at any depth of nesting, and the daemon read the whole risk snapshot in one pass under serde_json's 128-level limit, so one deeply nested retained result, or any single entity or sample that did not parse, made the whole snapshot unreadable: the daemon started with no risk state, and a batch run exited with a configuration error. Retained results now keep at most 160 levels of nesting and store anything deeper as JSON text, as the alert pipeline does, and restore reads the snapshot entity by entity. An unreadable entity is logged, counted in the new `rsigma_state_restore_skipped_total{kind="risk_entity"}`, and left out; an unreadable sample is left out of an entity that otherwise restores with its window aggregates (`kind="risk_sample"`); and a batch run continues. Library change: `RiskStateSnapshot::from_json` parses a snapshot this way and returns `RiskSnapshotSkips`.
 
