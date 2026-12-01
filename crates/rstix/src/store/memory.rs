@@ -432,6 +432,10 @@ struct Versions {
     by_key: BTreeMap<VersionKey, StixObject>,
     /// Versions without a `modified` time stored so far.
     unstamped: u64,
+    /// Arrival numbers of the kept versions without a `modified` time, by
+    /// [`fingerprint`], so storing one of them again finds it without
+    /// comparing every other.
+    unstamped_by_print: HashMap<u64, Vec<u64>>,
 }
 
 impl Versions {
@@ -453,8 +457,9 @@ impl Versions {
     }
 
     /// Store `obj` as a version, replacing the one with the same `modified`
-    /// time. Also returns whether a version was dropped to stay within
-    /// [`MAX_VERSIONS_PER_ID`].
+    /// time. A version without one that is already stored becomes the
+    /// newest of those again instead of a second copy. Also returns whether
+    /// a version was dropped to stay within [`MAX_VERSIONS_PER_ID`].
     fn insert(&mut self, obj: &StixObject) -> (UpsertOutcome, bool) {
         let added = self.is_empty();
         if is_marking_definition(obj) && !added {
@@ -467,11 +472,24 @@ impl Versions {
         let key = match version_stamp(obj) {
             Some(stamp) => VersionKey::Modified(stamp),
             None => {
-                let newest = self.unstamped.checked_sub(1).map(VersionKey::Unstamped);
-                if newest.is_some_and(|key| self.by_key.get(&key) == Some(obj)) {
-                    return (UpsertOutcome::Deduplicated, false);
+                let print = fingerprint(obj);
+                let stored = self.unstamped_by_print.get(&print).and_then(|arrivals| {
+                    arrivals.iter().copied().find(|arrival| {
+                        self.by_key.get(&VersionKey::Unstamped(*arrival)) == Some(obj)
+                    })
+                });
+                if let Some(arrival) = stored {
+                    if arrival + 1 == self.unstamped {
+                        return (UpsertOutcome::Deduplicated, false);
+                    }
+                    self.by_key.remove(&VersionKey::Unstamped(arrival));
+                    self.forget_unstamped(print, arrival);
                 }
                 self.unstamped += 1;
+                self.unstamped_by_print
+                    .entry(print)
+                    .or_default()
+                    .push(self.unstamped - 1);
                 VersionKey::Unstamped(self.unstamped - 1)
             }
         };
@@ -480,8 +498,11 @@ impl Versions {
         }
         self.by_key.insert(key.clone(), obj.clone());
         if self.by_key.len() > MAX_VERSIONS_PER_ID
-            && let Some((oldest, _)) = self.by_key.pop_first()
+            && let Some((oldest, dropped)) = self.by_key.pop_first()
         {
+            if let VersionKey::Unstamped(arrival) = oldest {
+                self.forget_unstamped(fingerprint(&dropped), arrival);
+            }
             if oldest == key {
                 return (UpsertOutcome::Dropped, true);
             }
@@ -493,6 +514,50 @@ impl Versions {
             (UpsertOutcome::Updated, false)
         }
     }
+
+    fn forget_unstamped(&mut self, print: u64, arrival: u64) {
+        if let Some(arrivals) = self.unstamped_by_print.get_mut(&print) {
+            arrivals.retain(|kept| *kept != arrival);
+            if arrivals.is_empty() {
+                self.unstamped_by_print.remove(&print);
+            }
+        }
+    }
+}
+
+/// A hash of `obj`'s JSON that ignores the order of object members, so
+/// equal objects always have the same one.
+fn fingerprint(obj: &StixObject) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn feed(value: &serde_json::Value, hasher: &mut std::hash::DefaultHasher) {
+        match value {
+            serde_json::Value::Object(members) => {
+                let mut sorted: Vec<_> = members.iter().collect();
+                sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                hasher.write_u8(b'{');
+                hasher.write_usize(sorted.len());
+                for (name, member) in sorted {
+                    name.hash(hasher);
+                    feed(member, hasher);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                hasher.write_u8(b'[');
+                hasher.write_usize(items.len());
+                for item in items {
+                    feed(item, hasher);
+                }
+            }
+            scalar => scalar.to_string().hash(hasher),
+        }
+    }
+
+    let mut hasher = std::hash::DefaultHasher::new();
+    if let Ok(value) = serde_json::to_value(obj) {
+        feed(&value, &mut hasher);
+    }
+    hasher.finish()
 }
 
 /// STIX §7.2.1: a marking definition is never versioned, so a different
@@ -1284,10 +1349,79 @@ mod version_history {
             .import_objects(&[custom("a"), custom("b"), custom("b"), custom("a")])
             .expect("import");
         assert_eq!(report.objects_deduplicated, 1);
+        assert_eq!(report.objects_updated, 2);
         assert_eq!(
             store.get_all_versions(custom("a").id()).expect("versions"),
-            vec![custom("a"), custom("b"), custom("a")]
+            vec![custom("b"), custom("a")],
+            "a version stored again becomes the newest instead of a second copy"
         );
         assert_eq!(store.get(custom("a").id()).expect("get"), Some(custom("a")));
+    }
+
+    /// Writing back every stored version, oldest first, leaves the history
+    /// as it was, with versions with and without a `modified` time.
+    #[test]
+    fn writing_back_every_version_keeps_the_history() {
+        let options = crate::model::ParseOptions::default().allow_custom(true);
+        let custom = |fields: &str| {
+            crate::parse_object_with_extras_and_options(
+                &format!(
+                    r#"{{"type":"x-acme-widget","spec_version":"2.1","id":"x-acme-widget--1f9e8c11-73b7-4c39-8f55-4ab2e2a7f5a0",{fields}}}"#
+                ),
+                &options,
+            )
+            .expect("custom object")
+            .0
+        };
+        let versions = [
+            custom(r#""name":"a""#),
+            custom(r#""name":"b","modified":"not a time""#),
+            custom(r#""name":"c","modified":"2024-01-02T00:00:00.000Z""#),
+            custom(r#""name":"d","modified":"2024-01-01T00:00:00.000Z""#),
+        ];
+        let store = MemoryStore::new();
+        store.import_objects(&versions).expect("import");
+        let id = versions[0].id();
+        let before = store.get_all_versions(id).expect("versions");
+        assert_eq!(before.len(), 4);
+        for _ in 0..2 {
+            store.import_objects(&before).expect("write back");
+            assert_eq!(store.get_all_versions(id).expect("versions"), before);
+        }
+    }
+
+    /// Storing distinct versions without a `modified` time does not compare
+    /// each with every stored one.
+    #[test]
+    fn storing_many_unstamped_versions_is_near_linear() {
+        let options = crate::model::ParseOptions::default().allow_custom(true);
+        let custom = |n: usize| {
+            crate::parse_object_with_extras_and_options(
+                &format!(
+                    r#"{{"type":"x-acme-widget","spec_version":"2.1","id":"x-acme-widget--1f9e8c11-73b7-4c39-8f55-4ab2e2a7f5a0","name":"widget {n:08}"}}"#
+                ),
+                &options,
+            )
+            .expect("custom object")
+            .0
+        };
+        let time = |count: usize| {
+            let versions: Vec<StixObject> = (0..count).map(custom).collect();
+            (0..3)
+                .map(|_| {
+                    let store = MemoryStore::new();
+                    let start = std::time::Instant::now();
+                    store.import_objects(&versions).expect("import");
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        };
+        let small = time(2_500);
+        let large = time(20_000);
+        assert!(
+            large < small * 24,
+            "{large:?} for 20,000 versions after {small:?} for 2,500"
+        );
     }
 }
