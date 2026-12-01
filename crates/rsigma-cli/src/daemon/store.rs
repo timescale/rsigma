@@ -323,20 +323,34 @@ impl SqliteStateStore {
     /// shared-memory, and journal files may not be symlinks. Functions in the
     /// schema run as untrusted (`PRAGMA trusted_schema = OFF`).
     pub fn open(path: &Path) -> Result<Self, String> {
+        let started = std::time::Instant::now();
         refuse_linked_sidecars(path)?;
-        let conn =
+        let mut conn =
             rusqlite::Connection::open(path).map_err(|e| format!("open sqlite {path:?}: {e}"))?;
         conn.execute_batch("PRAGMA trusted_schema = OFF;")
             .map_err(|e| format!("open sqlite {path:?}: {e}"))?;
         verify_schema(&conn).map_err(|e| format!("refusing state database {path:?}: {e}"))?;
 
-        conn.execute_batch(&format!("PRAGMA journal_mode = WAL;\n{SCHEMA}"))
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
             .map_err(|e| format!("init sqlite schema: {e}"))?;
 
-        Self::migrate(&conn)?;
-        verify_schema(&conn).map_err(|e| format!("refusing state database {path:?}: {e}"))?;
+        // One transaction: every commit flushes to disk, which is slow on
+        // Windows.
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("init sqlite schema: {e}"))?;
+        tx.execute_batch(SCHEMA)
+            .map_err(|e| format!("init sqlite schema: {e}"))?;
+        Self::migrate(&tx)?;
+        verify_schema(&tx).map_err(|e| format!("refusing state database {path:?}: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("init sqlite schema: {e}"))?;
 
-        tracing::debug!(path = %path.display(), "State store opened");
+        tracing::debug!(
+            path = %path.display(),
+            duration_ms = started.elapsed().as_millis() as u64,
+            "State store opened"
+        );
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1079,6 +1093,46 @@ mod tests {
             std::fs::remove_file(&link).unwrap();
         }
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    /// Commits in `db`'s write-ahead log: frames whose header records the
+    /// database size after the commit.
+    fn wal_commits(db: &std::path::Path) -> usize {
+        let wal = std::fs::read(crate::fsutil::with_suffix(db, "-wal")).unwrap_or_default();
+        if wal.len() < 32 {
+            return 0;
+        }
+        let page_size = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
+        wal[32..]
+            .chunks_exact(24 + page_size)
+            .filter(|frame| frame[4..8] != [0; 4])
+            .count()
+    }
+
+    #[test]
+    fn opening_commits_once_to_create_or_migrate_and_never_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = SqliteStateStore::open(&db).unwrap();
+        assert_eq!(wal_commits(&db), 1, "creating the schema");
+        drop(store);
+        let _store = SqliteStateStore::open(&db).unwrap();
+        assert_eq!(wal_commits(&db), 0, "reopening a current database");
+
+        let old = dir.path().join("old.db");
+        let conn = rusqlite::Connection::open(&old).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; {AUDIT_LOG_WITHOUT_TENANT}; \
+             CREATE TABLE rsigma_correlation_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 snapshot TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );"
+        ))
+        .unwrap();
+        drop(conn);
+        let _store = SqliteStateStore::open(&old).unwrap();
+        assert_eq!(wal_commits(&old), 1, "migrating an earlier schema");
     }
 
     #[tokio::test]
