@@ -562,6 +562,148 @@ fn an_all_tenants_write_is_audited_under_its_target_tenant() {
     }
 }
 
+const B_OPERATOR: &str = "tenant-b-operator-0123456789abcdef01";
+
+/// Spawn the daemon from the tenancy config after `edit`, with a tenant-b
+/// operator token and the triage feedback loop on.
+fn spawn_edited(dir: &Path, edit: impl Fn(String) -> String, extra_args: &[&str]) -> DaemonProcess {
+    let config = tenancy_config(dir, "")
+        .replace(
+            "        - name: admin\n",
+            "        - name: b-operator\n          role: operator\n          token_env: B_OPERATOR\n          tenant: tenant-b\n        - name: admin\n",
+        )
+        .replace(
+            "  alert_pipeline:",
+            "  dispositions:\n    enabled: true\n  alert_pipeline:",
+        );
+    let config = edit(config);
+    assert!(config.contains("B_OPERATOR") && config.contains("dispositions:"));
+    let config = temp_file(".yaml", &config);
+    let config_path = config.path().to_str().unwrap().to_string();
+    let mut args = vec![
+        "engine",
+        "daemon",
+        "--config",
+        &config_path,
+        "--api-addr",
+        "127.0.0.1:0",
+    ];
+    args.extend_from_slice(extra_args);
+    DaemonProcess::spawn_with_env(
+        &args,
+        &[
+            ("A_INGEST", A_INGEST),
+            ("B_INGEST", B_INGEST),
+            ("A_OPERATOR", A_OPERATOR),
+            ("B_OPERATOR", B_OPERATOR),
+            ("ADMIN", ADMIN),
+        ],
+    )
+}
+
+#[test]
+fn a_rule_only_another_tenant_runs_is_refused_like_an_unknown_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = spawn_edited(
+        dir.path(),
+        |config| {
+            config.replace(
+                "    - shared\n",
+                "    - name: shared\n      tenants: [tenant-a]\n",
+            )
+        },
+        &[],
+    );
+    let dispositions = daemon.url("/api/v1/dispositions");
+    let post = |token: &str, rule: &str| {
+        let body = format!(r#"{{"rule_id":"{rule}","verdict":"false_positive"}}"#);
+        let (status, body) = http_post_bearer(&dispositions, token, &body);
+        (status, body)
+    };
+
+    let unknown = post(B_OPERATOR, "bogus-rule");
+    let other_tenant = post(B_OPERATOR, "login-rule");
+    assert_eq!(unknown.0, 200, "{}", unknown.1);
+    assert_eq!(
+        other_tenant,
+        (unknown.0, unknown.1.replace("bogus-rule", "login-rule")),
+        "tenant B cannot tell tenant A's rule from a made-up id"
+    );
+    let (status, view) = http_get_bearer(&dispositions, B_OPERATOR);
+    assert_eq!(status, 200);
+    assert!(view.contains("\"rules\":[]"), "{view}");
+
+    let (status, accepted) = post(A_OPERATOR, "login-rule");
+    assert_eq!(status, 200);
+    assert!(accepted.contains("\"accepted\":1"), "{accepted}");
+}
+
+fn audit_entries(daemon: &DaemonProcess, token: &str, query: &str) -> Vec<serde_json::Value> {
+    let (status, body) = http_get_bearer(&daemon.url(&format!("/api/v1/audit{query}")), token);
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn an_audit_flood_aimed_at_many_tenants_keeps_other_tokens_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let daemon = spawn_edited(
+        dir.path(),
+        |config| {
+            config.replace(
+                "    addr: 127.0.0.1:0\n",
+                "    addr: 127.0.0.1:0\n    audit:\n      max_entries: 20\n",
+            )
+        },
+        &["--state-db", db.to_str().unwrap()],
+    );
+    let silences = daemon.url("/api/v1/silences");
+    for _ in 0..3 {
+        let (status, body) =
+            http_post_bearer(&silences, A_OPERATOR, &bounded_silence_for("tenant-a"));
+        assert_eq!(status, 201, "{body}");
+    }
+    for i in 0..60 {
+        let (status, body) = http_post_bearer(
+            &silences,
+            ADMIN,
+            &bounded_silence_for(&format!("made-up-{i}")),
+        );
+        assert_eq!(status, 201, "{body}");
+    }
+
+    let rows = poll_until(Duration::from_secs(5), || {
+        let rows = audit_entries(&daemon, ADMIN, "?limit=100");
+        (rows.len() == 20).then_some(rows)
+    })
+    .expect("the audit table holds max_entries rows");
+    assert!(
+        rows.iter()
+            .filter(|row| row["token"] == "admin")
+            .all(|row| row.get("tenant").is_none()),
+        "a write aimed at a tenant nobody configured records no tenant: {rows:?}"
+    );
+    assert_eq!(
+        audit_entries(&daemon, A_OPERATOR, "").len(),
+        3,
+        "the flood evicts only the flooding token's rows"
+    );
+    assert!(audit_entries(&daemon, ADMIN, "?tenant=made-up-59").is_empty());
+
+    let (status, body) = http_post_bearer(&silences, ADMIN, &bounded_silence_for("tenant-b"));
+    assert_eq!(status, 201, "{body}");
+    let attributed = poll_until(Duration::from_secs(5), || {
+        let rows = audit_entries(&daemon, ADMIN, "?tenant=tenant-b");
+        (rows.len() == 1).then_some(rows)
+    })
+    .expect("a write aimed at a configured tenant is audited under it");
+    assert_eq!(attributed[0]["token"], "admin");
+}
+
 #[test]
 fn an_all_tenants_silence_without_a_tenant_is_refused() {
     let dir = tempfile::tempdir().unwrap();

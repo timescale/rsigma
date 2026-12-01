@@ -303,7 +303,6 @@ pub struct DaemonConfig {
     /// Tenant bound to the single selected pull source.
     pub input_tenant: Option<rsigma_eval::TenantId>,
     /// Tenant-bound NATS subscriptions.
-    #[allow(dead_code)]
     pub nats_tenants: Vec<super::tenancy::NatsTenantBinding>,
     /// Retain detection events engine-wide: `--include-event` or capture.
     /// Enrichers that read the event also turn retention on.
@@ -1275,9 +1274,17 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // entries past their window at boot.
                 if restore_state && let Some(ref store) = state_store {
                     match store.load_risk().await {
-                        Ok(Some(snap)) => {
+                        Ok(Some((snap, skips))) => {
                             let version = snap.version;
                             let now = chrono::Utc::now().timestamp();
+                            metrics.record_risk_restore_skips(&skips);
+                            if skips.entities > 0 || skips.contributions > 0 {
+                                tracing::warn!(
+                                    entities = skips.entities,
+                                    samples = skips.contributions,
+                                    "Left out unreadable risk snapshot entries"
+                                );
+                            }
                             let restored = risk_state
                                 .write()
                                 .map(|mut state| {
@@ -1503,7 +1510,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             capture_spool,
         );
         let rules = processor.clone();
-        state.set_rule_catalog(Arc::new(move |rule_id: &str| rules.knows_rule(rule_id)));
+        state.set_rule_catalog(Arc::new(move |tenant, rule_id: &str| {
+            rules.knows_rule(tenant, rule_id)
+        }));
         // Roll the window forward for idle rules on a timer.
         state.spawn_pruner();
         // Restore persisted disposition state (unless --clear-state), pruning
@@ -1597,6 +1606,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 max_age: config.audit.max_age,
                 max_body_bytes: config.audit.max_body_bytes,
                 rate_limit: config.audit.rate_limit,
+                known_tenants: Arc::new(configured_tenants(&config)),
             },
             metrics.clone(),
             sink,
@@ -4295,6 +4305,18 @@ fn parse_nats_url(url: &str) -> (String, String) {
     }
 }
 
+/// Every tenant the operator configured: in a token binding, a source
+/// binding, or a ruleset binding.
+fn configured_tenants(config: &DaemonConfig) -> std::collections::HashSet<rsigma_eval::TenantId> {
+    let tokens = config.api_auth.iter().flat_map(|auth| auth.tenants());
+    let sources = config
+        .input_tenant
+        .iter()
+        .chain(config.nats_tenants.iter().map(|binding| &binding.tenant));
+    let rulesets = config.rulesets.iter().flat_map(|binding| &binding.tenants);
+    tokens.chain(sources).chain(rulesets).cloned().collect()
+}
+
 // ---------------------------------------------------------------------------
 // State restore decision
 // ---------------------------------------------------------------------------
@@ -5202,6 +5224,27 @@ async fn create_silence_for(state: &AppState, spec: SilenceSpec) -> Response {
                         "error": format!(
                             "the regexes of API silences would hold more than {} MiB; delete silences or use `=` matchers",
                             rsigma_runtime::MAX_SILENCE_REGEX_MEMORY >> 20
+                        )
+                    })),
+                )
+                    .into_response(),
+                Err(SilenceRejection::TenantsRegexMemory) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "the regexes of all tenants' API silences would hold more than {} MiB, the share left after the {} MiB kept for operator silences; delete silences or use `=` matchers",
+                            rsigma_runtime::MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS >> 20,
+                            rsigma_runtime::SILENCE_REGEX_MEMORY_OPERATOR_RESERVE >> 20
+                        )
+                    })),
+                )
+                    .into_response(),
+                Err(SilenceRejection::TenantRegexMemory) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "the regexes of this tenant's API silences would hold more than {} MiB; delete silences or use `=` matchers",
+                            rsigma_runtime::MAX_SILENCE_REGEX_MEMORY_PER_TENANT >> 20
                         )
                     })),
                 )

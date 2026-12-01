@@ -382,6 +382,60 @@ fn batch_run_refuses_an_incompatible_risk_snapshot() {
 }
 
 #[test]
+fn batch_run_restores_risk_entities_around_an_unreadable_one() {
+    let rules = temp_file(".yml", common::SIMPLE_RULE);
+    let risk = temp_file(".yml", RISK_YAML);
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("state.db");
+    let event = concat!(r#"{"CommandLine":"malware a"}"#, "\n");
+
+    batch(rules.path(), &db)
+        .args(["--risk", risk.path().to_str().unwrap()])
+        .write_stdin(event)
+        .assert()
+        .success();
+    patch_snapshot(&db, "rsigma_risk_state", |snapshot| {
+        snapshot["entities"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"entity_type": "user", "last_seen": "x"}),
+        );
+    });
+
+    let output = batch(rules.path(), &db)
+        .args(["--risk", risk.path().to_str().unwrap()])
+        .write_stdin(event)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "an unreadable risk entity should be left out, not refuse the run, got {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let snapshot: String = conn
+        .query_row(
+            "SELECT snapshot FROM rsigma_risk_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let entities = snapshot["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), 1, "only the readable entity is kept");
+    let count: u64 = entities[0]["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        count, 2,
+        "the restored entity keeps the first run's contribution"
+    );
+}
+
+#[test]
 fn http_daemon_still_starts_fresh_on_an_incompatible_snapshot() {
     let rules = temp_file(".yml", BATCH_CORRELATION_RULES);
     let dir = TempDir::new().unwrap();

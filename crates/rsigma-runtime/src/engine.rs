@@ -83,9 +83,9 @@ pub struct RuntimeEngine {
     /// blocking the hot path during a reload.
     rule_field_set: Arc<ArcSwap<RuleFieldSet>>,
     /// The identity each loaded detection and correlation rule carries on
-    /// its results (its id, or its title when it has none), refreshed on
-    /// every `load_rules()`.
-    rule_identities: Arc<std::collections::HashSet<String>>,
+    /// its results (its id, or its title when it has none), with the tenants
+    /// it evaluates, refreshed on every `load_rules()`.
+    rule_identities: Arc<RuleIdentities>,
     /// Optional schema-routing spec. When set, `load_rules` builds a
     /// [`SchemaRouter`] (one detection engine per pipeline-set plus a shared
     /// correlation store) instead of a single engine, and rebuilds it on
@@ -360,8 +360,9 @@ impl RuntimeEngine {
     }
 
     /// The identity each loaded detection and correlation rule carries on its
-    /// results: its id, or its title when it has none.
-    pub fn rule_identities(&self) -> Arc<std::collections::HashSet<String>> {
+    /// results (its id, or its title when it has none), with the tenants it
+    /// evaluates.
+    pub fn rule_identities(&self) -> Arc<RuleIdentities> {
         self.rule_identities.clone()
     }
 
@@ -811,7 +812,9 @@ impl RuntimeEngine {
         self.parse_errors = parse_errors;
         self.runtime_placeholder_rules = placeholder_rules;
         self.refresh_rule_field_set(&collection);
-        self.rule_identities = Arc::new(rule_identities([&collection]));
+        let mut identities = RuleIdentities::default();
+        identities.add(&collection, &[]);
+        self.rule_identities = Arc::new(identities);
         tracing::debug!(
             detection_rules = stats.detection_rules,
             correlation_rules = stats.correlation_rules,
@@ -826,7 +829,7 @@ impl RuntimeEngine {
         let mut units = Vec::new();
         let mut parse_errors = 0usize;
         let mut placeholder_rules = 0usize;
-        let mut identities = std::collections::HashSet::new();
+        let mut identities = RuleIdentities::default();
 
         for binding in bindings {
             let options = ResolveOptions {
@@ -839,7 +842,7 @@ impl RuntimeEngine {
             check_parse_errors(&collection, self.strict_rules)
                 .map_err(|error| format!("ruleset '{}': {error}", binding.name))?;
             parse_errors += collection.error_count();
-            identities.extend(rule_identities([&collection]));
+            identities.add(&collection, &binding.tenants);
             let mut pipelines = load_ruleset_pipelines(binding)?;
             if let Some(resolved) = self
                 .resolve_pipeline_sources(&pipelines)
@@ -1448,21 +1451,64 @@ fn check_parse_errors(collection: &SigmaCollection, strict: bool) -> Result<(), 
     Ok(())
 }
 
-/// The identity each rule in `collections` carries on its results: its id,
-/// or its title when it has none.
-fn rule_identities<'a>(
-    collections: impl IntoIterator<Item = &'a SigmaCollection>,
-) -> std::collections::HashSet<String> {
-    let mut ids = std::collections::HashSet::new();
-    for collection in collections {
-        for rule in &collection.rules {
-            ids.insert(rule.id.clone().unwrap_or_else(|| rule.title.clone()));
-        }
-        for rule in &collection.correlations {
-            ids.insert(rule.id.clone().unwrap_or_else(|| rule.title.clone()));
+/// The loaded rules, by the identity each carries on its results (its id,
+/// or its title when it has none), with the tenants whose events each one
+/// evaluates.
+#[derive(Debug, Clone, Default)]
+pub struct RuleIdentities {
+    rules: std::collections::HashMap<String, RuleTenants>,
+}
+
+/// The tenants a rule evaluates: every tenant when any ruleset holding it is
+/// unbound, otherwise the union of its rulesets' `tenants`.
+#[derive(Debug, Clone)]
+enum RuleTenants {
+    Every,
+    Only(std::collections::HashSet<TenantId>),
+}
+
+impl RuleIdentities {
+    /// Add every rule in `collection`, evaluated for `tenants` (empty means
+    /// every tenant).
+    fn add(&mut self, collection: &SigmaCollection, tenants: &[TenantId]) {
+        let ids = collection
+            .rules
+            .iter()
+            .map(|rule| rule.id.as_ref().unwrap_or(&rule.title))
+            .chain(
+                collection
+                    .correlations
+                    .iter()
+                    .map(|rule| rule.id.as_ref().unwrap_or(&rule.title)),
+            );
+        for id in ids {
+            let entry = self.rules.entry(id.clone());
+            if tenants.is_empty() {
+                *entry.or_insert(RuleTenants::Every) = RuleTenants::Every;
+                continue;
+            }
+            match entry.or_insert_with(|| RuleTenants::Only(Default::default())) {
+                RuleTenants::Every => {}
+                RuleTenants::Only(set) => set.extend(tenants.iter().cloned()),
+            }
         }
     }
-    ids
+
+    /// Whether some loaded rule carries `rule_id`.
+    pub fn contains(&self, rule_id: &str) -> bool {
+        self.rules.contains_key(rule_id)
+    }
+
+    /// Whether a rule carrying `rule_id` evaluates `tenant`'s events. With
+    /// no tenant (tenancy off, or a caller that sees every tenant), any
+    /// loaded rule counts.
+    pub fn evaluates(&self, tenant: Option<&TenantId>, rule_id: &str) -> bool {
+        match (self.rules.get(rule_id), tenant) {
+            (None, _) => false,
+            (Some(_), None) | (Some(RuleTenants::Every), _) => true,
+            (Some(RuleTenants::Only(tenants)), Some(tenant)) => tenants.contains(tenant),
+        }
+    }
 }
 
 /// Re-read and parse all pipeline files from disk, sorted by priority.

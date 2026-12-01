@@ -4,7 +4,9 @@
 //! incident grouping over a batch of synthetic detections at varying entity
 //! cardinalities (how many distinct fingerprint/group values appear in the
 //! batch). Low cardinality is the heavy-fold / single-incident case; high
-//! cardinality is the many-distinct-alerts case.
+//! cardinality is the many-distinct-alerts case. A second group measures
+//! silence matching with the most API silences against matched fields of
+//! growing size, which should stay flat.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -16,7 +18,10 @@ use rsigma_eval::{
     DetectionBody, EvaluationResult, FieldMatch, ProcessResult, ResultBody, RuleHeader,
 };
 use rsigma_parser::Level;
-use rsigma_runtime::{AlertPipelineState, NoopMetrics, parse_alert_pipeline_config};
+use rsigma_runtime::{
+    AlertPipelineState, DEFAULT_MAX_DYNAMIC_SILENCES, MAX_SILENCE_MATCHERS, MatchOp, MatcherSpec,
+    NoopMetrics, Silence, SilenceLimits, SilenceSpec, SilenceStore, parse_alert_pipeline_config,
+};
 
 const BATCH: usize = 1_000;
 
@@ -87,5 +92,56 @@ fn bench_alert_pipeline(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_alert_pipeline);
+fn matcher(selector: &str, op: MatchOp, value: &str) -> MatcherSpec {
+    MatcherSpec {
+        selector: selector.to_string(),
+        op,
+        value: value.to_string(),
+    }
+}
+
+/// The most API silences, each with the most matchers, every one evaluated
+/// and none muting: a scoping `=` that holds, `!=` matchers on the large
+/// field, and a final `!=` that fails.
+fn full_silence_store(now: i64) -> SilenceStore {
+    let ends_at = chrono::DateTime::from_timestamp(now + 3600, 0)
+        .unwrap()
+        .to_rfc3339();
+    let mut store = SilenceStore::default();
+    for i in 0..DEFAULT_MAX_DYNAMIC_SILENCES {
+        let mut matchers = vec![matcher("rule", MatchOp::Eq, "rule-1")];
+        while matchers.len() < MAX_SILENCE_MATCHERS - 1 {
+            let j = matchers.len();
+            matchers.push(matcher("match.Big", MatchOp::Ne, &format!("v{i}-{j}")));
+        }
+        matchers.push(matcher("match.SourceIp", MatchOp::Ne, "10.0.0.1"));
+        let spec = SilenceSpec {
+            matchers,
+            ends_at: Some(ends_at.clone()),
+            ..Default::default()
+        };
+        let silence = Silence::build_api(spec, &SilenceLimits::default(), now).unwrap();
+        store.insert_api(silence, usize::MAX, None).unwrap();
+    }
+    store
+}
+
+fn bench_silence_matching(c: &mut Criterion) {
+    let now = 1_767_225_600;
+    let store = full_silence_store(now);
+    let mut group = c.benchmark_group("silence_match_large_field");
+    for &bytes in &[1usize << 10, 1 << 16, 1 << 20] {
+        let mut result = detection("10.0.0.1");
+        if let ResultBody::Detection(body) = &mut result.body {
+            body.matched_fields
+                .push(FieldMatch::new("Big", serde_json::json!("x".repeat(bytes))));
+        }
+        group.bench_with_input(BenchmarkId::from_parameter(bytes), &result, |b, result| {
+            b.iter(|| black_box(store.active_match(result, now)));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_alert_pipeline, bench_silence_matching);
 criterion_main!(benches);

@@ -20,11 +20,13 @@
 //! identities keep it apart from every resolved value, including JSON `null`;
 //! entity extraction skips it, and skips a `null` too.
 
+use std::borrow::Cow;
+
 use rsigma_eval::{EvaluationResult, ResultBody};
 use serde_json::Value;
 
 /// A parsed field selector over the [`EvaluationResult`] namespace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Selector {
     /// `rule`: the rule id, falling back to the rule title.
     Rule,
@@ -168,6 +170,65 @@ impl Selector {
                 ResultBody::Detection(_) => None,
             },
         }
+    }
+
+    /// Resolve this selector to the text matchers compare: a string value
+    /// as itself, borrowed from the result, and any other value as its JSON
+    /// text. `None` when [`resolve`](Self::resolve) finds nothing.
+    pub fn resolve_text<'r>(&self, result: &'r EvaluationResult) -> Option<Cow<'r, str>> {
+        match self {
+            Selector::Rule => Some(Cow::Borrowed(
+                result
+                    .header
+                    .rule_id
+                    .as_deref()
+                    .unwrap_or(&result.header.rule_title),
+            )),
+            Selector::Level => result.header.level.map(|l| Cow::Borrowed(l.as_str())),
+            Selector::Event(path) => {
+                let event = match &result.body {
+                    ResultBody::Detection(d) => d.event.as_ref()?,
+                    ResultBody::Correlation(_) => return None,
+                };
+                match rsigma_eval::json_field(event, path)? {
+                    rsigma_eval::EventValue::Str(s) => Some(s),
+                    other => Some(Cow::Owned(other.to_json().to_string())),
+                }
+            }
+            Selector::Match(field) => match &result.body {
+                ResultBody::Detection(d) => d
+                    .matched_fields
+                    .iter()
+                    .find(|m| m.field == *field)
+                    .map(|m| value_text(&m.value)),
+                ResultBody::Correlation(_) => None,
+            },
+            Selector::Enrichment(path) => {
+                let map = result.header.enrichments.as_ref()?;
+                let (first, rest) = path.split_first()?;
+                let mut cur = map.get(first)?;
+                for seg in rest {
+                    cur = cur.get(seg)?;
+                }
+                Some(value_text(cur))
+            }
+            Selector::CorrelationGroupKey(field) => match &result.body {
+                ResultBody::Correlation(c) => c
+                    .group_key
+                    .iter()
+                    .find(|(k, _)| k == field)
+                    .map(|(_, v)| Cow::Borrowed(v.as_str())),
+                ResultBody::Detection(_) => None,
+            },
+        }
+    }
+}
+
+/// A string value as itself, any other value as its JSON text.
+fn value_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) => Cow::Borrowed(s),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -334,5 +395,53 @@ mod tests {
             Some(serde_json::json!("203.0.113.4"))
         );
         assert_eq!(sel.resolve(&detection()), None);
+    }
+
+    #[test]
+    fn resolve_text_is_the_text_of_resolve() {
+        let mut rich = detection();
+        rich.header.enrichments.as_mut().unwrap().insert(
+            "nested".to_string(),
+            serde_json::json!({"a": [1, {"b": null}], "n": 1.5}),
+        );
+        if let ResultBody::Detection(body) = &mut rich.body {
+            body.matched_fields
+                .push(FieldMatch::new("Obj", serde_json::json!({"k": [true]})));
+            body.event =
+                Some(serde_json::json!({"host": {"name": "dc01"}, "pid": 42, "tags": ["a", "b"]}));
+        }
+        let mut untitled = correlation();
+        untitled.header.level = None;
+        for result in [detection(), rich, correlation(), untitled] {
+            for raw in [
+                "rule",
+                "level",
+                "event.host.name",
+                "event.host",
+                "event.pid",
+                "event.tags",
+                "event.missing",
+                "match.SourceIp",
+                "match.Obj",
+                "match.Missing",
+                "enrichment.geo.country",
+                "enrichment.nested",
+                "enrichment.nested.n",
+                "enrichment.missing",
+                "correlation.group_key.SourceIp",
+                "correlation.group_key.Missing",
+            ] {
+                let sel = Selector::parse(raw).unwrap();
+                let expected = sel.resolve(&result).map(|v| match v {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                });
+                assert_eq!(
+                    sel.resolve_text(&result).map(Cow::into_owned),
+                    expected,
+                    "{raw}"
+                );
+            }
+        }
     }
 }

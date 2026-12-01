@@ -156,6 +156,7 @@ pub struct Metrics {
     pub capture_spool_evictions_total: IntCounterVec,
     pub capture_spool_bytes: IntGauge,
     pub alert_pipeline_restore_skipped_total: IntCounterVec,
+    pub state_restore_skipped_total: IntCounterVec,
     pub risk_annotations_total: IntCounterVec,
     pub risk_annotation_score: Histogram,
     pub risk_objects_total: IntCounter,
@@ -186,6 +187,18 @@ impl Metrics {
         ] {
             self.alert_pipeline_restore_skipped_total
                 .with_label_values(&[kind, "unreadable"])
+                .inc_by(count as u64);
+        }
+    }
+
+    /// Count the risk snapshot entities and samples that could not be read.
+    pub fn record_risk_restore_skips(&self, skips: &rsigma_runtime::RiskSnapshotSkips) {
+        for (kind, count) in [
+            ("risk_entity", skips.entities),
+            ("risk_sample", skips.contributions),
+        ] {
+            self.state_restore_skipped_total
+                .with_label_values(&[kind])
                 .inc_by(count as u64);
         }
     }
@@ -1683,6 +1696,22 @@ impl Metrics {
         registry
             .register(Box::new(alert_pipeline_restore_skipped_total.clone()))
             .unwrap();
+        let state_restore_skipped_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_state_restore_skipped_total",
+                "Unreadable state snapshot entries left out on restore",
+            ),
+            &["kind"],
+        )
+        .unwrap();
+        for kind in ["risk_entity", "risk_sample"] {
+            state_restore_skipped_total
+                .with_label_values(&[kind])
+                .inc_by(0);
+        }
+        registry
+            .register(Box::new(state_restore_skipped_total.clone()))
+            .unwrap();
 
         // Risk-based alerting (#65). Annotation outcomes, the per-detection
         // score distribution, the risk-object count, and the stage duration.
@@ -2042,6 +2071,7 @@ impl Metrics {
             capture_spool_evictions_total,
             capture_spool_bytes,
             alert_pipeline_restore_skipped_total,
+            state_restore_skipped_total,
             risk_annotations_total,
             risk_annotation_score,
             risk_objects_total,
