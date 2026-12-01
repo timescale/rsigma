@@ -276,6 +276,11 @@ path = "fuzz_targets/fuzz_otlp_logs_json.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_syslog_header_lookup"
+path = "fuzz_targets/fuzz_syslog_header_lookup.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_command_argv"
 path = "fuzz_targets/fuzz_command_argv.rs"
 doc = false
