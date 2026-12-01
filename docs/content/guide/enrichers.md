@@ -28,8 +28,8 @@ max_concurrent_enrichments: 16
 # Calls one such enricher may have in flight. Defaults to
 # max_concurrent_enrichments divided among those enrichers, at least 1.
 max_concurrent_per_enricher: 8
-# How long a call waits for one of those slots before it fails under
-# on_error. Defaults to the enricher's timeout.
+# How long a call waits for one of those slots before the detection is
+# delivered without it (status shed). Defaults to the enricher's timeout.
 queue_timeout: 2s
 # Deliver detection batches in arrival order instead of as each finishes.
 ordered_delivery: false
@@ -38,9 +38,10 @@ ordered_delivery: false
 failure_cache_ttl: 60s
 # When an enricher's circuit breaker opens. failures: 0 turns it off.
 circuit_breaker:
-  failures: 10                     # timeouts or fetch failures within window
-  window: 30s
-  cooldown: 30s                    # calls fail fast this long, then one probe
+  failures: 10                     # unhealthy calls needed among the recent ones
+  window: 30s                      # how far back calls count
+  cooldown: 30s                    # calls are skipped this long, then one probe
+  on_breaker_open: deliver         # deliver | drop a detection whose call was skipped
 
 enrichers:
   - id: <unique-string>            # required, used as a Prometheus label
@@ -65,9 +66,39 @@ Keys that are unknown, or that do not apply to the entry's `type:`, are rejected
 
 The daemon enriches detections in their own tasks, so a slow or dead upstream holds up neither the alert pipeline's timers nor the detections behind it. The enricher chain of one detection still runs in order. Each batch of detections reaches the sinks, and its source events are acknowledged, as soon as its own enrichment finishes, so a detection that needs only a fast enricher is not delivered after detections that wait on a slow one; the detections of one event keep their order. Set `ordered_delivery: true` when a sink needs batches in arrival order; each batch then waits for the batches before it, and a slow enricher delays the batches behind it. {{ added "unreleased" }}
 
-At most `max_concurrent_enrichments` calls to enrichers that wait on something outside the daemon (`http`, `dns`, `command`, and bespoke types) run at once, and one such enricher may hold at most `max_concurrent_per_enricher` of them, by default `max_concurrent_enrichments` divided among those enrichers. A call waits at most `queue_timeout` for a free slot (by default the enricher's `timeout`) and then fails under `on_error`; once it has a slot, the call itself gets the full `timeout`. `template`, `lookup`, `stix`, and `mmdb` read memory and run without waiting. {{ added "unreleased" }}
+At most `max_concurrent_enrichments` calls to enrichers that wait on something outside the daemon (`http`, `dns`, `command`, and bespoke types) run at once, and one such enricher may hold at most `max_concurrent_per_enricher` of them, by default `max_concurrent_enrichments` divided among those enrichers. A call waits at most `queue_timeout` for a free slot (by default the enricher's `timeout`); once it has a slot, the call itself gets the full `timeout`. `template`, `lookup`, `stix`, and `mmdb` read memory and run without waiting. {{ added "unreleased" }}
 
-Each `http`, `dns`, `command`, and bespoke enricher has a circuit breaker that does not depend on the request. After `circuit_breaker.failures` timeouts or fetch failures within `circuit_breaker.window` (10 within 30 seconds by default), it opens: for `circuit_breaker.cooldown` (30 seconds) every call of that enricher fails at once under its `on_error` policy. Then one call goes through as a probe; the breaker closes when it succeeds and stays open for another cooldown when it fails. So an upstream that stops answering costs a few timeouts, even when every detection asks for a different name, as with random subdomains passed to a `dns` enricher. Calls that time out waiting for a free call, rather than in the upstream, do not count. `failures: 0` turns the breakers off. `rsigma_enrichment_circuit_open` shows which breakers are open. {{ added "unreleased" }}
+Each `http`, `dns`, `command`, and bespoke enricher has a circuit breaker that does not depend on the request. So an upstream that stops answering costs a few timeouts, even when every detection asks for a different name, as with random subdomains passed to a `dns` enricher, and the detections behind it are delivered without waiting. `failures: 0` turns the breakers off. `rsigma_enrichment_circuit_open` shows which breakers are open. {{ added "unreleased" }}
+
+### Call health and the breaker window
+
+{{ added "unreleased" }}
+
+The breaker judges the upstream, not the requests, so it sorts each finished call into one of four health classes and counts only the first two against the upstream:
+
+| Class | Calls |
+|---|---|
+| Upstream failure | A timeout, a connection or transport error, an HTTP 5xx, 408, or 429, a DNS SERVFAIL or REFUSED, a command that cannot be started or is killed by a signal |
+| Slow | A success that took more than half the enricher's `timeout` |
+| Request failure | An HTTP 4xx (other than 408 and 429) or other unlisted status, a response body over the cap, a DNS NXDOMAIN, NODATA, or other response code, a command's non-zero exit, a key or header that renders empty or invalid, a destination the egress policy refuses, a parse or extract error, a miss |
+| Healthy | Any other success |
+
+The breaker remembers the last 100 calls made within `circuit_breaker.window`. It opens when that window holds at least 20 calls, at least `circuit_breaker.failures` of them (10 by default) are upstream failures or slow, and at least half of them are. A burst of detections built to fail on their own (unknown hashes that answer 404, names that do not exist, arguments a command rejects) therefore never opens it, and neither does a minority of slow or failing calls. Calls that wait out `queue_timeout` without a slot, rather than reaching the upstream, do not count. Give each enricher a `timeout` of at least twice its upstream's normal latency, so an ordinary answer is not counted as slow.
+
+Once open, the breaker skips every call of that enricher for `circuit_breaker.cooldown` (30 seconds by default). Then one call goes through as a probe: an upstream failure or a slow success keeps the breaker open for another cooldown, and any other outcome closes it and clears the window.
+
+### Skipped and shed detections
+
+{{ added "unreleased" }}
+
+An enricher that was not called says so in the detection instead of applying its `on_error` policy, so a detection that is not enriched because of the upstream's state, or the daemon's load, is never mistaken for one whose lookup failed, and is not dropped by `on_error: drop`. Under its `inject_field` it carries:
+
+- `{"status": "skipped"}` when the enricher's circuit breaker was open. With `circuit_breaker.on_breaker_open: drop`, such a detection is dropped instead; the default, `deliver`, delivers it.
+- `{"status": "shed"}` when the call got no free slot within `queue_timeout`, or when the daemon could not start enriching the detection in time (below). A shed detection is always delivered.
+
+The rest of the enricher chain still runs on a skipped or shed detection. Both outcomes count in `rsigma_enrichment_total` with `status="skipped"` or `status="shed"`, and shed calls also in `rsigma_enrichment_shed_total`.
+
+The daemon's sink enriches at most four times `max_concurrent_enrichments` batches of detections at once (at least 64), and lets sixteen times as many wait for one of those slots. A batch that no enricher applies to, by kind or scope, never waits: it goes to the sinks at once, however slow the enrichers are. A batch that waits longer than `queue_timeout` (without one, the longest enricher `timeout`) for a slot is shed: every enricher that applies records `{"status": "shed"}` and the batch is delivered. When the waiting line is full, the batch that has waited longest is shed to make room. So a flood of detections with distinct keys for a slow upstream delays neither the detections that do not use it nor, for longer than `queue_timeout`, the ones that do. With `ordered_delivery: true`, batches keep arrival order instead: none is shed at the sink, and the sink stops taking batches while every slot is busy.
 
 For `http`, `dns`, and `command` entries, each distinct request (the rendered URL, body, and headers; the query name and record type; the command line and environment) is made once at a time: detections whose request is already in flight wait for it and take its outcome. A request that times out or fails to fetch (a connection error, an unlisted non-2xx status, a DNS SERVFAIL, a non-zero exit) is remembered for `failure_cache_ttl`, and later detections with the same request get the same failure, under their `on_error` policy, without waiting for the timeout again. Misses are not remembered here; the `http` `miss_status` cache and the `dns` negative cache handle those. The in-flight sharing, the failure cache, and an open circuit breaker all count in `rsigma_enrichment_short_circuits_total`, and a reload starts with an empty failure cache and closed breakers.
 
@@ -75,7 +106,7 @@ For `http`, `dns`, and `command` entries, each distinct request (the rendered UR
 
 {{ added "0.28.0" }}
 
-A miss is a lookup that ran and found no data for its key: a `lookup` source cache miss or an extract that matched nothing, a `stix` query with no objects or an extract that returned `null`, an `mmdb` address with no record or an empty projection, a `dns` NXDOMAIN or NODATA answer, and an `http` response whose status is listed in `miss_status`. An `http` result that is `null` after the optional `extract` is not a miss: it injects `default` when one is configured, and `null` otherwise. Everything else that stops an enricher (a timeout, a non-2xx status that is not listed, an invalid key, a store or resolver error, an extract evaluation error) is a failure. `template` and `command` have no misses.
+A miss is a lookup that ran and found no data for its key: a `lookup` source cache miss or an extract that matched nothing, a `stix` query with no objects or an extract that returned `null`, an `mmdb` address with no record or an empty projection, a `dns` NXDOMAIN or NODATA answer, and an `http` response whose status is listed in `miss_status`. An `http` result that is `null` after the optional `extract` is not a miss: it injects `default` when one is configured, and `null` otherwise. Everything else that stops an enricher (a timeout, a non-2xx status that is not listed, an invalid key, a store or resolver error, an extract evaluation error) is a failure. `template` and `command` have no misses. An enricher skipped by its open circuit breaker, or shed for want of a free slot, is neither a miss nor a failure; see [Skipped and shed detections](#skipped-and-shed-detections). {{ added "unreleased" }}
 
 Three keys decide what a miss does:
 
@@ -824,18 +855,19 @@ The pipeline writes into `RuleHeader::enrichments` lazily, so detections and cor
 
 {{ added "0.28.0" }}
 
-A miss without `default` logs at debug level (`Enricher found no data`), so routine misses do not flood the log. A miss covered by `default` is a success and is not logged. Every other failure logs a warning (`Enricher failed, skipping`, `... injecting null`, or `... dropping result`) at most once per 10 seconds per enricher id. Every warning carries a `suppressed` field: the number of failures of that enricher since the previous warning that were not logged. When the enrichers are reloaded, failures not yet reported are logged once per enricher id as `Enricher failures suppressed since the last warning`, with the same field.
+A miss without `default` logs at debug level (`Enricher found no data`), so routine misses do not flood the log. A miss covered by `default` is a success and is not logged. Every other failure logs a warning (`Enricher failed, skipping`, `... injecting null`, or `... dropping result`) at most once per 10 seconds per enricher id. Every warning carries a `suppressed` field: the number of failures of that enricher since the previous warning that were not logged. When the enrichers are reloaded, failures not yet reported are logged once per enricher id as `Enricher failures suppressed since the last warning`, with the same field. {{ added "unreleased" }} A shed call logs `Enricher call shed` under the same limit, and a circuit breaker logs a warning when it opens and an info line when it closes.
 
 ## Metrics
 
 | Metric | Labels | Description |
 |---|---|---|
-| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`. A miss that is skipped or injected as `null` reports `miss` {{ added "0.28.0" }} |
+| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`/`skipped`/`shed`. A miss that is skipped or injected as `null` reports `miss` {{ added "0.28.0" }} `skipped` is a call an open circuit breaker did not make, and `shed` one that got no slot in time; a skipped detection that `on_breaker_open: drop` drops reports `drop` {{ added "unreleased" }} |
 | `rsigma_enrichment_duration_seconds` | `enricher_id`, `kind` | Per-enricher latency histogram |
 | `rsigma_enrichment_queue_depth` | none | Pending enrichment calls (sum across both kinds) |
 | `rsigma_enrichment_short_circuits_total` | `enricher_id` | Calls skipped because the same request was in flight, timed out or failed within `failure_cache_ttl`, or the enricher's circuit breaker was open {{ added "unreleased" }} |
-| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and failing its calls fast, `0` when closed {{ added "unreleased" }} |
+| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and skipping its calls, `0` when closed {{ added "unreleased" }} |
 | `rsigma_enrichment_circuit_opens_total` | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe {{ added "unreleased" }} |
+| `rsigma_enrichment_shed_total` | `enricher_id` | Detections delivered without the enricher because its call got no free slot within `queue_timeout`, or the sink could not start enriching them in time {{ added "unreleased" }} |
 | `rsigma_enrichment_http_cache_hits_total` | `enricher_id` | HTTP enricher response-cache hits |
 | `rsigma_enrichment_http_cache_misses_total` | `enricher_id` | HTTP enricher response-cache misses |
 | `rsigma_enrichment_http_cache_expirations_total` | `enricher_id` | HTTP enricher response-cache entries evicted on expiry |
@@ -849,7 +881,7 @@ A miss without `default` logs at debug level (`Enricher found no data`), so rout
 
 DNS counters are per query, not per enrichment call: an `IP` lookup counts two queries. A query cut off by the pipeline's outer enricher timeout never completes, so it is not counted in `queries_total`; it shows up in `rsigma_enrichment_total{status="timeout"}` instead. Key errors send no query and are not counted here.
 
-Every `(enricher_id, kind, status)` triple, every HTTP-cache `enricher_id` row, every MMDB hit and miss `enricher_id` row, both MMDB reload `result` values, every DNS cache hit and miss `enricher_id` row, all three DNS query `result` values, and every short-circuit and circuit-breaker `enricher_id` row are pre-registered at startup, so all sixteen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
+Every `(enricher_id, kind, status)` triple, every HTTP-cache `enricher_id` row, every MMDB hit and miss `enricher_id` row, both MMDB reload `result` values, every DNS cache hit and miss `enricher_id` row, all three DNS query `result` values, and every short-circuit, circuit-breaker, and shed `enricher_id` row are pre-registered at startup, so all seventeen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
 
 ## See also
 

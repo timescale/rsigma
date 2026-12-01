@@ -1887,14 +1887,17 @@ A miss without `default` logs at debug level (`Enricher found no data`). A miss 
 
 ### Metrics
 
-The enrichment pipeline reports thirteen Prometheus metrics:
+The enrichment pipeline reports seventeen Prometheus metrics:
 
 | Metric | Labels | Description |
 |---|---|---|
-| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`. A miss that is skipped or injected as `null` reports `miss` |
+| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`/`skipped`/`shed`. A miss that is skipped or injected as `null` reports `miss`; `skipped` is a call an open circuit breaker did not make, and `shed` one that got no free slot in time |
 | `rsigma_enrichment_duration_seconds` | `enricher_id`, `kind` | Per-enricher latency histogram |
 | `rsigma_enrichment_queue_depth` | none | Pending enrichment calls (sum across both kinds) |
-| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Enricher calls skipped because the same request was in flight or recently timed out or failed |
+| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Enricher calls not made because the same request was in flight, recently failed, or the circuit breaker was open |
+| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and skipping its calls, `0` when closed |
+| `rsigma_enrichment_circuit_opens_total` | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe |
+| `rsigma_enrichment_shed_total` | `enricher_id` | Detections delivered without the enricher because no call slot or sink enrichment slot came free within the queue timeout |
 | `rsigma_enrichment_http_cache_hits_total` | `enricher_id` | HTTP enricher response-cache hits |
 | `rsigma_enrichment_http_cache_misses_total` | `enricher_id` | HTTP enricher response-cache misses |
 | `rsigma_enrichment_http_cache_expirations_total` | `enricher_id` | HTTP enricher response-cache entries evicted on expiry |
@@ -1906,7 +1909,7 @@ The enrichment pipeline reports thirteen Prometheus metrics:
 | `rsigma_enrichment_dns_cache_misses_total` | `enricher_id` | DNS queries that went to a nameserver, including every query when caching is disabled |
 | `rsigma_enrichment_dns_queries_total` | `enricher_id`, `result` (`answer`, `no_records`, `error`) | Upstream DNS query results; `error` covers SERVFAIL, refused, I/O, and the resolver's own timeout |
 
-The `kind` label is carried even though `enricher_id` typically already encodes it (`asset_lookup_det` vs `asset_lookup_corr`), so dashboards can compute `sum by (kind)` without depending on a naming convention. Every label combination, including the MMDB hit and miss `enricher_id` rows, both MMDB reload `result` values, and all three DNS `result` values, is pre-registered at startup, so all thirteen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
+The `kind` label is carried even though `enricher_id` typically already encodes it (`asset_lookup_det` vs `asset_lookup_corr`), so dashboards can compute `sum by (kind)` without depending on a naming convention. Every label combination, including the MMDB hit and miss `enricher_id` rows, both MMDB reload `result` values, and all three DNS `result` values, is pre-registered at startup, so all seventeen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
 
 ## Environment Variables
 
