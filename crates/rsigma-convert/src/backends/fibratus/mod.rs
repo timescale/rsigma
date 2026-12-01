@@ -349,11 +349,11 @@ fn has_literal_glob_char(pattern: &IrPattern) -> bool {
 }
 
 /// `pattern` with the counted repetitions RE2 refuses rewritten.
-fn re2_pattern(pattern: &str) -> String {
-    super::regex_bounds::rewrite(
+fn re2_pattern(pattern: &str) -> Result<String> {
+    Ok(super::regex_bounds::rewrite(
         pattern,
         super::regex_bounds::Limit::Product(super::regex_bounds::RE2_MAX_REPEAT),
-    )
+    )?)
 }
 
 /// The RE2 regex a Sigma pattern matches, anchored for `op`. Wildcards match
@@ -597,7 +597,7 @@ impl Backend for FibratusBackend {
                         quoted.push(shared::quote_plain_str(&format!(
                             "{}{}",
                             flags.inline_prefix(),
-                            re2_pattern(pattern)
+                            re2_pattern(pattern)?
                         )));
                     }
                 }
@@ -843,7 +843,7 @@ impl Backend for FibratusBackend {
         let quoted = shared::quote_plain_str(&format!(
             "{}{}",
             flags.inline_prefix(),
-            re2_pattern(pattern)
+            re2_pattern(pattern)?
         ));
         if FieldKind::of(field) == FieldKind::List {
             return Ok(ConvertResult::Query(foreach(

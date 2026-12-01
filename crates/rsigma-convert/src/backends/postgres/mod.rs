@@ -735,7 +735,7 @@ impl PostgresBackend {
             } => {
                 reject_nul("PostgreSQL", pattern)?;
                 ValueMatcher::Regex {
-                    pattern: regex_pattern(pattern, *multiline),
+                    pattern: regex_pattern(pattern, *multiline)?,
                     case_insensitive: *case_insensitive,
                 }
             }
@@ -844,16 +844,16 @@ fn path_source(base: String, field: &str, first_only: bool) -> Result<Source> {
 /// over-match a multi-line value but never misses one. The `w` embedded
 /// option makes `^` and `$` match at line breaks for `|m` without changing
 /// what `.` matches.
-fn regex_pattern(pattern: &str, multiline: bool) -> String {
+fn regex_pattern(pattern: &str, multiline: bool) -> Result<String> {
     let pattern = super::regex_bounds::rewrite(
         pattern,
         super::regex_bounds::Limit::Bound(super::regex_bounds::POSTGRES_MAX_BOUND),
-    );
-    if multiline {
+    )?;
+    Ok(if multiline {
         with_newline_sensitive_option(&pattern)
     } else {
         pattern
-    }
+    })
 }
 
 /// A string match on the text expression `f`.
@@ -1134,7 +1134,7 @@ impl Backend for PostgresBackend {
     ) -> Result<ConvertResult> {
         reject_nul("PostgreSQL", pattern)?;
         let matcher = ValueMatcher::Regex {
-            pattern: regex_pattern(pattern, flags.multiline),
+            pattern: regex_pattern(pattern, flags.multiline)?,
             case_insensitive: flags.case_insensitive,
         };
         self.value_leaf(field, matcher, state)
