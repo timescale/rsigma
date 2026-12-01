@@ -58,6 +58,7 @@ fn detection_golden_ndjson_line() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -84,6 +85,7 @@ fn ruleset_is_optional_on_the_wire() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let without = serde_json::to_string(&result).unwrap();
     assert!(!without.contains("\"ruleset\""), "{without}");
@@ -125,6 +127,7 @@ fn detection_summary_golden_ndjson_line() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -166,6 +169,7 @@ fn detection_full_golden_ndjson_line() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -193,6 +197,7 @@ fn correlation_golden_ndjson_line() {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -234,6 +239,7 @@ fn correlation_with_events_golden_ndjson_line() {
             ]),
             absence: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -255,6 +261,7 @@ fn tenant_id_none_is_skipped() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(!json.contains("\"tenant_id\""), "{json}");
@@ -276,6 +283,7 @@ fn tenant_id_golden_ndjson_line() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -297,6 +305,7 @@ fn enrichments_none_is_skipped() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -330,6 +339,7 @@ fn enrichments_some_serializes_at_top_level() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -364,6 +374,7 @@ fn detection_with_custom_attributes_emits_after_tags_before_body() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -400,6 +411,7 @@ fn absence_golden_ndjson_line() {
                 deadline: 1_735_689_900,
             }),
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();

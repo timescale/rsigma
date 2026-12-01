@@ -41,6 +41,7 @@ fn detection(host: String) -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

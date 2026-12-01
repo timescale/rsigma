@@ -612,6 +612,7 @@ mod tests {
                     event: None,
                     evaluation: None,
                 }),
+                enrichment_status: Default::default(),
             };
             let err = enricher.enrich(&mut result).await.unwrap_err();
             assert!(

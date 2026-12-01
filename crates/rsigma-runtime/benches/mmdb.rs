@@ -71,6 +71,7 @@ fn detection(ip: String) -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

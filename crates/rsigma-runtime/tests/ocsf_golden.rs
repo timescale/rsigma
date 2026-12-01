@@ -210,6 +210,7 @@ fn detection_with_matched_fields_and_risk_enrichments() {
             event: Some(json!({"CommandLine": "powershell -enc ZQBjAGgAbwA=", "User": "alice"})),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     check_both_versions("detection", |opts| {
@@ -229,6 +230,7 @@ fn detection_from_a_named_ruleset_keeps_the_ruleset() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     check_both_versions("detection_ruleset", |opts| {
@@ -259,6 +261,7 @@ fn correlation_with_group_key() {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     check_both_versions("correlation", |opts| {
@@ -308,6 +311,7 @@ fn correlation_with_event_refs_and_sources() {
             ]),
             absence: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     check_both_versions("correlation_event_refs", |opts| {
@@ -700,6 +704,7 @@ fn correlation_detection() -> EvaluationResult {
             }]),
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -735,6 +740,7 @@ fn enriched_detection() -> EvaluationResult {
             event: Some(json!({"CommandLine": "malware.exe"})),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -768,6 +774,7 @@ fn minted_uids_are_unique_across_a_batch() {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let uids: Vec<String> = (0..8)
@@ -877,6 +884,7 @@ fn absence_correlation_detail_is_unmapped() {
                 deadline: 1_735_689_900,
             }),
         }),
+        enrichment_status: Default::default(),
     };
 
     check_both_versions("correlation_absence", |opts| {

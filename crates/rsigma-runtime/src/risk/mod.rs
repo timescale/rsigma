@@ -465,6 +465,7 @@ mod tests {
                 event: Some(serde_json::json!({"raw": "event"})),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -757,6 +758,7 @@ mod tests {
                 event_sources: Some(vec![rsigma_eval::EventSource::default()]),
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();

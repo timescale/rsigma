@@ -50,6 +50,7 @@ fn detection_result() -> EvaluationResult {
             event: Some(serde_json::json!({"User": "alice", "Host": "dc01"})),
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -75,6 +76,7 @@ fn correlation_result() -> EvaluationResult {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

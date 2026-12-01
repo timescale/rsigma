@@ -101,6 +101,7 @@ mod tests {
                 event: Some(serde_json::json!({"host": {"name": "dc01"}})),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

@@ -43,6 +43,7 @@ fn detection(ip: &str) -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

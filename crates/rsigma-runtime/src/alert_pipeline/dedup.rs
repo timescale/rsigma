@@ -450,6 +450,7 @@ mod tests {
                 event: Some(serde_json::json!({"big": "payload"})),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

@@ -300,6 +300,7 @@ mod tests {
                 event: Some(serde_json::json!({ "User": user })),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

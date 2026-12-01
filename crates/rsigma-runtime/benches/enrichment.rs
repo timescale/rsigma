@@ -52,6 +52,7 @@ fn detection(i: usize) -> EvaluationResult {
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

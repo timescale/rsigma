@@ -1648,6 +1648,7 @@ impl<L> CorrelationEngine<L> {
                 event_sources: reported.event_sources,
                 absence: emission.absence,
             }),
+            enrichment_status: Default::default(),
         };
 
         self.last_alert.insert(key.clone(), emission.alert_ts);

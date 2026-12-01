@@ -102,6 +102,7 @@ impl RuleIdentity {
 ///         event: None,
 ///         evaluation: None,
 ///     }),
+///     enrichment_status: Default::default(),
 /// };
 /// let by = [Selector::parse("match.Port").unwrap()];
 /// assert_eq!(
@@ -604,6 +605,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

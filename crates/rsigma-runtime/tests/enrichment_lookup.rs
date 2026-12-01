@@ -42,6 +42,7 @@ fn detection_with_field(field: &str, value: serde_json::Value) -> EvaluationResu
             event: None,
             evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -67,6 +68,7 @@ fn correlation_for_ip(ip: &str) -> EvaluationResult {
             event_sources: None,
             absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

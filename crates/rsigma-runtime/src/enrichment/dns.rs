@@ -442,6 +442,7 @@ enum QueryOutcome {
 ///         event: None,
 ///         evaluation: None,
 ///     }),
+///     enrichment_status: Default::default(),
 /// };
 /// enricher.enrich(&mut result).await.unwrap();
 /// # }
@@ -748,6 +749,7 @@ mod tests {
                 event: None,
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

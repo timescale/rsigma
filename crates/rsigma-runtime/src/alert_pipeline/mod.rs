@@ -931,6 +931,7 @@ mod tests {
                 event: Some(serde_json::json!({"raw": "event"})),
                 evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -1072,6 +1073,7 @@ mod tests {
                 event_sources: Some(vec![]),
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();
@@ -1139,6 +1141,7 @@ mod tests {
                 }]),
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         let before = serde_json::to_value(&result.body).unwrap();
         strip_auto_retained_event(&mut result);
@@ -1694,6 +1697,7 @@ mod tests {
                 event_sources: None,
                 absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         p.process_with_capture(vec![correlation], &mut st, 0, &NoopMetrics, Some(&mut sink));
         assert_eq!(
