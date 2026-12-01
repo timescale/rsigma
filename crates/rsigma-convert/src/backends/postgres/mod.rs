@@ -26,14 +26,16 @@ use rsigma_ir::{
     NumericLiteral,
 };
 use rsigma_parser::*;
+use sha2::{Digest, Sha256};
 
+use functions::MAX_IDENTIFIER_BYTES;
 use jsonb::{ELEMENT_SELF, FieldOp};
 use values::{MatchParts, NumOp, Source, ValueMatcher};
 
 use crate::backend::*;
-use crate::condition_ir::convert_rule_via_ir;
+use crate::condition_ir::{convert_lowered_rule_inspecting, lower_rule_for_conversion};
 use crate::error::{ConvertError, Result};
-use crate::state::{ConversionState, ConvertResult};
+use crate::state::{ConversionScope, ConversionState, ConvertResult, ScopedObject};
 
 /// Conversion state key holding the unqualified table name of the rule, which
 /// a keyword search over flat columns uses to reference the whole row.
@@ -404,6 +406,28 @@ pub struct PostgresBackend {
 }
 
 impl PostgresBackend {
+    /// Convert the lowered rule `ir` with `view_base` as the base of its
+    /// view names, handing each condition's final state to `inspect`.
+    fn convert_named(
+        &self,
+        rule: &SigmaRule,
+        ir: &rsigma_ir::IrRule,
+        output_format: &str,
+        pipeline_state: &PipelineState,
+        view_base: String,
+        inspect: impl FnMut(&ConversionState) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let table = self.resolve_table_name(&rule.custom_attributes, &pipeline_state.state)?;
+        let mut state = pipeline_state.clone();
+        state.set_state(ROW_RELATION_STATE.to_string(), table.into());
+        state.set_state(functions::VIEW_NAME_STATE.to_string(), view_base.into());
+        state.set_state(
+            functions::RULE_KEY_STATE.to_string(),
+            rule_label(rule).into(),
+        );
+        convert_lowered_rule_inspecting(self, rule, ir, output_format, &state, inspect)
+    }
+
     pub fn new() -> Self {
         Self {
             config: &POSTGRES_CONFIG,
@@ -735,7 +759,7 @@ impl PostgresBackend {
             } => {
                 reject_nul("PostgreSQL", pattern)?;
                 ValueMatcher::Regex {
-                    pattern: regex_pattern(pattern, *multiline),
+                    pattern: regex_pattern(pattern, *multiline)?,
                     case_insensitive: *case_insensitive,
                 }
             }
@@ -844,16 +868,16 @@ fn path_source(base: String, field: &str, first_only: bool) -> Result<Source> {
 /// over-match a multi-line value but never misses one. The `w` embedded
 /// option makes `^` and `$` match at line breaks for `|m` without changing
 /// what `.` matches.
-fn regex_pattern(pattern: &str, multiline: bool) -> String {
+fn regex_pattern(pattern: &str, multiline: bool) -> Result<String> {
     let pattern = super::regex_bounds::rewrite(
         pattern,
         super::regex_bounds::Limit::Bound(super::regex_bounds::POSTGRES_MAX_BOUND),
-    );
-    if multiline {
+    )?;
+    Ok(if multiline {
         with_newline_sensitive_option(&pattern)
     } else {
         pattern
-    }
+    })
 }
 
 /// A string match on the text expression `f`.
@@ -948,14 +972,90 @@ impl Backend for PostgresBackend {
         output_format: &str,
         pipeline_state: &PipelineState,
     ) -> Result<Vec<String>> {
-        let table = self.resolve_table_name(&rule.custom_attributes, &pipeline_state.state)?;
-        let mut state = pipeline_state.clone();
-        state.set_state(ROW_RELATION_STATE.to_string(), table.into());
-        state.set_state(
-            functions::VIEW_NAME_STATE.to_string(),
-            view_name(rule).into(),
-        );
-        convert_rule_via_ir(self, rule, output_format, &state)
+        let ir = lower_rule_for_conversion(rule)?;
+        self.convert_named(
+            rule,
+            &ir,
+            output_format,
+            pipeline_state,
+            base_view_name(rule),
+            |_| Ok(()),
+        )
+    }
+
+    /// In `view` and `continuous_aggregate` output, a rule whose views would
+    /// take a name an earlier rule of the collection gave its own views takes
+    /// the next free `_2`, `_3`, ... suffix instead, and a helper function
+    /// that shares its name with a different helper of an earlier rule fails
+    /// conversion, naming both rules.
+    fn convert_rule_in_scope(
+        &self,
+        rule: &SigmaRule,
+        output_format: &str,
+        pipeline_state: &PipelineState,
+        scope: &mut ConversionScope,
+    ) -> Result<Vec<String>> {
+        if !matches!(output_format, "view" | "continuous_aggregate") {
+            return self.convert_rule(rule, output_format, pipeline_state);
+        }
+        let ir = lower_rule_for_conversion(rule)?;
+        let owner = rule_label(rule);
+        let conditions = ir.conditions.len();
+        let free = |base: &str| {
+            (0..conditions).all(|i| scope.get(VIEW_KIND, &view_identifier(base, i)).is_none())
+        };
+        let mut base = base_view_name(rule);
+        let mut n = 1;
+        while !free(&base) {
+            n += 1;
+            base = format!("{}_{n}", base_view_name(rule));
+        }
+        let mut helpers = Vec::new();
+        let queries = self.convert_named(
+            rule,
+            &ir,
+            output_format,
+            pipeline_state,
+            base.clone(),
+            |state| {
+                helpers.extend(functions::helper_fingerprints(state));
+                Ok(())
+            },
+        )?;
+        for (name, definition) in &helpers {
+            if let Some(other) = scope.get(FUNCTION_KIND, name)
+                && other.definition != *definition
+            {
+                return Err(ConvertError::RuleConversion(format!(
+                    "helper function {name} of rule '{owner}' has the same name as a different \
+                     helper function of rule '{}'",
+                    other.owner
+                )));
+            }
+        }
+        for i in 0..conditions {
+            scope.claim(
+                VIEW_KIND,
+                &view_identifier(&base, i),
+                ScopedObject {
+                    owner: owner.clone(),
+                    definition: String::new(),
+                },
+            );
+        }
+        for (name, definition) in helpers {
+            if scope.get(FUNCTION_KIND, &name).is_none() {
+                scope.claim(
+                    FUNCTION_KIND,
+                    &name,
+                    ScopedObject {
+                        owner: owner.clone(),
+                        definition,
+                    },
+                );
+            }
+        }
+        Ok(queries)
     }
 
     // --- Condition combinators ---
@@ -1134,7 +1234,7 @@ impl Backend for PostgresBackend {
     ) -> Result<ConvertResult> {
         reject_nul("PostgreSQL", pattern)?;
         let matcher = ValueMatcher::Regex {
-            pattern: regex_pattern(pattern, flags.multiline),
+            pattern: regex_pattern(pattern, flags.multiline)?,
             case_insensitive: flags.case_insensitive,
         };
         self.value_leaf(field, matcher, state)
@@ -1291,7 +1391,7 @@ impl Backend for PostgresBackend {
         &self,
         rule: &SigmaRule,
         query: String,
-        _index: usize,
+        index: usize,
         state: &ConversionState,
         output_format: &str,
     ) -> Result<String> {
@@ -1299,7 +1399,7 @@ impl Backend for PostgresBackend {
             "default" | "timescaledb" => Ok(query),
             "view" => Ok(format!(
                 "CREATE OR REPLACE VIEW {} AS {query}",
-                view_name(rule)
+                view_name(rule, index, state)
             )),
             "continuous_aggregate" => {
                 let mut statements = functions::helper_definitions(state);
@@ -1307,7 +1407,7 @@ impl Backend for PostgresBackend {
                     "CREATE MATERIALIZED VIEW {} \
                      WITH (timescaledb.continuous) AS {query} \
                      WITH NO DATA",
-                    view_name(rule)
+                    view_name(rule, index, state)
                 ));
                 Ok(statements.join(";\n\n"))
             }
@@ -1379,9 +1479,21 @@ impl Backend for PostgresBackend {
     }
 }
 
-/// The name of a rule's view: `sigma_` and the rule ID (or title) with
-/// every character other than an ASCII letter, digit, or `_` dropped.
-fn view_name(rule: &SigmaRule) -> String {
+/// [`ScopedObject`] kind of a view.
+const VIEW_KIND: &str = "view";
+
+/// [`ScopedObject`] kind of a helper function.
+const FUNCTION_KIND: &str = "function";
+
+/// A rule as error messages and [`ScopedObject::owner`] name it: its ID, or
+/// its title when it has none.
+fn rule_label(rule: &SigmaRule) -> String {
+    rule.id.clone().unwrap_or_else(|| rule.title.clone())
+}
+
+/// The base of a rule's view names: `sigma_` and the rule ID (or title)
+/// with every character other than an ASCII letter, digit, or `_` dropped.
+fn base_view_name(rule: &SigmaRule) -> String {
     let raw = match &rule.id {
         Some(id) => id.replace('-', "_"),
         None => rule.title.to_lowercase().replace([' ', '-'], "_"),
@@ -1395,6 +1507,36 @@ fn view_name(rule: &SigmaRule) -> String {
     } else {
         format!("sigma_{sanitized}")
     }
+}
+
+/// The name of the view for condition `index` of a rule, from the base the
+/// rule's conversion chose (see [`base_view_name`]).
+fn view_name(rule: &SigmaRule, index: usize, state: &ConversionState) -> String {
+    match state.get_state_str(functions::VIEW_NAME_STATE) {
+        Some(base) => view_identifier(base, index),
+        None => view_identifier(&base_view_name(rule), index),
+    }
+}
+
+/// The view name for condition `index` from `base`: `_<index>` after the
+/// first condition. A name longer than PostgreSQL keeps, which it would
+/// truncate into another rule's, keeps its first bytes and ends in a hash of
+/// the whole name.
+fn view_identifier(base: &str, index: usize) -> String {
+    let mut name = base.to_string();
+    if index > 0 {
+        name.push_str(&format!("_{index}"));
+    }
+    if name.len() > MAX_IDENTIFIER_BYTES {
+        let hash: String = Sha256::digest(name.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        name.truncate(MAX_IDENTIFIER_BYTES - hash.len() - 1);
+        name.push('_');
+        name.push_str(&hash);
+    }
+    name
 }
 
 /// A dotted-quad IPv4 address with octets from 0 to 255 and no leading zeros.

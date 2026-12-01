@@ -15,6 +15,8 @@ on:
       - "crates/rsigma-convert/Cargo.toml"
       - "crates/rsigma-convert/src/*.rs"
       - "crates/rsigma-convert/src/backends/postgres/**"
+      - "crates/rsigma-convert/src/backends/regex_bounds.rs"
+      - "crates/rsigma-convert/src/backends/regex_bounds/**"
       - "crates/rsigma-parser/Cargo.toml"
       - "crates/rsigma-parser/src/**"
       - "crates/rsigma-ir/Cargo.toml"

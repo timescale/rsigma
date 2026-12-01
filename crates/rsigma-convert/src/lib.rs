@@ -38,4 +38,7 @@ pub use reverse::{
     Frontend, LUCENE_DIALECT, LuceneFrontend, QueryDialect, QueryExpr, QueryLeaf, ReverseCtx,
     ReverseOutput, ReverseResult, reverse_collection,
 };
-pub use state::{ConversionState, ConvertResult, DeferredExpression, DeferredTextExpression};
+pub use state::{
+    ConversionScope, ConversionState, ConvertResult, DeferredExpression, DeferredTextExpression,
+    ScopedObject,
+};

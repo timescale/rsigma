@@ -33,12 +33,24 @@ fn number_text_prints_integers_exactly_and_floats_without_an_exponent() {
 }
 
 #[test]
+fn number_text_names_infinities_without_a_numeric_cast() {
+    let t = text_of("v");
+    let infinity = "WHEN abs((v)::numeric) >= 2::numeric ^ 1024 - 2::numeric ^ 970 \
+                    THEN (CASE WHEN (v)::numeric > 0 THEN 'Infinity' ELSE '-Infinity' END) \
+                    ELSE ((CASE WHEN";
+    let at = t.find(infinity).expect(&t);
+    assert!(at < t.find("::text::numeric::text").unwrap(), "{t}");
+}
+
+#[test]
 fn float8_conversion_saturates_outside_the_float8_range() {
-    let f = float8_of("n");
-    assert!(f.contains("abs(n) * 2::numeric ^ 1075 <= 1 THEN 0::float8"));
-    assert!(f.contains(
-        "abs(n) >= 2::numeric ^ 1024 - 2::numeric ^ 970 THEN sign(n)::float8 * 'Infinity'::float8"
-    ));
+    assert_eq!(
+        float8_of("n"),
+        "(CASE WHEN n = 0 OR abs(n) BETWEEN 1e-300 AND 1e300 THEN (n)::float8 \
+         WHEN abs(n) >= 2::numeric ^ 1024 - 2::numeric ^ 970 THEN sign(n)::float8 * 'Infinity'::float8 \
+         WHEN abs(n) * 2::numeric ^ 1075 <= 1 THEN 0::float8 * sign(n)::float8 \
+         ELSE (n)::float8 END)"
+    );
 }
 
 #[test]
@@ -270,10 +282,30 @@ fn field_ref_compares_single_strings_directly() {
         "(CASE WHEN jsonb_typeof(data->'A') = 'string' AND jsonb_typeof(data->'B') = 'string' \
          THEN lower((data->>'A')) = lower((data->>'B')) ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT data->'A'"
     ));
-    assert!(sql.ends_with("AND __sigma_a_s.t = __sigma_b_s.t, false)) END)"));
+    assert!(sql.contains(
+        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') \
+         INTERSECT SELECT __sigma_b_s.t FROM __sigma_b_c AS __sigma_b_r CROSS JOIN LATERAL"
+    ));
+    assert!(
+        sql.ends_with("WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) END)")
+    );
     let cased = field_ref(&key("A"), &key("B"), IrStrOp::EndsWith, false);
     assert!(cased.contains("THEN right((data->>'A'), char_length((data->>'B'))) = (data->>'B')"));
     assert!(!cased.contains("lower("));
+}
+
+#[test]
+fn field_ref_substrings_compare_a_bounded_number_of_candidates() {
+    let sql = field_ref(&key("A"), &key("B"), IrStrOp::Contains, true);
+    assert!(!sql.contains("INTERSECT"), "{sql}");
+    assert_eq!(sql.matches(" LIMIT 1024) AS __sigma_").count(), 2, "{sql}");
+    assert!(sql.contains(
+        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') LIMIT 1024) AS __sigma_a_l, \
+         (SELECT __sigma_b_s.t AS t FROM __sigma_b_c AS __sigma_b_r"
+    ));
+    assert!(sql.ends_with(
+        "LIMIT 1024) AS __sigma_b_l WHERE COALESCE(strpos(__sigma_a_l.t, __sigma_b_l.t) > 0, false)) END)"
+    ));
 }
 
 #[test]

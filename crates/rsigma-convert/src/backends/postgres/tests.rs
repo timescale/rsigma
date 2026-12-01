@@ -2363,6 +2363,34 @@ detection:
 }
 
 #[test]
+fn template_query_in_a_comment_or_constant_fails_conversion() {
+    let collection = parse_sigma_yaml(
+        "title: T\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        \
+         field|contains: \"*/\\nDROP TABLE t; --\"\n    condition: selection\n",
+    )
+    .unwrap();
+    for template in [
+        "SELECT * FROM {table} /* {query} */",
+        "SELECT * FROM {table} WHERE true -- {query}",
+        "SELECT * FROM {table} WHERE '{query}' <> ''",
+        "SELECT * FROM {table} WHERE $${query}$$ <> ''",
+    ] {
+        let mut pipeline_state = PipelineState::default();
+        pipeline_state.set_state(
+            "query_expression_template".to_string(),
+            serde_json::json!(template),
+        );
+        let err = PostgresBackend::new()
+            .convert_rule(&collection.rules[0], "default", &pipeline_state)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("{query} must be in SQL code"),
+            "{template}: {err}"
+        );
+    }
+}
+
+#[test]
 fn template_rule_metadata_stays_on_its_comment_line() {
     for line_break in [
         "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{0}",
@@ -3522,8 +3550,8 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                         .replace("{a}", &wrap(text_a))
                         .replace("{b}", &wrap(text_b));
                     let slow = cmp
-                        .replace("{a}", "__sigma_a_s.t")
-                        .replace("{b}", "__sigma_b_s.t");
+                        .replace("{a}", "__sigma_a_l.t")
+                        .replace("{b}", "__sigma_b_l.t");
                     let expr = format!(
                         "(CASE WHEN jsonb_typeof({a}) = 'string' AND jsonb_typeof({b}) = 'string' THEN {fast} ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT {a} UNION ALL"
                     );
@@ -3537,7 +3565,20 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                         q.contains(&format!("__sigma_b_c(v) AS (SELECT {b} UNION ALL")),
                         "{modifiers}: {q}"
                     );
-                    let tail = format!("AND {slow}, false)) END)");
+                    // Equality intersects the two sides' texts; a substring
+                    // operator compares pairs of a bounded number of them.
+                    let tail = if modifier.is_empty() {
+                        assert!(
+                            q.contains(
+                                "INTERSECT SELECT __sigma_b_s.t FROM __sigma_b_c AS __sigma_b_r"
+                            ),
+                            "{modifiers}: {q}"
+                        );
+                        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) END)"
+                            .to_string()
+                    } else {
+                        format!("LIMIT 1024) AS __sigma_b_l WHERE COALESCE({slow}, false)) END)")
+                    };
                     if neq {
                         assert!(
                             q.ends_with(&format!("{tail}) IS NOT TRUE")),
@@ -3599,14 +3640,20 @@ fn continuous_aggregate_moves_fieldref_into_a_helper_function() {
             .strip_prefix("SELECT * FROM security_events WHERE ")
             .unwrap();
         let name = "sigma_6f1e2c3d_0000_4000_8000_0000000000aa";
+        let queries = convert_format(&rule, &backend, "continuous_aggregate");
+        let helper = &helper_functions(&queries)[0].0;
+        assert!(
+            helper.starts_with("sigma_6f1e2c3d_0000_4000_8000_0000000000_"),
+            "{helper}"
+        );
         assert_eq!(
-            convert_format(&rule, &backend, "continuous_aggregate"),
+            queries,
             vec![format!(
-                "CREATE OR REPLACE FUNCTION {name}_p0({params}) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE \
+                "CREATE OR REPLACE FUNCTION {helper}({params}) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE \
                  AS $sigma_p0$ SELECT {predicate} $sigma_p0$;\n\n\
                  CREATE MATERIALIZED VIEW {name} WITH (timescaledb.continuous) AS \
                  SELECT time_bucket('1 hour', time) AS bucket, count(*) AS event_count FROM security_events \
-                 WHERE {name}_p0({args}) GROUP BY time_bucket('1 hour', time) WITH NO DATA"
+                 WHERE {helper}({args}) GROUP BY time_bucket('1 hour', time) WITH NO DATA"
             )]
         );
     }
@@ -3622,11 +3669,12 @@ fn continuous_aggregate_keeps_the_string_arm_inline() {
     )
     .remove(0);
     let (functions, view) = q.rsplit_once(";\n\n").unwrap();
+    let helper = &helper_functions(std::slice::from_ref(&q))[0].0;
     assert!(
-        functions.starts_with(
-            "CREATE OR REPLACE FUNCTION sigma_6f1e2c3d_0000_4000_8000_0000000000ab_p0(data jsonb) RETURNS boolean \
+        functions.starts_with(&format!(
+            "CREATE OR REPLACE FUNCTION {helper}(data jsonb) RETURNS boolean \
              LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $sigma_p0$ SELECT EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT data->'F'"
-        ),
+        )),
         "{q}"
     );
     assert!(
@@ -3635,7 +3683,7 @@ fn continuous_aggregate_keeps_the_string_arm_inline() {
              (jsonb_typeof(data->'F') = 'number' AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
              THEN {i64} AND (data->'F')::numeric::text ILIKE '%1%' END))) OR \
              ((jsonb_typeof(data->'F') IN ('number','boolean','array') AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
-             THEN NOT ({i64}) ELSE true END)) AND sigma_6f1e2c3d_0000_4000_8000_0000000000ab_p0(data)))",
+             THEN NOT ({i64}) ELSE true END)) AND {helper}(data)))",
             i64 = is_i64("(data->'F')::numeric")
         )),
         "{q}"
@@ -3688,21 +3736,336 @@ fn continuous_aggregate_numbers_helpers_per_predicate() {
         "continuous_aggregate",
     )
     .remove(0);
-    let name = "sigma_6f1e2c3d_0000_4000_8000_0000000000ad";
-    assert_eq!(q.matches("CREATE OR REPLACE FUNCTION").count(), 3, "{q}");
-    for n in 0..3 {
+    let view = q.rsplit_once(";\n\n").unwrap().1;
+    assert_distinct_helpers(std::slice::from_ref(&q), 3);
+    for (n, (name, definition)) in helper_functions(std::slice::from_ref(&q))
+        .iter()
+        .enumerate()
+    {
         assert!(
-            q.contains(&format!("FUNCTION {name}_p{n}(data jsonb)")),
+            name.starts_with("sigma_6f1e2c3d_0000_4000_8000_0000000000_"),
             "{q}"
         );
-        assert!(q.contains(&format!("{name}_p{n}(data)")), "{q}");
+        assert!(definition.contains("(data jsonb) RETURNS boolean"), "{q}");
+        assert!(
+            definition.contains(&format!("AS $sigma_p{n}$ SELECT ")),
+            "{q}"
+        );
+        assert!(view.contains(&format!("{name}(data)")), "{q}");
     }
-    let view = q.rsplit_once(";\n\n").unwrap().1;
     assert!(!view.contains("EXISTS"), "{q}");
     assert!(!view.contains("WITH RECURSIVE"), "{q}");
 }
 
 // --- Array fields ---
+
+/// The helper functions `queries` create, as `(name, definition)`.
+fn helper_functions(queries: &[String]) -> Vec<(String, String)> {
+    queries
+        .iter()
+        .flat_map(|q| q.split(";\n\n"))
+        .filter_map(|s| {
+            let rest = s.strip_prefix("CREATE OR REPLACE FUNCTION ")?;
+            Some((rest.split_once('(')?.0.to_string(), s.to_string()))
+        })
+        .collect()
+}
+
+/// Every helper of `queries` has its own name, at most 63 bytes long, so no
+/// statement replaces another query's helper.
+fn assert_distinct_helpers(queries: &[String], expected: usize) {
+    let helpers = helper_functions(queries);
+    assert_eq!(helpers.len(), expected, "{queries:#?}");
+    let names: std::collections::BTreeSet<&str> = helpers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.len(), helpers.len(), "{queries:#?}");
+    for name in names {
+        assert!(name.len() <= 63, "{name}");
+    }
+}
+
+/// Convert each rule of `yaml` to `continuous_aggregate`, every condition.
+fn continuous_aggregates(yaml: &str) -> Vec<String> {
+    let backend = backend_with(&[("json_field", "data")]);
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let output =
+        crate::convert_collection(&backend, &collection, &[], "continuous_aggregate").unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    output.queries.into_iter().flat_map(|r| r.queries).collect()
+}
+
+#[test]
+fn two_rules_same_sanitized_name() {
+    // Both titles sanitize to the view name `sigma_same_name`.
+    let queries = continuous_aggregates(
+        "title: Same Name\nlogsource: {category: test}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n\
+         ---\n\
+         title: same-name\nlogsource: {category: test}\ndetection:\n  sel:\n    A|fieldref: C\n  condition: sel\n",
+    );
+    assert_eq!(
+        view_names(&queries),
+        ["sigma_same_name", "sigma_same_name_2"]
+    );
+    assert_distinct_helpers(&queries, 2);
+}
+
+#[test]
+fn two_conditions_one_rule() {
+    let queries = continuous_aggregates(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000af\nlogsource: {category: test}\n\
+         detection:\n  one:\n    A|fieldref: B\n  two:\n    A|fieldref: C\n  condition:\n    - one\n    - two\n",
+    );
+    assert_eq!(queries.len(), 2);
+    assert_distinct_helpers(&queries, 2);
+}
+
+#[test]
+fn long_titles_shared_prefix() {
+    let long = "x".repeat(70);
+    let queries = continuous_aggregates(&format!(
+        "title: {long}1\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n\
+         ---\n\
+         title: {long}2\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n"
+    ));
+    assert_distinct_helpers(&queries, 2);
+}
+
+/// The names of the views `queries` create.
+fn view_names(queries: &[String]) -> Vec<String> {
+    queries
+        .iter()
+        .flat_map(|q| q.split(";\n\n"))
+        .filter_map(|s| {
+            let rest = s
+                .strip_prefix("CREATE OR REPLACE VIEW ")
+                .or_else(|| s.strip_prefix("CREATE MATERIALIZED VIEW "))?;
+            Some(rest.split_once(' ')?.0.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn each_condition_of_a_rule_gets_its_own_view() {
+    let rule = "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b1\nlogsource: {category: test}\n\
+                detection:\n  one:\n    A: x\n  two:\n    B: y\n  condition:\n    - one\n    - two\n";
+    for format in ["view", "continuous_aggregate"] {
+        let queries = convert_format(rule, &backend_with(&[]), format);
+        assert_eq!(
+            view_names(&queries),
+            [
+                "sigma_6f1e2c3d_0000_4000_8000_0000000000b1",
+                "sigma_6f1e2c3d_0000_4000_8000_0000000000b1_1"
+            ],
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn long_view_names_stay_distinct_within_the_identifier_limit() {
+    let long = "x".repeat(70);
+    let names: Vec<String> = ["1", "2"]
+        .iter()
+        .flat_map(|end| {
+            view_names(&convert_format(
+                &format!(
+                    "title: {long}{end}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n"
+                ),
+                &backend_with(&[]),
+                "view",
+            ))
+        })
+        .collect();
+    assert_ne!(names[0], names[1]);
+    for name in &names {
+        assert_eq!(name.len(), 63, "{name}");
+        assert!(
+            name.starts_with(&format!("sigma_{}", &long[..40])),
+            "{name}"
+        );
+    }
+    // A name within the limit is kept as it was.
+    assert_eq!(
+        view_names(&convert_format(
+            &format!(
+                "title: {}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n",
+                "y".repeat(57)
+            ),
+            &backend_with(&[]),
+            "view",
+        )),
+        [format!("sigma_{}", "y".repeat(57))]
+    );
+}
+
+/// Convert `yaml` as one collection to `format`, every condition of every
+/// emitted rule.
+fn collection_queries(yaml: &str, format: &str) -> Vec<String> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let output = crate::convert_collection(&backend_with(&[]), &collection, &[], format).unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    output.queries.into_iter().flat_map(|r| r.queries).collect()
+}
+
+fn titled(title: &str) -> String {
+    format!(
+        "title: {title}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n"
+    )
+}
+
+#[test]
+fn rules_whose_titles_sanitize_alike_get_their_own_views() {
+    let yaml = ["Same Name", "same-name", "Other", "Same_Name"]
+        .map(titled)
+        .join("---\n");
+    for format in ["view", "continuous_aggregate"] {
+        assert_eq!(
+            view_names(&collection_queries(&yaml, format)),
+            [
+                "sigma_same_name",
+                "sigma_same_name_2",
+                "sigma_other",
+                "sigma_same_name_3"
+            ],
+            "{format}"
+        );
+    }
+    // Converted on its own, each rule keeps the plain name.
+    assert_eq!(
+        view_names(&convert_format(
+            &titled("same-name"),
+            &backend_with(&[]),
+            "view"
+        )),
+        ["sigma_same_name"]
+    );
+}
+
+#[test]
+fn a_suffixed_view_name_skips_names_of_other_conditions() {
+    // `x` names its second condition's view `sigma_x_1`, which is also the
+    // base name of `x 1`.
+    let two_conditions = "title: x\nlogsource: {category: test}\ndetection:\n  one:\n    A: x\n  two:\n    B: y\n  condition:\n    - one\n    - two\n";
+    let yaml = format!("{two_conditions}---\n{}", titled("x 1"));
+    assert_eq!(
+        view_names(&collection_queries(&yaml, "view")),
+        ["sigma_x", "sigma_x_1", "sigma_x_1_2"]
+    );
+    // The other way round, `x` takes the next free base for both views.
+    let yaml = format!("{}---\n{two_conditions}", titled("x 1"));
+    assert_eq!(
+        view_names(&collection_queries(&yaml, "view")),
+        ["sigma_x_1", "sigma_x_2", "sigma_x_2_1"]
+    );
+}
+
+#[test]
+fn a_rule_without_a_query_of_its_own_claims_no_view_name() {
+    let yaml = format!(
+        "name: base\n{}---\n{}---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [base]\n  group-by: [A]\n  timespan: 1h\n  condition: {{gte: 2}}\n",
+        titled("Same Name"),
+        titled("same-name")
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let output = crate::convert_collection(&backend_with(&[]), &collection, &[], "view").unwrap();
+    let detections: Vec<String> = output
+        .queries
+        .into_iter()
+        .filter(|r| r.rule_title == "same-name")
+        .flat_map(|r| r.queries)
+        .collect();
+    assert_eq!(view_names(&detections), ["sigma_same_name"]);
+}
+
+#[test]
+fn other_formats_claim_no_names() {
+    let collection = parse_sigma_yaml(&titled("same-name")).unwrap();
+    let mut scope = crate::ConversionScope::new();
+    for format in ["default", "timescaledb"] {
+        backend_with(&[])
+            .convert_rule_in_scope(
+                &collection.rules[0],
+                format,
+                &PipelineState::default(),
+                &mut scope,
+            )
+            .unwrap();
+    }
+    assert!(scope.get("view", "sigma_same_name").is_none());
+}
+
+#[test]
+fn a_helper_named_like_another_rules_different_helper_fails_conversion() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let rule = parse_sigma_yaml(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b2\nlogsource: {category: test}\n\
+         detection:\n  sel:\n    A|fieldref: B\n  condition: sel\n",
+    )
+    .unwrap()
+    .rules
+    .remove(0);
+    let state = PipelineState::default();
+    let mut scope = crate::ConversionScope::new();
+    let first = backend
+        .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut scope)
+        .unwrap();
+    let (name, _) = helper_functions(&first).remove(0);
+    let recorded = scope.get("function", &name).unwrap().clone();
+    assert_eq!(recorded.owner, "6f1e2c3d-0000-4000-8000-0000000000b2");
+    // The same helper again is the same function.
+    let mut again = crate::ConversionScope::new();
+    again.claim("function", &name, recorded.clone());
+    assert!(
+        backend
+            .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut again)
+            .is_ok()
+    );
+    // A different definition under the name, from another rule, is refused.
+    let mut clash = crate::ConversionScope::new();
+    clash.claim(
+        "function",
+        &name,
+        crate::ScopedObject {
+            owner: "other-rule".to_string(),
+            definition: "different".to_string(),
+        },
+    );
+    let err = backend
+        .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut clash)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "rule conversion failed: helper function {name} of rule \
+             '6f1e2c3d-0000-4000-8000-0000000000b2' has the same name as a different helper \
+             function of rule 'other-rule'"
+        )
+    );
+    // The refused rule records nothing.
+    assert!(
+        clash
+            .get("view", "sigma_6f1e2c3d_0000_4000_8000_0000000000b2")
+            .is_none()
+    );
+}
+
+#[test]
+fn helper_names_embed_their_definition() {
+    let rule = "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b0\nlogsource: {category: test}\n\
+                detection:\n  sel:\n    A|fieldref: B\n  condition: sel\n";
+    let first = helper_functions(&continuous_aggregates(rule));
+    let again = helper_functions(&continuous_aggregates(rule));
+    assert_eq!(first, again);
+    let (name, _) = &first[0];
+    let (prefix, hash) = name.rsplit_once('_').unwrap();
+    assert_eq!(prefix, "sigma_6f1e2c3d_0000_4000_8000_0000000000");
+    assert_eq!(hash.len(), 16);
+    assert!(
+        hash.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+    let changed = helper_functions(&continuous_aggregates(&rule.replace(": B", ": C")));
+    assert_ne!(changed[0].0, *name);
+}
 
 #[test]
 fn array_fields_option_lists_columns() {

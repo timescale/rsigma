@@ -190,12 +190,16 @@ fn db_error(e: &tokio_postgres::Error) -> String {
 }
 
 async fn start_postgres() -> (ContainerAsync<Postgres>, tokio_postgres::Client) {
+    start_postgres_tag(POSTGRES_TAG).await
+}
+
+async fn start_postgres_tag(tag: &str) -> (ContainerAsync<Postgres>, tokio_postgres::Client) {
     engines::require_docker();
     let container = Postgres::default()
-        .with_tag(POSTGRES_TAG)
+        .with_tag(tag)
         .start()
         .await
-        .expect("failed to start PostgreSQL");
+        .unwrap_or_else(|e| panic!("failed to start PostgreSQL {tag}: {e}"));
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let (client, connection) = tokio_postgres::connect(
         &format!("host=127.0.0.1 port={port} user=postgres password=postgres dbname=postgres"),
@@ -813,6 +817,211 @@ async fn timescaledb_runs_reserved_words_and_select_fields() {
         let rows = run_generated(&client, label, &sql).await;
         let counts: Vec<i64> = rows.iter().map(|r| r.get("event_count")).collect();
         assert_eq!(counts, [4], "{label}: {sql}");
+    }
+}
+
+/// The oldest PostgreSQL the JSONB mode supports, which has no `numeric`
+/// infinity, and a release between it and [`POSTGRES_TAG`].
+const EXTREME_NUMBER_TAGS: [&str; 3] = [
+    "12-alpine@sha256:7c8f4870583184ebadf7f17a6513620aac5f365a7938dc6a6911c1d5df2f481a",
+    "16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d",
+    POSTGRES_TAG,
+];
+
+/// JSONB numbers near the `numeric` limits: about 10^131072 and 10^-16383,
+/// both signs, alone, in arrays, under a dotted path, and compared with
+/// another field. JSON parsing in Rust reads them as an infinity or zero.
+const EXTREME_EVENTS: &[&str] = &[
+    r#"{"N": 9.99e131071}"#,
+    r#"{"N": -9.99e131071}"#,
+    r#"{"N": 9.99e130000}"#,
+    r#"{"N": 1e-16383}"#,
+    r#"{"N": -1e-16383}"#,
+    r#"{"N": [9.99e131071, -1e-16383]}"#,
+    r#"{"a": {"N": 9.99e131071}}"#,
+    r#"{"a": [{"N": -1e-16383}]}"#,
+    r#"{"N": 9.99e131071, "M": 9.99e131071}"#,
+    r#"{"N": 1e-16383, "M": "0"}"#,
+    r#"{"N": 5}"#,
+];
+
+/// A detection on [`EXTREME_EVENTS`] and the events it matches.
+const EXTREME_DETECTIONS: &[(&str, &[usize])] = &[
+    ("N|gt: 1", &[0, 2, 5, 8, 10]),
+    ("N|lt: 0.5", &[1, 3, 4, 5, 9]),
+    ("N: 0", &[3, 4, 5, 9]),
+    ("N: '0'", &[3, 4, 5, 9]),
+    ("N: false", &[3, 4, 5, 9]),
+    ("N|re: '^0$'", &[3, 4, 5, 9]),
+    ("N|re: 'Infinity'", &[0, 1, 2, 5, 8]),
+    ("a.N|gt: 1", &[6]),
+    ("a.N: 0", &[7]),
+    ("N|fieldref: M", &[8, 9]),
+    ("N|fieldref|contains: M", &[8, 9]),
+];
+
+/// Numeric, regex, numeric-string, dotted-path, and field-reference
+/// predicates read numbers past the `float8` range as an infinity or zero,
+/// without the overflow errors that would fail the whole query, on every
+/// supported PostgreSQL release.
+#[tokio::test]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+async fn jsonb_extreme_numbers_do_not_error() {
+    let backend = PostgresBackend::from_options(&HashMap::from([
+        ("table".to_string(), "extreme".to_string()),
+        ("json_field".to_string(), "data".to_string()),
+    ]));
+    let mut queries = Vec::new();
+    for (detection, matches) in EXTREME_DETECTIONS {
+        let yaml = format!(
+            "title: extreme\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {detection}\n  condition: sel\n"
+        );
+        let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+        let output =
+            rsigma_convert::convert_collection(&backend, &collection, &[], "default").unwrap();
+        assert!(output.errors.is_empty(), "{detection}: {:?}", output.errors);
+        queries.push((*detection, *matches, output.queries[0].queries[0].clone()));
+    }
+    for tag in EXTREME_NUMBER_TAGS {
+        let (_container, client) = start_postgres_tag(tag).await;
+        client
+            .batch_execute("CREATE TABLE extreme (time TIMESTAMPTZ NOT NULL DEFAULT now(), idx int, data JSONB NOT NULL)")
+            .await
+            .unwrap();
+        for (i, event) in EXTREME_EVENTS.iter().enumerate() {
+            client
+                .execute(
+                    "INSERT INTO extreme (idx, data) VALUES ($1, $2::text::jsonb)",
+                    &[&(i as i32), event],
+                )
+                .await
+                .unwrap();
+        }
+        for (detection, expected, query) in &queries {
+            let sql = format!(
+                "SELECT q.idx FROM ({}) AS q ORDER BY q.idx",
+                query.trim_end_matches(';')
+            );
+            let rows = client
+                .query(&sql, &[])
+                .await
+                .unwrap_or_else(|e| panic!("{tag} {detection}: {}\n{query}", db_error(&e)));
+            let matched: Vec<usize> = rows.iter().map(|r| r.get::<_, i32>(0) as usize).collect();
+            assert_eq!(matched, *expected, "{tag} {detection}\n{query}");
+        }
+    }
+}
+
+/// The rows every node of an `EXPLAIN (ANALYZE, FORMAT JSON)` plan read or
+/// discarded, over all its loops: the work the query did.
+fn plan_rows(node: &serde_json::Value) -> f64 {
+    let num = |key: &str| {
+        node.get(key)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let loops = num("Actual Loops").max(1.0);
+    let own =
+        (num("Actual Rows") + num("Rows Removed by Filter") + num("Rows Removed by Join Filter"))
+            * loops;
+    let children: f64 = node
+        .get("Plans")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0.0, |plans| plans.iter().map(plan_rows).sum());
+    own + children
+}
+
+/// A field reference compares every value of one array field with every
+/// value of another: equality through a set intersection, whose work grows
+/// with the number of values rather than the number of pairs, and a
+/// substring operator over at most 1024 values of each side.
+#[tokio::test]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+async fn fieldref_work_does_not_grow_with_value_pairs() {
+    const VALUES: usize = 3000;
+    const CAP: usize = 1024;
+    let (_container, client) = start_postgres().await;
+    client
+        .batch_execute(
+            "CREATE TABLE refs (time TIMESTAMPTZ NOT NULL DEFAULT now(), idx int, data JSONB NOT NULL)",
+        )
+        .await
+        .unwrap();
+    let side =
+        |prefix: &str| -> Vec<String> { (0..VALUES).map(|i| format!("{prefix}{i}")).collect() };
+    let rows = [
+        serde_json::json!({"N": side("a"), "M": side("b")}),
+        serde_json::json!({"N": side("a"), "M": [[format!("a{}", VALUES - 1)]]}),
+        serde_json::json!({"N": [7, "x"], "M": "7"}),
+    ];
+    for (i, row) in rows.iter().enumerate() {
+        client
+            .execute(
+                "INSERT INTO refs (idx, data) VALUES ($1, $2::text::jsonb)",
+                &[&(i as i32), &row.to_string()],
+            )
+            .await
+            .unwrap();
+    }
+    client.batch_execute("ANALYZE refs").await.unwrap();
+    let backend = PostgresBackend::from_options(&HashMap::from([
+        ("table".to_string(), "refs".to_string()),
+        ("json_field".to_string(), "data".to_string()),
+    ]));
+    let cases: [(&str, usize, &[usize]); 4] = [
+        ("N|fieldref: M", 20 * 2 * VALUES * rows.len(), &[1, 2]),
+        ("N|fieldref|cased: M", 20 * 2 * VALUES * rows.len(), &[1, 2]),
+        // Only the first 1024 values of N are compared, so the match on the
+        // last one is not found.
+        (
+            "N|fieldref|endswith: M",
+            2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
+            &[2],
+        ),
+        (
+            "N|fieldref|contains: M",
+            2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
+            &[2],
+        ),
+    ];
+    for (detection, budget, expected) in cases {
+        let yaml = format!(
+            "title: refs\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {detection}\n  condition: sel\n"
+        );
+        let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+        let output =
+            rsigma_convert::convert_collection(&backend, &collection, &[], "default").unwrap();
+        let query = output.queries[0].queries[0]
+            .trim_end_matches(';')
+            .to_string();
+        let explained = client
+            .simple_query(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}"))
+            .await
+            .unwrap_or_else(|e| panic!("{detection}: {}\n{query}", db_error(&e)));
+        let plan: serde_json::Value = explained
+            .iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .map(|text| serde_json::from_str(text).unwrap())
+            .expect("EXPLAIN returns a plan");
+        let work = plan_rows(&plan[0]["Plan"]);
+        assert!(
+            work <= budget as f64,
+            "{detection}: the plan handled {work} rows, more than {budget}\n{query}\n{plan:#}"
+        );
+        let matched: Vec<usize> = client
+            .query(
+                &format!("SELECT q.idx FROM ({query}) AS q ORDER BY q.idx"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<_, i32>(0) as usize)
+            .collect();
+        assert_eq!(matched, expected, "{detection}\n{query}");
     }
 }
 

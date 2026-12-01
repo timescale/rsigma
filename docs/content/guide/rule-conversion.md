@@ -108,7 +108,7 @@ The PostgreSQL backend is the most fully featured. It uses native operators that
 | `re` | `~` (case-sensitive regex), `~*` with `i` |
 | `cidr` | `field::inet <<= 'value'::cidr` |
 | `exists` | `IS NOT NULL` / `IS NULL` |
-| `fieldref` | every value of one field against every value of the other, as text: `lower(a) = lower(b)` for two strings, an `EXISTS` over both fields' values otherwise {{ added "unreleased" }} |
+| `fieldref` | every value of one field against every value of the other, as text: `lower(a) = lower(b)` for two strings, an `EXISTS` over both fields' values otherwise {{ added "unreleased" }} With `contains`, `startswith`, or `endswith`, at most the first 1024 values of each field are compared. {{ added "unreleased" }} |
 | keywords | `to_tsvector() @@ plainto_tsquery()` |
 
 ### Basic conversion
@@ -172,7 +172,7 @@ Plain `SELECT * FROM table WHERE ...` queries, one per rule. Use this for ad-hoc
 
 #### `view`
 
-Wraps each rule's query in `CREATE OR REPLACE VIEW sigma_<rule-id> AS SELECT ...`. Useful for dashboards: each rule becomes a named view that downstream tools can query without parsing SQL.
+Wraps each rule's query in `CREATE OR REPLACE VIEW sigma_<rule-id> AS SELECT ...`, with `_1`, `_2`, and so on for a rule's later conditions and a hash ending a name past 63 bytes, so no view replaces another (see [`view`](../reference/backends/postgres.md#view)). {{ added "unreleased" }} Useful for dashboards: each rule becomes a named view that downstream tools can query without parsing SQL.
 
 ```bash
 rsigma backend convert rules/ -t postgres -f view

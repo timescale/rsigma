@@ -20,15 +20,21 @@ pub(super) const SCALAR_TYPES: &str = "('string','number','boolean')";
 /// The `i64` range, as a `BETWEEN` operand.
 const I64_RANGE: &str = "-9223372036854775808 AND 9223372036854775807";
 
+/// The midpoint between `f64::MAX` and 2^1024, from which Rust's `f64`
+/// parsing rounds a magnitude to an infinity.
+const FLOAT8_OVERFLOW: &str = "2::numeric ^ 1024 - 2::numeric ^ 970";
+
 /// The `numeric` `n` as the nearest `float8`, as Rust's `f64` parsing rounds
 /// it. A plain cast fails past the `float8` range, where Rust saturates to an
-/// infinity or to zero: at or above the midpoint between `f64::MAX` and
-/// 2^1024, and at or below half the smallest subnormal, 2^-1075.
+/// infinity or to a zero of the same sign: at or above the midpoint between
+/// `f64::MAX` and 2^1024, and at or below half the smallest subnormal,
+/// 2^-1075. The infinity test comes first: `numeric` holds magnitudes up to
+/// 10^131072, so scaling a larger one by 2^1075 would overflow it.
 fn float8_of(n: &str) -> String {
     format!(
         "(CASE WHEN {n} = 0 OR abs({n}) BETWEEN 1e-300 AND 1e300 THEN ({n})::float8 \
-         WHEN abs({n}) * 2::numeric ^ 1075 <= 1 THEN 0::float8 \
-         WHEN abs({n}) >= 2::numeric ^ 1024 - 2::numeric ^ 970 THEN sign({n})::float8 * 'Infinity'::float8 \
+         WHEN abs({n}) >= {FLOAT8_OVERFLOW} THEN sign({n})::float8 * 'Infinity'::float8 \
+         WHEN abs({n}) * 2::numeric ^ 1075 <= 1 THEN 0::float8 * sign({n})::float8 \
          ELSE ({n})::float8 END)"
     )
 }
@@ -45,11 +51,14 @@ fn is_i64(n: &str) -> String {
 /// an exponent (`1.0` is `1`, `1e300` is `1` and 300 zeros). The `float8`
 /// text is those digits, with no trailing zeros, from PostgreSQL 12 on while
 /// `extra_float_digits` is positive, as it is by default; reading it as
-/// `numeric` drops the exponent.
+/// `numeric` drops the exponent. A number past the `float8` range is
+/// `Infinity` or `-Infinity`, which `numeric` cannot read before
+/// PostgreSQL 14.
 pub(super) fn text_of(v: &str) -> String {
     let n = format!("({v})::numeric");
     format!(
         "(CASE jsonb_typeof({v}) WHEN 'number' THEN (CASE WHEN {} THEN {n}::text \
+         WHEN abs({n}) >= {FLOAT8_OVERFLOW} THEN (CASE WHEN {n} > 0 THEN 'Infinity' ELSE '-Infinity' END) \
          ELSE ({})::text::numeric::text END) ELSE ({v}) #>> '{{}}' END)",
         is_i64(&n),
         float8_of(&n)
@@ -704,9 +713,17 @@ pub(super) enum MatchParts {
     Inline(String),
 }
 
-/// A field-to-field comparison of every scalar candidate of `a` with every
-/// scalar candidate of `b`, as text, with a direct comparison when both are
-/// single strings.
+/// How many scalar candidates of each field a substring field reference
+/// compares, which bounds its pairs at about a million per row.
+pub(super) const FIELD_REF_SUBSTRING_CANDIDATES: usize = 1024;
+
+/// A field-to-field comparison of the scalar candidates of `a` with those
+/// of `b`, as text, with a direct comparison when both are single strings.
+/// Equality intersects the two sets of texts, which PostgreSQL does by
+/// hashing or sorting, so its work grows with the number of candidates
+/// rather than of pairs. A substring operator has to test pairs, so it
+/// compares only the first [`FIELD_REF_SUBSTRING_CANDIDATES`] candidates of
+/// each field.
 pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: bool) -> String {
     let lower = |x: String| {
         if case_insensitive {
@@ -735,11 +752,22 @@ pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: b
     };
     let (ctes_a, from_a, typed_a, t_a) = side("__sigma_a", a);
     let (ctes_b, from_b, typed_b, t_b) = side("__sigma_b", b);
-    let exists = format!(
-        "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 FROM {from_a}, {from_b} \
-         WHERE COALESCE({typed_a} AND {typed_b} AND {}, false))",
-        cmp(&t_a, &t_b)
-    );
+    let exists = match op {
+        IrStrOp::Exact => format!(
+            "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT {t_a} FROM {from_a} WHERE {typed_a} \
+             INTERSECT SELECT {t_b} FROM {from_b} WHERE {typed_b})"
+        ),
+        _ => {
+            let n = FIELD_REF_SUBSTRING_CANDIDATES;
+            format!(
+                "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 FROM \
+                 (SELECT {t_a} AS t FROM {from_a} WHERE {typed_a} LIMIT {n}) AS __sigma_a_l, \
+                 (SELECT {t_b} AS t FROM {from_b} WHERE {typed_b} LIMIT {n}) AS __sigma_b_l \
+                 WHERE COALESCE({}, false))",
+                cmp("__sigma_a_l.t", "__sigma_b_l.t")
+            )
+        }
+    };
     let fast = |src: &Source| {
         let (x, guard) = src.direct();
         format!(

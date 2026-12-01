@@ -89,6 +89,44 @@ fn convert_with_format_view() {
     assert_snapshot!(String::from_utf8_lossy(&output.stdout), @r#"CREATE OR REPLACE VIEW sigma_00000000_0000_0000_0000_000000000100 AS SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'"#);
 }
 
+/// Two rule files without IDs whose titles sanitize to the same view name,
+/// converted in one run, create two views.
+#[test]
+fn convert_view_gives_rules_with_alike_titles_their_own_views() {
+    let rule = |title: &str| {
+        temp_file(
+            ".yml",
+            &format!(
+                "title: {title}\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        CommandLine: x\n    condition: selection\n"
+            ),
+        )
+    };
+    let (first, second) = (rule("Same Name"), rule("same-name"));
+    let output = rsigma()
+        .args([
+            "backend",
+            "convert",
+            first.path().to_str().unwrap(),
+            second.path().to_str().unwrap(),
+            "--target",
+            "postgres",
+            "--format",
+            "view",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("CREATE OR REPLACE VIEW sigma_same_name AS "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("CREATE OR REPLACE VIEW sigma_same_name_2 AS "),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn convert_with_format_timescaledb() {
     let rule = temp_file(".yml", SIMPLE_DETECTION);
