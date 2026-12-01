@@ -32,11 +32,53 @@ pub fn parse_pipeline(yaml: &str) -> Result<Pipeline> {
     parse_pipeline_value(&value)
 }
 
+/// Largest pipeline file [`parse_pipeline_file`] reads.
+pub const MAX_PIPELINE_FILE_BYTES: u64 = 1 << 20;
+
 /// Parse a pipeline from a YAML file.
+///
+/// The path must name a regular file (following symlinks) of at most
+/// [`MAX_PIPELINE_FILE_BYTES`]: a FIFO, a device such as `/dev/zero`, or a
+/// directory is refused without being read, so a pipeline path cannot make
+/// the caller block or read without end.
 pub fn parse_pipeline_file(path: &Path) -> Result<Pipeline> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| EvalError::Pipeline(format!("cannot read file: {e}")))?;
+    let content = read_pipeline_file(path)?;
     parse_pipeline(&content)
+}
+
+fn read_pipeline_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let cannot_read = |e: std::io::Error| EvalError::Pipeline(format!("cannot read file: {e}"));
+    let regular = |metadata: &std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err(EvalError::Pipeline("not a regular file".to_string()));
+        }
+        if metadata.len() > MAX_PIPELINE_FILE_BYTES {
+            return Err(EvalError::Pipeline(
+                "pipeline file larger than 1 MiB".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    regular(&std::fs::metadata(path).map_err(cannot_read)?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).map_err(cannot_read)?;
+    regular(&file.metadata().map_err(cannot_read)?)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PIPELINE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot_read)?;
+    if bytes.len() as u64 > MAX_PIPELINE_FILE_BYTES {
+        return Err(EvalError::Pipeline(
+            "pipeline file larger than 1 MiB".to_string(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        EvalError::Pipeline("cannot read file: stream did not contain valid UTF-8".to_string())
+    })
 }
 
 /// Parse a pipeline from a `yaml_serde::Value`.

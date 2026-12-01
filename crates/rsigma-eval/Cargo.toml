@@ -45,6 +45,10 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "cloc
 ahash = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 
+# `O_NONBLOCK`, so opening a pipeline path that is a FIFO cannot block.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = "0.8"
 proptest = "1.10.0"

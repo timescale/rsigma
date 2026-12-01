@@ -50,8 +50,9 @@ impl SigmaLanguageServer {
     }
 
     /// Load lint config for a document by walking ancestors from the file URI.
-    /// Only a config inside an open workspace folder is used.
-    fn load_lint_config(&self, uri: &Uri) -> LintConfig {
+    /// Only a config inside an open workspace folder is used; that folder is
+    /// returned with it, as the root its pipeline files must stay inside.
+    fn load_lint_config(&self, uri: &Uri) -> (LintConfig, Option<PathBuf>) {
         let roots = self
             .workspace_roots
             .read()
@@ -59,21 +60,21 @@ impl SigmaLanguageServer {
             .unwrap_or_default();
         if let Some(path) = uri.to_file_path()
             && let Some(config_path) = LintConfig::find_in_ancestors(&path)
-            && inside_any(&config_path, &roots)
+            && let Some(root) = containing_root(&config_path, &roots)
             && let Ok(config) = LintConfig::load(&config_path)
         {
-            return config;
+            return (config, Some(root.clone()));
         }
-        LintConfig::default()
+        (LintConfig::default(), None)
     }
 
     /// Run diagnostics immediately on a blocking thread and publish results.
     async fn publish_diagnostics_now(&self, uri: &Uri, text: &str, version: i32) {
         let text = text.to_string();
-        let config = self.load_lint_config(uri);
+        let (config, root) = self.load_lint_config(uri);
         let diags = match tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                diagnostics::diagnose_with_config(&text, &config)
+                diagnostics::diagnose_with_config(&text, &config, root.as_deref())
             }))
         })
         .await
@@ -98,7 +99,7 @@ impl SigmaLanguageServer {
         let client = self.client.clone();
         let pending = self.pending_diagnostics.clone();
         let uri_for_task = uri.clone();
-        let config = self.load_lint_config(&uri);
+        let (config, root) = self.load_lint_config(&uri);
 
         // Abort any existing pending task, then spawn the new one while holding
         // the lock so no concurrent call can slip in between.
@@ -112,7 +113,7 @@ impl SigmaLanguageServer {
 
             let diags = match tokio::task::spawn_blocking(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    diagnostics::diagnose_with_config(&text, &config)
+                    diagnostics::diagnose_with_config(&text, &config, root.as_deref())
                 }))
             })
             .await
@@ -142,9 +143,10 @@ impl SigmaLanguageServer {
     }
 }
 
-/// Whether `path` resolves inside one of `roots` (canonical paths).
-fn inside_any(path: &std::path::Path, roots: &[PathBuf]) -> bool {
-    std::fs::canonicalize(path).is_ok_and(|real| roots.iter().any(|root| real.starts_with(root)))
+/// The one of `roots` (canonical paths) that `path` resolves inside.
+fn containing_root<'a>(path: &std::path::Path, roots: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    let real = std::fs::canonicalize(path).ok()?;
+    roots.iter().find(|root| real.starts_with(root))
 }
 
 impl LanguageServer for SigmaLanguageServer {
@@ -278,7 +280,7 @@ impl LanguageServer for SigmaLanguageServer {
         };
 
         let text = doc.text.clone();
-        let config = self.load_lint_config(uri);
+        let (config, _) = self.load_lint_config(uri);
         let range = params.range;
         let uri_owned = uri.clone();
 
@@ -837,9 +839,9 @@ mod tests {
         std::fs::write(&inside, "").unwrap();
         std::fs::write(&outside, "").unwrap();
         let roots = vec![std::fs::canonicalize(&workspace).unwrap()];
-        assert!(inside_any(&inside, &roots));
-        assert!(!inside_any(&outside, &roots));
-        assert!(!inside_any(&inside, &[]));
+        assert_eq!(containing_root(&inside, &roots), Some(&roots[0]));
+        assert_eq!(containing_root(&outside, &roots), None);
+        assert_eq!(containing_root(&inside, &[]), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

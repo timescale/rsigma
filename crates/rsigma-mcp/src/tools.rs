@@ -101,6 +101,10 @@ pub struct RsigmaMcp {
     /// Follow links in rule directories that resolve outside them. Has no
     /// effect with a root: links never leave `--rules-dir`.
     follow_external_links: bool,
+    /// The directory the lint config's pipeline files must stay inside when
+    /// there is no root, such as the project a discovered config file came
+    /// from.
+    lint_config_root: Option<Arc<PathBuf>>,
 }
 
 impl RsigmaMcp {
@@ -153,6 +157,7 @@ impl RsigmaMcp {
             }),
             rulesets: Arc::new(BTreeMap::new()),
             follow_external_links: false,
+            lint_config_root: None,
         })
     }
 
@@ -170,8 +175,23 @@ impl RsigmaMcp {
         self
     }
 
+    /// Confine the lint config's pipeline files to `root` when the server
+    /// has no `--rules-dir`, which confines them otherwise. Pass the project
+    /// directory when the lint config came from a project config file.
+    pub fn with_lint_config_root(mut self, root: Option<PathBuf>) -> Self {
+        self.lint_config_root = root.map(Arc::new);
+        self
+    }
+
     fn root(&self) -> Option<&Path> {
         self.state.root.as_deref()
+    }
+
+    /// The directory the lint config's pipeline files must stay inside:
+    /// the root, or else the one [`Self::with_lint_config_root`] set.
+    fn lint_pipeline_root(&self) -> Option<&Path> {
+        self.root()
+            .or_else(|| self.lint_config_root.as_deref().map(PathBuf::as_path))
     }
 
     /// How rule directories are walked: confined to the root when one is

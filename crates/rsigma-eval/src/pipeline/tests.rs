@@ -4119,3 +4119,58 @@ fn apply_modifiers_first_leaves_values_an_encoding_cannot_represent() {
     assert_eq!(items[1].field.modifiers, [Modifier::Wide]);
     assert_eq!(item_texts(&items[1]), ["aé"]);
 }
+
+#[test]
+fn a_pipeline_file_is_read_through_a_symlink_up_to_the_size_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.yml");
+    std::fs::write(&path, "name: P\ntransformations: []\n").unwrap();
+    assert_eq!(parse_pipeline_file(&path).unwrap().name, "P");
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.yml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(parse_pipeline_file(&link).unwrap().name, "P");
+    }
+
+    let big = dir.path().join("big.yml");
+    let mut body = String::from("name: Big\nvars:\n  pad:\n");
+    while body.len() as u64 <= MAX_PIPELINE_FILE_BYTES {
+        body.push_str("    - padding padding padding padding padding\n");
+    }
+    std::fs::write(&big, &body).unwrap();
+    let error = parse_pipeline_file(&big).unwrap_err().to_string();
+    assert!(error.contains("pipeline file larger than 1 MiB"), "{error}");
+
+    let error = parse_pipeline_file(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_zero_rejected() {
+    let error = parse_pipeline_file(std::path::Path::new("/dev/zero"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_pipeline_bounded_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipeline.yml");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(parse_pipeline_file(&fifo).map(|_| ()));
+    });
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("reading a FIFO pipeline path returned instead of blocking");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}

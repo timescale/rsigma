@@ -106,6 +106,9 @@ pub(crate) struct ProjectOrigin {
     pub backtest_findings: Option<PathBuf>,
     /// `scorecard.report`.
     pub scorecard_report: Option<PathBuf>,
+    /// `mcp.lint_config`, whose pipeline files `mcp serve` keeps inside
+    /// the project.
+    pub mcp_lint_config: Option<PathBuf>,
     /// Named rulesets a project file defined.
     pub rulesets: BTreeMap<String, PathBuf>,
 }
@@ -144,6 +147,14 @@ impl ProjectOrigin {
                     .scorecard
                     .as_ref()
                     .is_some_and(|s| s.report.is_some()),
+            ),
+            mcp_lint_config: pick(
+                self.mcp_lint_config,
+                over.mcp_lint_config,
+                over_config
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|m| m.lint_config.is_some()),
             ),
             rulesets,
         }

@@ -167,22 +167,31 @@ pub(crate) fn dispatch_mcp(cmd: McpCommands, ctx: crate::output::OutputCtx) {
     }
 }
 
+/// What `mcp serve` takes from the config files besides its flags.
+struct McpConfigExtras {
+    rulesets: std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
+    /// The project directory, when the lint config came from a project
+    /// config file.
+    lint_config_root: Option<PathBuf>,
+}
+
 /// Overlay the `mcp` config section (defaults < file < env) onto any flag the
-/// operator did not set explicitly, and return the declared rulesets. The MCP
-/// HTTP auth token and the daemon token are intentionally excluded: secrets
-/// stay flag/env-only.
-fn apply_mcp_config(
-    args: &mut McpServeArgs,
-) -> std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec> {
+/// operator did not set explicitly, and return the declared rulesets and
+/// where a project lint config came from. The MCP HTTP auth token and the
+/// daemon token are intentionally excluded: secrets stay flag/env-only.
+fn apply_mcp_config(args: &mut McpServeArgs) -> McpConfigExtras {
     let base = crate::config::load_and_merge(args.config.as_deref());
     crate::config::refuse_skipped_operator_config(
         args.config.as_deref(),
         args.allow_skipped_config,
         "mcp serve",
     );
-    let rulesets = base.rulesets.clone().unwrap_or_default();
+    let mut extras = McpConfigExtras {
+        rulesets: base.rulesets.clone().unwrap_or_default(),
+        lint_config_root: None,
+    };
     let Some(mcp) = base.mcp else {
-        return rulesets;
+        return extras;
     };
     if args.http.is_none()
         && let Some(addr) = mcp.http_addr
@@ -195,8 +204,9 @@ fn apply_mcp_config(
             }
         }
     }
-    if args.lint_config.is_none() {
+    if args.lint_config.is_none() && mcp.lint_config.is_some() {
         args.lint_config = mcp.lint_config;
+        extras.lint_config_root = base.origin.mcp_lint_config;
     }
     if args.rules_dir.is_none() {
         args.rules_dir = mcp.rules_dir;
@@ -224,13 +234,13 @@ fn apply_mcp_config(
     {
         args.allow_operate_writes = allow;
     }
-    rulesets
+    extras
 }
 
 /// Run the MCP server. Builds a multi-thread tokio runtime (same pattern as the
 /// daemon) and serves over stdio or, when `--http` is set, Streamable HTTP.
 pub(crate) fn cmd_mcp_serve(mut args: McpServeArgs) {
-    let rulesets = apply_mcp_config(&mut args);
+    let extras = apply_mcp_config(&mut args);
 
     match path_confinement(&args) {
         Confinement::Confined | Confinement::UnconfinedAllowed => {}
@@ -266,7 +276,7 @@ pub(crate) fn cmd_mcp_serve(mut args: McpServeArgs) {
         None => LintConfig::default(),
     };
 
-    let handler = match build_handler(&args, lint_config, rulesets) {
+    let handler = match build_handler(&args, lint_config, extras) {
         Ok(handler) => handler,
         Err(e) => {
             eprintln!("{e}");
@@ -322,8 +332,12 @@ fn path_confinement(args: &McpServeArgs) -> Confinement {
 fn build_handler(
     args: &McpServeArgs,
     lint_config: LintConfig,
-    rulesets: std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
+    extras: McpConfigExtras,
 ) -> Result<rsigma_mcp::RsigmaMcp, String> {
+    let McpConfigExtras {
+        rulesets,
+        lint_config_root,
+    } = extras;
     let Some(url) = args.daemon_url.clone() else {
         return Ok(rsigma_mcp::RsigmaMcp::new(
             args.rules_dir.clone(),
@@ -331,6 +345,7 @@ fn build_handler(
             args.allow_sigma_cli,
         )
         .with_rulesets(rulesets)
+        .with_lint_config_root(lint_config_root)
         .with_follow_external_links(crate::follow_external_links()));
     };
     let ca_pem = match &args.daemon_ca {
@@ -354,6 +369,7 @@ fn build_handler(
     .map(|handler| {
         handler
             .with_rulesets(rulesets)
+            .with_lint_config_root(lint_config_root)
             .with_follow_external_links(crate::follow_external_links())
     })
     .map_err(|e| format!("invalid daemon client configuration: {e}"))

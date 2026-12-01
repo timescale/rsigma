@@ -1257,6 +1257,7 @@ fn mark_project_values(config: &mut RsigmaConfigPartial, project_dir: &Path) {
             .scorecard
             .as_ref()
             .is_some_and(|s| s.report.is_some())),
+        mcp_lint_config: set(config.mcp.as_ref().is_some_and(|m| m.lint_config.is_some())),
         rulesets: config
             .rulesets
             .iter()
