@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Dynamic source payloads parse within size and time limits, clearing a source's cache keeps its rules, and backslashes before spliced values stay literal
+### Dynamic source payloads parse within size and time limits, clearing a source's cache keeps its rules, and backslashes before spliced values stay literal (#851)
 
 A CSV source payload turned every row into an object that repeated every column name, so a 10 MiB response with long column names and many short rows could build gigabytes, and a YAML payload built every value its aliases named, so a few kilobytes of aliases to aliases could expand into millions of values before any check ran. CSV payloads are now limited to 100,000 rows and 256 columns with names of at most 256 bytes, YAML payloads to 1,000,000 values once their aliases are expanded, and the names and values a parsed CSV holds, or the text an expanded YAML document holds, to four times the payload's size cap (`max_body_size`, `max_stdout`, 10 MiB for NATS messages, and the larger of the file's size and 10 MiB for files). YAML is measured before its value is built, so an alias bomb fails without allocating its expansion. Past a limit the source fails with `ResourceLimit` and `on_error` applies.
 
