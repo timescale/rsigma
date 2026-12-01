@@ -465,10 +465,12 @@ impl IncidentStore {
         let tenant = result.header.tenant_id.clone();
         let mut pairs: Vec<(Option<TenantId>, String, String)> = Vec::new();
         for sel in &cfg.entities {
-            let value = match sel.resolve(result) {
-                None | Some(Value::Null) => continue,
-                Some(Value::String(s)) => s,
-                Some(other) => other.to_string(),
+            let Some(value) = sel
+                .resolve(result)
+                .as_ref()
+                .and_then(crate::risk::scalar_to_string)
+            else {
+                continue;
             };
             if cfg.stop_values.contains(&value) {
                 on_guard(OvermergeGuard::StopValue);
@@ -1460,6 +1462,29 @@ mod tests {
         assert_ne!(c, a, "the string \"null\" does not join a null value");
         assert_ne!(c, b);
         assert_eq!(store.len(), 3);
+    }
+
+    #[test]
+    fn structured_selector_value_adds_no_join_edge() {
+        let cfg = GroupConfig {
+            entities: vec![Selector::parse("enrichment.geo").unwrap()],
+            ..entity_cfg()
+        };
+        let mut store = IncidentStore::default();
+        let with_geo = |user: &str, geo: Value| {
+            let mut r = detection("r", "10.0.0.1", user, Level::High);
+            r.header.enrichments = Some(serde_json::Map::from_iter([("geo".to_string(), geo)]));
+            r
+        };
+        for geo in [
+            serde_json::json!({"country": "NL"}),
+            serde_json::json!(["NL"]),
+        ] {
+            let a = store.assign(&cfg, &with_geo("alice", geo.clone()), 0, |_| {});
+            let b = store.assign(&cfg, &with_geo("bob", geo.clone()), 1, |_| {});
+            assert_ne!(a, b, "{geo} is not an entity value");
+        }
+        assert_eq!(store.len(), 4);
     }
 
     #[test]

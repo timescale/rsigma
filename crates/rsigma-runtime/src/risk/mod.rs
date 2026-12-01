@@ -32,6 +32,7 @@ pub use config::{
 };
 pub use incident::{IncludeMode, RiskEntityView, RiskIncidentResult, RiskRef};
 pub use object::RiskObject;
+pub(crate) use object::scalar_to_string;
 pub use score::DEFAULT_SCORE_ATTRIBUTE;
 pub use snapshot::{
     BucketSnapshot, EntitySnapshot, RiskSnapshotSkips, RiskStateSnapshot, SNAPSHOT_VERSION,
