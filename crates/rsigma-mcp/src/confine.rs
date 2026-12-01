@@ -22,8 +22,9 @@ pub(crate) enum Confined {
 ///
 /// A path that names another machine or another drive by its form alone is
 /// [`Confined::Escapes`] before the filesystem is asked about it: resolving a
-/// UNC path (`\\host\share`), or a `\\?\` or `\\.\` path, can connect to that
-/// host or open a device on Windows. Otherwise both the root and the
+/// UNC path (`\\host\share`), or a `\\?\` or `\\.\` path other than a
+/// `\\?\C:\` drive path, can connect to that host or open a device on
+/// Windows. Otherwise both the root and the
 /// candidate are canonicalized before containment is checked, so absolute
 /// paths and symlink escapes fail closed. A path that does not exist is
 /// judged by its deepest existing ancestor, with every symlink in that
@@ -59,9 +60,10 @@ pub(crate) fn confine(path: &str, root: &Path) -> Confined {
 /// Whether `path` lies outside `root` by its form alone: it starts with two
 /// slashes of either kind (a UNC, `\\?\`, or `\\.\` path, judged the same
 /// way on every platform), or, on Windows, it lands on another drive than
-/// `root`.
+/// `root`. On Windows a `\\?\C:\` path names a local drive, and is the form
+/// `canonicalize` returns, so it is judged by its drive instead.
 pub(crate) fn lexically_foreign(path: &str, root: &Path) -> bool {
-    if path.replace('/', "\\").starts_with("\\\\") {
+    if path.replace('/', "\\").starts_with("\\\\") && !verbatim_disk(path) {
         return true;
     }
     #[cfg(windows)]
@@ -73,6 +75,19 @@ pub(crate) fn lexically_foreign(path: &str, root: &Path) -> bool {
     }
     #[cfg(not(windows))]
     let _ = root;
+    false
+}
+
+#[cfg(windows)]
+fn verbatim_disk(path: &str) -> bool {
+    matches!(
+        Path::new(path).components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+    )
+}
+
+#[cfg(not(windows))]
+fn verbatim_disk(_path: &str) -> bool {
     false
 }
 
@@ -160,10 +175,13 @@ mod tests {
             r"\\.\pipe\x",
             "//host/s/x",
             r"/\host\s\x",
-            r"\\?\C:\x",
+            r"\\?\GLOBALROOT\Device\x",
+            "//?/C:/x",
         ] {
             escapes_without_the_filesystem(path, root.path());
         }
+        #[cfg(not(windows))]
+        escapes_without_the_filesystem(r"\\?\C:\x", root.path());
     }
 
     #[test]
@@ -194,11 +212,28 @@ mod tests {
             format!(r"{other}\x"),
             format!("{other}x"),
             format!("{other}/x"),
+            format!(r"\\?\{other}\x"),
         ] {
             escapes_without_the_filesystem(&path, root.path());
         }
-        let same = format!(r"{}\x.yml", &text[..2].to_ascii_lowercase());
+        let same = format!(r"{}\x.yml", text[..2].to_ascii_lowercase());
         assert!(!lexically_foreign(&same, root.path()), "{same}");
         assert!(!lexically_foreign(r"\x.yml", root.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_drive_path_inside_the_root_is_inside() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("rule.yml"), "x").unwrap();
+        let canonical = root.path().canonicalize().unwrap().join("rule.yml");
+        let text = canonical.display().to_string();
+        assert!(text.starts_with(r"\\?\"), "{text}");
+        assert!(matches!(confine(&text, root.path()), Confined::Inside(_)));
+        let missing = canonical.with_file_name("missing.yml");
+        assert!(matches!(
+            confine(&missing.display().to_string(), root.path()),
+            Confined::Missing
+        ));
     }
 }
