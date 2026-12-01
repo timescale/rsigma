@@ -3924,7 +3924,7 @@ fn chained_contribution(parent: &CompiledCorrelation, pairs: &[(String, String)]
         | CorrelationType::ValueMedian => fields
             .first()
             .and_then(value_of)
-            .and_then(|value| value.parse::<f64>().ok())
+            .and_then(|value| value_to_f64_ev(&EventValue::Str(Cow::Owned(value))))
             .map(Contribution::Numeric),
     };
     found.unwrap_or(Contribution::Missing)

@@ -7534,3 +7534,137 @@ fn absence_cap_above_state_cap_is_rejected() {
     assert!(config(10, 10).validate().is_ok());
     assert!(CorrelationConfig::default().validate().is_ok());
 }
+
+// =========================================================================
+// Non-finite numbers
+// =========================================================================
+
+const SUM: &str = r#"
+title: Upload
+id: upload
+logsource:
+    category: web
+detection:
+    selection:
+        action: upload
+    condition: selection
+---
+title: Large Upload
+id: large-upload
+correlation:
+    type: value_sum
+    rules: [upload]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        field: bytes
+        gte: 100
+"#;
+
+fn sum_engine() -> CorrelationEngine {
+    let collection = parse_sigma_yaml(SUM).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+fn upload(engine: &mut CorrelationEngine, bytes: serde_json::Value, ts: i64) -> Option<f64> {
+    let event = json!({"action": "upload", "User": "alice", "bytes": bytes});
+    engine
+        .process_event_at(&JsonEvent::borrow(&event), ts)
+        .correlations()
+        .next()
+        .map(|r| r.as_correlation().unwrap().aggregated_value)
+}
+
+#[test]
+fn nan_inf_values_are_ignored() {
+    for bad in ["NaN", "nan", "inf", "-Infinity", "1e999"] {
+        let mut engine = sum_engine();
+        assert_eq!(upload(&mut engine, json!(60), 1000), None, "{bad}");
+        assert_eq!(upload(&mut engine, json!(bad), 1001), None, "{bad}");
+        assert_eq!(upload(&mut engine, json!(50), 1002), Some(110.0), "{bad}");
+    }
+}
+
+#[test]
+fn finite_values_still_reach_threshold() {
+    let mut engine = sum_engine();
+    assert_eq!(upload(&mut engine, json!("40.5"), 1000), None);
+    assert_eq!(upload(&mut engine, json!(1e300), 1001), Some(1e300 + 40.5));
+    let mut engine = sum_engine();
+    assert_eq!(upload(&mut engine, json!(-5), 1000), None);
+    assert_eq!(upload(&mut engine, json!(105), 1001), Some(100.0));
+}
+
+#[test]
+fn as_f64_rejects_non_finite_values() {
+    for text in [
+        "NaN",
+        "nan",
+        "inf",
+        "-inf",
+        "Infinity",
+        "-Infinity",
+        "1e999",
+    ] {
+        assert_eq!(EventValue::Str(text.into()).as_f64(), None, "{text}");
+    }
+    assert_eq!(EventValue::Float(f64::NAN).as_f64(), None);
+    assert_eq!(EventValue::Float(f64::INFINITY).as_f64(), None);
+    assert_eq!(EventValue::Str("2.5".into()).as_f64(), Some(2.5));
+    assert_eq!(EventValue::Int(-3).as_f64(), Some(-3.0));
+}
+
+#[test]
+fn chained_non_finite_contributions_are_ignored() {
+    let yaml = r#"
+title: Upload
+id: upload
+logsource:
+    category: web
+detection:
+    selection:
+        action: upload
+    condition: selection
+---
+title: Per Size
+id: per-size
+correlation:
+    type: event_count
+    rules: [upload]
+    group-by: [User, bytes]
+    timespan: 60s
+    condition:
+        gte: 1
+---
+title: Total
+id: total
+correlation:
+    type: value_sum
+    rules: [per-size]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        field: bytes
+        gte: 100
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        emit_detections: true,
+        ..CorrelationConfig::default()
+    });
+    engine.add_collection(&collection).unwrap();
+    let mut total = |bytes: &str, ts: i64| {
+        let event = json!({"action": "upload", "User": "alice", "bytes": bytes});
+        engine
+            .process_event_at(&JsonEvent::borrow(&event), ts)
+            .correlations()
+            .find(|r| r.header.rule_title == "Total")
+            .map(|r| r.as_correlation().unwrap().aggregated_value)
+    };
+    assert_eq!(total("60", 1000), None);
+    assert_eq!(total("NaN", 1001), None);
+    assert_eq!(total("inf", 1002), None);
+    assert_eq!(total("50", 1003), Some(110.0));
+}

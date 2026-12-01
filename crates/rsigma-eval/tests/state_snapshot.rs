@@ -1048,3 +1048,55 @@ fn obligation_anchored_past_the_skew_bound_is_dropped() {
     assert_eq!(stats.discarded_future, 1);
     assert_eq!(engine.absence_pending(), 0);
 }
+
+const SUM_YAML: &str = r#"
+title: Upload
+id: upload
+logsource:
+    category: web
+detection:
+    selection:
+        action: upload
+    condition: selection
+---
+title: Large Upload
+id: large-upload
+correlation:
+    type: value_sum
+    rules: [upload]
+    group-by: [User]
+    timespan: 300s
+    condition:
+        field: bytes
+        gte: 100
+"#;
+
+#[test]
+fn snapshot_with_null_numeric_entry_restores_other_groups() {
+    let snapshot: CorrelationSnapshot = serde_json::from_str(
+        r#"{"version":2,"tenants":[{"tenant":null,"windows":{"large-upload":[
+            [["alice"],{"NumericAgg":{"entries":[[1000,null],[1001,50.0]]}}],
+            [["bob"],{"NumericAgg":{"entries":[[1000,60.0]]}}]
+        ]},"last_alert":{},"event_buffers":{},"event_ref_buffers":{}}]}"#,
+    )
+    .unwrap();
+    let mut engine = corr_engine(SUM_YAML);
+    let stats = engine.import_state_detailed(snapshot).unwrap();
+    assert_eq!(stats.restored, 2);
+
+    let upload = |user: &str, bytes: i64| json!({"action": "upload", "User": user, "bytes": bytes});
+    let sum = |result: &rsigma_eval::ProcessResult| {
+        result
+            .correlations()
+            .next()
+            .map(|r| r.as_correlation().unwrap().aggregated_value)
+    };
+    assert_eq!(
+        sum(&process(&mut engine, upload("alice", 50), 1002)),
+        Some(100.0)
+    );
+    assert_eq!(
+        sum(&process(&mut engine, upload("bob", 40), 1002)),
+        Some(100.0)
+    );
+}

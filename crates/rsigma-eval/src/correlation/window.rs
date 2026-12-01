@@ -28,7 +28,10 @@ pub enum WindowState {
     },
     /// For `value_sum`, `value_avg`, `value_percentile`, `value_median`:
     /// (timestamp, numeric_value) pairs.
-    NumericAgg { entries: VecDeque<(i64, f64)> },
+    NumericAgg {
+        #[serde(deserialize_with = "de_finite_entries")]
+        entries: VecDeque<(i64, f64)>,
+    },
     /// For an absence correlation: retained positive hits, the latest negated
     /// hit per rule, and the obligations and deadman deadline it tracks.
     Absence {
@@ -43,6 +46,19 @@ pub enum WindowState {
         #[serde(default)]
         last_fired: Option<(i64, i64)>,
     },
+}
+
+/// Read numeric window entries, dropping any whose value is missing or not
+/// finite. JSON writes NaN and infinities as `null`, so a window that held one
+/// would otherwise fail the whole snapshot.
+fn de_finite_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VecDeque<(i64, f64)>, D::Error> {
+    let entries: Vec<(i64, Option<f64>)> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(ts, value)| value.filter(|v| v.is_finite()).map(|v| (ts, v)))
+        .collect())
 }
 
 /// One pending absence obligation, opened when a positive condition matched
@@ -379,8 +395,10 @@ impl WindowState {
         }
     }
 
-    /// Record a numeric aggregation value.
+    /// Record a numeric aggregation value. Callers pass only finite values,
+    /// so one NaN or infinity cannot decide a whole window's sum or average.
     pub fn push_numeric(&mut self, ts: i64, value: f64) {
+        debug_assert!(value.is_finite(), "non-finite numeric value {value}");
         if let WindowState::NumericAgg { entries } = self {
             insert_ordered(entries, (ts, value), |(t, _)| *t);
         }
