@@ -33,7 +33,9 @@
 //! one slow enricher cannot take every permit. A call waits for its permits
 //! at most the pipeline's queue timeout (by default the enricher's own
 //! timeout); a call still waiting then is shed: the result is delivered
-//! without that enricher and records status `shed`. Once it has its permits
+//! without that enricher and records status `shed`. A batch shed whole by
+//! [`EnrichmentPipeline::shed`] still runs the enrichers that only read
+//! memory. Once it has its permits
 //! the call has the enricher's full timeout. Within a single result the
 //! enricher chain runs in order. Output order is preserved.
 //!
@@ -431,6 +433,7 @@ pub struct EnrichmentPipeline {
     failure_logs: Arc<FailureLogs>,
     failure_cache: Option<Arc<FailureCache>>,
     in_flight: Arc<InFlight>,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 }
 
 /// When an enricher's circuit breaker opens, and what it does to the
@@ -875,6 +878,12 @@ impl EnrichmentPipeline {
         } else {
             max_concurrent_enrichments
         };
+        let mut enrichment_fields = HashMap::new();
+        for enricher in &enrichers {
+            enrichment_fields
+                .entry(crate::selector::split_path(enricher.inject_field()))
+                .or_insert_with(|| enricher.id().to_string());
+        }
         let mut pipeline = Self {
             enrichers,
             semaphore: Arc::new(Semaphore::new(permits)),
@@ -889,6 +898,7 @@ impl EnrichmentPipeline {
             failure_logs: Arc::default(),
             failure_cache: Some(Arc::new(FailureCache::new(DEFAULT_FAILURE_CACHE_TTL))),
             in_flight: Arc::default(),
+            enrichment_fields: Arc::new(enrichment_fields),
         };
         pipeline = pipeline
             .with_max_concurrent_per_enricher(0)
@@ -1036,6 +1046,15 @@ impl EnrichmentPipeline {
         self.enrichers.len()
     }
 
+    /// The id of the enricher that writes each `inject_field` path, as the
+    /// `enrichment.<path>` selectors split it; the first enricher wins a path
+    /// several write. Pass it to
+    /// [`build_alert_pipeline`](crate::build_alert_pipeline) and
+    /// [`build_risk_layer`](crate::build_risk_layer).
+    pub fn enrichment_fields(&self) -> Arc<HashMap<Vec<String>, String>> {
+        Arc::clone(&self.enrichment_fields)
+    }
+
     /// Iterate over the configured enrichers (read-only view, used for
     /// reload-diff logging and tests).
     pub fn enrichers(&self) -> impl Iterator<Item = &dyn Enricher> {
@@ -1050,14 +1069,28 @@ impl EnrichmentPipeline {
             .any(|e| e.kind().matches(&result.body) && e.scope().matches(result))
     }
 
-    /// Deliver `results` without enriching them: every enricher that
-    /// applies to a result records status `shed` in the result's
-    /// `enrichment_status`, and `waited` as its duration. For a caller, like
-    /// the daemon's sink, that cannot start enriching a batch in time.
-    pub fn shed(&self, results: &mut [EvaluationResult], waited: Duration) {
-        for result in results {
-            for enricher in &self.enrichers {
+    /// Deliver `results` without the calls that wait on something outside
+    /// the process: every enricher that [calls out](Enricher::calls_out)
+    /// and applies to a result records status `shed` in the result's
+    /// `enrichment_status`, and `waited` as its duration. Every other
+    /// enricher that applies still runs, under its `on_miss` and `on_error`
+    /// policies, so a result no calling enricher applies to is enriched in
+    /// full and not shed. For a caller, like the daemon's sink, that cannot
+    /// start enriching a batch in time.
+    pub async fn shed(&self, results: &mut Vec<EvaluationResult>, waited: Duration) {
+        let mut dropped = Vec::new();
+        for (idx, result) in results.iter_mut().enumerate() {
+            for (index, enricher) in self.enrichers.iter().enumerate() {
                 if !enricher.kind().matches(&result.body) || !enricher.scope().matches(result) {
+                    continue;
+                }
+                if !enricher.calls_out() {
+                    if let EnrichOutcome::Drop =
+                        self.run_one(index, enricher.as_ref(), result).await
+                    {
+                        dropped.push(idx);
+                        break;
+                    }
                     continue;
                 }
                 self.metrics.on_enrichment_shed(enricher.id());
@@ -1069,6 +1102,14 @@ impl EnrichmentPipeline {
                     waited.as_secs_f64(),
                 );
             }
+        }
+        if !dropped.is_empty() {
+            let mut idx = 0;
+            results.retain(|_| {
+                let keep = dropped.binary_search(&idx).is_err();
+                idx += 1;
+                keep
+            });
         }
     }
 
@@ -1606,6 +1647,7 @@ impl Clone for EnrichmentPipeline {
             failure_logs: Arc::clone(&self.failure_logs),
             failure_cache: self.failure_cache.clone(),
             in_flight: Arc::default(),
+            enrichment_fields: Arc::default(),
         }
     }
 }

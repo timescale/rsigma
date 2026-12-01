@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -248,14 +249,23 @@ pub fn load_risk_file(path: &Path) -> Result<RiskFile, RiskConfigError> {
 ///
 /// Convenience over [`load_risk_file`] for in-memory inputs (tests and
 /// fuzzing): deserializes then runs the same validation [`build_risk_layer`]
-/// performs.
+/// performs, with no enrichers configured.
 pub fn parse_risk_config(text: &str) -> Result<RiskLayer, RiskConfigError> {
     let file: RiskFile = yaml_serde::from_str(text).map_err(RiskConfigError::Yaml)?;
-    build_risk_layer(file)
+    build_risk_layer(file, Arc::default())
 }
 
 /// Validate a parsed file into a runnable [`RiskLayer`].
-pub fn build_risk_layer(file: RiskFile) -> Result<RiskLayer, RiskConfigError> {
+///
+/// `enrichment_fields` maps each enricher's `inject_field` path to its id
+/// ([`EnrichmentPipeline::enrichment_fields`](crate::EnrichmentPipeline::enrichment_fields)),
+/// empty when no enrichers are configured. An object selector that reads
+/// the field of an enricher the result's `enrichment_status` lists yields
+/// no risk object for that result.
+pub fn build_risk_layer(
+    file: RiskFile,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+) -> Result<RiskLayer, RiskConfigError> {
     let scope = match file.scope {
         Some(s) => {
             let tenants = s
@@ -318,6 +328,7 @@ pub fn build_risk_layer(file: RiskFile) -> Result<RiskLayer, RiskConfigError> {
         file.emit_risk_events,
         file.nats_subject,
         incident,
+        enrichment_fields,
     ))
 }
 

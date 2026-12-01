@@ -39,6 +39,9 @@ pub use snapshot::{
     SliceSnapshot,
 };
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use rsigma_eval::{EvaluationResult, ProcessResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,6 +105,8 @@ pub struct RiskLayer {
     emit_risk_events: bool,
     nats_subject: Option<String>,
     incident: Option<IncidentConfig>,
+    /// The enricher id behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 }
 
 impl RiskLayer {
@@ -115,6 +120,7 @@ impl RiskLayer {
         emit_risk_events: bool,
         nats_subject: Option<String>,
         incident: Option<IncidentConfig>,
+        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
     ) -> Self {
         RiskLayer {
             scope,
@@ -124,6 +130,7 @@ impl RiskLayer {
             emit_risk_events,
             nats_subject,
             incident,
+            enrichment_fields,
         }
     }
 
@@ -200,7 +207,22 @@ impl RiskLayer {
             }
 
             let score = self.score.resolve(&result);
-            let objects = object::extract(&result, &self.objects);
+            let unenriched = |o: &ObjectSelector| {
+                o.selector
+                    .reads_unenriched(&result, &self.enrichment_fields)
+            };
+            let objects = if self.objects.iter().any(unenriched) {
+                metrics.on_alert_identity_incomplete("risk");
+                let complete: Vec<ObjectSelector> = self
+                    .objects
+                    .iter()
+                    .filter(|o| !unenriched(o))
+                    .cloned()
+                    .collect();
+                object::extract(&result, &complete)
+            } else {
+                object::extract(&result, &self.objects)
+            };
             metrics.observe_risk_annotation_score(score as f64);
             if objects.is_empty() {
                 metrics.on_risk_annotation("no_entity");
@@ -691,6 +713,38 @@ mod tests {
         );
         assert_eq!(out.kept.len(), 1);
         assert!(out.kept[0].header.enrichments.is_none());
+    }
+
+    #[test]
+    fn risk_incomplete_entity_creates_no_entity() {
+        let file: RiskFile = yaml_serde::from_str(
+            "score:\n  default_score: 60\nobjects:\n  - type: country\n    selector: enrichment.geo.country\n  - type: src_ip\n    selector: match.SourceIp\nincident:\n  score_threshold: 100\n",
+        )
+        .unwrap();
+        let fields = HashMap::from([(vec!["geo".to_string()], "geoip".to_string())]);
+        let p = build_risk_layer(file, Arc::new(fields)).unwrap();
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let mut st = RiskState::default();
+
+        let mut shed = detection("10.0.0.1", Level::High, vec![]);
+        shed.enrichment_status.insert("geoip".to_string(), "shed");
+        shed.header.enrichments = Some(serde_json::Map::from_iter([(
+            "geo".to_string(),
+            serde_json::json!({"country": "ZZ"}),
+        )]));
+        let out = p.process(vec![shed], &mut st, 0, &metrics);
+        assert_eq!(
+            out.kept[0].header.enrichments.as_ref().unwrap()["risk.objects"],
+            serde_json::json!([{"type": "src_ip", "value": "10.0.0.1"}]),
+            "the country of a shed enricher is not an entity"
+        );
+        assert_eq!(metrics.count("risk"), 1);
+        let entities: Vec<String> = st
+            .views(p.incident_config().unwrap(), 0)
+            .into_iter()
+            .map(|e| e.entity_type)
+            .collect();
+        assert_eq!(entities, ["src_ip"]);
     }
 
     #[test]

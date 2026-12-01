@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -613,9 +613,10 @@ fn watch_dir_for_file(path: &Path) -> PathBuf {
 fn checked_alert_pipeline(
     path: &Path,
     input: &super::tenancy::InputSubjects,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 ) -> Result<AlertPipeline, String> {
     let pipeline = load_alert_pipeline_file(path)
-        .and_then(build_alert_pipeline)
+        .and_then(|file| build_alert_pipeline(file, enrichment_fields))
         .map_err(|e| e.to_string())?;
     if let Some(subject) = pipeline.incident_nats_subject() {
         input.check("group.nats_subject", subject)?;
@@ -628,9 +629,10 @@ fn checked_alert_pipeline(
 fn checked_risk_layer(
     path: &Path,
     input: &super::tenancy::InputSubjects,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 ) -> Result<RiskLayer, String> {
     let layer = load_risk_file(path)
-        .and_then(build_risk_layer)
+        .and_then(|file| build_risk_layer(file, enrichment_fields))
         .map_err(|e| e.to_string())?;
     if let Some(subject) = layer.risk_event_nats_subject() {
         input.check("nats_subject", subject)?;
@@ -639,6 +641,18 @@ fn checked_risk_layer(
         input.check("incident.nats_subject", subject)?;
     }
     Ok(layer)
+}
+
+/// The enricher id behind each `inject_field` path of the current
+/// enrichment pipeline, empty without one.
+fn enrichment_fields_of(
+    swap: &ArcSwap<Option<Arc<EnrichmentPipeline>>>,
+) -> Arc<HashMap<Vec<String>, String>> {
+    swap.load()
+        .as_ref()
+        .as_ref()
+        .map(|pipeline| pipeline.enrichment_fields())
+        .unwrap_or_default()
 }
 
 pub async fn run_daemon(config: DaemonConfig) -> i32 {
@@ -1127,11 +1141,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     let input_subjects =
         super::tenancy::InputSubjects::new(&config.input, &config.nats_tenants, &config.output);
+    let enrichment_fields = enrichment_fields_of(&enrichment_swap);
 
     // Build the alert pipeline. Failures exit cleanly because no I/O has
     // started yet.
     if let Some(path) = config.alert_pipeline_path.as_ref() {
-        match checked_alert_pipeline(path, &input_subjects) {
+        match checked_alert_pipeline(path, &input_subjects, enrichment_fields.clone()) {
             Ok(mut pipeline) => {
                 pipeline.set_tenant_quotas(config.tenancy.quotas.alert_pipeline());
                 tracing::info!(path = %path.display(), "Alert pipeline loaded");
@@ -1265,7 +1280,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // Build the risk layer. Failures exit cleanly because no I/O has started yet.
     if let Some(path) = config.risk_path.as_ref() {
-        match checked_risk_layer(path, &input_subjects) {
+        match checked_risk_layer(path, &input_subjects, enrichment_fields.clone()) {
             Ok(mut layer) => {
                 layer.set_max_open_entities_per_tenant(config.tenancy.quotas.risk_entities);
                 tracing::info!(path = %path.display(), "Risk layer loaded");
@@ -2092,13 +2107,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
             }
 
+            let reload_enrichment_fields = enrichment_fields_of(&reload_enrichment_swap);
+
             // Reload the alert pipeline. Failures keep the previous pipeline
             // in place so a typo cannot take down dedup in production. The
             // in-flight active-alert and incident stores survive a config
             // swap; stale entries age out via the new pipeline's
             // resolve_timeout, and anything above its caps is trimmed now.
             if let Some(path) = reload_alert_pipeline_path.as_deref() {
-                match checked_alert_pipeline(path, &reload_input_subjects) {
+                match checked_alert_pipeline(
+                    path,
+                    &reload_input_subjects,
+                    reload_enrichment_fields.clone(),
+                ) {
                     Ok(mut new_pipeline) => {
                         new_pipeline.set_tenant_quotas(reload_tenant_quotas.alert_pipeline());
                         // Re-seed static silences (replacing the previous static
@@ -2133,7 +2154,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             // per-entity accumulators are owned by the sink task and survive a
             // config swap; stale entries age out via the new window.
             if let Some(path) = reload_risk_path.as_deref() {
-                match checked_risk_layer(path, &reload_input_subjects) {
+                match checked_risk_layer(
+                    path,
+                    &reload_input_subjects,
+                    reload_enrichment_fields.clone(),
+                ) {
                     Ok(mut new_layer) => {
                         new_layer
                             .set_max_open_entities_per_tenant(reload_tenant_quotas.risk_entities);
