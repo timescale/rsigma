@@ -7,7 +7,9 @@
 //! and parsed as either a JSON value or a raw string (the [`OutputFormat`]
 //! knob).
 //!
-//! Non-zero exit codes map to [`EnrichErrorKind::Fetch`]. Stderr is read
+//! A non-zero exit code, a refused argv, and stdout over the cap map to
+//! [`EnrichErrorKind::Rejected`]; a command that cannot be spawned or is
+//! killed by a signal maps to [`EnrichErrorKind::Fetch`]. Stderr is read
 //! into the error message (truncated at 4 KB) so operators can see what
 //! went wrong without grepping the daemon's tracing output.
 //!
@@ -103,6 +105,13 @@ impl CommandEnricher {
             kind: EnrichErrorKind::Fetch(message),
         }
     }
+
+    fn rejected(&self, message: String) -> EnrichError {
+        EnrichError {
+            enricher_id: self.id.clone(),
+            kind: EnrichErrorKind::Rejected(message),
+        }
+    }
 }
 
 /// Read `reader` to its end, keeping at most `limit` bytes. Returns `None`
@@ -169,10 +178,10 @@ impl Enricher for CommandEnricher {
 
     async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
         if self.argv.is_empty() {
-            return Err(self.error("empty argv".to_string()));
+            return Err(self.rejected("empty argv".to_string()));
         }
         if let Some(problem) = &self.argv_problem {
-            return Err(self.error(problem.clone()));
+            return Err(self.rejected(problem.clone()));
         }
 
         let rendered: Vec<String> = self
@@ -181,7 +190,7 @@ impl Enricher for CommandEnricher {
             .map(|a| render_enricher_template(a, result))
             .collect();
         if let Some(problem) = leading_dash_problem(&self.argv, &rendered, &self.analysis) {
-            return Err(self.error(problem));
+            return Err(self.rejected(problem));
         }
 
         let mut cmd = Command::new(&rendered[0]);
@@ -208,7 +217,7 @@ impl Enricher for CommandEnricher {
             match read_capped(&mut stdout, MAX_COMMAND_STDOUT, false).await {
                 Ok((bytes, false)) => Ok(bytes),
                 Ok((_, true)) => {
-                    Err(self.error(format!("stdout exceeded {MAX_COMMAND_STDOUT} bytes")))
+                    Err(self.rejected(format!("stdout exceeded {MAX_COMMAND_STDOUT} bytes")))
                 }
                 Err(e) => Err(self.error(format!("stdout read: {e}"))),
             }
@@ -232,9 +241,11 @@ impl Enricher for CommandEnricher {
             if stderr_truncated {
                 snippet.push_str("…[truncated]");
             }
-            return Err(EnrichError {
-                enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!("exit {:?}: {snippet}", status.code())),
+            let message = format!("exit {:?}: {snippet}", status.code());
+            return Err(if status.code().is_some() {
+                self.rejected(message)
+            } else {
+                self.error(message)
             });
         }
 

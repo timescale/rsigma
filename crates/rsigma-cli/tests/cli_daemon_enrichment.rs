@@ -527,9 +527,14 @@ fn reloading_enrichers_that_read_the_event_turns_retention_on() {
 
 /// An `http` enricher keyed by the event's `User`, with the given timeout.
 fn owner_enrichers_yaml(http_base: &str, timeout: &str, top_level: &str) -> String {
+    let concurrency = if top_level.contains("max_concurrent_enrichments") {
+        ""
+    } else {
+        "max_concurrent_enrichments: 16"
+    };
     format!(
         r#"
-max_concurrent_enrichments: 16
+{concurrency}
 {top_level}
 enrichers:
   - id: owner
@@ -689,12 +694,13 @@ fn a_fast_detection_is_delivered_without_waiting_for_slow_ones() {
         .build()
         .unwrap();
     let upstream = owner_upstream(&rt);
-    let (daemon, _files, output) = spawn_owner_daemon(&upstream, "6s");
+    let (daemon, _files, output) =
+        spawn_owner_daemon_with(&upstream, "6s", "max_concurrent_enrichments: 32");
     // A reload builds a fresh pipeline with closed breakers; let the file
     // watcher's startup reload pass first.
     std::thread::sleep(Duration::from_millis(1500));
 
-    for i in 0..12 {
+    for i in 0..24 {
         post_user(&daemon, &format!("slow-{i}.example"));
     }
     let started = std::time::Instant::now();
@@ -711,9 +717,9 @@ fn a_fast_detection_is_delivered_without_waiting_for_slow_ones() {
         "the fast detection waited {fast:?} behind detections whose enrichment times out after 6s"
     );
 
-    // The twelve distinct requests time out together, which opens the
+    // The 24 distinct requests time out together, which opens the
     // enricher's circuit breaker.
-    sink_lines(&output, 13, Duration::from_secs(20));
+    sink_lines(&output, 25, Duration::from_secs(20));
     let (_, metrics) = common::http_get(&daemon.url("/metrics"));
     assert!(
         metrics.contains("rsigma_enrichment_circuit_open{enricher_id=\"owner\"} 1"),

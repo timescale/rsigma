@@ -600,6 +600,25 @@ impl SendError {
     pub(crate) fn is_timeout(&self) -> bool {
         matches!(self, Self::Request(e) if e.is_timeout())
     }
+
+    /// Whether the egress policy refused the destination, before the
+    /// request was sent or when its host resolved only to denied addresses.
+    pub(crate) fn is_denied(&self) -> bool {
+        match self {
+            Self::Denied(_) => true,
+            Self::Request(e) => {
+                let mut source = std::error::Error::source(e);
+                while let Some(cause) = source {
+                    if cause.is::<EgressDenial>() {
+                        return true;
+                    }
+                    source = cause.source();
+                }
+                false
+            }
+            Self::Redirect(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for SendError {
@@ -914,11 +933,12 @@ impl Resolve for EgressFilteredResolver {
                 }
             }
             if allowed.is_empty() {
-                let message: String = match first_denial {
-                    Some(d) => d.to_string(),
-                    None => "no addresses resolved".to_string(),
-                };
-                return Err(Box::<dyn std::error::Error + Send + Sync>::from(message));
+                return Err(match first_denial {
+                    Some(denial) => Box::new(denial),
+                    None => {
+                        Box::<dyn std::error::Error + Send + Sync>::from("no addresses resolved")
+                    }
+                });
             }
             let addrs: Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
@@ -1403,6 +1423,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(direct.to_string().contains("loopback address"), "{direct}");
+        assert!(direct.is_denied(), "{direct:?}");
 
         let redirected = get(
             "http://redirector.rsigma-egress-test.invalid/",

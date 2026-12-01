@@ -20,6 +20,12 @@
 //! `cache_ttl` as bodies. An extract evaluation error and every other failure (an unlisted
 //! non-2xx status, timeout, transport error, body over the cap, invalid
 //! JSON) apply `on_error`, even when a `default` is set.
+//!
+//! A timeout, a transport error, and a 5xx, 408, or 429 status are
+//! [`EnrichErrorKind::Fetch`], which counts against the circuit breaker;
+//! another unlisted status, a body over the cap, an invalid rendered header,
+//! and a destination the egress policy refuses are
+//! [`EnrichErrorKind::Rejected`], which does not.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +43,7 @@ use super::{
     inject_enrichment, render_enricher_template, render_enricher_template_json,
     render_enricher_template_url, sanitize_header_value,
 };
-use crate::egress::{EgressClient, ProxyRoutes, default_egress_policy, send_checked};
+use crate::egress::{EgressClient, ProxyRoutes, SendError, default_egress_policy, send_checked};
 use crate::metrics::{MetricsHook, NoopMetrics};
 use crate::sources::MAX_SOURCE_RESPONSE_BYTES;
 
@@ -378,11 +384,11 @@ impl Enricher for HttpEnricher {
         for (name, rendered) in &headers {
             let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| EnrichError {
                 enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!("invalid header name '{name}': {e}")),
+                kind: EnrichErrorKind::Rejected(format!("invalid header name '{name}': {e}")),
             })?;
             let header_value = HeaderValue::from_str(rendered).map_err(|e| EnrichError {
                 enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!("invalid header value for '{name}': {e}")),
+                kind: EnrichErrorKind::Rejected(format!("invalid header value for '{name}': {e}")),
             })?;
             header_map.insert(header_name, header_value);
         }
@@ -390,7 +396,7 @@ impl Enricher for HttpEnricher {
         let method =
             reqwest::Method::from_bytes(self.method.as_bytes()).map_err(|e| EnrichError {
                 enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!("invalid method '{}': {e}", self.method)),
+                kind: EnrichErrorKind::Rejected(format!("invalid method '{}': {e}", self.method)),
             })?;
 
         let mut req = self
@@ -403,14 +409,14 @@ impl Enricher for HttpEnricher {
         }
         let req = req.build().map_err(|e| EnrichError {
             enricher_id: self.id.clone(),
-            kind: EnrichErrorKind::Fetch(crate::egress::request_error(&e)),
+            kind: EnrichErrorKind::Rejected(crate::egress::request_error(&e)),
         })?;
         let resp = self.client.send(req).await.map_err(|e| EnrichError {
             enricher_id: self.id.clone(),
-            kind: if e.is_timeout() {
-                EnrichErrorKind::Timeout
-            } else {
-                EnrichErrorKind::Fetch(e.to_string())
+            kind: match &e {
+                _ if e.is_timeout() => EnrichErrorKind::Timeout,
+                SendError::Request(_) if !e.is_denied() => EnrichErrorKind::Fetch(e.to_string()),
+                _ => EnrichErrorKind::Rejected(e.to_string()),
             },
         })?;
 
@@ -422,9 +428,14 @@ impl Enricher for HttpEnricher {
             return self.miss_status_outcome(result, status.as_u16());
         }
         if !status.is_success() {
+            let message = format!("HTTP {status}");
             return Err(EnrichError {
                 enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!("HTTP {status}")),
+                kind: if upstream_status(status) {
+                    EnrichErrorKind::Fetch(message)
+                } else {
+                    EnrichErrorKind::Rejected(message)
+                },
             });
         }
 
@@ -436,7 +447,7 @@ impl Enricher for HttpEnricher {
         {
             return Err(EnrichError {
                 enricher_id: self.id.clone(),
-                kind: EnrichErrorKind::Fetch(format!(
+                kind: EnrichErrorKind::Rejected(format!(
                     "HTTP response Content-Length ({content_length} bytes) exceeds {} byte limit",
                     self.max_response_bytes,
                 )),
@@ -459,6 +470,14 @@ impl Enricher for HttpEnricher {
     }
 }
 
+/// Whether a status says the upstream is unwell rather than that it refused
+/// this request: a 5xx, 408 Request Timeout, or 429 Too Many Requests.
+fn upstream_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
 /// Read a `reqwest::Response` body in chunks, bailing as soon as the
 /// accumulated byte count exceeds `max_bytes`. Mirrors the source-side
 /// helper so the daemon's two HTTP surfaces enforce the same hard cap.
@@ -475,7 +494,7 @@ async fn read_body_capped(
         if buf.len() + chunk.len() > max_bytes {
             return Err(EnrichError {
                 enricher_id: enricher_id.to_string(),
-                kind: EnrichErrorKind::Fetch(format!(
+                kind: EnrichErrorKind::Rejected(format!(
                     "HTTP response body exceeds {max_bytes} byte limit"
                 )),
             });
@@ -523,6 +542,81 @@ impl HttpEnricher {
         match &self.extract {
             None => Ok(value),
             Some(extract) => extract.apply(&self.id, value, result, self.timeout).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rsigma_eval::{DetectionBody, ResultBody, RuleHeader};
+
+    use super::*;
+    use crate::egress::EgressPolicy;
+
+    #[test]
+    fn only_server_errors_timeouts_and_rate_limits_are_upstream_statuses() {
+        for code in [500, 502, 503, 504, 408, 429] {
+            assert!(upstream_status(
+                reqwest::StatusCode::from_u16(code).unwrap()
+            ));
+        }
+        for code in [301, 400, 401, 403, 404, 410, 422] {
+            assert!(!upstream_status(
+                reqwest::StatusCode::from_u16(code).unwrap()
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_destination_the_policy_denies_is_rejected_not_a_fetch_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = HttpEnricherClient::with_egress(
+            EgressClient::build(EgressPolicy::strict(), &ProxyRoutes::direct(), |b| b).unwrap(),
+        );
+        for url in [
+            format!("http://127.0.0.1:{port}/x"),
+            format!("http://localhost:{port}/x"),
+        ] {
+            let enricher = HttpEnricher::new(
+                "owner".into(),
+                EnricherKind::Detection,
+                "owner".into(),
+                "GET".into(),
+                url.clone(),
+                Vec::new(),
+                None,
+                Duration::from_secs(5),
+                OnError::Skip,
+                Scope::default(),
+                None,
+                client.clone(),
+                HttpResponseCache::new(Duration::ZERO),
+            );
+            let mut result = EvaluationResult {
+                header: RuleHeader {
+                    rule_title: "r".into(),
+                    rule_id: None,
+                    tenant_id: None,
+                    level: None,
+                    tags: vec![],
+                    custom_attributes: Arc::new(HashMap::new()),
+                    enrichments: None,
+                    ruleset: None,
+                },
+                body: ResultBody::Detection(DetectionBody {
+                    matched_selections: vec![],
+                    matched_fields: vec![],
+                    event: None,
+                }),
+            };
+            let err = enricher.enrich(&mut result).await.unwrap_err();
+            assert!(
+                matches!(&err.kind, EnrichErrorKind::Rejected(m) if m.contains("loopback")),
+                "{url}: {err}"
+            );
         }
     }
 }

@@ -79,6 +79,7 @@ pub struct Metrics {
     pub enrichment_short_circuits_total: IntCounterVec,
     pub enrichment_circuit_open: IntGaugeVec,
     pub enrichment_circuit_opens_total: IntCounterVec,
+    pub enrichment_shed_total: IntCounterVec,
     pub enrichment_http_cache_hits_total: IntCounterVec,
     pub enrichment_http_cache_misses_total: IntCounterVec,
     pub enrichment_http_cache_expirations_total: IntCounterVec,
@@ -864,7 +865,7 @@ impl Metrics {
         let enrichment_short_circuits_total = IntCounterVec::new(
             Opts::new(
                 "rsigma_enrichment_short_circuits_total",
-                "Enricher calls skipped because the same request was in flight or recently timed out or failed",
+                "Enricher calls not made because the same request was in flight, recently failed, or the circuit breaker was open",
             ),
             &["enricher_id"],
         )
@@ -872,7 +873,7 @@ impl Metrics {
         let enrichment_circuit_open = IntGaugeVec::new(
             Opts::new(
                 "rsigma_enrichment_circuit_open",
-                "Whether an enricher's circuit breaker is open (1) and failing calls fast, or closed (0)",
+                "Whether an enricher's circuit breaker is open (1) and skipping calls, or closed (0)",
             ),
             &["enricher_id"],
         )
@@ -880,7 +881,15 @@ impl Metrics {
         let enrichment_circuit_opens_total = IntCounterVec::new(
             Opts::new(
                 "rsigma_enrichment_circuit_opens_total",
-                "Times an enricher's circuit breaker opened after repeated timeouts or fetch failures, including a failed probe",
+                "Times an enricher's circuit breaker opened after repeated upstream failures or slow calls, including a failed probe",
+            ),
+            &["enricher_id"],
+        )
+        .unwrap();
+        let enrichment_shed_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_enrichment_shed_total",
+                "Results delivered without an enricher because no call slot or sink enrichment slot came free within the queue timeout",
             ),
             &["enricher_id"],
         )
@@ -1007,6 +1016,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(enrichment_circuit_opens_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(enrichment_shed_total.clone()))
             .unwrap();
         registry
             .register(Box::new(enrichment_http_cache_hits_total.clone()))
@@ -1994,6 +2006,7 @@ impl Metrics {
             enrichment_short_circuits_total,
             enrichment_circuit_open,
             enrichment_circuit_opens_total,
+            enrichment_shed_total,
             enrichment_http_cache_hits_total,
             enrichment_http_cache_misses_total,
             enrichment_http_cache_expirations_total,
@@ -2587,6 +2600,12 @@ impl MetricsHook for Metrics {
         }
     }
 
+    fn on_enrichment_shed(&self, enricher_id: &str) {
+        self.enrichment_shed_total
+            .with_label_values(&[enricher_id])
+            .inc();
+    }
+
     fn on_enrichment_queue_depth_change(&self, delta: i64) {
         if delta > 0 {
             self.enrichment_queue_depth.add(delta);
@@ -2695,7 +2714,9 @@ impl MetricsHook for Metrics {
         // even before the enricher has fired. `inc_by(0)` and a
         // bare `with_label_values` both materialise the entry; the
         // former is more explicit about the intent.
-        for status in ["success", "skip", "error", "timeout", "miss", "drop"] {
+        for status in [
+            "success", "skip", "error", "timeout", "miss", "drop", "skipped", "shed",
+        ] {
             self.enrichment_total
                 .with_label_values(&[enricher_id, kind, status])
                 .inc_by(0);
@@ -2714,6 +2735,9 @@ impl MetricsHook for Metrics {
             .with_label_values(&[enricher_id])
             .set(0);
         self.enrichment_circuit_opens_total
+            .with_label_values(&[enricher_id])
+            .inc_by(0);
+        self.enrichment_shed_total
             .with_label_values(&[enricher_id])
             .inc_by(0);
     }

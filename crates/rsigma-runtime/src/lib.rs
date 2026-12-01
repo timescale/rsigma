@@ -113,9 +113,10 @@ pub use enrichment::{
     CacheKey, CacheOutcome, CircuitBreakerConfig, CommandEnricher, DEFAULT_FAILURE_CACHE_TTL,
     DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES, EnrichError, EnrichErrorKind,
     Enricher, EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher, HttpEnricherClient,
-    HttpResponseCache, LookupEnricher, OnError, OutputFormat, Scope, TemplateEnricher,
-    TemplateError, build_default_http_client, env_references, lookup_builtin, register_builtin,
-    render_webhook_body, validate_template_namespace, validate_url_tenant_position,
+    HttpResponseCache, LookupEnricher, OnBreakerOpen, OnError, OutputFormat, Scope,
+    TemplateEnricher, TemplateError, build_default_http_client, env_references, lookup_builtin,
+    register_builtin, render_webhook_body, validate_template_namespace,
+    validate_url_tenant_position,
 };
 #[cfg(feature = "dns-enrich")]
 pub use enrichment::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DNS_RECORD_TYPES};

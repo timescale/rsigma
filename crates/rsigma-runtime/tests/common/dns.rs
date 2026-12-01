@@ -213,11 +213,11 @@ fn answer(request: &Message, query: &Query) -> Message {
         (owner, RecordType::PTR) if owner == reverse_name("2001:db8::10") => {
             response.add_answer(record(owner, RData::PTR(PTR(name("host.example.com.")))));
         }
-        ("missing.example.com.", _) => {
+        (owner, _) if owner.ends_with("missing.example.com.") => {
             response.metadata.response_code = ResponseCode::NXDomain;
             response.add_authority(soa());
         }
-        ("broken.example.com.", _) => {
+        (owner, _) if owner.ends_with("broken.example.com.") => {
             response.metadata.response_code = ResponseCode::ServFail;
         }
         _ => {
