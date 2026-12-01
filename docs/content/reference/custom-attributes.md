@@ -176,6 +176,18 @@ The generated SQL targets `siem.process_events` instead of the default `security
 
 A custom attribute named after a standard key of a detection, correlation, or filter rule (such as `title`, `level`, `correlation`, or `filter`), or after the collection key `action`, never sets that key. Inside the `custom_attributes:` block, the parser keeps it as a custom attribute and reports a `CustomAttribute` warning, the same for all three document kinds. A top-level key that is standard only for another document kind, such as the `logsource` an `action: global` template merges into a correlation, is kept as a custom attribute without a warning. When RSigma writes a rule back out (for example `ruleset build` or reverse conversion), such an attribute goes under the `custom_attributes:` block so it reads back unchanged; every other custom attribute stays a top-level key. Ruleset overlays refuse to set these names.
 
+## Writing attributes back out
+
+{{ added "unreleased" }}
+
+When RSigma writes a rule back out (`ruleset build`, reverse conversion, drafts, and the rules it stages for sigma-cli), every custom attribute reads back as the same value:
+
+- A YAML tag such as `!foo` keeps its name. Every byte outside the URI characters libyaml and PyYAML both accept in a tag (ASCII letters and digits and `-_;/?:@&=+$.~*'()`) is percent-encoded, so `!a b` is written `!a%20b`, and `!`, `#`, `,`, `[`, `]`, `{`, `}`, line breaks, and non-ASCII characters are encoded too. YAML readers decode the escapes, so the tag reads back unchanged.
+- A key of 1024 bytes or more is written in the explicit `? key` form, because YAML readers do not read a longer implicit key. The same applies to logsource keys, detection and selection names, and correlation aliases.
+- A mapping key that is itself a mapping, a sequence, or a tagged value is written in YAML flow style, for example `{a: b}: 1`.
+
+Each document RSigma writes for `ruleset build` or for sigma-cli is parsed again and must read back with the same id, name, title, and custom attributes. A value YAML cannot carry fails that check with an error naming the rule instead of being written: a tag on a value that is already tagged, or a tag holding a NUL character, which libyaml reads as the end of the tag. Parsing YAML never produces either; only a library caller can build one.
+
 ## Other namespaces
 
 The `custom_attributes:` mapping is namespace-aware: only `rsigma.*` and `postgres.*` are interpreted by the engine and PostgreSQL backend. Other namespaces survive parsing but have no behavior attached, so a typo like `rsima.suppress` is silent. Always lint with [`rule lint`](../cli/rule/lint.md), which flags unknown `rsigma.*` and `postgres.*` keys.
