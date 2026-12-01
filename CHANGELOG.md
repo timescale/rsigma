@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Generated Sigma YAML no longer hangs its read-back check, and long keys and unusual tags read back as written
+### Generated Sigma YAML no longer hangs its read-back check, and long keys and unusual tags read back as written (#843)
 
 The checks that `rule draft`, correlation drafting, `rule tune`, `rule reverse`, and `ruleset build` run on the YAML they write counted its documents by iterating yaml_serde's document stream, which yields the same syntax error forever, so output that did not parse hung the command, and the MCP tool that called it, instead of failing. They now count with the new `rsigma_parser::count_yaml_documents`, which stops at the first document that fails to parse and refuses more than 1024 documents. `rule lint --schema` looped the same way on a file with a malformed document; it now stops there, and the lint pass still reports the syntax error. A CI step refuses new code that counts the iterator.
 
