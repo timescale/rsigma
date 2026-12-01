@@ -80,6 +80,8 @@ A `vars:` value is Sigma value text, where `*` and `?` are wildcards and `\` esc
 
 A source whose values are meant as Sigma patterns sets `wildcards: true` (see [Dynamic Sources](dynamic-sources.md#schema)), and its values are spliced in unchanged. TAXII and `format: stix` sources escape their observable arrays themselves, so their values are spliced in as built. The cached value that `lookup` enrichers read is the source data as resolved either way. {{ added "unreleased" }}
 
+The pipeline's text and a spliced value are read as separate pieces of Sigma text. A backslash that ends one piece is a literal backslash and never escapes the first character of the next, so `'C:\Temp\${source.names.0}'` with a value of `*` matches only `C:\Temp\*`, and a pattern value of `C:\Windows\` followed by `*` in the pipeline text keeps the wildcard. Where a piece ends in an odd number of backslashes, the last one is written doubled to keep it literal. The same holds when `value_placeholders` fills a `%name%` placeholder in a rule value: a variable value ending in a backslash does not escape the rule text or the placeholder after it. {{ added "unreleased" }}
+
 ## Include directives
 
 A source that resolves to a JSON array of transformation objects can supply pipeline transformations:

@@ -384,3 +384,8 @@ doc = false
 name = "fuzz_fix_key_rename"
 path = "fuzz_targets/fuzz_fix_key_rename.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_source_template_escaping"
+path = "fuzz_targets/fuzz_source_template_escaping.rs"
+doc = false

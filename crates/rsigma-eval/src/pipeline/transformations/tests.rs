@@ -2,7 +2,7 @@ use super::*;
 use crate::pipeline::conditions::ValueMatch;
 use rsigma_parser::{
     ConditionExpr, Detection, DetectionItem, Detections, FieldSpec, LogSource, Modifier,
-    SigmaString,
+    SigmaString, SpecialChar, StringPart,
 };
 
 fn make_test_rule() -> SigmaRule {
@@ -546,6 +546,73 @@ fn test_value_placeholders() {
     } else {
         panic!("Expected AllOf");
     }
+}
+
+/// Expand `raw` on an `|expand` item with `vars`, handling only the
+/// placeholders named in `include`, and return the expanded source texts.
+fn expand_with(raw: &str, vars: &[(&str, &str)], include: Option<&[&str]>) -> Vec<String> {
+    let mut rule = make_test_rule();
+    rule.detection.named.insert(
+        "selection".to_string(),
+        Detection::AllOf(vec![DetectionItem {
+            field: FieldSpec::new(Some("Path".to_string()), vec![Modifier::Expand]),
+            values: vec![SigmaValue::String(SigmaString::new(raw))],
+        }]),
+    );
+    let mut state = PipelineState::default();
+    for (name, value) in vars {
+        state.vars.insert(name.to_string(), vec![value.to_string()]);
+    }
+    let t = Transformation::ValuePlaceholders {
+        allow_unresolved: false,
+        include: include.map(|names| names.iter().map(|n| n.to_string()).collect()),
+        exclude: None,
+    };
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+        panic!("Expected AllOf");
+    };
+    items[0]
+        .values
+        .iter()
+        .map(|value| match value {
+            SigmaValue::String(s) => s.original.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_value_ending_in_a_backslash_does_not_escape_what_follows() {
+    let expanded = expand_with("%dir%*", &[("dir", r"C:\Windows\")], None);
+    assert_eq!(expanded, [r"C:\Windows\\*"]);
+    let parsed = SigmaString::new(&expanded[0]);
+    assert_eq!(
+        parsed.parts,
+        [
+            StringPart::Plain(r"C:\Windows\".to_string()),
+            StringPart::Special(SpecialChar::WildcardMulti)
+        ]
+    );
+
+    let expanded = expand_with("%dir%%glob%", &[("dir", r"a\"), ("glob", "*")], None);
+    assert!(
+        SigmaString::new(&expanded[0]).contains_wildcards(),
+        "{expanded:?}"
+    );
+
+    let expanded = expand_with("%dir%%user%", &[("dir", r"a\")], Some(&["dir"]));
+    assert_eq!(expanded, [r"a\\%user%"]);
+    assert_eq!(
+        SigmaString::new(&expanded[0]).expand_placeholders(),
+        ["user"]
+    );
+
+    let expanded = expand_with(r"%dir%\*", &[("dir", r"a\")], None);
+    assert_eq!(
+        SigmaString::new(&expanded[0]).parts,
+        [StringPart::Plain(r"a\*".to_string())]
+    );
 }
 
 #[test]

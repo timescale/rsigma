@@ -325,6 +325,23 @@ pub fn scan_source_templates(text: &str) -> impl Iterator<Item = SourceTemplate<
     })
 }
 
+/// Append `fragment` to the Sigma value text `out` so that neither changes how
+/// the other parses.
+///
+/// A backslash escapes the character after it. When `out` ends in an odd
+/// number of backslashes, its last one escapes nothing in `out`, so it is a
+/// literal backslash, but appended as is it would escape the first character
+/// of `fragment`: `C:\` followed by `\*` reads as `\\` and a wildcard. That
+/// backslash is doubled first, which keeps it literal and leaves `fragment`
+/// to parse on its own.
+pub fn push_sigma_text(out: &mut String, fragment: &str) {
+    let trailing = out.bytes().rev().take_while(|&b| b == b'\\').count();
+    if !fragment.is_empty() && !trailing.is_multiple_of(2) {
+        out.push('\\');
+    }
+    out.push_str(fragment);
+}
+
 /// Where in the pipeline a source reference appears.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefLocation {

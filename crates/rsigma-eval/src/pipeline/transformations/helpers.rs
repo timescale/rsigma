@@ -8,6 +8,7 @@ use rsigma_parser::{
 };
 
 use super::super::conditions::{ConditionSet, DetectionItemCondition, FieldNameCondition};
+use super::super::sources::push_sigma_text;
 use super::super::state::PipelineState;
 use crate::error::{EvalError, Result};
 
@@ -974,7 +975,9 @@ pub const MAX_PLACEHOLDER_VALUES_PER_RULE: usize = 65_536;
 ///
 /// Substituted text is never scanned for further placeholders, and literal
 /// text keeps its escapes: every `%` that is not part of a placeholder, in the
-/// literal text or in a variable value, is written as `\%`.
+/// literal text or in a variable value, is written as `\%`. Each piece is
+/// joined with [`push_sigma_text`], so a value ending in a backslash does not
+/// escape the text after it.
 fn expand_placeholder_string(
     s: &str,
     expansion: &PlaceholderExpansion<'_>,
@@ -988,15 +991,14 @@ fn expand_placeholder_string(
             Segment::Literal(text) => {
                 let text = escape_bare_percent(text);
                 for combination in &mut combinations {
-                    combination.push_str(&text);
+                    push_sigma_text(combination, &text);
                 }
                 continue;
             }
             Segment::Placeholder(name) if !expansion.handles(name) => {
+                let placeholder = format!("%{name}%");
                 for combination in &mut combinations {
-                    combination.push('%');
-                    combination.push_str(name);
-                    combination.push('%');
+                    push_sigma_text(combination, &placeholder);
                 }
                 continue;
             }
@@ -1022,9 +1024,12 @@ fn expand_placeholder_string(
         combinations = combinations
             .iter()
             .flat_map(|prefix| {
-                replacements
-                    .iter()
-                    .map(move |replacement| format!("{prefix}{replacement}"))
+                replacements.iter().map(move |replacement| {
+                    let mut combined = String::with_capacity(prefix.len() + replacement.len() + 1);
+                    combined.push_str(prefix);
+                    push_sigma_text(&mut combined, replacement);
+                    combined
+                })
             })
             .collect();
     }

@@ -81,7 +81,7 @@ let resolver = DefaultSourceResolver::with_cache(cache);
 2. **Parse**: raw bytes are parsed on the blocking thread pool according to the declared `DataFormat` (JSON, YAML, lines, CSV, and with `stix-source`, STIX). `format: stix` builds the observable arrays and the `indicators` map. Array values escape `\`, `*`, and `?`. The `indicators` keys stay raw. `extract` does not apply to that format. A TAXII poll builds its value on the blocking pool too. Each parser checks the source's `timeout` itself and stops once it passes. `ParseLimits` bounds CSV to `MAX_CSV_ROWS` rows and `MAX_CSV_COLUMNS` columns of at most `MAX_CSV_HEADER_BYTES`-byte names, YAML to `MAX_YAML_NODES` values after alias expansion, and the text either holds once parsed to `PARSE_OUTPUT_FACTOR` times the payload's size cap.
 3. **Extract**: an optional expression (jq, JSONPath, or CEL) selects a subset of the parsed data.
 4. **Cache**: successful results are stored for `use_cached` error policy fallback.
-5. **Template expansion**: `TemplateExpander` substitutes `${source.<id>}` references with resolved values, escaping `\`, `*`, and `?` in each so it matches literally, unless the source sets `wildcards: true`. Values from a TAXII or `format: stix` source, which escapes its own arrays, are spliced as built.
+5. **Template expansion**: `TemplateExpander` substitutes `${source.<id>}` references with resolved values, escaping `\`, `*`, and `?` in each so it matches literally, unless the source sets `wildcards: true`. Values from a TAXII or `format: stix` source, which escapes its own arrays, are spliced as built. A backslash ending the pipeline text before a value, or ending a value, stays literal and does not escape what follows.
 
 ### Resolving all sources
 
