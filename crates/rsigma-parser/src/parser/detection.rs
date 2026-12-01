@@ -77,7 +77,7 @@ pub(super) fn parse_detection_rule(
         crate::version::array_matching_enabled(sigma_version),
     )?;
     check_windash_budget(&detection)
-        .map_err(|e| SigmaParserError::InvalidDetection(format!("rule '{title}': {e}")))?;
+        .map_err(|e| SigmaParserError::WindashBudget(format!("rule '{title}': {e}")))?;
 
     let logsource = parse_logsource(
         m.get(val_key("logsource"))

@@ -11,6 +11,11 @@ pub enum IrError {
     #[error("invalid modifier combination: {0}")]
     InvalidModifiers(String),
 
+    /// The `|windash` variants of a rule, filter, detection, or detection
+    /// item exceed the expansion budget.
+    #[error("invalid detection: {0}")]
+    WindashBudget(String),
+
     #[error("incompatible value for modifier: {0}")]
     IncompatibleValue(String),
 

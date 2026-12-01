@@ -26,6 +26,11 @@ pub enum EvalError {
     #[error("invalid modifier combination: {0}")]
     InvalidModifiers(String),
 
+    /// The `|windash` variants of a rule, together with those of the filters
+    /// applied to it, exceed the expansion budget.
+    #[error("invalid detection: {0}")]
+    WindashBudget(String),
+
     /// A value type is incompatible with the modifier.
     #[error("incompatible value for modifier: {0}")]
     IncompatibleValue(String),
@@ -115,6 +120,7 @@ impl From<rsigma_ir::IrError> for EvalError {
         match err {
             IrError::UnknownDetection(name) => EvalError::UnknownDetection(name),
             IrError::InvalidModifiers(msg) => EvalError::InvalidModifiers(msg),
+            IrError::WindashBudget(msg) => EvalError::WindashBudget(msg),
             IrError::IncompatibleValue(msg) => EvalError::IncompatibleValue(msg),
             IrError::ExpectedNumeric(msg) => EvalError::ExpectedNumeric(msg),
             IrError::Parser(e) => EvalError::Parser(e),

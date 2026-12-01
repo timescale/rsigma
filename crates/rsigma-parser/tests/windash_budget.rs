@@ -2,7 +2,9 @@
 //! exceed it, naming the rule, and the linter predicts exactly that outcome.
 
 use rsigma_parser::validate::{MAX_WINDASH_VARIANTS_PER_ITEM, MAX_WINDASH_VARIANTS_PER_RULE};
-use rsigma_parser::{LintRule, lint_yaml_str, parse_sigma_yaml};
+use rsigma_parser::{
+    DiagnosticKind, LintRule, SigmaParserErrorKind, lint_yaml_str, parse_sigma_yaml,
+};
 
 /// A value with `dashes` dash characters, every kind of dash represented.
 fn dashed(dashes: usize, wildcard: bool) -> String {
@@ -137,4 +139,42 @@ fn lint_follows_global_documents_into_the_rules_they_build() {
     let error = parse_error(&yaml).expect("the merged rule is rejected");
     assert!(error.contains("rule 'Merged'"), "{error}");
     assert!(lint_flags(&yaml));
+}
+
+fn budget_rejected(yaml: &str) -> bool {
+    parse_sigma_yaml(yaml)
+        .unwrap()
+        .errors()
+        .any(|error| error.kind == DiagnosticKind::Document(SigmaParserErrorKind::WindashBudget))
+}
+
+#[test]
+fn budget_rejections_have_their_own_error_kind() {
+    let yaml = rule("Windash Bomb", &[vec![(8, false); 3]]);
+    assert!(budget_rejected(&yaml));
+    let fits = rule("Fits", &[vec![(3, false)]]);
+    assert!(!budget_rejected(&fits));
+}
+
+/// A parser error that quotes text holding the words of a budget error is
+/// not a budget rejection, for the parser's error kind or for the linter.
+#[test]
+fn errors_quoting_windash_text_are_not_budget_rejections() {
+    let documents = [
+        "title: Spoofed\nlogsource:\n  product: windows\nfilter:|windash expandsselection:\n    CommandLine|windash|contains:\n      - '-a'\n    CommandLine|windash|contains:\n      - '-b'\n  condition: not selection\n",
+        "title: Spoofed\ncorrelation:\n  type: event_count\n  rules: [r]\n  group-by: [User]\n  timespan: '|windash expands into 9 variants'\n  condition:\n    gte: 2\n",
+        "title: Spoofed\naction: '|windash expands into 9 variants'\n",
+    ];
+    for yaml in documents {
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        assert!(collection.has_errors(), "{yaml}");
+        assert!(
+            collection
+                .errors()
+                .any(|error| error.message.contains("|windash expands")),
+            "the error quotes the text: {yaml}"
+        );
+        assert!(!budget_rejected(yaml), "{yaml}");
+        assert!(!lint_flags(yaml), "{yaml}");
+    }
 }

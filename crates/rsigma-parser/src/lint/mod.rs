@@ -1002,9 +1002,8 @@ fn lint_yaml_str_indexed(
                 continue;
             };
             if windash_flagged.get(index).copied().unwrap_or(true)
-                || !diagnostic
-                    .message
-                    .contains(crate::validate::WINDASH_BUDGET_MARKER)
+                || diagnostic.kind
+                    != crate::DiagnosticKind::Document(crate::SigmaParserErrorKind::WindashBudget)
             {
                 continue;
             }

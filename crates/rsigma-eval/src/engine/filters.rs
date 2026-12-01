@@ -70,7 +70,7 @@ pub(super) fn check_filtered_windash(rule: &CompiledRule, extra: u64) -> Result<
         u64::saturating_add,
     );
     rsigma_parser::validate::check_windash_total(total)
-        .map_err(|e| EvalError::InvalidModifiers(format!("rule '{}': {e}", rule.title)))
+        .map_err(|e| EvalError::WindashBudget(format!("rule '{}': {e}", rule.title)))
 }
 
 /// The filters of one collection, compiled once and shared by the rules

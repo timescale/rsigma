@@ -401,9 +401,6 @@ fn check_event_keyword(item: &DetectionItem) -> Result<()> {
 /// dash U+2013), `—` (em dash U+2014), and `―` (horizontal bar U+2015).
 pub const WINDASH_CHARS: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 
-/// The text every `|windash` budget error contains.
-pub const WINDASH_BUDGET_MARKER: &str = "|windash expands";
-
 /// Most string variants `|windash` may expand one detection item into.
 pub const MAX_WINDASH_VARIANTS_PER_ITEM: u64 = 4_096;
 
