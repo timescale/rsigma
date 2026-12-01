@@ -6,6 +6,7 @@ use rsigma_parser::{CorrelationRule, SigmaCollection};
 use crate::backend::Backend;
 use crate::error::{ConvertError, Result};
 use crate::output::{ConversionOutput, ConversionResult};
+use crate::state::ConversionScope;
 
 /// Convert a collection of Sigma rules using the given backend and pipelines.
 ///
@@ -19,6 +20,12 @@ use crate::output::{ConversionOutput, ConversionResult};
 /// This mapping is injected into the correlation pipeline state under
 /// `_rule_tables` so that temporal correlations can generate multi-table
 /// `UNION ALL` queries when referenced rules target different tables.
+///
+/// Every emitted detection rule is converted through
+/// [`Backend::convert_rule_in_scope`] with one [`ConversionScope`] for the
+/// whole collection, so the named objects its queries create, such as
+/// PostgreSQL views and helper functions, stay apart from those of the
+/// collection's other rules.
 pub fn convert_collection(
     backend: &dyn Backend,
     collection: &SigmaCollection,
@@ -33,6 +40,7 @@ pub fn convert_collection(
     let mut rule_table_map: HashMap<String, String> = HashMap::new();
     let mut rule_schema_map: HashMap<String, String> = HashMap::new();
     let mut rule_query_map: HashMap<String, String> = HashMap::new();
+    let mut scope = ConversionScope::new();
 
     for mut rule in rsigma_eval::apply_filters(collection) {
         let emit_standalone = !backend.supports_correlation()
@@ -89,7 +97,12 @@ pub fn convert_collection(
             continue;
         }
 
-        let converted = backend.convert_rule(&rule, output_format, &pipeline_state);
+        // Only a rule whose queries are emitted creates objects in the target.
+        let converted = if emit_standalone {
+            backend.convert_rule_in_scope(&rule, output_format, &pipeline_state, &mut scope)
+        } else {
+            backend.convert_rule(&rule, output_format, &pipeline_state)
+        };
         let source = if backend.supports_correlation() && !collection.correlations.is_empty() {
             backend.correlation_source_query(&rule, output_format, &pipeline_state)
         } else {

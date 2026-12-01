@@ -212,6 +212,32 @@ fn helper_name(view: &str, rule_key: &str, condition: u64, params: &str, body: &
     name
 }
 
+/// The helper functions a condition's query uses, each as its name and a
+/// fingerprint of its definition: the SHA-256 of its parameters and body.
+pub(super) fn helper_fingerprints(state: &ConversionState) -> Vec<(String, String)> {
+    let Some(serde_json::Value::Array(helpers)) = state.processing_state.get(HELPERS_STATE) else {
+        return Vec::new();
+    };
+    helpers
+        .iter()
+        .filter_map(|helper| {
+            let [name, params, body] = helper.as_array()?.as_slice() else {
+                return None;
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(params.as_str()?.as_bytes());
+            hasher.update([0]);
+            hasher.update(body.as_str()?.as_bytes());
+            let fingerprint = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            Some((name.as_str()?.to_string(), fingerprint))
+        })
+        .collect()
+}
+
 /// A dollar-quote tag that does not occur in `body`.
 fn dollar_tag(index: usize, body: &str) -> String {
     let mut tag = format!("$sigma_p{index}$");

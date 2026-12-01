@@ -3801,10 +3801,9 @@ fn two_rules_same_sanitized_name() {
          ---\n\
          title: same-name\nlogsource: {category: test}\ndetection:\n  sel:\n    A|fieldref: C\n  condition: sel\n",
     );
-    assert!(
-        queries
-            .iter()
-            .all(|q| q.contains("CREATE MATERIALIZED VIEW sigma_same_name "))
+    assert_eq!(
+        view_names(&queries),
+        ["sigma_same_name", "sigma_same_name_2"]
     );
     assert_distinct_helpers(&queries, 2);
 }
@@ -3895,6 +3894,157 @@ fn long_view_names_stay_distinct_within_the_identifier_limit() {
             "view",
         )),
         [format!("sigma_{}", "y".repeat(57))]
+    );
+}
+
+/// Convert `yaml` as one collection to `format`, every condition of every
+/// emitted rule.
+fn collection_queries(yaml: &str, format: &str) -> Vec<String> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let output = crate::convert_collection(&backend_with(&[]), &collection, &[], format).unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    output.queries.into_iter().flat_map(|r| r.queries).collect()
+}
+
+fn titled(title: &str) -> String {
+    format!(
+        "title: {title}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n"
+    )
+}
+
+#[test]
+fn rules_whose_titles_sanitize_alike_get_their_own_views() {
+    let yaml = ["Same Name", "same-name", "Other", "Same_Name"]
+        .map(titled)
+        .join("---\n");
+    for format in ["view", "continuous_aggregate"] {
+        assert_eq!(
+            view_names(&collection_queries(&yaml, format)),
+            [
+                "sigma_same_name",
+                "sigma_same_name_2",
+                "sigma_other",
+                "sigma_same_name_3"
+            ],
+            "{format}"
+        );
+    }
+    // Converted on its own, each rule keeps the plain name.
+    assert_eq!(
+        view_names(&convert_format(
+            &titled("same-name"),
+            &backend_with(&[]),
+            "view"
+        )),
+        ["sigma_same_name"]
+    );
+}
+
+#[test]
+fn a_suffixed_view_name_skips_names_of_other_conditions() {
+    // `x` names its second condition's view `sigma_x_1`, which is also the
+    // base name of `x 1`.
+    let two_conditions = "title: x\nlogsource: {category: test}\ndetection:\n  one:\n    A: x\n  two:\n    B: y\n  condition:\n    - one\n    - two\n";
+    let yaml = format!("{two_conditions}---\n{}", titled("x 1"));
+    assert_eq!(
+        view_names(&collection_queries(&yaml, "view")),
+        ["sigma_x", "sigma_x_1", "sigma_x_1_2"]
+    );
+    // The other way round, `x` takes the next free base for both views.
+    let yaml = format!("{}---\n{two_conditions}", titled("x 1"));
+    assert_eq!(
+        view_names(&collection_queries(&yaml, "view")),
+        ["sigma_x_1", "sigma_x_2", "sigma_x_2_1"]
+    );
+}
+
+#[test]
+fn a_rule_without_a_query_of_its_own_claims_no_view_name() {
+    let yaml = format!(
+        "name: base\n{}---\n{}---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [base]\n  group-by: [A]\n  timespan: 1h\n  condition: {{gte: 2}}\n",
+        titled("Same Name"),
+        titled("same-name")
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let output = crate::convert_collection(&backend_with(&[]), &collection, &[], "view").unwrap();
+    let detections: Vec<String> = output
+        .queries
+        .into_iter()
+        .filter(|r| r.rule_title == "same-name")
+        .flat_map(|r| r.queries)
+        .collect();
+    assert_eq!(view_names(&detections), ["sigma_same_name"]);
+}
+
+#[test]
+fn other_formats_claim_no_names() {
+    let collection = parse_sigma_yaml(&titled("same-name")).unwrap();
+    let mut scope = crate::ConversionScope::new();
+    for format in ["default", "timescaledb"] {
+        backend_with(&[])
+            .convert_rule_in_scope(
+                &collection.rules[0],
+                format,
+                &PipelineState::default(),
+                &mut scope,
+            )
+            .unwrap();
+    }
+    assert!(scope.get("view", "sigma_same_name").is_none());
+}
+
+#[test]
+fn a_helper_named_like_another_rules_different_helper_fails_conversion() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let rule = parse_sigma_yaml(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b2\nlogsource: {category: test}\n\
+         detection:\n  sel:\n    A|fieldref: B\n  condition: sel\n",
+    )
+    .unwrap()
+    .rules
+    .remove(0);
+    let state = PipelineState::default();
+    let mut scope = crate::ConversionScope::new();
+    let first = backend
+        .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut scope)
+        .unwrap();
+    let (name, _) = helper_functions(&first).remove(0);
+    let recorded = scope.get("function", &name).unwrap().clone();
+    assert_eq!(recorded.owner, "6f1e2c3d-0000-4000-8000-0000000000b2");
+    // The same helper again is the same function.
+    let mut again = crate::ConversionScope::new();
+    again.claim("function", &name, recorded.clone());
+    assert!(
+        backend
+            .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut again)
+            .is_ok()
+    );
+    // A different definition under the name, from another rule, is refused.
+    let mut clash = crate::ConversionScope::new();
+    clash.claim(
+        "function",
+        &name,
+        crate::ScopedObject {
+            owner: "other-rule".to_string(),
+            definition: "different".to_string(),
+        },
+    );
+    let err = backend
+        .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut clash)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "rule conversion failed: helper function {name} of rule \
+             '6f1e2c3d-0000-4000-8000-0000000000b2' has the same name as a different helper \
+             function of rule 'other-rule'"
+        )
+    );
+    // The refused rule records nothing.
+    assert!(
+        clash
+            .get("view", "sigma_6f1e2c3d_0000_4000_8000_0000000000b2")
+            .is_none()
     );
 }
 

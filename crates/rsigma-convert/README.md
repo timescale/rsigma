@@ -263,6 +263,7 @@ Key methods:
 | Method | Description |
 |--------|-------------|
 | `convert_rule` | Convert a single `SigmaRule` into query strings |
+| `convert_rule_in_scope` | `convert_rule` with the collection's `ConversionScope`, which records the named objects earlier rules' queries create; the default ignores it |
 | `convert_ir_detection` | Walk an `IrDetection` (AllOf/AnyOf/Keywords/array match) |
 | `convert_ir_detection_item` | Convert a single `IrDetectionItem` (field + matcher) |
 | `convert_field_str` | String matching over an `IrStrOp` + wildcard-aware `IrPattern` |

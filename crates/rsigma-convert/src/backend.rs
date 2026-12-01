@@ -6,7 +6,7 @@ use rsigma_ir::{IrDetection, IrDetectionItem, IrPattern, IrPatternPart, IrStrOp,
 use rsigma_parser::*;
 
 use crate::error::{ConvertError, Result};
-use crate::state::{ConversionState, ConvertResult};
+use crate::state::{ConversionScope, ConversionState, ConvertResult};
 
 /// Process-wide cache for compiled regexes keyed by pattern string.
 static REGEX_CACHE: Mutex<Option<HashMap<&'static str, regex::Regex>>> = Mutex::new(None);
@@ -140,6 +140,22 @@ pub trait Backend: Send + Sync {
         output_format: &str,
         pipeline_state: &PipelineState,
     ) -> Result<Vec<String>>;
+
+    /// [`convert_rule`](Self::convert_rule) for a rule converted as part of
+    /// a collection, where `scope` holds the named objects that the queries
+    /// of the collection's earlier rules create. A backend whose queries
+    /// create named objects, such as views, records them in `scope` and
+    /// keeps its names apart from earlier ones. The default ignores `scope`.
+    fn convert_rule_in_scope(
+        &self,
+        rule: &SigmaRule,
+        output_format: &str,
+        pipeline_state: &PipelineState,
+        scope: &mut ConversionScope,
+    ) -> Result<Vec<String>> {
+        let _ = scope;
+        self.convert_rule(rule, output_format, pipeline_state)
+    }
 
     // --- Condition combinators ---
 

@@ -50,6 +50,49 @@ pub enum ConvertResult {
     Deferred(Box<dyn DeferredExpression>),
 }
 
+/// The named objects, such as views and functions, that the queries of one
+/// conversion run create in the target, with the rule that creates each.
+///
+/// [`convert_collection`](crate::convert_collection) keeps one scope for the
+/// whole collection and passes it to
+/// [`Backend::convert_rule_in_scope`](crate::Backend::convert_rule_in_scope),
+/// so a backend can keep two rules of the run from creating objects of the
+/// same name.
+#[derive(Debug, Default, Clone)]
+pub struct ConversionScope {
+    objects: HashMap<(String, String), ScopedObject>,
+}
+
+/// A named object a conversion run creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedObject {
+    /// The rule whose query creates the object: its ID, or its title when it
+    /// has none.
+    pub owner: String,
+    /// A fingerprint of the object's definition. Two objects with the same
+    /// name and fingerprint are the same object.
+    pub definition: String,
+}
+
+impl ConversionScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The object of `kind` (such as `view`) named `name`, if a rule of the
+    /// run creates one.
+    pub fn get(&self, kind: &str, name: &str) -> Option<&ScopedObject> {
+        self.objects.get(&(kind.to_string(), name.to_string()))
+    }
+
+    /// Record that the run creates `object` as the `kind` named `name`,
+    /// returning the object recorded under that name before, if any.
+    pub fn claim(&mut self, kind: &str, name: &str, object: ScopedObject) -> Option<ScopedObject> {
+        self.objects
+            .insert((kind.to_string(), name.to_string()), object)
+    }
+}
+
 /// Per-condition conversion state carried through the conversion of a single rule condition.
 #[derive(Debug, Default)]
 pub struct ConversionState {
