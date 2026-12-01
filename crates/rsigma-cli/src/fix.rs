@@ -11,6 +11,8 @@ use std::path::Path;
 use rsigma_parser::lint::fix::apply_fixes_to_source;
 use rsigma_parser::lint::{FileLintResult, LintWarning};
 
+use crate::output::escape_controls;
+
 /// Result of applying fixes to a set of files.
 pub struct FixResult {
     pub applied: usize,
@@ -64,8 +66,8 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
         let Some((real, real_root)) = inside else {
             eprintln!(
                 "  not fixing {}: it resolves outside {}",
-                file_path.display(),
-                root.display()
+                escape_controls(&file_path.display().to_string()),
+                escape_controls(&root.display().to_string())
             );
             files_skipped += 1;
             continue;
@@ -73,7 +75,10 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
         let source = match std::fs::read_to_string(&real) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("  cannot read {}: {e}", file_path.display());
+                eprintln!(
+                    "  cannot read {}: {e}",
+                    escape_controls(&file_path.display().to_string())
+                );
                 total_failed += warnings.len();
                 continue;
             }
@@ -89,7 +94,10 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
                 real_root.as_path()
             };
             if let Err(e) = crate::fsutil::write_beneath(&real, &outcome.fixed_source, beneath) {
-                eprintln!("  cannot write {}: {e}", file_path.display());
+                eprintln!(
+                    "  cannot write {}: {e}",
+                    escape_controls(&file_path.display().to_string())
+                );
                 total_failed += outcome.applied;
             } else {
                 total_applied += outcome.applied;

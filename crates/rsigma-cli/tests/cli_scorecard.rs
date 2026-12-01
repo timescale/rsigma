@@ -302,3 +302,50 @@ fn scorecard_dry_run_prints_config_section() {
         .success()
         .stdout(predicate::str::contains("min_precision"));
 }
+
+#[test]
+fn scorecard_table_escapes_control_characters_in_titles_and_reasons() {
+    // The title reaches the per-rule reason lines under each verdict table,
+    // and the technique id reaches the sole-coverage note in a reason.
+    let title = "Sole\u{1b}]0;pwned\u{7} Cover\u{1b}[2K";
+    let technique = "T1003\u{1b}[2J";
+    let encode = |s: &str| serde_json::to_string(s).unwrap();
+    let backtest = std::fs::read_to_string(fixtures().join("backtest.json"))
+        .unwrap()
+        .replace("\"Sole Cover\"", &encode(title));
+    let coverage = std::fs::read_to_string(fixtures().join("coverage.json"))
+        .unwrap()
+        .replace("\"Sole Cover\"", &encode(title))
+        .replace("\"T1003\"", &encode(technique));
+    let backtest = temp_file(".json", &backtest);
+    let coverage = temp_file(".json", &coverage);
+
+    let output = rsigma()
+        .args([
+            "rule",
+            "scorecard",
+            "--backtest",
+            backtest.path().to_str().unwrap(),
+            "--coverage",
+            coverage.path().to_str().unwrap(),
+            "--output-format",
+            "table",
+            "--color",
+            "never",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).unwrap();
+    assert!(
+        !stdout.contains(['\u{1b}', '\u{7}']),
+        "raw control characters reached the terminal: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("Sole\\x1b]0;pwned\\x07 Cover\\x1b[2K: "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("T1003\\x1b[2J"), "{stdout}");
+}

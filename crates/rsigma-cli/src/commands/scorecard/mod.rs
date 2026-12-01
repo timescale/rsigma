@@ -21,7 +21,7 @@ use clap::{ArgMatches, Args};
 
 use crate::config;
 use crate::exit_code;
-use crate::output::OutputCtx;
+use crate::output::{OutputCtx, escape_controls};
 use inputs::InputError;
 use report::{InputManifest, ReportFormat, Scorecard};
 use verdict::{FailOn, Thresholds};
@@ -354,7 +354,7 @@ fn resolve_report_target(args: &ScorecardArgs) -> Result<Option<(PathBuf, Report
 
 /// Map an input failure to its house exit code and emit the message.
 fn fail(e: InputError) -> i32 {
-    eprintln!("error: {e}");
+    eprintln!("error: {}", escape_controls(&e.to_string()));
     match e {
         InputError::Unreadable(_) => exit_code::RULE_ERROR,
         InputError::Malformed(_) => exit_code::CONFIG_ERROR,

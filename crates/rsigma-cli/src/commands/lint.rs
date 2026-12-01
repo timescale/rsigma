@@ -103,7 +103,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         match lint::lint_yaml_directory_with_options(&path, &config, crate::walk_options()) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", escape_controls(&e.to_string()));
                 process::exit(crate::exit_code::RULE_ERROR);
             }
         }
@@ -111,7 +111,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         match lint::lint_yaml_file_with_config(&path, &config) {
             Ok(r) => vec![r],
             Err(e) => {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", escape_controls(&e.to_string()));
                 process::exit(crate::exit_code::RULE_ERROR);
             }
         }
@@ -236,13 +236,16 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
             if verbose {
                 println!(
                     "{} {}",
-                    p.bold(&result.path.display().to_string()),
+                    p.bold(&escape_controls(&result.path.display().to_string())),
                     p.green("OK"),
                 );
             }
         } else if has_failures {
             // File header
-            println!("{}", p.bold(&result.path.display().to_string()));
+            println!(
+                "{}",
+                p.bold(&escape_controls(&result.path.display().to_string()))
+            );
             for w in &result.warnings {
                 render_lint_warning(w, &p);
             }
@@ -250,7 +253,10 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         } else {
             // Only info/hint — show if verbose
             if verbose {
-                println!("{}", p.bold(&result.path.display().to_string()));
+                println!(
+                    "{}",
+                    p.bold(&escape_controls(&result.path.display().to_string()))
+                );
                 for w in &result.warnings {
                     render_lint_warning(w, &p);
                 }
@@ -343,7 +349,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
                     p.yellow(&format!(
                         "Skipped {} file(s) that resolve outside {}.",
                         result.files_skipped,
-                        path.display(),
+                        escape_controls(&path.display().to_string()),
                     ))
                 );
             }
