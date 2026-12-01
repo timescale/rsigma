@@ -73,13 +73,13 @@ pub use alert_pipeline::{
     AlertPipelineState, AlertTenantQuotas, CapTrim, Caps, DEFAULT_MAX_DYNAMIC_SILENCES,
     DEFAULT_MAX_SILENCE_DURATION, DedupStore, GroupMode, IdentityKey, IncidentRef, IncidentResult,
     IncidentStore, IncludeMode, MAX_SILENCE_COMMENT_BYTES, MAX_SILENCE_MATCHERS,
-    MAX_SILENCE_NAME_BYTES, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REQUEST_BYTES,
-    MAX_SILENCE_SELECTOR_BYTES, MAX_SILENCE_VALUE_BYTES, MatchOp, Matcher, MatcherError,
-    MatcherSet, MatcherSpec, RegexLimits, RestoreReport, SILENCE_REGEX_LIMITS, SNAPSHOT_VERSION,
-    Silence, SilenceError, SilenceLimits, SilenceOrigin, SilenceRejection, SilenceRemoval,
-    SilenceSpec, SilenceState, SilenceStore, SilenceView, SnapshotSkips, TickOutput,
-    build_alert_pipeline, load_alert_pipeline_file, parse_alert_pipeline_config,
-    strip_auto_retained_event, strip_event_payloads,
+    MAX_SILENCE_NAME_BYTES, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_PER_TENANT,
+    MAX_SILENCE_REGEX_SUBJECT_BYTES, MAX_SILENCE_REQUEST_BYTES, MAX_SILENCE_SELECTOR_BYTES,
+    MAX_SILENCE_VALUE_BYTES, MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec, RegexLimits,
+    RestoreReport, SILENCE_REGEX_LIMITS, SNAPSHOT_VERSION, Silence, SilenceError, SilenceLimits,
+    SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec, SilenceState, SilenceStore,
+    SilenceView, SnapshotSkips, TickOutput, build_alert_pipeline, load_alert_pipeline_file,
+    parse_alert_pipeline_config, strip_auto_retained_event, strip_event_payloads,
 };
 pub use capture::{
     AdmittedEvent, AdmittedMatch, CaptureConfig, CaptureConfigError, CaptureIncompatibility,
@@ -148,8 +148,7 @@ pub use risk::{
     CapTrim as RiskCapTrim, IncidentConfig as RiskIncidentConfig, RiskCaps, RiskConfigError,
     RiskEntityView, RiskEvent, RiskFile, RiskIncidentResult, RiskLayer, RiskObject, RiskOutput,
     RiskRef, RiskSnapshotSkips, RiskState, RiskStateSnapshot,
-    SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION,
-    build_risk_layer, load_risk_file, parse_risk_config,
+    SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION, build_risk_layer, load_risk_file, parse_risk_config,
 };
 pub use ruleset::{PipelineRef, RuleSource, RulesetBinding, load_pipelines, watch_paths};
 pub use selector::{Selector, SelectorParseError};

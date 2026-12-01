@@ -395,10 +395,10 @@ fn batch_run_restores_risk_entities_around_an_unreadable_one() {
         .assert()
         .success();
     patch_snapshot(&db, "rsigma_risk_state", |snapshot| {
-        snapshot["entities"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, serde_json::json!({"entity_type": "user", "last_seen": "x"}));
+        snapshot["entities"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"entity_type": "user", "last_seen": "x"}),
+        );
     });
 
     let output = batch(rules.path(), &db)
@@ -429,7 +429,10 @@ fn batch_run_restores_risk_entities_around_an_unreadable_one() {
         .iter()
         .map(|s| s["count"].as_u64().unwrap())
         .sum();
-    assert_eq!(count, 2, "the restored entity keeps the first run's contribution");
+    assert_eq!(
+        count, 2,
+        "the restored entity keeps the first run's contribution"
+    );
 }
 
 #[test]

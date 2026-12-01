@@ -7,10 +7,12 @@
 //! matchers. A selector that resolves to nothing is treated as the empty
 //! string, matching Alertmanager's absent-label semantics.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use regex_automata::MatchKind;
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use rsigma_eval::EvaluationResult;
 
@@ -79,6 +81,10 @@ pub struct RegexLimits {
     /// Capacity of each lazy DFA cache. Searches fall back to a slower engine
     /// when the cache fills, so this bounds memory without failing a match.
     pub cache_capacity: usize,
+    /// Longest resolved value a regex is run against, in bytes. Over it, both
+    /// `=~` and `!~` do not match, so the matcher's set does not match.
+    /// `None` runs every regex whatever the length.
+    pub max_subject_bytes: Option<usize>,
 }
 
 impl RegexLimits {
@@ -86,6 +92,7 @@ impl RegexLimits {
     pub const DEFAULT: RegexLimits = RegexLimits {
         size_limit: 10 * (1 << 20),
         cache_capacity: 2 * (1 << 20),
+        max_subject_bytes: None,
     };
 }
 
@@ -96,6 +103,7 @@ pub struct Matcher {
     op: MatchOp,
     value: String,
     regex: Option<Regex>,
+    max_subject_bytes: Option<usize>,
 }
 
 impl Matcher {
@@ -116,6 +124,7 @@ impl Matcher {
             op: spec.op,
             value: spec.value.clone(),
             regex,
+            max_subject_bytes: limits.max_subject_bytes,
         })
     }
 
@@ -134,24 +143,89 @@ impl Matcher {
     }
 
     /// True when this matcher matches the result.
+    #[cfg(test)]
     fn matches(&self, result: &EvaluationResult) -> bool {
-        let resolved = self
-            .selector
-            .resolve(result)
-            .map(value_to_string)
-            .unwrap_or_default();
-        match self.op {
-            MatchOp::Eq => resolved == self.value,
-            MatchOp::Ne => resolved != self.value,
-            MatchOp::ReMatch => self
-                .regex
-                .as_ref()
-                .is_some_and(|r| r.is_match(resolved.as_str())),
-            MatchOp::ReNotMatch => self
-                .regex
-                .as_ref()
-                .is_some_and(|r| !r.is_match(resolved.as_str())),
+        self.matches_in(&mut Resolved::new(result))
+    }
+
+    /// True when this matcher matches the result `resolved` belongs to.
+    fn matches_in<'s>(&'s self, resolved: &mut Resolved<'s, '_>) -> bool {
+        let text = resolved.text(&self.selector);
+        let Some(regex) = &self.regex else {
+            return match self.op {
+                MatchOp::Ne => text != self.value,
+                _ => text == self.value,
+            };
+        };
+        if self.max_subject_bytes.is_some_and(|max| text.len() > max) {
+            return false;
         }
+        let found = regex.is_match(text);
+        #[cfg(test)]
+        {
+            resolved.regex_searches += 1;
+        }
+        match self.op {
+            MatchOp::ReNotMatch => !found,
+            _ => found,
+        }
+    }
+
+    /// Evaluation rank: `=` rejects most results for the least work, then
+    /// `!=`, then the regexes.
+    fn rank(&self) -> u8 {
+        match self.op {
+            MatchOp::Eq => 0,
+            MatchOp::Ne => 1,
+            MatchOp::ReMatch | MatchOp::ReNotMatch => 2,
+        }
+    }
+}
+
+/// The selector values of one result, each resolved once into the text
+/// matchers compare and shared by every matcher evaluated against it.
+pub(crate) struct Resolved<'s, 'r> {
+    result: &'r EvaluationResult,
+    texts: HashMap<&'s Selector, Option<Cow<'r, str>>>,
+    #[cfg(test)]
+    pub(crate) resolutions: usize,
+    #[cfg(test)]
+    pub(crate) regex_searches: usize,
+}
+
+impl<'s, 'r> Resolved<'s, 'r> {
+    pub(crate) fn new(result: &'r EvaluationResult) -> Self {
+        Resolved {
+            result,
+            texts: HashMap::new(),
+            #[cfg(test)]
+            resolutions: 0,
+            #[cfg(test)]
+            regex_searches: 0,
+        }
+    }
+
+    /// The result this cache resolves against.
+    pub(crate) fn result(&self) -> &'r EvaluationResult {
+        self.result
+    }
+
+    /// The text `selector` resolves to, or `""` when it resolves to nothing.
+    fn text(&mut self, selector: &'s Selector) -> &str {
+        let result = self.result;
+        #[cfg(test)]
+        let resolutions = &mut self.resolutions;
+        self.texts
+            .entry(selector)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                {
+                    *resolutions += 1;
+                }
+                selector.resolve_text(result)
+            })
+            .as_deref()
+            .unwrap_or_default()
     }
 }
 
@@ -190,6 +264,8 @@ fn anchored_regex(value: &str, limits: &RegexLimits) -> Result<Regex, MatcherErr
 #[derive(Debug, Clone, Default)]
 pub struct MatcherSet {
     matchers: Vec<Matcher>,
+    /// Indices into `matchers` in evaluation order.
+    order: Vec<usize>,
 }
 
 impl MatcherSet {
@@ -207,7 +283,9 @@ impl MatcherSet {
             .iter()
             .map(|spec| Matcher::compile_limited(spec, limits))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(MatcherSet { matchers })
+        let mut order: Vec<usize> = (0..matchers.len()).collect();
+        order.sort_by_key(|&i| matchers[i].rank());
+        Ok(MatcherSet { matchers, order })
     }
 
     /// Heap bytes held by the set's compiled regexes.
@@ -228,20 +306,22 @@ impl MatcherSet {
     /// True when every matcher matches the result (AND). An empty set never
     /// matches, so it cannot accidentally mute everything.
     pub fn matches(&self, result: &EvaluationResult) -> bool {
-        !self.matchers.is_empty() && self.matchers.iter().all(|m| m.matches(result))
+        self.matches_in(&mut Resolved::new(result))
+    }
+
+    /// [`matches`](Self::matches) against the result `resolved` belongs to,
+    /// reusing the selector values already resolved for it.
+    pub(crate) fn matches_in<'s>(&'s self, resolved: &mut Resolved<'s, '_>) -> bool {
+        !self.matchers.is_empty()
+            && self
+                .order
+                .iter()
+                .all(|&i| self.matchers[i].matches_in(resolved))
     }
 
     /// The spec form of every matcher, for serialization.
     pub fn to_specs(&self) -> Vec<MatcherSpec> {
         self.matchers.iter().map(Matcher::to_spec).collect()
-    }
-}
-
-/// Canonical string form of a resolved value, for comparison.
-fn value_to_string(value: Value) -> String {
-    match value {
-        Value::String(s) => s,
-        other => other.to_string(),
     }
 }
 
@@ -339,6 +419,7 @@ mod tests {
         let limits = RegexLimits {
             size_limit: 64 * 1024,
             cache_capacity: 64 * 1024,
+            max_subject_bytes: None,
         };
         let big = spec("rule", MatchOp::ReMatch, "a{5000}");
         let err = Matcher::compile_limited(&big, &limits).unwrap_err();
@@ -357,5 +438,25 @@ mod tests {
         let eq_only = MatcherSet::compile(&[spec("rule", MatchOp::Eq, "r")]).unwrap();
         assert_eq!(eq_only.regex_bytes(), 0);
         assert!(set.regex_bytes() > 0);
+    }
+
+    #[test]
+    fn equality_matchers_run_before_regexes_and_specs_keep_their_order() {
+        let specs = [
+            spec("match.SourceIp", MatchOp::ReMatch, r"10\..*"),
+            spec("match.SourceIp", MatchOp::Ne, "10.0.0.1"),
+            spec("rule", MatchOp::Eq, "other"),
+        ];
+        let set = MatcherSet::compile(&specs).unwrap();
+        let result = detection("10.0.0.1", Level::High);
+        let mut resolved = Resolved::new(&result);
+        assert!(!set.matches_in(&mut resolved));
+        assert_eq!(
+            (resolved.resolutions, resolved.regex_searches),
+            (1, 0),
+            "the false `=` matcher stops the set before the others run"
+        );
+        let order: Vec<MatchOp> = set.to_specs().iter().map(|m| m.op).collect();
+        assert_eq!(order, [MatchOp::ReMatch, MatchOp::Ne, MatchOp::Eq]);
     }
 }

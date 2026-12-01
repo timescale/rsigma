@@ -5214,6 +5214,16 @@ async fn create_silence_for(state: &AppState, spec: SilenceSpec) -> Response {
                     })),
                 )
                     .into_response(),
+                Err(SilenceRejection::TenantRegexMemory) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "the regexes of this tenant's API silences would hold more than {} MiB; delete silences or use `=` matchers",
+                            rsigma_runtime::MAX_SILENCE_REGEX_MEMORY_PER_TENANT >> 20
+                        )
+                    })),
+                )
+                    .into_response(),
                 Err(SilenceRejection::TenantFull) => (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(serde_json::json!({
