@@ -1,14 +1,16 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use rsigma_runtime::{command_argv_render, command_argv_roles};
+use rsigma_runtime::{command_argv_expand_env, command_argv_render, command_argv_roles};
 
 // The input is a shell, csh, or perl argv, one element per line. Each real
 // program that may answer to the name reads the argv the way its own
-// argument loop does; every argument holding a `${detection.*}` reference
-// that one of them runs, or reads as an option or an option's value, must
-// not be data or an option value to the analyzer. A reading returns `None`
-// when the program would refuse the argv or the argv leaves the model, so
-// it never flags an argv the program does not run.
+// argument loop does, with its environment references expanded as the
+// enricher expands them before it runs the program; every argument holding
+// a `${detection.*}` reference that one of them runs, or reads as an option
+// or an option's value, must not be data or an option value to the
+// analyzer. A reading returns `None` when the program would refuse the argv
+// or the argv leaves the model, so it never flags an argv the program does
+// not run.
 
 /// The roles a reference may take.
 fn allows_reference(role: &str) -> bool {
@@ -452,7 +454,8 @@ fuzz_target!(|data: &[u8]| {
     if argv.iter().any(|arg| arg.len() > 64) {
         return;
     }
-    let readings = readings(&argv[0]);
+    let received = command_argv_expand_env(&argv);
+    let readings = readings(&received[0]);
     if readings.is_empty() {
         return;
     }
@@ -467,7 +470,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let (roles, _) = command_argv_roles(&argv);
     for reading in readings {
-        let Some(own) = reading.read(&argv, &refs) else {
+        let Some(own) = reading.read(&received, &refs) else {
             continue;
         };
         for i in 1..argv.len() {

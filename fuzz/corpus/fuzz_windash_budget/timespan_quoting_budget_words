@@ -1,0 +1,8 @@
+title: Spoofed
+correlation:
+  type: event_count
+  rules: [r]
+  group-by: [User]
+  timespan: '|windash expands into 9 variants'
+  condition:
+    gte: 2

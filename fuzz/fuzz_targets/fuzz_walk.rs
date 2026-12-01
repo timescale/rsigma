@@ -46,11 +46,15 @@ mod imp {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    /// An entry name, never one holding the secret: a diagnostic names the
+    /// entry it is about, so the secret in a name would show up without the
+    /// outside file being read.
     fn name(raw: &str) -> Option<String> {
         let ok = !raw.is_empty()
             && raw.len() <= 24
             && raw != "."
             && raw != ".."
+            && !raw.contains(SECRET)
             && raw
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));

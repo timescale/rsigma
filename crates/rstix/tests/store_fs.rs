@@ -220,3 +220,93 @@ fn every_fixture_object_reloads_unchanged_under_the_store_options() {
     }
     assert!(checked > 500, "only {checked} fixture objects parsed");
 }
+
+const MARKING_ID: &str = "marking-definition--3c3a0a9e-4a0d-4d8e-9a5e-7b1f6a2c9d10";
+
+fn statement_marking(statement: &str) -> rstix::model::StixObject {
+    rstix::parse_object(&format!(
+        r#"{{"type":"marking-definition","spec_version":"2.1","id":"{MARKING_ID}","created":"2024-01-01T00:00:00.000Z","definition_type":"statement","name":"{statement}","definition":{{"statement":"{statement}"}}}}"#
+    ))
+    .expect("marking definition")
+}
+
+/// The restrictive marking definition stays on disk and after reopening,
+/// whichever write path carries the permissive one.
+#[test]
+fn restrictive_then_permissive_marking_keeps_restrictive_after_reopen() {
+    let restrictive = statement_marking("Do not share outside the incident team");
+    let permissive = statement_marking("Shareable with anyone");
+    let id = restrictive.id().clone();
+    for path in 0..3 {
+        let root = std::env::temp_dir().join(format!("rstix-fs-it-{}", uuid::Uuid::new_v4()));
+        {
+            let store = FsStore::open(&root).expect("open");
+            store.upsert(&restrictive).expect("restrictive");
+            let conflicts = match path {
+                0 => {
+                    store.upsert(&permissive).expect("upsert");
+                    None
+                }
+                1 => Some(
+                    store
+                        .import_objects(std::slice::from_ref(&permissive))
+                        .expect("import objects")
+                        .marking_conflicts,
+                ),
+                _ => Some(
+                    store
+                        .import_bundle(&rstix::model::Bundle::from_objects(
+                            rstix::core::StixId::parse(
+                                "bundle--5d0092c5-5f74-4287-9642-33f4c354e56d",
+                            )
+                            .unwrap(),
+                            vec![permissive.clone()],
+                        ))
+                        .expect("import bundle")
+                        .marking_conflicts,
+                ),
+            };
+            if let Some(conflicts) = conflicts {
+                assert_eq!(conflicts, vec![id.clone()], "path {path}");
+            }
+            assert_eq!(store.get(&id).unwrap(), Some(restrictive.clone()));
+        }
+        let reopened = FsStore::open(&root).expect("reopen");
+        assert_eq!(reopened.get(&id).unwrap(), Some(restrictive.clone()));
+        assert!(reopened.load_report().marking_conflicts.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// A store file holding two different definitions under one id loads the
+/// first and reports the id.
+#[test]
+fn marking_file_with_differing_entries_loads_the_first_and_reports_it() {
+    let restrictive = statement_marking("Do not share outside the incident team");
+    let permissive = statement_marking("Shareable with anyone");
+    let root = std::env::temp_dir().join(format!("rstix-fs-it-{}", uuid::Uuid::new_v4()));
+    let objects = root.join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let versions = serde_json::json!({
+        "versions": [
+            serde_json::to_value(&restrictive).unwrap(),
+            serde_json::to_value(&permissive).unwrap(),
+        ]
+    });
+    fs::write(
+        objects.join(format!("{}.json", MARKING_ID.replace("--", "__"))),
+        serde_json::to_vec(&versions).unwrap(),
+    )
+    .unwrap();
+
+    let store = FsStore::open(&root).expect("open");
+    assert_eq!(
+        store.get(restrictive.id()).unwrap(),
+        Some(restrictive.clone())
+    );
+    let report = store.load_report();
+    assert_eq!(report.marking_conflicts, vec![restrictive.id().clone()]);
+    assert_eq!(report.versions_loaded, 1);
+    assert_eq!(store.reload_from_disk().expect("reload"), report);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -11,12 +11,13 @@
 //! values carry.
 
 use libfuzzer_sys::fuzz_target;
-use rsigma_eval::Engine;
 use rsigma_eval::event::JsonEvent;
-use rsigma_parser::{LintRule, lint_yaml_str, parse_sigma_yaml};
+use rsigma_eval::{Engine, EvalError};
+use rsigma_parser::{
+    DiagnosticKind, LintRule, SigmaParserError, SigmaParserErrorKind, lint_yaml_str,
+    parse_sigma_yaml,
+};
 use serde_json::json;
-
-use rsigma_parser::validate::WINDASH_BUDGET_MARKER as BUDGET_ERROR;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 8192 {
@@ -32,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
 
     let parser_rejects = collection
         .errors()
-        .any(|error| error.message.contains(BUDGET_ERROR));
+        .any(|error| error.kind == DiagnosticKind::Document(SigmaParserErrorKind::WindashBudget));
     let lint_rejects = lint_yaml_str(yaml)
         .iter()
         .any(|warning| warning.rule == LintRule::WindashExpansionTooLarge);
@@ -53,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = engine.evaluate(&JsonEvent::borrow(&event));
             }
             Err(error) => assert!(
-                !error.to_string().contains(BUDGET_ERROR),
+                !matches!(error, EvalError::Parser(SigmaParserError::WindashBudget(_))),
                 "a parsed rule hit the budget when compiling: {error}"
             ),
         }

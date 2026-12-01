@@ -9,7 +9,8 @@ mod search;
 pub use error::StoreError;
 #[cfg(feature = "store-fs")]
 pub use fs::{FsStore, LoadReport, SkippedFile};
-pub use memory::{MemoryStore, StoredSco};
+pub use memory::{MAX_VERSIONS_PER_ID, MemoryStore, StoredSco};
+pub use search::MAX_QUERY_STEPS;
 
 use crate::core::{StixId, StixObjectKind, StixTimestamp};
 use crate::model::Bundle;
@@ -36,8 +37,16 @@ pub struct ImportReport {
     pub objects_updated: usize,
     /// Identical objects skipped (idempotent upsert).
     pub objects_deduplicated: usize,
+    /// Versions not kept because their id already held
+    /// [`MAX_VERSIONS_PER_ID`] versions: the oldest stored one each time, or
+    /// the incoming one when it was older than all of them.
+    pub versions_dropped: usize,
     /// SCO fingerprint collisions across producers.
     pub fingerprint_conflicts: Vec<FingerprintConflict>,
+    /// Ids of marking definitions that arrived with content differing from
+    /// the stored definition. Marking definitions are never versioned (STIX
+    /// §7.2.1), so the stored one is kept.
+    pub marking_conflicts: Vec<StixId>,
     /// References to objects absent from the imported bundle and not already stored.
     pub unresolved_references: Vec<(StixId, String, StixId)>,
 }
@@ -96,6 +105,9 @@ pub struct StixQuery {
     pub max_results: Option<usize>,
     /// Pagination cursor.
     pub cursor: Option<QueryCursor>,
+    /// Steps the query may take before it fails with [`StoreError::Budget`]
+    /// ([`MAX_QUERY_STEPS`] when unset).
+    pub step_limit: Option<u64>,
 }
 
 impl StixQuery {
@@ -151,11 +163,23 @@ impl StixQuery {
         self.cursor = Some(cursor);
         self
     }
+
+    /// Fail with [`StoreError::Budget`] past `steps` steps instead of
+    /// [`MAX_QUERY_STEPS`]. A step is one stored object checked or 64 bytes
+    /// of indexed text compared with [`StixQuery::text_search`].
+    pub fn step_limit(mut self, steps: u64) -> Self {
+        self.step_limit = Some(steps);
+        self
+    }
 }
 
 /// Object-safe STIX store trait.
 pub trait StixStore: Send + Sync {
     /// Insert or update an object.
+    ///
+    /// The built-in stores keep at most [`MAX_VERSIONS_PER_ID`] versions of
+    /// an id, and keep a stored marking definition when a different one with
+    /// its id arrives ([`ImportReport::marking_conflicts`] lists those).
     fn upsert(&self, obj: &StixObject) -> Result<(), StoreError>;
 
     /// Returns an owned (cloned) object, not a borrowed reference.

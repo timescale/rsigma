@@ -322,3 +322,100 @@ fn custom_object_versions_are_ordered_by_their_modified_time() {
         vec![older, newer]
     );
 }
+
+const MARKING_ID: &str = "marking-definition--3c3a0a9e-4a0d-4d8e-9a5e-7b1f6a2c9d10";
+
+fn statement_marking(statement: &str) -> rstix::model::StixObject {
+    rstix::parse_object(&format!(
+        r#"{{"type":"marking-definition","spec_version":"2.1","id":"{MARKING_ID}","created":"2024-01-01T00:00:00.000Z","definition_type":"statement","name":"{statement}","definition":{{"statement":"{statement}"}}}}"#
+    ))
+    .expect("marking definition")
+}
+
+fn marking_bundle(marking: rstix::model::StixObject) -> Bundle {
+    Bundle::from_objects(
+        StixId::parse("bundle--5d0092c5-5f74-4287-9642-33f4c354e56d").unwrap(),
+        vec![marking],
+    )
+}
+
+/// STIX §7.2.1: marking definitions are never versioned. A permissive
+/// definition reusing a restrictive one's id is reported, not stored.
+#[test]
+fn restrictive_then_permissive_marking_keeps_restrictive() {
+    let restrictive = statement_marking("Do not share outside the incident team");
+    let permissive = statement_marking("Shareable with anyone");
+    let id = restrictive.id().clone();
+    for path in 0..3 {
+        let store = MemoryStore::new();
+        store.upsert(&restrictive).expect("restrictive");
+        let conflicts = match path {
+            0 => {
+                store.upsert(&permissive).expect("upsert");
+                None
+            }
+            1 => Some(
+                store
+                    .import_objects(std::slice::from_ref(&permissive))
+                    .expect("import objects")
+                    .marking_conflicts,
+            ),
+            _ => Some(
+                store
+                    .import_bundle(&marking_bundle(permissive.clone()))
+                    .expect("import bundle")
+                    .marking_conflicts,
+            ),
+        };
+        if let Some(conflicts) = conflicts {
+            assert_eq!(conflicts, vec![id.clone()], "path {path}");
+        }
+        assert_eq!(store.get(&id).unwrap(), Some(restrictive.clone()));
+        assert_eq!(
+            store.get_all_versions(&id).unwrap(),
+            vec![restrictive.clone()]
+        );
+        let exported = store
+            .export_bundle(StixId::parse("bundle--5d0092c5-5f74-4287-9642-33f4c354e56d").unwrap())
+            .expect("export");
+        assert_eq!(exported.objects(), std::slice::from_ref(&restrictive));
+    }
+}
+
+#[test]
+fn marking_conflict_is_reported_once_per_differing_import() {
+    let restrictive = statement_marking("Do not share outside the incident team");
+    let store = MemoryStore::new();
+    let first = store
+        .import_objects(std::slice::from_ref(&restrictive))
+        .expect("first");
+    assert_eq!(first.objects_added, 1);
+    assert!(first.marking_conflicts.is_empty());
+    let again = store
+        .import_objects(std::slice::from_ref(&restrictive))
+        .expect("again");
+    assert_eq!(again.objects_deduplicated, 1);
+    assert!(
+        again.marking_conflicts.is_empty(),
+        "the same definition is no conflict"
+    );
+    let report = store
+        .import_objects(&[
+            statement_marking("Shareable with anyone"),
+            statement_marking("Shareable with partners"),
+        ])
+        .expect("conflicting");
+    assert_eq!(report.marking_conflicts.len(), 2);
+    assert_eq!(report.objects_updated, 0);
+    assert!(store.delete(restrictive.id()).expect("delete"));
+    let replaced = statement_marking("Shareable with anyone");
+    assert_eq!(
+        store
+            .import_objects(std::slice::from_ref(&replaced))
+            .expect("after delete")
+            .objects_added,
+        1,
+        "a deleted definition can be stored again"
+    );
+    assert_eq!(store.get(replaced.id()).unwrap(), Some(replaced));
+}

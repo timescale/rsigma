@@ -584,3 +584,119 @@ fn sync_keeps_custom_and_extension_properties() {
         }
     });
 }
+
+fn sync_args<'a>(server_uri: &'a str, api: &'a str, store: &'a str) -> Vec<&'a str> {
+    vec![
+        "taxii",
+        "sync",
+        "--server",
+        server_uri,
+        "--api-root",
+        api,
+        "--collection",
+        "col1",
+        "--store",
+        store,
+        "--allow-insecure-http",
+        "--no-preflight",
+        "--disable-capability-check",
+        "--output-format",
+        "json",
+    ]
+}
+
+#[test]
+fn sync_fails_past_max_pages_and_keeps_the_pages_imported() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{API_ROOT}collections/col1/objects/")))
+            .respond_with(taxii_json(
+                200,
+                serde_json::json!({ "more": true, "next": "again", "objects": [minimal_indicator()] }),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let store_dir = tempdir().expect("tempdir");
+        let server_uri = server.uri();
+        let api = api_root_url(&server);
+        let mut args = sync_args(&server_uri, &api, store_dir.path().to_str().unwrap());
+        args.extend(["--max-pages", "1"]);
+        rsigma()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("limit of 1 pages"));
+
+        let store = FsStore::open(store_dir.path()).expect("reopen store");
+        assert!(
+            store
+                .get(&StixId::parse("indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f").unwrap())
+                .expect("get")
+                .is_some()
+        );
+    });
+}
+
+#[test]
+fn sync_rejects_a_page_larger_than_twice_the_limit() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        let objects: Vec<_> = (0..3)
+            .map(|n| {
+                let mut indicator = minimal_indicator();
+                indicator["id"] =
+                    serde_json::json!(format!("indicator--00000000-0000-4000-8000-{n:012x}"));
+                indicator
+            })
+            .collect();
+        mount_objects(&server, &objects).await;
+
+        let store_dir = tempdir().expect("tempdir");
+        let server_uri = server.uri();
+        let api = api_root_url(&server);
+        let mut args = sync_args(&server_uri, &api, store_dir.path().to_str().unwrap());
+        args.extend(["--limit", "1"]);
+        rsigma()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "TAXII page has 3 objects, more than twice the requested limit of 1",
+            ));
+        assert_eq!(
+            fs::read_dir(store_dir.path().join("objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+    });
+}
+
+#[test]
+fn sync_rejects_zero_max_pages_or_max_objects() {
+    for flag in ["--max-pages", "--max-objects"] {
+        rsigma()
+            .args([
+                "taxii",
+                "sync",
+                "--server",
+                "https://taxii.example",
+                "--collection",
+                "col1",
+                "--store",
+                "unused",
+                flag,
+                "0",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "invalid --max-pages or --max-objects: must be greater than zero",
+            ));
+    }
+}

@@ -1,19 +1,22 @@
 //! In-memory STIX object store.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 
 use crate::core::{QueryableStixObject, ScoKind, StixId, StixObjectKind, StixTimestamp};
 use crate::id::generate_sco_id;
+use crate::model::meta::MetaObject;
 use crate::model::stix_object::StixObject;
 use crate::model::{Bundle, ScoObject};
 
 use super::error::StoreError;
-use super::search::{StoredRef, object_search_text, query_matches, sco_search_text, text_matches};
+use super::search::{
+    MAX_QUERY_STEPS, Needle, QueryMeter, StoredRef, object_search_text, query_matches,
+    sco_search_text,
+};
 use super::{
-    FingerprintConflict, ImportReport, QueryResult, StixQuery, StixStore, TextMatch,
-    audit_unresolved_refs,
+    FingerprintConflict, ImportReport, QueryResult, StixQuery, StixStore, audit_unresolved_refs,
 };
 
 #[cfg(test)]
@@ -21,6 +24,11 @@ thread_local! {
     /// Objects [`MemoryStore::query`] cloned into result pages on this thread.
     static PAGE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// Most versions [`MemoryStore`] (and so [`FsStore`](super::FsStore)) keeps
+/// for one object id. Storing another drops the oldest, and a version older
+/// than every kept one is not stored.
+pub const MAX_VERSIONS_PER_ID: usize = 1_000;
 
 /// Consumer-path SCO storage model.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,9 +43,9 @@ pub struct StoredSco {
 
 /// In-memory [`StixStore`] with type indexing and SCO fingerprint reporting.
 pub struct MemoryStore {
-    sdo: RwLock<HashMap<String, Vec<StixObject>>>,
-    sro: RwLock<HashMap<String, Vec<StixObject>>>,
-    meta: RwLock<HashMap<String, Vec<StixObject>>>,
+    sdo: RwLock<HashMap<String, Versions>>,
+    sro: RwLock<HashMap<String, Versions>>,
+    meta: RwLock<HashMap<String, Versions>>,
     scos: RwLock<HashMap<String, StoredSco>>,
     fingerprint_index: RwLock<HashMap<String, String>>,
     kind_index: RwLock<HashMap<StixObjectKind, HashSet<String>>>,
@@ -144,6 +152,27 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Versions stored for `id`, without cloning them.
+    #[cfg(feature = "store-fs")]
+    pub(crate) fn version_count(&self, id: &StixId) -> Result<usize, StoreError> {
+        let key = id.as_str();
+        if self
+            .scos
+            .read()
+            .map_err(|_| StoreError::LockPoisoned)?
+            .contains_key(key)
+        {
+            return Ok(1);
+        }
+        for map in [&self.sdo, &self.sro, &self.meta] {
+            let guard = map.read().map_err(|_| StoreError::LockPoisoned)?;
+            if let Some(versions) = guard.get(key) {
+                return Ok(versions.len());
+            }
+        }
+        Ok(0)
+    }
+
     /// Lookup a stored SCO by asserted id (cloned payload).
     ///
     /// Returns an owned [`StoredSco`] because the store trait surface is object-safe;
@@ -181,9 +210,7 @@ impl StixStore for MemoryStore {
         }
         for map in [&self.sdo, &self.sro, &self.meta] {
             let guard = map.read().map_err(|_| StoreError::LockPoisoned)?;
-            if let Some(versions) = guard.get(key)
-                && let Some(latest) = versions.last()
-            {
+            if let Some(latest) = guard.get(key).and_then(Versions::latest) {
                 return Ok(Some(latest.clone()));
             }
         }
@@ -203,7 +230,7 @@ impl StixStore for MemoryStore {
         for map in [&self.sdo, &self.sro, &self.meta] {
             let guard = map.read().map_err(|_| StoreError::LockPoisoned)?;
             if let Some(versions) = guard.get(key) {
-                return Ok(versions.clone());
+                return Ok(versions.iter().cloned().collect());
             }
         }
         Ok(Vec::new())
@@ -249,59 +276,58 @@ impl StixStore for MemoryStore {
             meta: &meta,
             scos: &scos,
         };
-        let needle = q.text_search.as_deref().map(str::to_ascii_lowercase);
-        let needle = needle.as_deref();
+        let needle = q
+            .text_search
+            .as_deref()
+            .map(|text| Needle::new(text, q.text_match));
+        let needle = needle.as_ref();
         let search_text = |key: &str, obj: StoredRef<'_>| -> Cow<'_, str> {
             match text_index.get(key) {
                 Some(text) => Cow::Borrowed(text.as_str()),
                 None => Cow::Owned(stored_search_text(obj)),
             }
         };
+        let mut meter = QueryMeter::new(q.step_limit.unwrap_or(MAX_QUERY_STEPS));
 
         let mut matched: Vec<&str> = Vec::new();
         let mut seen = HashSet::new();
         // `needle` is `None` for candidates whose text already matched.
-        let mut keep = |key, needle: Option<&str>| {
+        let mut keep = |key, needle: Option<&Needle>, meter: &mut QueryMeter| {
             if let Some(obj) = snapshot.get(key)
-                && query_matches(q, needle, obj, || search_text(key, obj))
+                && query_matches(q, needle, obj, || search_text(key, obj), meter)?
             {
                 matched.push(key);
             }
+            Ok::<(), StoreError>(())
         };
         if let Some(ids) = &q.id_filter {
             for id in ids {
                 if seen.insert(id.as_str()) {
-                    keep(id.as_str(), needle);
+                    keep(id.as_str(), needle, &mut meter)?;
                 }
             }
         } else if let Some(needle) = needle {
-            let substring = q.text_match == TextMatch::Substring;
             for (key, text) in text_index.iter() {
-                let hit = if substring {
-                    text.contains(needle)
-                } else {
-                    text_matches(text, needle, q.text_match)
-                };
-                if hit {
-                    keep(key.as_str(), None);
+                if needle.matches(text, &mut meter)? {
+                    keep(key.as_str(), None, &mut meter)?;
                 }
             }
         } else if let Some(types) = &q.type_filter {
             for kind in types {
                 for key in kind_index.get(kind).into_iter().flatten() {
                     if seen.insert(key.as_str()) {
-                        keep(key.as_str(), needle);
+                        keep(key.as_str(), needle, &mut meter)?;
                     }
                 }
             }
         } else {
             for map in [&*sdo, &*sro, &*meta] {
                 for key in map.keys() {
-                    keep(key.as_str(), needle);
+                    keep(key.as_str(), needle, &mut meter)?;
                 }
             }
             for key in scos.keys() {
-                keep(key.as_str(), needle);
+                keep(key.as_str(), needle, &mut meter)?;
             }
         }
 
@@ -355,11 +381,15 @@ impl StixStore for MemoryStore {
         let mut report = ImportReport::default();
         let mut imported_scos = Vec::new();
         for object in objects {
-            match upsert_tracked(self, object)? {
+            let (outcome, dropped) = upsert_tracked(self, object)?;
+            match outcome {
                 UpsertOutcome::Added => report.objects_added += 1,
                 UpsertOutcome::Updated => report.objects_updated += 1,
                 UpsertOutcome::Deduplicated => report.objects_deduplicated += 1,
+                UpsertOutcome::Conflict => report.marking_conflicts.push(object.id().clone()),
+                UpsertOutcome::Dropped => {}
             }
+            report.versions_dropped += usize::from(dropped);
             if let StixObject::Sco(sco) = object {
                 imported_scos.push(sco.id().as_str());
             }
@@ -381,6 +411,159 @@ enum UpsertOutcome {
     Added,
     Updated,
     Deduplicated,
+    /// A marking definition differing from the stored one, which is kept.
+    Conflict,
+    /// A version older than the [`MAX_VERSIONS_PER_ID`] versions kept.
+    Dropped,
+}
+
+/// Where a version sits among the versions of its id: versions without a
+/// `modified` time first, in the order they arrived, then the others by
+/// `modified`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VersionKey {
+    Unstamped(u64),
+    Modified(StixTimestamp),
+}
+
+/// Stored versions of one id, oldest first, at most [`MAX_VERSIONS_PER_ID`].
+#[derive(Default)]
+struct Versions {
+    by_key: BTreeMap<VersionKey, StixObject>,
+    /// Versions without a `modified` time stored so far.
+    unstamped: u64,
+    /// Arrival numbers of the kept versions without a `modified` time, by
+    /// [`fingerprint`], so storing one of them again finds it without
+    /// comparing every other.
+    unstamped_by_print: HashMap<u64, Vec<u64>>,
+}
+
+impl Versions {
+    fn latest(&self) -> Option<&StixObject> {
+        self.by_key.values().next_back()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &StixObject> {
+        self.by_key.values()
+    }
+
+    #[cfg(feature = "store-fs")]
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+
+    /// Store `obj` as a version, replacing the one with the same `modified`
+    /// time. A version without one that is already stored becomes the
+    /// newest of those again instead of a second copy. Also returns whether
+    /// a version was dropped to stay within [`MAX_VERSIONS_PER_ID`].
+    fn insert(&mut self, obj: &StixObject) -> (UpsertOutcome, bool) {
+        let added = self.is_empty();
+        if is_marking_definition(obj) && !added {
+            return if self.latest() == Some(obj) {
+                (UpsertOutcome::Deduplicated, false)
+            } else {
+                (UpsertOutcome::Conflict, false)
+            };
+        }
+        let key = match version_stamp(obj) {
+            Some(stamp) => VersionKey::Modified(stamp),
+            None => {
+                let print = fingerprint(obj);
+                let stored = self.unstamped_by_print.get(&print).and_then(|arrivals| {
+                    arrivals.iter().copied().find(|arrival| {
+                        self.by_key.get(&VersionKey::Unstamped(*arrival)) == Some(obj)
+                    })
+                });
+                if let Some(arrival) = stored {
+                    if arrival + 1 == self.unstamped {
+                        return (UpsertOutcome::Deduplicated, false);
+                    }
+                    self.by_key.remove(&VersionKey::Unstamped(arrival));
+                    self.forget_unstamped(print, arrival);
+                }
+                self.unstamped += 1;
+                self.unstamped_by_print
+                    .entry(print)
+                    .or_default()
+                    .push(self.unstamped - 1);
+                VersionKey::Unstamped(self.unstamped - 1)
+            }
+        };
+        if self.by_key.get(&key) == Some(obj) {
+            return (UpsertOutcome::Deduplicated, false);
+        }
+        self.by_key.insert(key.clone(), obj.clone());
+        if self.by_key.len() > MAX_VERSIONS_PER_ID
+            && let Some((oldest, dropped)) = self.by_key.pop_first()
+        {
+            if let VersionKey::Unstamped(arrival) = oldest {
+                self.forget_unstamped(fingerprint(&dropped), arrival);
+            }
+            if oldest == key {
+                return (UpsertOutcome::Dropped, true);
+            }
+            return (UpsertOutcome::Updated, true);
+        }
+        if added {
+            (UpsertOutcome::Added, false)
+        } else {
+            (UpsertOutcome::Updated, false)
+        }
+    }
+
+    fn forget_unstamped(&mut self, print: u64, arrival: u64) {
+        if let Some(arrivals) = self.unstamped_by_print.get_mut(&print) {
+            arrivals.retain(|kept| *kept != arrival);
+            if arrivals.is_empty() {
+                self.unstamped_by_print.remove(&print);
+            }
+        }
+    }
+}
+
+/// A hash of `obj`'s JSON that ignores the order of object members, so
+/// equal objects always have the same one.
+fn fingerprint(obj: &StixObject) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn feed(value: &serde_json::Value, hasher: &mut std::hash::DefaultHasher) {
+        match value {
+            serde_json::Value::Object(members) => {
+                let mut sorted: Vec<_> = members.iter().collect();
+                sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                hasher.write_u8(b'{');
+                hasher.write_usize(sorted.len());
+                for (name, member) in sorted {
+                    name.hash(hasher);
+                    feed(member, hasher);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                hasher.write_u8(b'[');
+                hasher.write_usize(items.len());
+                for item in items {
+                    feed(item, hasher);
+                }
+            }
+            scalar => scalar.to_string().hash(hasher),
+        }
+    }
+
+    let mut hasher = std::hash::DefaultHasher::new();
+    if let Ok(value) = serde_json::to_value(obj) {
+        feed(&value, &mut hasher);
+    }
+    hasher.finish()
+}
+
+/// STIX §7.2.1: a marking definition is never versioned, so a different
+/// object under a stored marking definition's id does not replace it.
+fn is_marking_definition(obj: &StixObject) -> bool {
+    matches!(obj, StixObject::Meta(MetaObject::MarkingDefinition(_)))
 }
 
 fn index_kind(
@@ -417,9 +600,9 @@ fn index_object(store: &MemoryStore, obj: &StixObject) -> Result<(), StoreError>
 
 /// Borrowed views of the store maps, read under their locks.
 struct Snapshot<'g> {
-    sdo: &'g HashMap<String, Vec<StixObject>>,
-    sro: &'g HashMap<String, Vec<StixObject>>,
-    meta: &'g HashMap<String, Vec<StixObject>>,
+    sdo: &'g HashMap<String, Versions>,
+    sro: &'g HashMap<String, Versions>,
+    meta: &'g HashMap<String, Versions>,
     scos: &'g HashMap<String, StoredSco>,
 }
 
@@ -431,7 +614,7 @@ impl<'g> Snapshot<'g> {
         }
         [self.sdo, self.sro, self.meta]
             .into_iter()
-            .find_map(|map| map.get(key).and_then(|versions| versions.last()))
+            .find_map(|map| map.get(key).and_then(Versions::latest))
             .map(StoredRef::Object)
     }
 }
@@ -501,7 +684,7 @@ fn export_all_objects(store: &MemoryStore, bundle_id: StixId) -> Result<Bundle, 
     for map in [&store.sdo, &store.sro, &store.meta] {
         let guard = map.read().map_err(|_| StoreError::LockPoisoned)?;
         for versions in guard.values() {
-            if let Some(latest) = versions.last() {
+            if let Some(latest) = versions.latest() {
                 push_unique(&mut objects, &mut seen, latest.clone());
             }
         }
@@ -518,9 +701,12 @@ fn export_all_objects(store: &MemoryStore, bundle_id: StixId) -> Result<Bundle, 
     Ok(Bundle::from_objects(bundle_id, objects))
 }
 
-fn upsert_tracked(store: &MemoryStore, obj: &StixObject) -> Result<UpsertOutcome, StoreError> {
+fn upsert_tracked(
+    store: &MemoryStore,
+    obj: &StixObject,
+) -> Result<(UpsertOutcome, bool), StoreError> {
     match obj {
-        StixObject::Sco(sco) => upsert_sco_tracked(store, sco),
+        StixObject::Sco(sco) => Ok((upsert_sco_tracked(store, sco)?, false)),
         _ => upsert_versioned_tracked(store, obj),
     }
 }
@@ -580,42 +766,17 @@ fn upsert_sco(store: &MemoryStore, sco: &ScoObject) -> Result<(), StoreError> {
 fn upsert_versioned_tracked(
     store: &MemoryStore,
     obj: &StixObject,
-) -> Result<UpsertOutcome, StoreError> {
+) -> Result<(UpsertOutcome, bool), StoreError> {
     let map = versioned_map(store, obj);
     let mut guard = map.write().map_err(|_| StoreError::LockPoisoned)?;
-    let key = obj.id().as_str().to_owned();
-    let entry = guard.entry(key).or_default();
-    if entry.is_empty() {
-        entry.push(obj.clone());
-        index_object(store, obj)?;
-        return Ok(UpsertOutcome::Added);
-    }
-    let Some(stamp) = version_stamp(obj) else {
-        if entry.last() == Some(obj) {
-            return Ok(UpsertOutcome::Deduplicated);
-        }
-        entry.push(obj.clone());
-        index_object(store, obj)?;
-        return Ok(UpsertOutcome::Updated);
-    };
-    if let Some(same) = entry
-        .iter()
-        .position(|stored| version_stamp(stored).as_ref() == Some(&stamp))
+    let entry = guard.entry(obj.id().as_str().to_owned()).or_default();
+    let (outcome, dropped) = entry.insert(obj);
+    if matches!(outcome, UpsertOutcome::Added | UpsertOutcome::Updated)
+        && let Some(latest) = entry.latest()
     {
-        if entry[same] == *obj {
-            return Ok(UpsertOutcome::Deduplicated);
-        }
-        entry[same] = obj.clone();
-    } else {
-        let at = entry.partition_point(|stored| {
-            version_stamp(stored).is_none_or(|stored_stamp| stored_stamp < stamp)
-        });
-        entry.insert(at, obj.clone());
-    }
-    if let Some(latest) = entry.last() {
         index_object(store, latest)?;
     }
-    Ok(UpsertOutcome::Updated)
+    Ok((outcome, dropped))
 }
 
 /// The `modified` time that tells versions of one id apart, read from the
@@ -641,7 +802,7 @@ fn upsert_versioned(store: &MemoryStore, obj: &StixObject) -> Result<(), StoreEr
 fn versioned_map<'a>(
     store: &'a MemoryStore,
     obj: &'a StixObject,
-) -> &'a RwLock<HashMap<String, Vec<StixObject>>> {
+) -> &'a RwLock<HashMap<String, Versions>> {
     match obj {
         StixObject::Sdo(_) => &store.sdo,
         StixObject::Sro(_) => &store.sro,
@@ -863,7 +1024,10 @@ mod query_paging {
 
     /// Every query result, computed by filtering, sorting, and paging every object.
     fn reference(objects: &[StixObject], q: &StixQuery) -> (Vec<String>, Option<usize>) {
-        let needle = q.text_search.as_deref().map(str::to_ascii_lowercase);
+        let needle = q
+            .text_search
+            .as_deref()
+            .map(|text| Needle::new(text, q.text_match));
         let mut ids: Vec<String> = objects
             .iter()
             .filter(|obj| {
@@ -876,9 +1040,14 @@ mod query_paging {
                     StixObject::Sco(sco) => StoredRef::Sco(sco),
                     other => StoredRef::Object(other),
                 };
-                query_matches(q, needle.as_deref(), view, || {
-                    Cow::Owned(object_search_text(obj))
-                })
+                query_matches(
+                    q,
+                    needle.as_ref(),
+                    view,
+                    || Cow::Owned(object_search_text(obj)),
+                    &mut QueryMeter::new(u64::MAX),
+                )
+                .expect("unlimited")
             })
             .map(|obj| obj.id().as_str().to_owned())
             .collect();
@@ -967,6 +1136,36 @@ mod query_paging {
             assert_eq!(ids, expected, "{q:?}");
             assert_eq!(page.next_cursor.map(|c| c.offset), next, "{q:?}");
         }
+    }
+
+    #[test]
+    fn query_past_its_step_limit_fails_and_releases_the_store() {
+        let (store, objects) = store(200);
+        let everything = StixQuery::new()
+            .text_search("10.0")
+            .text_match(TextMatch::Token);
+        let full = store.query(&everything).expect("default budget");
+        assert_eq!(full.objects.len(), objects.len());
+        for q in [
+            everything.clone().step_limit(50),
+            StixQuery::new().step_limit(50),
+            StixQuery::new()
+                .type_filter(vec![StixObjectKind::Sdo(SdoKind::Indicator)])
+                .step_limit(50),
+        ] {
+            assert_eq!(
+                store.query(&q),
+                Err(StoreError::Budget { max: 50 }),
+                "{q:?}"
+            );
+        }
+        store
+            .upsert(&indicator(9_999))
+            .expect("writers are not blocked");
+        assert_eq!(
+            store.query(&everything).expect("query").objects.len(),
+            objects.len() + 1
+        );
     }
 
     #[test]
@@ -1062,6 +1261,167 @@ mod fingerprint_reports {
                 .fingerprint_conflicts
                 .is_empty(),
             "the updated SCO no longer holds its old fingerprint"
+        );
+    }
+}
+
+#[cfg(test)]
+mod version_history {
+    use super::*;
+
+    fn version(n: usize) -> StixObject {
+        crate::parse_object(&format!(
+            r#"{{"type":"indicator","spec_version":"2.1","id":"indicator--00000000-0000-4000-8000-000000000001","created":"2024-01-01T00:00:00.000Z","modified":"2024-01-{:02}T{:02}:{:02}:{:02}.000Z","pattern":"[ipv4-addr:value = '10.0.0.1']","pattern_type":"stix","valid_from":"2024-01-01T00:00:00.000Z"}}"#,
+            n / 86_400 + 1,
+            n / 3_600 % 24,
+            n / 60 % 60,
+            n % 60
+        ))
+        .expect("version")
+    }
+
+    #[test]
+    fn versions_past_the_cap_drop_the_oldest() {
+        let store = MemoryStore::new();
+        let extra = 5;
+        let versions: Vec<StixObject> = (0..MAX_VERSIONS_PER_ID + extra).map(version).collect();
+        let report = store.import_objects(&versions).expect("import");
+        assert_eq!(report.objects_added, 1);
+        assert_eq!(report.objects_updated, MAX_VERSIONS_PER_ID + extra - 1);
+        assert_eq!(report.versions_dropped, extra);
+        let id = versions[0].id();
+        let kept = store.get_all_versions(id).expect("versions");
+        assert_eq!(kept.len(), MAX_VERSIONS_PER_ID);
+        assert_eq!(kept.first(), Some(&versions[extra]));
+        assert_eq!(store.get(id).expect("get").as_ref(), versions.last());
+
+        let report = store
+            .import_objects(std::slice::from_ref(&versions[0]))
+            .expect("an older version again");
+        assert_eq!(report.versions_dropped, 1);
+        assert_eq!(report.objects_updated, 0);
+        assert_eq!(
+            store.get_all_versions(id).expect("versions").first(),
+            Some(&versions[extra])
+        );
+    }
+
+    /// Storing a version costs the same however many versions the id has:
+    /// eight times the versions take well under the 64 times a scan of the
+    /// stored versions per insert would.
+    #[test]
+    fn storing_many_versions_is_near_linear() {
+        let time = |count: usize| {
+            let versions: Vec<StixObject> = (0..count).map(version).collect();
+            (0..3)
+                .map(|_| {
+                    let store = MemoryStore::new();
+                    let start = std::time::Instant::now();
+                    store.import_objects(&versions).expect("import");
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        };
+        let small = time(2_500);
+        let large = time(20_000);
+        assert!(
+            large < small * 24,
+            "{large:?} for 20,000 versions after {small:?} for 2,500"
+        );
+    }
+
+    #[test]
+    fn versions_without_a_modified_time_keep_their_arrival_order() {
+        let options = crate::model::ParseOptions::default().allow_custom(true);
+        let custom = |name: &str| {
+            crate::parse_object_with_extras_and_options(
+                &format!(
+                    r#"{{"type":"x-acme-widget","spec_version":"2.1","id":"x-acme-widget--1f9e8c11-73b7-4c39-8f55-4ab2e2a7f5a0","name":"{name}"}}"#
+                ),
+                &options,
+            )
+            .expect("custom object")
+            .0
+        };
+        let store = MemoryStore::new();
+        let report = store
+            .import_objects(&[custom("a"), custom("b"), custom("b"), custom("a")])
+            .expect("import");
+        assert_eq!(report.objects_deduplicated, 1);
+        assert_eq!(report.objects_updated, 2);
+        assert_eq!(
+            store.get_all_versions(custom("a").id()).expect("versions"),
+            vec![custom("b"), custom("a")],
+            "a version stored again becomes the newest instead of a second copy"
+        );
+        assert_eq!(store.get(custom("a").id()).expect("get"), Some(custom("a")));
+    }
+
+    /// Writing back every stored version, oldest first, leaves the history
+    /// as it was, with versions with and without a `modified` time.
+    #[test]
+    fn writing_back_every_version_keeps_the_history() {
+        let options = crate::model::ParseOptions::default().allow_custom(true);
+        let custom = |fields: &str| {
+            crate::parse_object_with_extras_and_options(
+                &format!(
+                    r#"{{"type":"x-acme-widget","spec_version":"2.1","id":"x-acme-widget--1f9e8c11-73b7-4c39-8f55-4ab2e2a7f5a0",{fields}}}"#
+                ),
+                &options,
+            )
+            .expect("custom object")
+            .0
+        };
+        let versions = [
+            custom(r#""name":"a""#),
+            custom(r#""name":"b","modified":"not a time""#),
+            custom(r#""name":"c","modified":"2024-01-02T00:00:00.000Z""#),
+            custom(r#""name":"d","modified":"2024-01-01T00:00:00.000Z""#),
+        ];
+        let store = MemoryStore::new();
+        store.import_objects(&versions).expect("import");
+        let id = versions[0].id();
+        let before = store.get_all_versions(id).expect("versions");
+        assert_eq!(before.len(), 4);
+        for _ in 0..2 {
+            store.import_objects(&before).expect("write back");
+            assert_eq!(store.get_all_versions(id).expect("versions"), before);
+        }
+    }
+
+    /// Storing distinct versions without a `modified` time does not compare
+    /// each with every stored one.
+    #[test]
+    fn storing_many_unstamped_versions_is_near_linear() {
+        let options = crate::model::ParseOptions::default().allow_custom(true);
+        let custom = |n: usize| {
+            crate::parse_object_with_extras_and_options(
+                &format!(
+                    r#"{{"type":"x-acme-widget","spec_version":"2.1","id":"x-acme-widget--1f9e8c11-73b7-4c39-8f55-4ab2e2a7f5a0","name":"widget {n:08}"}}"#
+                ),
+                &options,
+            )
+            .expect("custom object")
+            .0
+        };
+        let time = |count: usize| {
+            let versions: Vec<StixObject> = (0..count).map(custom).collect();
+            (0..3)
+                .map(|_| {
+                    let store = MemoryStore::new();
+                    let start = std::time::Instant::now();
+                    store.import_objects(&versions).expect("import");
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        };
+        let small = time(2_500);
+        let large = time(20_000);
+        assert!(
+            large < small * 24,
+            "{large:?} for 20,000 versions after {small:?} for 2,500"
         );
     }
 }

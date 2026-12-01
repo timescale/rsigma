@@ -86,7 +86,7 @@ pub(super) fn parse_filter_rule(
 
     let detection = parse_filter_detections(filter_mapping, array_matching)?;
     check_windash_budget(&detection)
-        .map_err(|e| SigmaParserError::InvalidDetection(format!("filter '{title}': {e}")))?;
+        .map_err(|e| SigmaParserError::WindashBudget(format!("filter '{title}': {e}")))?;
 
     let logsource = Some(parse_logsource(
         m.get(val_key("logsource"))

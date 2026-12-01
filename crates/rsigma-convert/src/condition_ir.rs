@@ -90,7 +90,10 @@ pub fn convert_ir_condition(
 pub(crate) fn ir_err(e: rsigma_ir::IrError) -> ConvertError {
     use rsigma_ir::IrError;
     match e {
-        IrError::InvalidModifiers(m) => ConvertError::UnsupportedModifier(m),
+        IrError::InvalidModifiers(m)
+        | IrError::Parser(rsigma_parser::SigmaParserError::WindashBudget(m)) => {
+            ConvertError::UnsupportedModifier(m)
+        }
         IrError::IncompatibleValue(m) | IrError::ExpectedNumeric(m) => {
             ConvertError::UnsupportedValue(m)
         }

@@ -1,0 +1,3 @@
+csh
+-f${detection.fields.x}
+script

@@ -1,0 +1,1 @@
+[mutex:name MATCHES '(?i)\\bna\\w+ve\\b']

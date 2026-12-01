@@ -5,8 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use rsigma_eval::{Engine, JsonEvent, parse_pipeline};
-use rsigma_parser::{SigmaString, SigmaValue, parse_sigma_yaml};
+use rsigma_eval::{Engine, EvalError, JsonEvent, parse_pipeline};
+use rsigma_parser::{SigmaParserError, SigmaString, SigmaValue, parse_sigma_yaml};
 use serde_json::json;
 
 fn dashed(dashes: usize, wildcard: bool) -> String {
@@ -52,8 +52,13 @@ fn rule_over_the_budget_is_rejected_naming_the_rule() {
             .collect();
 
         let start = Instant::now();
-        let error = Engine::new().add_rule(rule).unwrap_err().to_string();
+        let error = Engine::new().add_rule(rule).unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(error, EvalError::Parser(SigmaParserError::WindashBudget(_))),
+            "{error:?}"
+        );
+        let error = error.to_string();
         assert!(error.contains("rule 'Windash Rule'"), "{error}");
         assert!(error.contains("4096"), "{error}");
     }
@@ -88,7 +93,12 @@ detection:
         "the source rule is fine"
     );
     let mut engine = Engine::new_with_pipeline(pipeline);
-    let error = engine.add_collection(&collection).unwrap_err().to_string();
+    let error = engine.add_collection(&collection).unwrap_err();
+    assert!(
+        matches!(error, EvalError::Parser(SigmaParserError::WindashBudget(_))),
+        "{error:?}"
+    );
+    let error = error.to_string();
     assert!(error.contains("rule 'Pipeline Windash'"), "{error}");
 }
 

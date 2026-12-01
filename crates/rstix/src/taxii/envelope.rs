@@ -87,6 +87,17 @@ impl RawEnvelope {
 /// wrapped in [`TaxiiError::StixParseError`]. JSON that is not an object fails as
 /// [`TaxiiError::MalformedResponse`].
 pub fn parse_envelope(bytes: &[u8], opts: &ParseOptions) -> Result<TaxiiEnvelope, TaxiiError> {
+    parse_envelope_page(bytes, opts, None)
+}
+
+/// [`parse_envelope`] for a response to a request that asked for at most
+/// `limit` objects: a page with more than twice that many is refused before
+/// its objects are parsed.
+pub(crate) fn parse_envelope_page(
+    bytes: &[u8],
+    opts: &ParseOptions,
+    limit: Option<usize>,
+) -> Result<TaxiiEnvelope, TaxiiError> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|err| TaxiiError::MalformedResponse {
             reason: err.to_string(),
@@ -97,6 +108,14 @@ pub fn parse_envelope(bytes: &[u8], opts: &ParseOptions) -> Result<TaxiiEnvelope
         .and_then(serde_json::Value::as_array)
         .map(Vec::len)
         .unwrap_or(0);
+    if let Some(limit) = limit
+        && object_count > limit.saturating_mul(2)
+    {
+        return Err(TaxiiError::OversizedPage {
+            count: object_count,
+            limit,
+        });
+    }
     if object_count > opts.max_object_count {
         return Err(crate::ParseError::ObjectLimitExceeded {
             count: object_count,
@@ -208,6 +227,33 @@ pub struct ManifestResponse {
 mod tests {
     use super::*;
     use crate::ParseError;
+
+    #[test]
+    fn page_with_more_than_twice_the_requested_limit_is_refused() {
+        let body = |count: usize| {
+            format!(
+                r#"{{"more":false,"objects":[{}]}}"#,
+                vec!["{}"; count].join(",")
+            )
+        };
+        let err =
+            parse_envelope_page(body(5).as_bytes(), &ParseOptions::default(), Some(2)).unwrap_err();
+        assert!(
+            matches!(err, TaxiiError::OversizedPage { count: 5, limit: 2 }),
+            "{err:?}"
+        );
+        assert!(
+            !matches!(
+                parse_envelope_page(body(4).as_bytes(), &ParseOptions::default(), Some(2)),
+                Err(TaxiiError::OversizedPage { .. })
+            ),
+            "twice the limit is tolerated"
+        );
+        assert!(!matches!(
+            parse_envelope_page(body(5).as_bytes(), &ParseOptions::default(), None),
+            Err(TaxiiError::OversizedPage { .. })
+        ));
+    }
 
     fn limited(max_objects: usize, max_depth: usize, max_string: usize) -> ParseOptions {
         ParseOptions {

@@ -20,14 +20,10 @@ use crate::pattern::error::PatternMatchError;
 use crate::pattern::lexer::MAX_OBSERVATIONS;
 use crate::pattern::normalize;
 use crate::pattern::path::{self, FieldValue};
-use crate::pattern::security::{RegexCache, ScanMeter, Steps};
+use crate::pattern::security::{self, ScanMeter, Steps};
 
 /// Evaluate a parsed pattern against timestamped observations.
-pub fn evaluate(
-    ast: &PatternAst,
-    regexes: &RegexCache,
-    ctx: &ObservationContext<'_>,
-) -> Result<bool, PatternMatchError> {
+pub fn evaluate(ast: &PatternAst, ctx: &ObservationContext<'_>) -> Result<bool, PatternMatchError> {
     if ctx.observations.is_empty() {
         if requires_timestamps(ast) {
             return Err(PatternMatchError::MissingTimestamp);
@@ -36,23 +32,18 @@ pub fn evaluate(
     }
     ensure_observation_count(ctx)?;
     ensure_observation_timestamps(ast, ctx)?;
-    let mut evaluator = Evaluator::new(ast, regexes, ctx, Steps::new());
+    let mut evaluator = Evaluator::new(ast, ctx, Steps::new());
     evaluator.eval_node(0)
 }
 
 /// Evaluate a single observation expression against one SCO (Level 1 shortcut).
-pub fn matches_single(
-    ast: &PatternAst,
-    regexes: &RegexCache,
-    sco: &ScoObject,
-) -> Result<bool, PatternMatchError> {
-    matches_single_with_bundle(ast, regexes, sco, None)
+pub fn matches_single(ast: &PatternAst, sco: &ScoObject) -> Result<bool, PatternMatchError> {
+    matches_single_with_bundle(ast, sco, None)
 }
 
 /// Level 1 shortcut with optional bundle for `_ref` dereference.
 pub fn matches_single_with_bundle(
     ast: &PatternAst,
-    regexes: &RegexCache,
     sco: &ScoObject,
     bundle: Option<&Bundle>,
 ) -> Result<bool, PatternMatchError> {
@@ -61,7 +52,6 @@ pub fn matches_single_with_bundle(
     };
     let mut leaf = Leaf {
         bundle,
-        regexes,
         steps: Steps::new(),
     };
     leaf.observation_matches(obs, sco)
@@ -182,7 +172,7 @@ const YES: u8 = 2;
 struct Evaluator<'p, 'c, 'a> {
     nodes: Vec<Node<'p>>,
     ctx: &'c ObservationContext<'a>,
-    leaf: Leaf<'a, 'p>,
+    leaf: Leaf<'a>,
     /// Per node and observation index: whether the node matches there.
     cells: Vec<Vec<u8>>,
     /// Per observation node and index: whether the bracketed expression
@@ -193,12 +183,7 @@ struct Evaluator<'p, 'c, 'a> {
 }
 
 impl<'p, 'c, 'a> Evaluator<'p, 'c, 'a> {
-    fn new(
-        ast: &'p PatternAst,
-        regexes: &'p RegexCache,
-        ctx: &'c ObservationContext<'a>,
-        steps: Steps,
-    ) -> Self {
+    fn new(ast: &'p PatternAst, ctx: &'c ObservationContext<'a>, steps: Steps) -> Self {
         let mut nodes = Vec::new();
         flatten(ast, None, None, &mut nodes);
         let count = ctx.observations.len();
@@ -210,7 +195,6 @@ impl<'p, 'c, 'a> Evaluator<'p, 'c, 'a> {
             ctx,
             leaf: Leaf {
                 bundle: ctx.bundle,
-                regexes,
                 steps,
             },
             cells,
@@ -622,13 +606,12 @@ fn duration_seconds(duration: &Duration) -> f64 {
 }
 
 /// Matches one bracketed observation expression against one SCO.
-struct Leaf<'a, 'p> {
+struct Leaf<'a> {
     bundle: Option<&'a Bundle>,
-    regexes: &'p RegexCache,
     steps: Steps,
 }
 
-impl Leaf<'_, '_> {
+impl Leaf<'_> {
     fn observation_matches(
         &mut self,
         obs: &ObservationExpr,
@@ -719,17 +702,13 @@ impl Leaf<'_, '_> {
             },
             ComparisonOp::Matches => match (left, right) {
                 (FieldValue::Str(s), PatternConstant::String(re)) => {
-                    let cached = self.regexes.get(re, &mut self.steps)?;
-                    self.steps
-                        .spend_scan(s.len().saturating_mul(cached.weight))?;
-                    cached.regex.is_match(&normalize::nfc(s))
+                    let regex = security::matches_regex(re, &mut self.steps)?;
+                    regex.is_match(&normalize::nfc(s), &mut self.steps)?
                 }
                 (FieldValue::Bytes(b), PatternConstant::String(re)) => {
-                    let cached = self.regexes.get(re, &mut self.steps)?;
-                    self.steps
-                        .spend_scan(b.len().saturating_mul(cached.weight))?;
+                    let regex = security::matches_regex(re, &mut self.steps)?;
                     let haystack: String = b.iter().map(|&b| b as char).collect();
-                    cached.regex.is_match(&haystack)
+                    regex.is_match(&haystack, &mut self.steps)?
                 }
                 _ => false,
             },
@@ -1351,8 +1330,7 @@ mod work {
             })
             .collect();
         let ctx = ObservationContext::from_scos(&observations);
-        let regexes = RegexCache::default();
-        let mut evaluator = Evaluator::new(pattern.ast(), &regexes, &ctx, Steps::new());
+        let mut evaluator = Evaluator::new(pattern.ast(), &ctx, Steps::new());
         let matched = evaluator.eval_node(0).expect("eval");
         let leaves = evaluator
             .leaves
@@ -1381,11 +1359,13 @@ mod work {
     }
 
     #[test]
-    fn matches_regex_is_compiled_once_per_pattern() {
-        let pattern = Pattern::parse(
-            "[ipv4-addr:value MATCHES '^198\\\\.51\\\\.'] AND [ipv4-addr:value MATCHES '^198\\\\.51\\\\.']",
-        )
-        .expect("pattern");
+    fn matches_regex_is_compiled_once_for_every_pattern_using_it() {
+        let regex = format!("^198\\\\.51\\\\.(?:{})?", uuid::Uuid::new_v4().simple());
+        let source =
+            format!("[ipv4-addr:value MATCHES '{regex}'] AND [ipv4-addr:value MATCHES '{regex}']");
+        let pattern = Pattern::parse(&source).expect("pattern");
+        let other = Pattern::parse(&source).expect("same pattern parsed again");
+        let before = security::compiles_on_this_thread();
         let scos: Vec<ScoObject> = (0..32).map(ipv4).collect();
         let at = StixTimestamp::parse("2024-01-01T00:00:00.000Z").expect("ts");
         let observations: Vec<TimestampedObservation<'_>> = scos
@@ -1399,8 +1379,60 @@ mod work {
         for _ in 0..3 {
             assert!(pattern.evaluate(&ctx).expect("eval"));
             assert!(pattern.matches_single(&scos[0]).is_err());
+            assert!(other.evaluate(&ctx).expect("eval"));
         }
-        assert_eq!(pattern.regexes.compiles(), 1);
+        assert_eq!(security::compiles_on_this_thread() - before, 1);
+    }
+
+    /// Steps one evaluation of `pattern` over mutexes named `names` spends.
+    fn matches_steps(pattern: &Pattern, names: &[String]) -> u64 {
+        let scos: Vec<ScoObject> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                ScoObject::parse_str(
+                    &serde_json::json!({
+                        "type": "mutex",
+                        "spec_version": "2.1",
+                        "id": format!("mutex--00000000-0000-4000-8000-{n:012x}"),
+                        "name": name,
+                    })
+                    .to_string(),
+                )
+                .expect("mutex")
+            })
+            .collect();
+        let observations: Vec<TimestampedObservation<'_>> = scos
+            .iter()
+            .map(|sco| TimestampedObservation { sco, at: None })
+            .collect();
+        let ctx = ObservationContext::from_scos(&observations);
+        let mut evaluator = Evaluator::new(pattern.ast(), &ctx, Steps::new());
+        evaluator.eval_node(0).expect("eval");
+        evaluator.leaf.steps.used()
+    }
+
+    #[test]
+    fn repeated_matches_evaluations_charge_the_same_steps() {
+        let id = uuid::Uuid::new_v4().simple();
+        let pattern = Pattern::parse(&format!(
+            "[mutex:name MATCHES '(?i)\\\\b(?:iex|invoke-expression){id}\\\\b'] OR [mutex:name MATCHES '^[a-z]{{12,32}}\\\\.{id}$']"
+        ))
+        .expect("pattern");
+        let names: Vec<String> = (0..32)
+            .map(|n| format!("cmd /c payload{n}.exe --run {} Grüße", "x".repeat(n * 97)))
+            .collect();
+        let compiling = matches_steps(&pattern, &names);
+        let first = matches_steps(&pattern, &names);
+        assert!(compiling > first, "only the first evaluation compiles");
+        for _ in 0..3 {
+            assert_eq!(matches_steps(&pattern, &names), first);
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(matches_steps(&pattern, &names), first));
+            }
+        });
     }
 
     #[test]
@@ -1416,8 +1448,7 @@ mod work {
             })
             .collect();
         let ctx = ObservationContext::from_scos(&observations);
-        let regexes = RegexCache::default();
-        let mut evaluator = Evaluator::new(pattern.ast(), &regexes, &ctx, Steps::with_limit(20));
+        let mut evaluator = Evaluator::new(pattern.ast(), &ctx, Steps::with_limit(20));
         assert_eq!(
             evaluator.eval_node(0),
             Err(PatternMatchError::StepLimitExceeded { max: 20 })

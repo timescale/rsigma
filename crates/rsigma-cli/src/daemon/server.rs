@@ -6593,7 +6593,8 @@ enum OtlpDecompressError {
     Io(std::io::Error),
 }
 
-/// Warn about each STIX store file a load left out.
+/// Warn about each STIX store file a load left out, the versions it dropped,
+/// and the marking definitions it kept over differing entries.
 #[cfg(feature = "stix-enrich")]
 fn warn_skipped_stix_files(report: &rstix::store::LoadReport) {
     for skipped in &report.skipped {
@@ -6601,6 +6602,19 @@ fn warn_skipped_stix_files(report: &rstix::store::LoadReport) {
             path = %skipped.path.display(),
             reason = %skipped.reason,
             "Skipped unreadable STIX store file"
+        );
+    }
+    if report.versions_dropped > 0 {
+        tracing::warn!(
+            dropped = report.versions_dropped,
+            max_per_object = rstix::store::MAX_VERSIONS_PER_ID,
+            "Left out STIX object versions past the per-object limit"
+        );
+    }
+    for id in &report.marking_conflicts {
+        tracing::warn!(
+            id = %id,
+            "Kept the first STIX marking definition of a store file with differing entries"
         );
     }
 }

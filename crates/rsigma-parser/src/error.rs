@@ -61,6 +61,11 @@ pub enum SigmaParserError {
     #[error("Invalid detection: {0}")]
     InvalidDetection(String),
 
+    /// The `|windash` variants of a rule or filter exceed the expansion
+    /// budget (see [`check_windash_budget`](crate::validate::check_windash_budget)).
+    #[error("Invalid detection: {0}")]
+    WindashBudget(String),
+
     #[error("Invalid correlation rule: {0}")]
     InvalidCorrelation(String),
 
@@ -98,6 +103,7 @@ pub enum SigmaParserErrorKind {
     InvalidRule,
     MissingField,
     InvalidDetection,
+    WindashBudget,
     InvalidCorrelation,
     InvalidTimespan,
     InvalidValue,
@@ -130,6 +136,7 @@ impl SigmaParserError {
             SigmaParserError::InvalidRule(_) => K::InvalidRule,
             SigmaParserError::MissingField(_) => K::MissingField,
             SigmaParserError::InvalidDetection(_) => K::InvalidDetection,
+            SigmaParserError::WindashBudget(_) => K::WindashBudget,
             SigmaParserError::InvalidCorrelation(_) => K::InvalidCorrelation,
             SigmaParserError::InvalidTimespan(_) => K::InvalidTimespan,
             SigmaParserError::InvalidValue(_) => K::InvalidValue,

@@ -1,5 +1,6 @@
 //! Filesystem-backed STIX object store.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,12 @@ use super::memory::MemoryStore;
 use super::{ImportReport, QueryResult, StixQuery, StixStore};
 
 const OBJECTS_DIR: &str = "objects";
+
+#[cfg(test)]
+thread_local! {
+    /// Object files [`FsStore`] wrote on this thread.
+    static FILE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// On-disk envelope for a stored object id.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -37,6 +44,12 @@ pub struct LoadReport {
     /// Object versions loaded. Entries of one file that share a `modified`
     /// time are one version, and the last of them is kept.
     pub versions_loaded: usize,
+    /// Versions left out because their file held more than
+    /// [`MAX_VERSIONS_PER_ID`](super::MAX_VERSIONS_PER_ID); the oldest go.
+    pub versions_dropped: usize,
+    /// Ids of marking definitions whose file held differing entries. The
+    /// first entry is loaded; marking definitions are never versioned.
+    pub marking_conflicts: Vec<StixId>,
     /// Files left out, in file-name order. The other files still load.
     pub skipped: Vec<SkippedFile>,
 }
@@ -153,11 +166,11 @@ impl FsStore {
         for path in paths {
             match read_object_file(&path, parse_options) {
                 Ok(objects) => {
-                    for object in &objects {
-                        memory.upsert(object)?;
-                    }
+                    let imported = memory.import_objects(&objects)?;
+                    report.versions_dropped += imported.versions_dropped;
+                    report.marking_conflicts.extend(imported.marking_conflicts);
                     if let Some(object) = objects.first() {
-                        report.versions_loaded += memory.get_all_versions(object.id())?.len();
+                        report.versions_loaded += memory.version_count(object.id())?;
                     }
                 }
                 Err(reason) => report.skipped.push(SkippedFile { path, reason }),
@@ -208,6 +221,22 @@ impl FsStore {
             file.sync_all().map_err(|err| StoreError::io(&tmp, err))?;
         }
         fs::rename(&tmp, &path).map_err(|err| StoreError::io(&path, err))?;
+        #[cfg(test)]
+        FILE_WRITES.with(|count| count.set(count.get() + 1));
+        Ok(())
+    }
+
+    /// Write the file of each id in `ids` once, however often it repeats.
+    fn persist_objects<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a StixId>,
+    ) -> Result<(), StoreError> {
+        let mut written = HashSet::new();
+        for id in ids {
+            if written.insert(id.as_str()) {
+                self.persist_object(id)?;
+            }
+        }
         Ok(())
     }
 
@@ -277,9 +306,7 @@ impl StixStore for FsStore {
                 .collect::<Vec<_>>(),
         )?;
         let report = self.memory.import_bundle(bundle)?;
-        for object in bundle.objects() {
-            self.persist_object(object.id())?;
-        }
+        self.persist_objects(bundle.objects().iter().map(StixObject::id))?;
         Ok(report)
     }
 
@@ -289,9 +316,7 @@ impl StixStore for FsStore {
         }
         self.check_reloadable(&objects.iter().collect::<Vec<_>>())?;
         let report = self.memory.import_objects(objects)?;
-        for object in objects {
-            self.persist_object(object.id())?;
-        }
+        self.persist_objects(objects.iter().map(StixObject::id))?;
         Ok(report)
     }
 
@@ -604,6 +629,79 @@ mod open {
         assert_eq!(
             FsStore::open(&root).unwrap().load_report(),
             store.load_report()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn indicator_version(n: usize) -> StixObject {
+        crate::parse_object(&format!(
+            r#"{{"type":"indicator","spec_version":"2.1","id":"indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f","created":"2016-05-12T08:17:27.000Z","modified":"2017-01-01T00:{:02}:{:02}.000Z","name":"v{n}","pattern":"[ipv4-addr:value = '198.51.100.8']","pattern_type":"stix","valid_from":"2016-05-12T08:17:27.000Z"}}"#,
+            n / 60,
+            n % 60
+        ))
+        .expect("indicator version")
+    }
+
+    fn writes() -> usize {
+        FILE_WRITES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn k_versions_of_one_id_in_a_batch_write_its_file_once() {
+        let root = temp_root();
+        let store = FsStore::open(&root).expect("open");
+        let versions: Vec<StixObject> = (0..200).map(indicator_version).collect();
+        let mut batch = versions.clone();
+        batch.extend(sco_bundle().objects().iter().cloned());
+
+        let before = writes();
+        let report = store.import_objects(&batch).expect("import");
+        assert_eq!(writes() - before, 2, "one write per id");
+        assert_eq!(report.objects_added, 2);
+        assert_eq!(report.objects_updated, 199);
+
+        let before = writes();
+        store
+            .import_bundle(&Bundle::from_objects(
+                StixId::parse("bundle--3ffc2b14-1f2c-4a47-9b5b-0c7c3d1e2f10").unwrap(),
+                versions.iter().rev().cloned().collect(),
+            ))
+            .expect("import bundle");
+        assert_eq!(writes() - before, 1);
+
+        let reopened = FsStore::open(&root).expect("reopen");
+        assert_eq!(reopened.load_report().versions_loaded, 201);
+        assert_eq!(
+            reopened.get(versions[0].id()).unwrap(),
+            Some(versions[199].clone())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_with_more_versions_than_the_cap_loads_the_newest() {
+        let root = temp_root();
+        let objects = root.join(OBJECTS_DIR);
+        fs::create_dir_all(&objects).unwrap();
+        let count = crate::store::MAX_VERSIONS_PER_ID + 25;
+        let versions: Vec<serde_json::Value> = (0..count)
+            .map(|n| serde_json::to_value(indicator_version(n)).unwrap())
+            .collect();
+        fs::write(
+            objects.join("indicator__8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f.json"),
+            serde_json::to_vec(&StoredEnvelope { versions }).unwrap(),
+        )
+        .unwrap();
+
+        let store = FsStore::open(&root).expect("open");
+        let report = store.load_report();
+        assert_eq!(report.versions_loaded, crate::store::MAX_VERSIONS_PER_ID);
+        assert_eq!(report.versions_dropped, 25);
+        let id = indicator_version(0).id().clone();
+        assert_eq!(store.get(&id).unwrap(), Some(indicator_version(count - 1)));
+        assert_eq!(
+            store.get_all_versions(&id).unwrap().first(),
+            Some(&indicator_version(25))
         );
         let _ = fs::remove_dir_all(&root);
     }

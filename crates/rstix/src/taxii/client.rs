@@ -557,7 +557,7 @@ impl TaxiiClient {
         let envelope = self
             .inner
             .http
-            .decode_envelope(std::mem::take(&mut response.body))
+            .decode_envelope(std::mem::take(&mut response.body), None)
             .await?;
         Ok(TaxiiPaged::new(envelope, &response))
     }
@@ -582,7 +582,7 @@ impl TaxiiClient {
         let envelope = self
             .inner
             .http
-            .decode_envelope(std::mem::take(&mut response.body))
+            .decode_envelope(std::mem::take(&mut response.body), None)
             .await?;
         Ok(TaxiiPaged::new(envelope, &response))
     }
@@ -667,6 +667,7 @@ impl TaxiiClient {
                     collection_id,
                     &pagination.filter,
                     pagination.server_cursor,
+                    false,
                 )
                 .await
             {
@@ -737,6 +738,7 @@ impl TaxiiClient {
                                 &collection_id,
                                 &pagination.filter,
                                 pagination.server_cursor,
+                                false,
                             )
                             .await
                         {
@@ -1118,12 +1120,15 @@ impl TaxiiClient {
         ))
     }
 
+    /// One objects page. With `refuse_oversized`, a page holding more than
+    /// twice `filter.limit` objects is [`TaxiiError::OversizedPage`].
     pub(crate) async fn fetch_objects_page(
         &self,
         api_root_url: &str,
         collection_id: &str,
         filter: &TaxiiFilter,
         server_cursor: bool,
+        refuse_oversized: bool,
     ) -> Result<(TaxiiEnvelope, super::request::TaxiiResponse), TaxiiError> {
         if self.inner.preflight == PreflightPolicy::Enabled {
             let collection = self.collection(api_root_url, collection_id).await?;
@@ -1142,7 +1147,10 @@ impl TaxiiClient {
         let envelope = self
             .inner
             .http
-            .decode_envelope(std::mem::take(&mut response.body))
+            .decode_envelope(
+                std::mem::take(&mut response.body),
+                filter.limit.filter(|_| refuse_oversized),
+            )
             .await?;
         Ok((envelope, response))
     }
@@ -1172,7 +1180,7 @@ impl TaxiiClient {
         let envelope = self
             .inner
             .http
-            .decode_envelope(std::mem::take(&mut response.body))
+            .decode_envelope(std::mem::take(&mut response.body), None)
             .await?;
         Ok((envelope, response))
     }
@@ -1378,7 +1386,7 @@ mod tests {
         let err = client_with_timeout(Duration::ZERO)
             .inner
             .http
-            .decode_envelope(body.clone())
+            .decode_envelope(body.clone(), None)
             .await
             .expect_err("no time left");
         assert!(
@@ -1391,7 +1399,7 @@ mod tests {
         let envelope = client_with_timeout(DEFAULT_TIMEOUT)
             .inner
             .http
-            .decode_envelope(body)
+            .decode_envelope(body, None)
             .await
             .expect("parses");
         assert_eq!(envelope.objects.len(), 1);

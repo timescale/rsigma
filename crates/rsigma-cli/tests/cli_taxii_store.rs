@@ -349,3 +349,66 @@ fn store_keeps_custom_and_extension_properties() {
         assert_eq!(serde_json::to_value(&stored).unwrap(), wire, "{id}");
     }
 }
+
+fn write_marking_bundle(dir: &Path, name: &str, statement: &str) -> String {
+    let path = dir.join(name);
+    fs::write(
+        &path,
+        serde_json::json!({
+            "type": "bundle",
+            "id": "bundle--22222222-2222-4222-8222-222222222222",
+            "objects": [{
+                "type": "marking-definition",
+                "spec_version": "2.1",
+                "id": "marking-definition--3c3a0a9e-4a0d-4d8e-9a5e-7b1f6a2c9d10",
+                "created": "2024-01-01T00:00:00.000Z",
+                "definition_type": "statement",
+                "definition": { "statement": statement }
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_differing_marking_definition_is_reported_and_not_stored() {
+    let dir = tempdir().expect("tempdir");
+    let store = dir.path().join("store");
+    let restrictive = write_marking_bundle(dir.path(), "restrictive.json", "internal only");
+    let permissive = write_marking_bundle(dir.path(), "permissive.json", "share freely");
+    let import = |bundle: &str| {
+        rsigma()
+            .args([
+                "taxii",
+                "store",
+                "--bundle",
+                bundle,
+                "--store",
+                store.to_str().unwrap(),
+                "--output-format",
+                "json",
+            ])
+            .assert()
+            .success()
+    };
+    import(&restrictive).stdout(predicate::str::contains("\"marking_conflicts\":0"));
+    import(&permissive)
+        .stdout(predicate::str::contains("\"marking_conflicts\":1"))
+        .stderr(predicate::str::contains(
+            "warning: kept the stored marking definition marking-definition--3c3a0a9e-4a0d-4d8e-9a5e-7b1f6a2c9d10",
+        ));
+
+    let reopened = FsStore::open(&store).expect("reopen store");
+    let stored = reopened
+        .get(&StixId::parse("marking-definition--3c3a0a9e-4a0d-4d8e-9a5e-7b1f6a2c9d10").unwrap())
+        .expect("get")
+        .expect("marking definition");
+    assert!(
+        serde_json::to_string(&stored)
+            .unwrap()
+            .contains("internal only"),
+        "{stored:?}"
+    );
+}
