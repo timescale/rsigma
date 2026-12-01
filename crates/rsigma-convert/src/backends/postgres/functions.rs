@@ -44,7 +44,7 @@ const HELPERS_STATE: &str = "_postgres_helpers";
 const REFS_STATE: &str = "_postgres_helper_refs";
 
 /// The longest identifier PostgreSQL keeps; longer names are truncated.
-const MAX_IDENTIFIER_BYTES: usize = 63;
+pub(super) const MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// The column of a `to_jsonb("col")` expression.
 fn column_of(expr: &str) -> Option<&str> {

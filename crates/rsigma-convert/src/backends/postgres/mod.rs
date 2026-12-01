@@ -26,7 +26,9 @@ use rsigma_ir::{
     NumericLiteral,
 };
 use rsigma_parser::*;
+use sha2::{Digest, Sha256};
 
+use functions::MAX_IDENTIFIER_BYTES;
 use jsonb::{ELEMENT_SELF, FieldOp};
 use values::{MatchParts, NumOp, Source, ValueMatcher};
 
@@ -953,7 +955,7 @@ impl Backend for PostgresBackend {
         state.set_state(ROW_RELATION_STATE.to_string(), table.into());
         state.set_state(
             functions::VIEW_NAME_STATE.to_string(),
-            view_name(rule).into(),
+            view_name(rule, 0).into(),
         );
         state.set_state(
             functions::RULE_KEY_STATE.to_string(),
@@ -1295,7 +1297,7 @@ impl Backend for PostgresBackend {
         &self,
         rule: &SigmaRule,
         query: String,
-        _index: usize,
+        index: usize,
         state: &ConversionState,
         output_format: &str,
     ) -> Result<String> {
@@ -1303,7 +1305,7 @@ impl Backend for PostgresBackend {
             "default" | "timescaledb" => Ok(query),
             "view" => Ok(format!(
                 "CREATE OR REPLACE VIEW {} AS {query}",
-                view_name(rule)
+                view_name(rule, index)
             )),
             "continuous_aggregate" => {
                 let mut statements = functions::helper_definitions(state);
@@ -1311,7 +1313,7 @@ impl Backend for PostgresBackend {
                     "CREATE MATERIALIZED VIEW {} \
                      WITH (timescaledb.continuous) AS {query} \
                      WITH NO DATA",
-                    view_name(rule)
+                    view_name(rule, index)
                 ));
                 Ok(statements.join(";\n\n"))
             }
@@ -1383,9 +1385,12 @@ impl Backend for PostgresBackend {
     }
 }
 
-/// The name of a rule's view: `sigma_` and the rule ID (or title) with
-/// every character other than an ASCII letter, digit, or `_` dropped.
-fn view_name(rule: &SigmaRule) -> String {
+/// The name of the view for condition `index` of a rule: `sigma_` and the
+/// rule ID (or title) with every character other than an ASCII letter,
+/// digit, or `_` dropped, and `_<index>` after the first condition. A name
+/// longer than PostgreSQL keeps, which it would truncate into another
+/// rule's, keeps its first bytes and ends in a hash of the whole name.
+fn view_name(rule: &SigmaRule, index: usize) -> String {
     let raw = match &rule.id {
         Some(id) => id.replace('-', "_"),
         None => rule.title.to_lowercase().replace([' ', '-'], "_"),
@@ -1394,11 +1399,24 @@ fn view_name(rule: &SigmaRule) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if sanitized.is_empty() {
+    let mut name = if sanitized.is_empty() {
         "sigma_rule".to_string()
     } else {
         format!("sigma_{sanitized}")
+    };
+    if index > 0 {
+        name.push_str(&format!("_{index}"));
     }
+    if name.len() > MAX_IDENTIFIER_BYTES {
+        let hash: String = Sha256::digest(name.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        name.truncate(MAX_IDENTIFIER_BYTES - hash.len() - 1);
+        name.push('_');
+        name.push_str(&hash);
+    }
+    name
 }
 
 /// A dotted-quad IPv4 address with octets from 0 to 255 and no leading zeros.

@@ -3830,6 +3830,74 @@ fn long_titles_shared_prefix() {
     assert_distinct_helpers(&queries, 2);
 }
 
+/// The names of the views `queries` create.
+fn view_names(queries: &[String]) -> Vec<String> {
+    queries
+        .iter()
+        .flat_map(|q| q.split(";\n\n"))
+        .filter_map(|s| {
+            let rest = s
+                .strip_prefix("CREATE OR REPLACE VIEW ")
+                .or_else(|| s.strip_prefix("CREATE MATERIALIZED VIEW "))?;
+            Some(rest.split_once(' ')?.0.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn each_condition_of_a_rule_gets_its_own_view() {
+    let rule = "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b1\nlogsource: {category: test}\n\
+                detection:\n  one:\n    A: x\n  two:\n    B: y\n  condition:\n    - one\n    - two\n";
+    for format in ["view", "continuous_aggregate"] {
+        let queries = convert_format(rule, &backend_with(&[]), format);
+        assert_eq!(
+            view_names(&queries),
+            [
+                "sigma_6f1e2c3d_0000_4000_8000_0000000000b1",
+                "sigma_6f1e2c3d_0000_4000_8000_0000000000b1_1"
+            ],
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn long_view_names_stay_distinct_within_the_identifier_limit() {
+    let long = "x".repeat(70);
+    let names: Vec<String> = ["1", "2"]
+        .iter()
+        .flat_map(|end| {
+            view_names(&convert_format(
+                &format!(
+                    "title: {long}{end}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n"
+                ),
+                &backend_with(&[]),
+                "view",
+            ))
+        })
+        .collect();
+    assert_ne!(names[0], names[1]);
+    for name in &names {
+        assert_eq!(name.len(), 63, "{name}");
+        assert!(
+            name.starts_with(&format!("sigma_{}", &long[..40])),
+            "{name}"
+        );
+    }
+    // A name within the limit is kept as it was.
+    assert_eq!(
+        view_names(&convert_format(
+            &format!(
+                "title: {}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n",
+                "y".repeat(57)
+            ),
+            &backend_with(&[]),
+            "view",
+        )),
+        [format!("sigma_{}", "y".repeat(57))]
+    );
+}
+
 #[test]
 fn helper_names_embed_their_definition() {
     let rule = "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b0\nlogsource: {category: test}\n\
