@@ -222,6 +222,9 @@ pub trait MetricsHook: Send + Sync {
     /// An entity-graph guard suppressed a join. `guard` is `stop_value` or
     /// `cardinality_ceiling`.
     fn on_alert_pipeline_overmerge(&self, _guard: &str) {}
+    /// A result's identity read an enrichment field whose enricher was
+    /// skipped or shed for it. `stage` is `dedup`, `group`, or `risk`.
+    fn on_alert_identity_incomplete(&self, _stage: &str) {}
 
     /// A result was muted by an active silence.
     fn on_alert_pipeline_silenced(&self) {}
@@ -325,4 +328,34 @@ impl MetricsHook for NoopMetrics {
     fn on_output_queue_depth_change(&self, _delta: i64) {}
     fn observe_pipeline_latency(&self, _seconds: f64) {}
     fn set_correlation_state_entries(&self, _count: u64) {}
+}
+
+/// Counts [`MetricsHook::on_alert_identity_incomplete`] calls by stage.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct IncompleteIdentities(std::sync::Mutex<std::collections::HashMap<String, u64>>);
+
+#[cfg(test)]
+impl IncompleteIdentities {
+    pub(crate) fn count(&self, stage: &str) -> u64 {
+        self.0.lock().unwrap().get(stage).copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+impl MetricsHook for IncompleteIdentities {
+    fn on_parse_error(&self) {}
+    fn on_events_processed(&self, _count: u64) {}
+    fn on_detection_matches(&self, _count: u64) {}
+    fn on_correlation_matches(&self, _count: u64) {}
+    fn observe_processing_latency(&self, _seconds: f64) {}
+    fn on_input_queue_depth_change(&self, _delta: i64) {}
+    fn on_back_pressure(&self) {}
+    fn observe_batch_size(&self, _size: u64) {}
+    fn on_output_queue_depth_change(&self, _delta: i64) {}
+    fn observe_pipeline_latency(&self, _seconds: f64) {}
+    fn set_correlation_state_entries(&self, _count: u64) {}
+    fn on_alert_identity_incomplete(&self, stage: &str) {
+        *self.0.lock().unwrap().entry(stage.to_string()).or_default() += 1;
+    }
 }

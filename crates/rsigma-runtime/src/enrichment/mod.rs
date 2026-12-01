@@ -433,6 +433,7 @@ pub struct EnrichmentPipeline {
     failure_logs: Arc<FailureLogs>,
     failure_cache: Option<Arc<FailureCache>>,
     in_flight: Arc<InFlight>,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 }
 
 /// When an enricher's circuit breaker opens, and what it does to the
@@ -877,6 +878,12 @@ impl EnrichmentPipeline {
         } else {
             max_concurrent_enrichments
         };
+        let mut enrichment_fields = HashMap::new();
+        for enricher in &enrichers {
+            enrichment_fields
+                .entry(crate::selector::split_path(enricher.inject_field()))
+                .or_insert_with(|| enricher.id().to_string());
+        }
         let mut pipeline = Self {
             enrichers,
             semaphore: Arc::new(Semaphore::new(permits)),
@@ -891,6 +898,7 @@ impl EnrichmentPipeline {
             failure_logs: Arc::default(),
             failure_cache: Some(Arc::new(FailureCache::new(DEFAULT_FAILURE_CACHE_TTL))),
             in_flight: Arc::default(),
+            enrichment_fields: Arc::new(enrichment_fields),
         };
         pipeline = pipeline
             .with_max_concurrent_per_enricher(0)
@@ -1036,6 +1044,15 @@ impl EnrichmentPipeline {
     /// Number of configured enrichers (across both kinds).
     pub fn len(&self) -> usize {
         self.enrichers.len()
+    }
+
+    /// The id of the enricher that writes each `inject_field` path, as the
+    /// `enrichment.<path>` selectors split it; the first enricher wins a path
+    /// several write. Pass it to
+    /// [`build_alert_pipeline`](crate::build_alert_pipeline) and
+    /// [`build_risk_layer`](crate::build_risk_layer).
+    pub fn enrichment_fields(&self) -> Arc<HashMap<Vec<String>, String>> {
+        Arc::clone(&self.enrichment_fields)
     }
 
     /// Iterate over the configured enrichers (read-only view, used for
@@ -1630,6 +1647,7 @@ impl Clone for EnrichmentPipeline {
             failure_logs: Arc::clone(&self.failure_logs),
             failure_cache: self.failure_cache.clone(),
             in_flight: Arc::default(),
+            enrichment_fields: Arc::default(),
         }
     }
 }

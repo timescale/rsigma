@@ -33,7 +33,7 @@ The score is resolved by a fixed precedence, so you can reason about it without 
 
 ### Risk objects
 
-Each risk object is a `{type, value}` pair extracted with the shared field-selector namespace (the same one the alert pipeline uses): `rule`, `level`, `event.<path>`, `match.<field>`, `enrichment.<path>`, and `correlation.group_key.<field>`. A selector that resolves to nothing contributes no object, so there are no phantom entities, and one firing can raise risk on several entities at once. Enrichers (for example a directory lookup that adds `enrichment.user`) can supply entity context the raw event lacks.
+Each risk object is a `{type, value}` pair extracted with the shared field-selector namespace (the same one the alert pipeline uses): `rule`, `level`, `event.<path>`, `match.<field>`, `enrichment.<path>`, and `correlation.group_key.<field>`. A selector that resolves to nothing contributes no object, so there are no phantom entities, and one firing can raise risk on several entities at once. Enrichers (for example a directory lookup that adds `enrichment.user`) can supply entity context the raw event lacks. An `enrichment.<path>` selector whose enricher was skipped or shed for the firing contributes no object either, and counts in `rsigma_alert_identity_incomplete_total{stage="risk"}` (see [Alert and incident identity](alert-pipeline.md#alert-and-incident-identity)). {{ added "unreleased" }}
 
 `event.<path>` selectors require the event to be retained (`--include-event` or per-rule `rsigma.include_event`). Set `strip_event: true` to retain the event for extraction and then drop raw event payloads before delivery.
 

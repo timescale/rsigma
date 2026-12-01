@@ -160,6 +160,8 @@ A dedup alert and a `group_by` incident each have an exact identity. For an aler
 - A rule with an id is identified by that id, and a rule without one by its title, so a rule id never matches another rule's title.
 - No value can spill into the next selector, whatever characters it contains.
 
+An identity is incomplete when a `dedup.fingerprint` or `group.by` selector reads `enrichment.<path>` and the enricher that writes that path (the one whose `inject_field` is the longest prefix of it) was skipped or shed for the result, as its [`enrichment_status`](enrichers.md#skipped-and-shed-detections) shows. A value that was never looked up says nothing about the result, so an incomplete identity also holds a SHA-256 of the result's content: its rule fields, its body, and the enrichment fields that were written. The result then folds only into an alert or incident of a result with the same content, never into one whose field is merely missing too, and counts in `rsigma_alert_identity_incomplete_total` with `stage="dedup"` or `stage="group"`. `entity_graph` grouping joins only on values that resolve, so a skipped or shed field adds no edge there. {{ added "unreleased" }}
+
 The `dedup_fingerprint` on summary records and the `incident_id` of a `group_by` incident are short display ids derived from that identity: the first 128 bits of its SHA-256 digest, as 32 lowercase hex characters. The same identity gets the same id across restarts and re-emissions. If another active alert or open incident already holds that id, the next candidate is used instead, so an id never names two live alerts or two open incidents. Capture uses the same ids, and a captured incident starts a new generation whenever a different identity arrives under its id.
 
 ### Retained events and `strip_event`
@@ -174,6 +176,7 @@ The dedup stage exposes (see [Metrics](../reference/metrics.md)):
 - `rsigma_dedup_store_entries`: active alerts currently tracked.
 - `rsigma_dedup_evictions_total`: alerts evicted after resolving.
 - `rsigma_alert_pipeline_cap_refused_total{store}`: results that could not open a new alert or incident because the global cap was full. {{ added "unreleased" }}
+- `rsigma_alert_identity_incomplete_total{stage}`: results whose dedup (`dedup`), `group_by` (`group`), or risk-object (`risk`) selectors read the field of a skipped or shed enricher. {{ added "unreleased" }}
 - `rsigma_dedup_summaries_emitted_total`: `repeat` plus `resolved` records emitted.
 - `rsigma_alert_pipeline_duration_seconds`: stage duration.
 

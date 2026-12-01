@@ -4,6 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+- A shed batch still runs its `template`, `lookup`, `stix`, and `mmdb` enrichers, and a detection whose dedup, `group_by`, or risk-object selector reads the field of a skipped or shed enricher is no longer folded into a different detection or credited to an entity; it counts in `rsigma_alert_identity_incomplete_total`
 - A `dns` enricher's circuit breaker now opens only when its resolver cannot be reached, since an event picks the zone whose owner decides SERVFAIL, REFUSED, timeouts, and slow answers, and when its cooldown ends it asks the resolver for the root zone's `NS` records instead of using a detection's query as the probe (#861)
 - An `http` enricher no longer sends a request whose rendered URL or header value is over 8 KiB or whose rendered body is over 1 MiB, and such a request, or one the client cannot build, applies `on_error` without counting against the circuit breaker (#861)
 - A `command` enricher no longer starts a command whose rendered arguments or environment values contain a NUL byte or add up to more than 128 KiB, and its timeouts, slow runs, and argv the system refuses as invalid or too long no longer count against the circuit breaker (#861)

@@ -6,8 +6,9 @@
 //! daemon refuses to start on a malformed config rather than silently
 //! mismatching at runtime.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -324,16 +325,24 @@ pub fn load_alert_pipeline_file(
 ///
 /// Convenience over [`load_alert_pipeline_file`] for in-memory inputs (tests
 /// and fuzzing): deserializes then runs the same validation [`build_alert_pipeline`]
-/// performs.
+/// performs, with no enrichers configured.
 pub fn parse_alert_pipeline_config(text: &str) -> Result<AlertPipeline, AlertPipelineConfigError> {
     let file: AlertPipelineFile =
         yaml_serde::from_str(text).map_err(AlertPipelineConfigError::Yaml)?;
-    build_alert_pipeline(file)
+    build_alert_pipeline(file, Arc::default())
 }
 
 /// Validate a parsed file into a runnable [`AlertPipeline`].
+///
+/// `enrichment_fields` maps each enricher's `inject_field` path to its id
+/// ([`EnrichmentPipeline::enrichment_fields`](crate::EnrichmentPipeline::enrichment_fields)),
+/// empty when no enrichers are configured. A dedup or `group_by` selector
+/// that reads the field of an enricher the result's `enrichment_status`
+/// lists makes that result's identity incomplete, so it is keyed on its
+/// content as well and never folds into a different result.
 pub fn build_alert_pipeline(
     file: AlertPipelineFile,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 ) -> Result<AlertPipeline, AlertPipelineConfigError> {
     let scope = match file.scope {
         Some(s) => {
@@ -411,6 +420,7 @@ pub fn build_alert_pipeline(
         inhibit,
         max_silences,
         silence_limits,
+        enrichment_fields,
     ))
 }
 
@@ -557,14 +567,16 @@ mod tests {
     #[test]
     fn empty_file_builds() {
         let file: AlertPipelineFile = yaml_serde::from_str("{}").unwrap();
-        build_alert_pipeline(file).unwrap();
+        build_alert_pipeline(file, Arc::default()).unwrap();
     }
 
     #[test]
     fn silence_limits_default_and_override() {
         let limits = |yaml: &str| {
             let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-            build_alert_pipeline(file).unwrap().silence_limits()
+            build_alert_pipeline(file, Arc::default())
+                .unwrap()
+                .silence_limits()
         };
         assert_eq!(limits("{}"), SilenceLimits::default());
         assert_eq!(
@@ -591,7 +603,7 @@ dedup:
   resolve_timeout: 30m
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        build_alert_pipeline(file).unwrap();
+        build_alert_pipeline(file, Arc::default()).unwrap();
     }
 
     #[test]
@@ -605,7 +617,7 @@ silences:
     comment: maintenance
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        let pipeline = build_alert_pipeline(file).unwrap();
+        let pipeline = build_alert_pipeline(file, Arc::default()).unwrap();
         assert_eq!(pipeline.static_silences().len(), 1);
     }
 
@@ -616,7 +628,7 @@ silences:
   - comment: bad
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        assert!(build_alert_pipeline(file).is_err());
+        assert!(build_alert_pipeline(file, Arc::default()).is_err());
     }
 
     #[test]
@@ -636,7 +648,7 @@ inhibit_rules:
     duration: 5m
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        build_alert_pipeline(file).unwrap();
+        build_alert_pipeline(file, Arc::default()).unwrap();
     }
 
     #[test]
@@ -646,7 +658,7 @@ inhibit_rules:
   - equal: [match.SourceIp]
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        assert!(build_alert_pipeline(file).is_err());
+        assert!(build_alert_pipeline(file, Arc::default()).is_err());
     }
 
     #[test]
@@ -657,7 +669,7 @@ dedup:
     - bogus.field
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        let err = build_alert_pipeline(file).unwrap_err();
+        let err = build_alert_pipeline(file, Arc::default()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("dedup.fingerprint"), "got: {msg}");
         assert!(msg.contains("bogus.field"), "got: {msg}");
@@ -670,7 +682,7 @@ dedup:
   fingerprint: []
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        let err = build_alert_pipeline(file).unwrap_err();
+        let err = build_alert_pipeline(file, Arc::default()).unwrap_err();
         assert!(matches!(err, AlertPipelineConfigError::EmptyFingerprint));
     }
 
@@ -684,7 +696,7 @@ dedup:
   fingerprint: [rule]
 "#;
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        let err = build_alert_pipeline(file).unwrap_err();
+        let err = build_alert_pipeline(file, Arc::default()).unwrap_err();
         assert!(matches!(err, AlertPipelineConfigError::Scope(_)));
     }
 

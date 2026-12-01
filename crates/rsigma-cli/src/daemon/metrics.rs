@@ -137,6 +137,7 @@ pub struct Metrics {
     pub incidents_emitted_total: IntCounterVec,
     pub incident_results_total: IntCounter,
     pub incident_overmerge_total: IntCounterVec,
+    pub alert_identity_incomplete_total: IntCounterVec,
     pub silenced_total: IntCounter,
     pub silences_active: IntGauge,
     pub inhibited_total: IntCounterVec,
@@ -1416,6 +1417,14 @@ impl Metrics {
             &["guard"],
         )
         .unwrap();
+        let alert_identity_incomplete_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_alert_identity_incomplete_total",
+                "Results whose dedup, group, or risk identity read the field of a skipped or shed enricher, by stage",
+            ),
+            &["stage"],
+        )
+        .unwrap();
         // Pre-materialise the fixed label sets and zero the gauge so the
         // `# HELP` / `# TYPE` lines render on the first scrape.
         for trigger in ["group_wait", "group_interval", "repeat", "resolved"] {
@@ -1428,6 +1437,11 @@ impl Metrics {
                 .with_label_values(&[guard])
                 .inc_by(0);
         }
+        for stage in ["dedup", "group", "risk"] {
+            alert_identity_incomplete_total
+                .with_label_values(&[stage])
+                .inc_by(0);
+        }
         incidents_open.set(0);
         registry.register(Box::new(incidents_open.clone())).unwrap();
         registry
@@ -1438,6 +1452,9 @@ impl Metrics {
             .unwrap();
         registry
             .register(Box::new(incident_overmerge_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(alert_identity_incomplete_total.clone()))
             .unwrap();
 
         let silenced_total = IntCounter::with_opts(Opts::new(
@@ -2064,6 +2081,7 @@ impl Metrics {
             incidents_emitted_total,
             incident_results_total,
             incident_overmerge_total,
+            alert_identity_incomplete_total,
             silenced_total,
             silences_active,
             inhibited_total,
@@ -2416,6 +2434,12 @@ impl MetricsHook for Metrics {
     fn on_alert_pipeline_overmerge(&self, guard: &str) {
         self.incident_overmerge_total
             .with_label_values(&[guard])
+            .inc();
+    }
+
+    fn on_alert_identity_incomplete(&self, stage: &str) {
+        self.alert_identity_incomplete_total
+            .with_label_values(&[stage])
             .inc();
     }
 

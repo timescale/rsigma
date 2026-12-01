@@ -52,6 +52,7 @@ pub use silence::{
 pub use snapshot::{AlertPipelineSnapshot, SNAPSHOT_VERSION, SnapshotSkips};
 pub use state::AlertPipelineState;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rsigma_eval::{EvaluationResult, ProcessResult};
@@ -98,6 +99,8 @@ pub struct AlertPipeline {
     max_silences: usize,
     silence_limits: SilenceLimits,
     tenant_quotas: AlertTenantQuotas,
+    /// The enricher id behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 }
 
 /// Per-tenant caps on alert-pipeline state. `None` leaves only the global cap
@@ -126,6 +129,7 @@ impl AlertPipeline {
         inhibit: Option<InhibitConfig>,
         max_silences: usize,
         silence_limits: SilenceLimits,
+        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
     ) -> Self {
         AlertPipeline {
             scope,
@@ -144,6 +148,7 @@ impl AlertPipeline {
             max_silences,
             silence_limits,
             tenant_quotas: AlertTenantQuotas::default(),
+            enrichment_fields,
         }
     }
 
@@ -341,19 +346,38 @@ impl AlertPipeline {
                 continue;
             }
 
-            let dedup_key = self
-                .dedup
-                .as_ref()
-                .map(|cfg| IdentityKey::dedup_named(&self.dedup_names, &cfg.fingerprint, &result));
+            let dedup_key = self.dedup.as_ref().map(|cfg| {
+                let key = IdentityKey::dedup_named(
+                    &self.dedup_names,
+                    &cfg.fingerprint,
+                    &result,
+                    &self.enrichment_fields,
+                );
+                if key.is_incomplete() {
+                    metrics.on_alert_identity_incomplete("dedup");
+                }
+                key
+            });
             // Capture needs the group identity before dedup; otherwise grouping
             // computes it only for results that survive dedup.
             let group_slot_for = |result: &EvaluationResult| {
                 self.group
                     .as_ref()
                     .filter(|g| g.mode == GroupMode::GroupBy)
-                    .map(|g| grouping::GroupSlot {
-                        key: Arc::new(IdentityKey::group_named(&self.group_names, &g.by, result)),
-                        id: None,
+                    .map(|g| {
+                        let key = IdentityKey::group_named(
+                            &self.group_names,
+                            &g.by,
+                            result,
+                            &self.enrichment_fields,
+                        );
+                        if key.is_incomplete() {
+                            metrics.on_alert_identity_incomplete("group");
+                        }
+                        grouping::GroupSlot {
+                            key: Arc::new(key),
+                            id: None,
+                        }
                     })
             };
             let mut group_slot = if capturing {
@@ -910,7 +934,7 @@ mod tests {
 
     fn pipeline(yaml: &str) -> AlertPipeline {
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        build_alert_pipeline(file).unwrap()
+        build_alert_pipeline(file, Arc::default()).unwrap()
     }
 
     fn detection(ip: &str, level: Level) -> EvaluationResult {
@@ -1019,6 +1043,96 @@ mod tests {
         assert_eq!(out.incidents.len(), 1);
         assert_eq!(out.incidents[0].incident_id, id);
         assert_eq!(out.incidents[0].trigger, "group_wait");
+    }
+
+    fn enriched_pipeline(yaml: &str) -> AlertPipeline {
+        let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
+        let fields = HashMap::from([
+            (vec!["geo".to_string()], "geoip".to_string()),
+            (vec!["asn".to_string()], "asn_lookup".to_string()),
+        ]);
+        build_alert_pipeline(file, Arc::new(fields)).unwrap()
+    }
+
+    /// A detection from `ip` whose `geoip` enricher was shed and whose
+    /// `asn_lookup` enricher wrote AS 64500.
+    fn geo_shed(ip: &str) -> EvaluationResult {
+        let mut r = detection(ip, Level::High);
+        r.enrichment_status.insert("geoip".to_string(), "shed");
+        r.header.enrichments = Some(serde_json::Map::from_iter([(
+            "asn".to_string(),
+            serde_json::json!(64500),
+        )]));
+        r
+    }
+
+    #[test]
+    fn shed_identity_field_prevents_fold() {
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline(
+            "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.2")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        assert_eq!(kept.len(), 2, "two hosts with no country are two alerts");
+        assert_eq!(st.dedup.len(), 2);
+        assert_eq!(metrics.count("dedup"), 2);
+
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline("group:\n  by: [enrichment.geo.country]\n");
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.2")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        let incident =
+            |r: &EvaluationResult| r.header.enrichments.as_ref().unwrap()["incident_id"].clone();
+        assert_ne!(incident(&kept[0]), incident(&kept[1]));
+        assert_eq!(st.incidents.len(), 2);
+        assert_eq!(metrics.count("group"), 2);
+    }
+
+    #[test]
+    fn identical_shed_results_fold() {
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline(
+            "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.1")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        assert_eq!(kept.len(), 1, "the same result twice is one alert");
+        assert_eq!(st.dedup.len(), 1);
+        assert_eq!(metrics.count("dedup"), 2);
+    }
+
+    #[test]
+    fn unrelated_shed_enricher_does_not_break_identity() {
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline(
+            "dedup:\n  fingerprint: [rule, enrichment.asn]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.2")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        assert_eq!(kept.len(), 1, "both share the AS the asn enricher found");
+        assert_eq!(st.dedup.len(), 1);
+        assert_eq!(metrics.count("dedup"), 0);
     }
 
     #[test]

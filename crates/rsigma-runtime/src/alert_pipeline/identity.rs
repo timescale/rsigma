@@ -8,7 +8,14 @@
 //! with SHA-256; a store that finds a display id already held by a different
 //! key derives the next candidate instead, so a display id never names two
 //! live identities.
+//!
+//! A selector that reads the field of an enricher the result's
+//! `enrichment_status` lists as skipped or shed makes the identity
+//! incomplete. Such a key also holds a SHA-256 of the result's content, so it
+//! matches only a result with the same content, never a different result
+//! whose field is missing too.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::{Arc, OnceLock};
@@ -130,6 +137,9 @@ struct KeyParts {
     /// index-aligned with `values`.
     names: Arc<[String]>,
     values: Vec<KeyValue>,
+    /// The result's content digest, set only when the identity is
+    /// incomplete.
+    content: Option<String>,
 }
 
 /// The persisted form of [`KeyParts`], with each name beside its value.
@@ -140,6 +150,8 @@ struct KeyPartsRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: &'a Option<RuleIdentity>,
     selectors: Vec<(&'a str, &'a KeyValue)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: &'a Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +161,8 @@ struct KeyPartsOwned {
     #[serde(default)]
     rule: Option<RuleIdentity>,
     selectors: Vec<(String, KeyValue)>,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 impl KeyParts {
@@ -163,6 +177,7 @@ impl KeyParts {
             rule,
             names: names.into(),
             values,
+            content: None,
         }
     }
 }
@@ -193,6 +208,7 @@ impl Serialize for IdentityKey {
                 .map(String::as_str)
                 .zip(&parts.values)
                 .collect(),
+            content: &parts.content,
         }
         .serialize(serializer)
     }
@@ -201,11 +217,9 @@ impl Serialize for IdentityKey {
 impl<'de> Deserialize<'de> for IdentityKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let owned = KeyPartsOwned::deserialize(deserializer)?;
-        Ok(IdentityKey::from_parts(KeyParts::new(
-            owned.tenant,
-            owned.rule,
-            owned.selectors,
-        )))
+        let mut parts = KeyParts::new(owned.tenant, owned.rule, owned.selectors);
+        parts.content = owned.content;
+        Ok(IdentityKey::from_parts(parts))
     }
 }
 
@@ -219,32 +233,54 @@ impl IdentityKey {
     /// The dedup identity of `result`: its tenant, rule, and the values of
     /// the `dedup.fingerprint` selectors.
     pub fn dedup(selectors: &[Selector], result: &EvaluationResult) -> Self {
-        Self::dedup_named(&selector_names(selectors), selectors, result)
+        Self::dedup_named(
+            &selector_names(selectors),
+            selectors,
+            result,
+            &HashMap::new(),
+        )
     }
 
-    /// [`Self::dedup`] with the names of `selectors` already built.
+    /// [`Self::dedup`] with the names of `selectors` already built, keyed on
+    /// the result's content too when a selector reads the field of an
+    /// enricher it was not enriched by.
     pub(crate) fn dedup_named(
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
+        enrichment_fields: &HashMap<Vec<String>, String>,
     ) -> Self {
-        Self::build(Some(RuleIdentity::of(result)), names, selectors, result)
+        Self::build(
+            Some(RuleIdentity::of(result)),
+            names,
+            selectors,
+            result,
+            enrichment_fields,
+        )
     }
 
     /// The `group_by` incident identity of `result`: its tenant and the
     /// values of the `group.by` selectors. The rule is left out so one
     /// incident can span rules that share the group values.
     pub fn group(selectors: &[Selector], result: &EvaluationResult) -> Self {
-        Self::group_named(&selector_names(selectors), selectors, result)
+        Self::group_named(
+            &selector_names(selectors),
+            selectors,
+            result,
+            &HashMap::new(),
+        )
     }
 
-    /// [`Self::group`] with the names of `selectors` already built.
+    /// [`Self::group`] with the names of `selectors` already built, keyed on
+    /// the result's content too when a selector reads the field of an
+    /// enricher it was not enriched by.
     pub(crate) fn group_named(
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
+        enrichment_fields: &HashMap<Vec<String>, String>,
     ) -> Self {
-        Self::build(None, names, selectors, result)
+        Self::build(None, names, selectors, result, enrichment_fields)
     }
 
     fn build(
@@ -252,7 +288,11 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
+        enrichment_fields: &HashMap<Vec<String>, String>,
     ) -> Self {
+        let incomplete = selectors
+            .iter()
+            .any(|sel| sel.reads_unenriched(result, enrichment_fields));
         Self::from_parts(KeyParts {
             tenant: result.header.tenant_id.clone(),
             rule,
@@ -261,7 +301,14 @@ impl IdentityKey {
                 .iter()
                 .map(|sel| KeyValue::of(sel.resolve(result)))
                 .collect(),
+            content: incomplete.then(|| content_digest(result)),
         })
+    }
+
+    /// Whether a selector read the field of an enricher that was skipped or
+    /// shed for the result, so the key holds the result's content digest.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.parts.content.is_some()
     }
 
     fn from_parts(parts: KeyParts) -> Self {
@@ -313,6 +360,9 @@ impl IdentityKey {
                 KeyValue::Json(j) => put(&mut hasher, 5, j),
             }
         }
+        if let Some(content) = &parts.content {
+            put(&mut hasher, 6, content);
+        }
         hasher.update(attempt.to_be_bytes());
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut id = String::with_capacity(32);
@@ -336,6 +386,27 @@ impl IdentityKey {
             attempt = attempt.wrapping_add(1);
         }
     }
+}
+
+/// SHA-256 over the canonical JSON of the result's header (its enrichments
+/// included) and body, in hex. Skipped and shed enrichers wrote nothing, so
+/// only the fields that were enriched take part.
+fn content_digest(result: &EvaluationResult) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rsigma.content.v1");
+    for (tag, value) in [
+        (0, serde_json::to_value(&result.header)),
+        (1, serde_json::to_value(&result.body)),
+    ] {
+        let mut text = String::new();
+        canonical_json(&value.unwrap_or(Value::Null), &mut text);
+        put(&mut hasher, tag, &text);
+    }
+    let mut out = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// A tagged, length-prefixed field, so no field can run into the next.

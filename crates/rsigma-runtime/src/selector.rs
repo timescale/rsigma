@@ -21,6 +21,7 @@
 //! entity extraction skips it, and skips a `null` too.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use rsigma_eval::{EvaluationResult, ResultBody};
 use serde_json::Value;
@@ -172,6 +173,27 @@ impl Selector {
         }
     }
 
+    /// Whether this selector reads the field of an enricher that `result`'s
+    /// `enrichment_status` lists as skipped or shed. `enrichment_fields` maps
+    /// each `inject_field` path to its enricher id; the longest prefix of an
+    /// `enrichment.<path>` selector found there names the enricher.
+    pub(crate) fn reads_unenriched(
+        &self,
+        result: &EvaluationResult,
+        enrichment_fields: &HashMap<Vec<String>, String>,
+    ) -> bool {
+        let Selector::Enrichment(path) = self else {
+            return false;
+        };
+        if result.enrichment_status.is_empty() {
+            return false;
+        }
+        (1..=path.len())
+            .rev()
+            .find_map(|len| enrichment_fields.get(&path[..len]))
+            .is_some_and(|id| result.enrichment_status.contains_key(id))
+    }
+
     /// Resolve this selector to the text matchers compare: a string value
     /// as itself, borrowed from the result, and any other value as its JSON
     /// text. `None` when [`resolve`](Self::resolve) finds nothing.
@@ -233,7 +255,7 @@ fn value_text(value: &Value) -> Cow<'_, str> {
 }
 
 /// Split a dotted path, dropping empty segments.
-fn split_path(s: &str) -> Vec<String> {
+pub(crate) fn split_path(s: &str) -> Vec<String> {
     s.split('.')
         .filter(|seg| !seg.is_empty())
         .map(|seg| seg.to_string())
