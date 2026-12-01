@@ -4733,6 +4733,7 @@ dependencies = [
  "rsigma-ir",
  "rsigma-parser",
  "serde_json",
+ "sha2 0.11.1",
  "testcontainers",
  "testcontainers-modules",
  "thiserror 2.0.21",

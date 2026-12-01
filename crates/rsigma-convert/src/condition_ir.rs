@@ -129,6 +129,10 @@ fn expand_field_encodings(det: &mut IrDetection) -> std::result::Result<(), rsig
     }
 }
 
+/// Conversion state key holding the index of the condition being converted
+/// among the rule's conditions.
+pub(crate) const CONDITION_INDEX_STATE: &str = "_condition_index";
+
 /// Fresh state for converting one condition of a rule.
 pub(crate) fn condition_state(
     pipeline_state: &PipelineState,
@@ -164,6 +168,9 @@ pub(crate) fn convert_lowered_rule(
     let mut queries = Vec::with_capacity(ir.conditions.len());
     for (idx, cond) in ir.conditions.iter().enumerate() {
         let mut state = condition_state(pipeline_state, output_format);
+        state
+            .processing_state
+            .insert(CONDITION_INDEX_STATE.to_string(), idx.into());
         let query = convert_ir_condition(backend, cond, &ir.detections, &mut state)?;
         let finished = backend.finish_query(rule, query, &state)?;
         let finalized = backend.finalize_query(rule, finished, idx, &state, output_format)?;

@@ -2994,6 +2994,7 @@ dependencies = [
  "rsigma-ir",
  "rsigma-parser",
  "serde_json",
+ "sha2",
  "thiserror",
  "yaml_serde",
 ]

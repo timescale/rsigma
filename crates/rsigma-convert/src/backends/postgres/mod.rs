@@ -955,6 +955,10 @@ impl Backend for PostgresBackend {
             functions::VIEW_NAME_STATE.to_string(),
             view_name(rule).into(),
         );
+        state.set_state(
+            functions::RULE_KEY_STATE.to_string(),
+            rule.id.as_deref().unwrap_or(&rule.title).into(),
+        );
         convert_rule_via_ir(self, rule, output_format, &state)
     }
 

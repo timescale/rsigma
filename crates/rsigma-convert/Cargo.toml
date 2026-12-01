@@ -31,6 +31,7 @@ yaml_serde = "0.10"
 regex = "1"
 regex-syntax = "0.8"
 log = "0.4"
+sha2 = "0.11"
 
 [dev-dependencies]
 proptest = "1.10.0"
