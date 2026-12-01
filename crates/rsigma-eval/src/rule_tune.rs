@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rsigma_parser::ast::{FilterRuleTarget, LogSource, SigmaCollection, SigmaRule};
 use rsigma_parser::lint::Severity;
+use rsigma_parser::push_yaml_key_value;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -704,7 +705,7 @@ fn emit_filter_yaml(
     out.push_str("    rules:\n");
     out.push_str(&format!("        - {}\n", yaml_str(target)));
     for selection in selections {
-        out.push_str(&format!("    {}:\n", selection.name));
+        push_yaml_key_value(&mut out, "    ", &selection.name, "");
         for (field, form) in &selection.entries {
             emit_form(&mut out, field, form, "        ");
         }
@@ -748,7 +749,7 @@ fn emit_logsource(out: &mut String, logsource: &LogSource) {
     let mut custom: Vec<_> = logsource.custom.iter().collect();
     custom.sort_by_key(|(key, _)| *key);
     for (key, value) in custom {
-        out.push_str(&format!("    {}: {}\n", yaml_str(key), yaml_str(value)));
+        push_yaml_key_value(out, "    ", &yaml_str(key), &yaml_str(value));
     }
 }
 
@@ -1294,5 +1295,35 @@ level: medium
                 "skipped field \"line\\nbreak\": it contains a line break or control character, so it cannot be written as a Sigma field"
             ]
         );
+    }
+
+    #[test]
+    fn tune_long_custom_logsource_key_round_trips() {
+        let key = "k".repeat(1500);
+        let yaml = format!(
+            "title: Suspicious Backup Tool\nid: 929a690e-bef0-4204-a928-ef5e620d6fcc\nlogsource:\n    category: process_creation\n    ? {key}\n    : custom\ndetection:\n    selection:\n        Image|endswith: '\\backup.exe'\n    condition: selection\nlevel: medium\n"
+        );
+        let rule = rsigma_parser::parse_sigma_yaml(&yaml)
+            .unwrap()
+            .rules
+            .remove(0);
+        assert_eq!(rule.logsource.custom[&key], "custom");
+        let fps = vec![
+            json!({"Image": r"C:\Program Files\Veeam\backup.exe", "User": "svc_backup"}),
+            json!({"Image": r"C:\Program Files\Veeam\backup.exe", "User": "svc_backup"}),
+        ];
+        let tps = vec![json!({"Image": r"C:\Temp\backup.exe", "User": "attacker"})];
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(tune_rule(&rule, &fps, &tps, &config()));
+        });
+        let report = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+            .unwrap();
+        let collection = rsigma_parser::parse_sigma_yaml(&report.filter_yaml).unwrap();
+        assert!(!collection.has_errors(), "{}", report.filter_yaml);
+        let logsource = collection.filters[0].logsource.as_ref().unwrap();
+        assert_eq!(logsource.custom[&key], "custom");
     }
 }

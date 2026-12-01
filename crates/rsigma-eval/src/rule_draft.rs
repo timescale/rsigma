@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use rsigma_parser::push_yaml_key_value;
 use serde::Serialize;
 
 use crate::engine::Engine;
@@ -949,7 +950,7 @@ fn emit_rule_yaml(
     }
     out.push_str("detection:\n");
     for sel in &detection.selections {
-        out.push_str(&format!("    {}:\n", sel.name));
+        push_yaml_key_value(&mut out, "    ", &sel.name, "");
         for (field, form) in &sel.entries {
             emit_form(&mut out, field, form, "        ");
         }
@@ -1049,7 +1050,7 @@ pub fn draft_rule_from_values(spec: &ValueDraftSpec) -> Result<String, DraftErro
     }
     out.push_str("detection:\n");
     for selection in &spec.selections {
-        out.push_str(&format!("    {}:\n", selection.name));
+        push_yaml_key_value(&mut out, "    ", &selection.name, "");
         let key = selection_key(selection);
         let values: Vec<String> = selection
             .values
@@ -1057,12 +1058,14 @@ pub fn draft_rule_from_values(spec: &ValueDraftSpec) -> Result<String, DraftErro
             .map(|value| one_line(value))
             .collect();
         if values.len() == 1 {
-            out.push_str(&format!(
-                "        {key}: {}\n",
-                yaml_str(&escape_sigma_value(&values[0]))
-            ));
+            push_yaml_key_value(
+                &mut out,
+                "        ",
+                &key,
+                &yaml_str(&escape_sigma_value(&values[0])),
+            );
         } else {
-            out.push_str(&format!("        {key}:\n"));
+            push_yaml_key_value(&mut out, "        ", &key, "");
             for value in &values {
                 out.push_str(&format!(
                     "            - {}\n",
@@ -2287,6 +2290,83 @@ mod tests {
         assert_eq!(
             report.rule_yaml,
             include_str!("rule_draft/golden/draft_hostile_keys.yaml")
+        );
+    }
+
+    fn within_five_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+    }
+
+    #[test]
+    fn parse_one_document_stops_at_malformed_yaml() {
+        let result = within_five_seconds(|| parse_one_document("a: [unclosed\n").map(|_| ()));
+        let error = result.unwrap_err();
+        assert!(error.starts_with("YAML parse error"), "{error}");
+    }
+
+    #[test]
+    fn draft_from_values_long_names_round_trip() {
+        let name = format!("selection_{}", "n".repeat(1500));
+        let field = "f".repeat(1500);
+        let spec = ValueDraftSpec {
+            title: "Long names".into(),
+            description: None,
+            references: Vec::new(),
+            tags: Vec::new(),
+            rule_id: Some("00000000-0000-4000-8000-000000000001".into()),
+            date: Some("2026-06-01".into()),
+            logsource_category: Some("network_connection".into()),
+            logsource_product: None,
+            logsource_service: None,
+            level: None,
+            selections: vec![
+                ValueSelection {
+                    name: name.clone(),
+                    field: field.clone(),
+                    modifiers: Vec::new(),
+                    values: vec!["one".into()],
+                },
+                ValueSelection {
+                    name: format!("{name}_2"),
+                    field: field.clone(),
+                    modifiers: vec!["contains".into()],
+                    values: vec!["a".into(), "b".into()],
+                },
+            ],
+        };
+        let yaml = within_five_seconds(move || draft_rule_from_values(&spec)).unwrap();
+        let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+        assert!(!collection.has_errors(), "{yaml}");
+        assert!(
+            collection.rules[0].detection.named.contains_key(&name),
+            "{yaml}"
+        );
+    }
+
+    #[test]
+    fn draft_long_split_token_round_trips() {
+        let first = format!("{}.exe", "a".repeat(2000));
+        let second = format!("{}.exe", "b".repeat(2000));
+        let exemplars = vec![
+            json!({"Image": first, "User": "alice"}),
+            json!({"Image": first, "User": "alice"}),
+            json!({"Image": second, "User": "bob"}),
+            json!({"Image": second, "User": "bob"}),
+        ];
+        let cfg = fixed_config();
+        let report = within_five_seconds(move || draft(&exemplars, &[], &cfg)).unwrap();
+        let collection = rsigma_parser::parse_sigma_yaml(&report.rule_yaml).unwrap();
+        assert!(!collection.has_errors(), "{}", report.rule_yaml);
+        let names: Vec<&String> = collection.rules[0].detection.named.keys().collect();
+        assert!(
+            names.contains(&&format!("selection_{}", "a".repeat(2000))),
+            "{names:?}"
         );
     }
 }

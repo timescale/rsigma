@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::DateTime;
-use rsigma_parser::Timespan;
+use rsigma_parser::{Timespan, push_yaml_key_value};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -1121,7 +1121,7 @@ fn verify_collection(
     correlation_id: &str,
     config: &CorrelationDraftConfig,
 ) -> Result<(), String> {
-    let documents = yaml_serde::Deserializer::from_str(yaml).count();
+    let documents = rsigma_parser::count_yaml_documents(yaml)?;
     if documents != slots.len() + 1 {
         return Err(format!(
             "expected {} YAML documents, found {documents}",
@@ -1286,31 +1286,17 @@ fn emit_json_mapping(output: &mut String, value: &Value, indent: &str) {
 
 fn emit_json_value(output: &mut String, key: &str, value: &Value, indent: &str) {
     let key = yaml_str(key);
-    // YAML reads at most 1024 characters as a plain mapping key; a longer
-    // event key is written in the explicit `? key` form instead.
-    if key.chars().count() > 1000 {
-        output.push_str(&format!("{indent}? {key}\n"));
-        let mut entry = String::new();
-        emit_json_value(&mut entry, "value", value, indent);
-        let body = entry
-            .strip_prefix(&format!("{indent}value:"))
-            .expect("entry starts with its key");
-        output.push_str(&format!("{indent}:{body}"));
-        return;
-    }
     match value {
-        Value::Null => output.push_str(&format!("{indent}{key}: null\n")),
-        Value::Bool(value) => output.push_str(&format!("{indent}{key}: {value}\n")),
-        Value::Number(value) => output.push_str(&format!("{indent}{key}: {value}\n")),
-        Value::String(value) => {
-            output.push_str(&format!("{indent}{key}: {}\n", yaml_str(value)));
-        }
+        Value::Null => push_yaml_key_value(output, indent, &key, "null"),
+        Value::Bool(value) => push_yaml_key_value(output, indent, &key, &value.to_string()),
+        Value::Number(value) => push_yaml_key_value(output, indent, &key, &value.to_string()),
+        Value::String(value) => push_yaml_key_value(output, indent, &key, &yaml_str(value)),
         Value::Object(_) => {
-            output.push_str(&format!("{indent}{key}:\n"));
+            push_yaml_key_value(output, indent, &key, "");
             emit_json_mapping(output, value, &format!("{indent}    "));
         }
         Value::Array(values) => {
-            output.push_str(&format!("{indent}{key}:\n"));
+            push_yaml_key_value(output, indent, &key, "");
             for value in values {
                 match value {
                     Value::Null => output.push_str(&format!("{indent}    - null\n")),
@@ -1962,5 +1948,56 @@ mod tests {
         assert_eq!(event["a\u{2028}b"]["nested\nkey"][0].as_str(), Some("x\ny"));
         assert_eq!(event[long_key.as_str()]["inner"].as_bool(), Some(true));
         assert_eq!(event["---"].as_str(), Some("..."));
+    }
+
+    fn within_five_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+    }
+
+    #[test]
+    fn verify_collection_stops_at_malformed_yaml() {
+        let result = within_five_seconds(|| {
+            verify_collection(
+                "a: [unclosed\n",
+                &[],
+                &BTreeSet::new(),
+                &[],
+                "temporal",
+                &[],
+                "00000000-0000-4000-8000-000000000003",
+                &config(),
+            )
+        });
+        let error = result.unwrap_err();
+        assert!(error.starts_with("YAML parse error"), "{error}");
+    }
+
+    #[test]
+    fn correlation_exemplar_multibyte_key_round_trips() {
+        let long_key = "é".repeat(998);
+        let groups: Vec<GroupedExemplar> = ["alice", "bob", "carol"]
+            .into_iter()
+            .map(|user| {
+                let mut values = group(user, user, false);
+                for event in &mut values.events {
+                    let map = event.event.as_object_mut().unwrap();
+                    map.insert(long_key.clone(), json!("x"));
+                }
+                values
+            })
+            .collect();
+        let report =
+            within_five_seconds(move || draft_correlation(&groups, &[], &[], &config())).unwrap();
+        let collection = rsigma_parser::parse_sigma_yaml(&report.rule_yaml).unwrap();
+        assert!(!collection.has_errors(), "{}", report.rule_yaml);
+        let exemplars = &collection.correlations[0].custom_attributes["rsigma.exemplars"];
+        let event = &exemplars[0]["events"][0]["event"];
+        assert_eq!(event[long_key.as_str()].as_str(), Some("x"));
     }
 }

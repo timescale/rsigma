@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use rsigma_parser::push_yaml_key_value;
+
 use crate::event::{Event, EventValue};
 use crate::schema_discovery::FieldProfile;
 
@@ -923,7 +925,7 @@ pub(crate) struct PlannedSelection<'a> {
 
 /// Parse generated YAML that must hold exactly one document without errors.
 pub(crate) fn parse_one_document(yaml: &str) -> Result<rsigma_parser::SigmaCollection, String> {
-    let documents = yaml_serde::Deserializer::from_str(yaml).count();
+    let documents = rsigma_parser::count_yaml_documents(yaml)?;
     if documents != 1 {
         return Err(format!("expected one YAML document, found {documents}"));
     }
@@ -1037,23 +1039,18 @@ fn form_values(form: &ValueForm) -> Vec<rsigma_parser::SigmaValue> {
 pub(crate) fn emit_form(out: &mut String, field: &str, form: &ValueForm, indent: &str) {
     let key = yaml_key(&format!("{field}{}", form.modifier()));
     match form {
-        ValueForm::Exact(v) => {
-            out.push_str(&format!("{indent}{key}: {}\n", emit_value(v)));
-        }
+        ValueForm::Exact(v) => push_yaml_key_value(out, indent, &key, &emit_value(v)),
         ValueForm::OneOf(vs) => {
-            out.push_str(&format!("{indent}{key}:\n"));
+            push_yaml_key_value(out, indent, &key, "");
             for v in vs {
                 out.push_str(&format!("{indent}    - {}\n", emit_value(v)));
             }
         }
         ValueForm::EndsWith(s) | ValueForm::StartsWith(s) | ValueForm::Contains(s) => {
-            out.push_str(&format!(
-                "{indent}{key}: {}\n",
-                yaml_str(&escape_sigma_value(s))
-            ));
+            push_yaml_key_value(out, indent, &key, &yaml_str(&escape_sigma_value(s)));
         }
         ValueForm::ContainsAll(ts) => {
-            out.push_str(&format!("{indent}{key}:\n"));
+            push_yaml_key_value(out, indent, &key, "");
             for t in ts {
                 out.push_str(&format!(
                     "{indent}    - {}\n",
