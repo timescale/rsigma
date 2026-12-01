@@ -3522,8 +3522,8 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                         .replace("{a}", &wrap(text_a))
                         .replace("{b}", &wrap(text_b));
                     let slow = cmp
-                        .replace("{a}", "__sigma_a_s.t")
-                        .replace("{b}", "__sigma_b_s.t");
+                        .replace("{a}", "__sigma_a_l.t")
+                        .replace("{b}", "__sigma_b_l.t");
                     let expr = format!(
                         "(CASE WHEN jsonb_typeof({a}) = 'string' AND jsonb_typeof({b}) = 'string' THEN {fast} ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT {a} UNION ALL"
                     );
@@ -3537,7 +3537,20 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                         q.contains(&format!("__sigma_b_c(v) AS (SELECT {b} UNION ALL")),
                         "{modifiers}: {q}"
                     );
-                    let tail = format!("AND {slow}, false)) END)");
+                    // Equality intersects the two sides' texts; a substring
+                    // operator compares pairs of a bounded number of them.
+                    let tail = if modifier.is_empty() {
+                        assert!(
+                            q.contains(
+                                "INTERSECT SELECT __sigma_b_s.t FROM __sigma_b_c AS __sigma_b_r"
+                            ),
+                            "{modifiers}: {q}"
+                        );
+                        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) END)"
+                            .to_string()
+                    } else {
+                        format!("LIMIT 1024) AS __sigma_b_l WHERE COALESCE({slow}, false)) END)")
+                    };
                     if neq {
                         assert!(
                             q.ends_with(&format!("{tail}) IS NOT TRUE")),

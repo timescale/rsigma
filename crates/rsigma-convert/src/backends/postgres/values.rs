@@ -713,9 +713,17 @@ pub(super) enum MatchParts {
     Inline(String),
 }
 
-/// A field-to-field comparison of every scalar candidate of `a` with every
-/// scalar candidate of `b`, as text, with a direct comparison when both are
-/// single strings.
+/// How many scalar candidates of each field a substring field reference
+/// compares, which bounds its pairs at about a million per row.
+pub(super) const FIELD_REF_SUBSTRING_CANDIDATES: usize = 1024;
+
+/// A field-to-field comparison of the scalar candidates of `a` with those
+/// of `b`, as text, with a direct comparison when both are single strings.
+/// Equality intersects the two sets of texts, which PostgreSQL does by
+/// hashing or sorting, so its work grows with the number of candidates
+/// rather than of pairs. A substring operator has to test pairs, so it
+/// compares only the first [`FIELD_REF_SUBSTRING_CANDIDATES`] candidates of
+/// each field.
 pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: bool) -> String {
     let lower = |x: String| {
         if case_insensitive {
@@ -744,11 +752,22 @@ pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: b
     };
     let (ctes_a, from_a, typed_a, t_a) = side("__sigma_a", a);
     let (ctes_b, from_b, typed_b, t_b) = side("__sigma_b", b);
-    let exists = format!(
-        "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 FROM {from_a}, {from_b} \
-         WHERE COALESCE({typed_a} AND {typed_b} AND {}, false))",
-        cmp(&t_a, &t_b)
-    );
+    let exists = match op {
+        IrStrOp::Exact => format!(
+            "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT {t_a} FROM {from_a} WHERE {typed_a} \
+             INTERSECT SELECT {t_b} FROM {from_b} WHERE {typed_b})"
+        ),
+        _ => {
+            let n = FIELD_REF_SUBSTRING_CANDIDATES;
+            format!(
+                "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 FROM \
+                 (SELECT {t_a} AS t FROM {from_a} WHERE {typed_a} LIMIT {n}) AS __sigma_a_l, \
+                 (SELECT {t_b} AS t FROM {from_b} WHERE {typed_b} LIMIT {n}) AS __sigma_b_l \
+                 WHERE COALESCE({}, false))",
+                cmp("__sigma_a_l.t", "__sigma_b_l.t")
+            )
+        }
+    };
     let fast = |src: &Source| {
         let (x, guard) = src.direct();
         format!(

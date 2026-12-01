@@ -912,6 +912,119 @@ async fn jsonb_extreme_numbers_do_not_error() {
     }
 }
 
+/// The rows every node of an `EXPLAIN (ANALYZE, FORMAT JSON)` plan read or
+/// discarded, over all its loops: the work the query did.
+fn plan_rows(node: &serde_json::Value) -> f64 {
+    let num = |key: &str| {
+        node.get(key)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let loops = num("Actual Loops").max(1.0);
+    let own =
+        (num("Actual Rows") + num("Rows Removed by Filter") + num("Rows Removed by Join Filter"))
+            * loops;
+    let children: f64 = node
+        .get("Plans")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0.0, |plans| plans.iter().map(plan_rows).sum());
+    own + children
+}
+
+/// A field reference compares every value of one array field with every
+/// value of another: equality through a set intersection, whose work grows
+/// with the number of values rather than the number of pairs, and a
+/// substring operator over at most 1024 values of each side.
+#[tokio::test]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+async fn fieldref_work_does_not_grow_with_value_pairs() {
+    const VALUES: usize = 3000;
+    const CAP: usize = 1024;
+    let (_container, client) = start_postgres().await;
+    client
+        .batch_execute(
+            "CREATE TABLE refs (time TIMESTAMPTZ NOT NULL DEFAULT now(), idx int, data JSONB NOT NULL)",
+        )
+        .await
+        .unwrap();
+    let side =
+        |prefix: &str| -> Vec<String> { (0..VALUES).map(|i| format!("{prefix}{i}")).collect() };
+    let rows = [
+        serde_json::json!({"N": side("a"), "M": side("b")}),
+        serde_json::json!({"N": side("a"), "M": [[format!("a{}", VALUES - 1)]]}),
+        serde_json::json!({"N": [7, "x"], "M": "7"}),
+    ];
+    for (i, row) in rows.iter().enumerate() {
+        client
+            .execute(
+                "INSERT INTO refs (idx, data) VALUES ($1, $2::text::jsonb)",
+                &[&(i as i32), &row.to_string()],
+            )
+            .await
+            .unwrap();
+    }
+    client.batch_execute("ANALYZE refs").await.unwrap();
+    let backend = PostgresBackend::from_options(&HashMap::from([
+        ("table".to_string(), "refs".to_string()),
+        ("json_field".to_string(), "data".to_string()),
+    ]));
+    let cases: [(&str, usize, &[usize]); 4] = [
+        ("N|fieldref: M", 20 * 2 * VALUES * rows.len(), &[1, 2]),
+        ("N|fieldref|cased: M", 20 * 2 * VALUES * rows.len(), &[1, 2]),
+        // Only the first 1024 values of N are compared, so the match on the
+        // last one is not found.
+        (
+            "N|fieldref|endswith: M",
+            2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
+            &[2],
+        ),
+        (
+            "N|fieldref|contains: M",
+            2 * CAP * CAP + 20 * 2 * VALUES * rows.len(),
+            &[2],
+        ),
+    ];
+    for (detection, budget, expected) in cases {
+        let yaml = format!(
+            "title: refs\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {detection}\n  condition: sel\n"
+        );
+        let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+        let output =
+            rsigma_convert::convert_collection(&backend, &collection, &[], "default").unwrap();
+        let query = output.queries[0].queries[0]
+            .trim_end_matches(';')
+            .to_string();
+        let explained = client
+            .simple_query(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}"))
+            .await
+            .unwrap_or_else(|e| panic!("{detection}: {}\n{query}", db_error(&e)));
+        let plan: serde_json::Value = explained
+            .iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .map(|text| serde_json::from_str(text).unwrap())
+            .expect("EXPLAIN returns a plan");
+        let work = plan_rows(&plan[0]["Plan"]);
+        assert!(
+            work <= budget as f64,
+            "{detection}: the plan handled {work} rows, more than {budget}\n{query}\n{plan:#}"
+        );
+        let matched: Vec<usize> = client
+            .query(
+                &format!("SELECT q.idx FROM ({query}) AS q ORDER BY q.idx"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<_, i32>(0) as usize)
+            .collect();
+        assert_eq!(matched, expected, "{detection}\n{query}");
+    }
+}
+
 /// Differential test against eval over the SigmaHQ rules whose conditions
 /// need grouping (see `engines::corpus`).
 #[tokio::test]
