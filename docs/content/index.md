@@ -181,12 +181,16 @@ RSigma combines pySigma-style conversion with a stateful streaming evaluator in 
 - **[mozu](https://github.com/fukusuket/mozu)** (AGPL-3.0): Windows NTFS forensic triage from `$MFT` and `$UsnJrnl:$J` matching file records against Sigma rules.
 - **[LocalObserve](https://github.com/JJediny/LocalObserve)**: Local-first Linux security observability stack using RSigma for edge detection and webhooks.
 - **[LogsTotal](https://github.com/wagga40/LogsTotal)** (MIT): Self-hosted log analysis platform comparing findings across multiple Sigma engines.
+- **[RSigma for Antalya](https://github.com/f1b0-gh/rsigma-antalya)** (Apache-2.0): Extends RSigma with a ClickHouse backend and runner for Sigma rules on Altinity Antalya tables and Iceberg snapshots.
 :::
 ::: card "Authoring, CTI, and testing" icon:wrench
 - **[detection.studio](https://github.com/northsh/detection.studio)** (MIT): Browser-based Sigma playground with real-time evaluation via RSigma compiled to WebAssembly.
 - **[Sigmacatch](https://github.com/frack113/sigmacatch)** (MIT): Captures live Windows Event Log events, matches them with RSigma, and writes SigmaHQ regression data.
 - **[sagan2sigma](https://github.com/NRGLine4Sec/sagan2sigma)** (GPL-2.0): Converts Sagan rules to Sigma and verifies them with RSigma.
 - **[Sheut](https://github.com/PerceptraHQ/sheut-community)** (MPL-2.0): Local-first CTI workbench using RSigma for STIX 2.1 validation and interchange.
+- **[Rulezet](https://github.com/rulezet/rulezet-core)** (AGPL-3.0): CIRCL's community platform for sharing and improving detection rules, running `rsigma rule lint` as a check in its Sigma editor.
+- **[RuleForge](https://github.com/svyc/RuleForge)** (MIT): Sigma rule regression CLI with per-event confusion matrices, baselines, and CI gates, built on the RSigma crates.
+- **[ringtail](https://github.com/kjohnsonthecoder/ringtail)** (MIT): AI-assisted Sigma rule drafting and backtesting, cross-checked against RSigma in CI.
 :::
 :::
 
