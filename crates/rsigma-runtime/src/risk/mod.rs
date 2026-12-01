@@ -34,7 +34,8 @@ pub use incident::{IncludeMode, RiskEntityView, RiskIncidentResult, RiskRef};
 pub use object::RiskObject;
 pub use score::DEFAULT_SCORE_ATTRIBUTE;
 pub use snapshot::{
-    BucketSnapshot, EntitySnapshot, RiskStateSnapshot, SNAPSHOT_VERSION, SliceSnapshot,
+    BucketSnapshot, EntitySnapshot, RiskSnapshotSkips, RiskStateSnapshot, SNAPSHOT_VERSION,
+    SliceSnapshot,
 };
 
 use rsigma_eval::{EvaluationResult, ProcessResult};
@@ -272,7 +273,10 @@ impl RiskLayer {
         let stored_result = if matches!(cfg.include, IncludeMode::Results) {
             let mut stripped = result.clone();
             strip_event_payloads(&mut stripped);
-            serde_json::to_value(&stripped).ok()
+            serde_json::to_value(&stripped).ok().map(|mut value| {
+                crate::alert_pipeline::snapshot::bound_depth(&mut value);
+                value
+            })
         } else {
             None
         };
@@ -522,6 +526,36 @@ mod tests {
         assert_eq!(
             out.finding_links[0].results,
             [Some("uid-0".to_string()), Some("uid-1".to_string())]
+        );
+    }
+
+    #[test]
+    fn nested_result_saves_and_restores() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: src_ip\n    selector: match.SourceIp\nincident:\n  score_threshold: 1000\n  include: results\n",
+        );
+        let mut deep = serde_json::json!("leaf");
+        for _ in 0..512 {
+            deep = serde_json::json!({ "k": deep });
+        }
+        let mut result = detection("10.0.0.1", Level::High, vec![]);
+        if let ResultBody::Detection(body) = &mut result.body {
+            body.matched_fields.push(FieldMatch::new("Deep", deep));
+        }
+        let mut st = RiskState::default();
+        p.process(vec![result], &mut st, 100, &NoopMetrics);
+        assert_eq!(st.len(), 1);
+
+        let json = serde_json::to_string(&p.snapshot(&st)).unwrap();
+        let (snap, skips) = RiskStateSnapshot::from_json(&json).unwrap();
+        assert_eq!(skips, RiskSnapshotSkips::default());
+        let mut fresh = RiskState::default();
+        assert!(p.restore(&mut fresh, snap, 200, false));
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&p.snapshot(&fresh)).unwrap(),
+            json,
+            "the restored state is the saved state"
         );
     }
 

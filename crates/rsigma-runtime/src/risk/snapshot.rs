@@ -5,10 +5,12 @@
 //! window-aware pruning. A version mismatch starts fresh rather than erroring.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use rsigma_eval::TenantId;
 
 use super::accumulator::Contribution;
+use crate::alert_pipeline::snapshot::{Entry, MAX_ENTRY_DEPTH};
 
 /// Snapshot format version. Bump on any breaking change to the layout below; a
 /// loaded snapshot whose version is newer is discarded and the accumulator
@@ -23,6 +25,106 @@ pub struct RiskStateSnapshot {
     pub version: u32,
     /// One entry per tracked entity.
     pub entities: Vec<EntitySnapshot>,
+}
+
+/// Parts of a snapshot [`RiskStateSnapshot::from_json`] could not read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RiskSnapshotSkips {
+    /// Entities left out whole.
+    pub entities: usize,
+    /// Sample contributions left out of entities that otherwise restored.
+    pub contributions: usize,
+}
+
+#[derive(Deserialize)]
+struct RawRiskSnapshot {
+    version: u32,
+    entities: Vec<Entry>,
+}
+
+impl RiskStateSnapshot {
+    /// Parse a persisted snapshot entity by entity.
+    ///
+    /// Only the outer layout and `version` must be readable. An entity that
+    /// fails to parse, or nests deeper than any snapshot the daemon writes,
+    /// is logged, counted in the returned [`RiskSnapshotSkips`], and left out.
+    /// Within a readable entity, an unreadable sample contribution is left
+    /// out the same way, and the window aggregates still restore. A version
+    /// this build does not read yields an empty snapshot carrying that
+    /// version, which [`RiskState::restore`](super::RiskState::restore)
+    /// refuses.
+    pub fn from_json(json: &str) -> Result<(Self, RiskSnapshotSkips), String> {
+        let parse = || -> serde_json::Result<RawRiskSnapshot> {
+            // Entities bound their own depth and skip deeper input without
+            // recursing, and may nest past the default limit of 128 levels.
+            let mut de = serde_json::Deserializer::from_str(json);
+            de.disable_recursion_limit();
+            let raw = RawRiskSnapshot::deserialize(&mut de)?;
+            de.end()?;
+            Ok(raw)
+        };
+        let raw = parse().map_err(|e| format!("deserialize risk snapshot: {e}"))?;
+        let mut snapshot = RiskStateSnapshot {
+            version: raw.version,
+            entities: Vec::new(),
+        };
+        let mut skips = RiskSnapshotSkips::default();
+        if !(1..=SNAPSHOT_VERSION).contains(&raw.version) {
+            return Ok((snapshot, skips));
+        }
+        snapshot.entities.reserve(raw.entities.len());
+        for (index, Entry(value)) in raw.entities.into_iter().enumerate() {
+            match parse_entity(value, index, &mut skips.contributions) {
+                Ok(entity) => snapshot.entities.push(entity),
+                Err(error) => {
+                    tracing::warn!(
+                        index,
+                        error = %error,
+                        "Skipping an unreadable risk snapshot entity"
+                    );
+                    skips.entities += 1;
+                }
+            }
+        }
+        Ok((snapshot, skips))
+    }
+}
+
+/// Parse one entity, leaving out the sample contributions that do not parse.
+fn parse_entity(
+    value: Option<Value>,
+    index: usize,
+    skipped: &mut usize,
+) -> Result<EntitySnapshot, String> {
+    let Some(value) = value else {
+        return Err(format!("nested deeper than {MAX_ENTRY_DEPTH} levels"));
+    };
+    let Value::Object(mut map) = value else {
+        return Err("not an object".to_string());
+    };
+    let contributions = match map.insert("contributions".to_string(), Value::Array(Vec::new())) {
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("contributions is not an array".to_string()),
+        None => return Err("missing field `contributions`".to_string()),
+    };
+    let mut entity: EntitySnapshot =
+        serde_json::from_value(Value::Object(map)).map_err(|e| e.to_string())?;
+    entity.contributions.reserve(contributions.len());
+    for (sample, item) in contributions.into_iter().enumerate() {
+        match serde_json::from_value::<Contribution>(item) {
+            Ok(contribution) => entity.contributions.push(contribution),
+            Err(error) => {
+                tracing::warn!(
+                    index,
+                    sample,
+                    error = %error,
+                    "Skipping an unreadable risk snapshot sample"
+                );
+                *skipped += 1;
+            }
+        }
+    }
+    Ok(entity)
 }
 
 /// One tracked entity's window.

@@ -25,7 +25,7 @@ mod identity;
 mod inhibit;
 mod matcher;
 mod silence;
-mod snapshot;
+pub(crate) mod snapshot;
 mod state;
 
 pub use crate::selector::{Selector, SelectorParseError};

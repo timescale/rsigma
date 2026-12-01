@@ -147,7 +147,8 @@ pub use processor::{
 pub use risk::{
     CapTrim as RiskCapTrim, IncidentConfig as RiskIncidentConfig, RiskCaps, RiskConfigError,
     RiskEntityView, RiskEvent, RiskFile, RiskIncidentResult, RiskLayer, RiskObject, RiskOutput,
-    RiskRef, RiskState, RiskStateSnapshot, SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION,
+    RiskRef, RiskSnapshotSkips, RiskState, RiskStateSnapshot,
+    SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION,
     build_risk_layer, load_risk_file, parse_risk_config,
 };
 pub use ruleset::{PipelineRef, RuleSource, RulesetBinding, load_pipelines, watch_paths};

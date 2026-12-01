@@ -1271,6 +1271,7 @@ fn build_incident(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::risk::RiskSnapshotSkips;
 
     fn cfg(score: Option<i64>, tactics: Option<u64>) -> IncidentConfig {
         IncidentConfig {
@@ -1837,6 +1838,93 @@ mod tests {
         );
         assert_eq!(restored.total_entries(), 2);
         assert_consistent(&restored);
+    }
+
+    #[test]
+    fn one_corrupt_entity_others_restore() {
+        let mut st = RiskState::default();
+        let c = cfg(Some(1_000), None);
+        record(&mut st, &c, "alice", 100, 30, &["execution"]);
+        record(&mut st, &c, "bob", 100, 40, &["impact"]);
+        let mut json: Value = serde_json::to_value(st.snapshot()).unwrap();
+        let entities = json["entities"].as_array_mut().unwrap();
+        let broken = entities
+            .iter()
+            .position(|e| e["entity_value"] == "alice")
+            .unwrap();
+        entities[broken]["last_seen"] = Value::from("yesterday");
+
+        let (snap, skips) = RiskStateSnapshot::from_json(&json.to_string()).unwrap();
+        assert_eq!(
+            skips,
+            RiskSnapshotSkips {
+                entities: 1,
+                contributions: 0
+            }
+        );
+        let mut fresh = RiskState::default();
+        let stats = fresh.restore_detailed(&c, snap, 200, false).unwrap();
+        assert_eq!(stats.restored, 1);
+        assert!(view(&fresh, &c, "alice", 200).is_none());
+        assert_eq!(view(&fresh, &c, "bob", 200).unwrap().score, 40);
+        assert_consistent(&fresh);
+    }
+
+    #[test]
+    fn one_corrupt_sample_buckets_restore() {
+        let json = serde_json::json!({
+            "version": 3,
+            "entities": [{
+                "entity_type": "user",
+                "entity_value": "bucketed",
+                "last_seen": 130,
+                "contributions": [
+                    {"ts": 125, "score": "five", "tactics": ["impact"], "rule": "r3"},
+                    {"ts": 130, "score": 5, "tactics": ["impact"], "rule": "r3"}
+                ],
+                "buckets": [
+                    {"start": 60, "first": 60, "last": 119, "score": 30, "count": 3,
+                     "tactics": [["execution", 3]], "sources": [["r1", 2], ["r2", 1]]},
+                    {"start": 120, "first": 125, "last": 130, "score": 5, "count": 1,
+                     "tactics": [["impact", 1]], "sources": [["r3", 1]]}
+                ]
+            }]
+        });
+        let (snap, skips) = RiskStateSnapshot::from_json(&json.to_string()).unwrap();
+        assert_eq!(
+            skips,
+            RiskSnapshotSkips {
+                entities: 0,
+                contributions: 1
+            }
+        );
+        let c = cfg(Some(1_000), None);
+        let mut st = RiskState::default();
+        assert_eq!(
+            st.restore_detailed(&c, snap, 130, false).unwrap().restored,
+            1
+        );
+        let v = view(&st, &c, "bucketed", 130).unwrap();
+        assert_eq!(
+            (v.score, v.result_count, v.tactic_count, v.source_count),
+            (35, 4, 2, 3)
+        );
+        assert_eq!(st.total_entries(), 1, "the readable sample restores");
+        assert_consistent(&st);
+
+        let mut st = RiskState::default();
+        record(&mut st, &c, "sliced", 100, 30, &["execution"]);
+        record(&mut st, &c, "sliced", 110, 40, &["impact"]);
+        let mut json: Value = serde_json::to_value(st.snapshot()).unwrap();
+        json["entities"][0]["contributions"][0]["tactics"] = Value::from(7);
+        let (snap, skips) = RiskStateSnapshot::from_json(&json.to_string()).unwrap();
+        assert_eq!(skips.contributions, 1);
+        let mut fresh = RiskState::default();
+        fresh.restore(&c, snap, 120, false);
+        let v = view(&fresh, &c, "sliced", 120).unwrap();
+        assert_eq!((v.score, v.result_count, v.tactic_count), (70, 2, 2));
+        assert_eq!(fresh.total_entries(), 1);
+        assert_consistent(&fresh);
     }
 
     #[test]

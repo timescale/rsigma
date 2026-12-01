@@ -899,8 +899,11 @@ impl SqliteStateStore {
         .map_err(|e| format!("spawn_blocking: {e}"))?
     }
 
-    /// Load the most recent risk-accumulator snapshot, if any.
-    pub async fn load_risk(&self) -> Result<Option<RiskStateSnapshot>, String> {
+    /// Load the most recent risk-accumulator snapshot, if any, with the
+    /// entities and samples that could not be read and were left out.
+    pub async fn load_risk(
+        &self,
+    ) -> Result<Option<(RiskStateSnapshot, rsigma_runtime::RiskSnapshotSkips)>, String> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let c = conn.lock().map_err(|_| "state store lock poisoned")?;
@@ -910,9 +913,7 @@ impl SqliteStateStore {
             let mut rows = stmt.query([]).map_err(|e| format!("query: {e}"))?;
             if let Some(row) = rows.next().map_err(|e| format!("next: {e}"))? {
                 let json: String = row.get(0).map_err(|e| format!("get snapshot: {e}"))?;
-                let snapshot: RiskStateSnapshot = serde_json::from_str(&json)
-                    .map_err(|e| format!("deserialize risk snapshot: {e}"))?;
-                Ok(Some(snapshot))
+                RiskStateSnapshot::from_json(&json).map(Some)
             } else {
                 Ok(None)
             }
@@ -1240,8 +1241,9 @@ mod tests {
             .await
             .unwrap();
 
-        let loaded = store.load_risk().await.unwrap().unwrap();
+        let (loaded, skips) = store.load_risk().await.unwrap().unwrap();
         assert_eq!(loaded.version, rsigma_runtime::RISK_SNAPSHOT_VERSION);
+        assert_eq!(skips, rsigma_runtime::RiskSnapshotSkips::default());
     }
 
     fn risk_snapshot() -> RiskStateSnapshot {

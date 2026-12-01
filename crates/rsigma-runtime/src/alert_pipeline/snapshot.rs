@@ -22,14 +22,15 @@ use super::silence::SilenceSnap;
 pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Deepest nesting the alert pipeline keeps in a retained value (a dedup
-/// sample or field, an incident's `group_by` value or result). An array or
+/// sample or field, an incident's `group_by` value or result), and the risk
+/// layer in a retained contribution result. An array or
 /// object nested deeper is kept as its JSON text. Events parsed at ingest
 /// nest far less, so their values are never rewritten.
 pub(crate) const MAX_RETAINED_DEPTH: usize = 160;
 
 /// Deepest nesting one snapshot entry may have: a retained value plus the
 /// entry's own structure around it.
-const MAX_ENTRY_DEPTH: usize = MAX_RETAINED_DEPTH + 16;
+pub(crate) const MAX_ENTRY_DEPTH: usize = MAX_RETAINED_DEPTH + 16;
 
 /// A point-in-time snapshot of the alert pipeline's mutable state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +87,7 @@ struct RawSnapshot {
 
 /// One snapshot entry as a JSON value, or `None` when it nests deeper than
 /// [`MAX_ENTRY_DEPTH`].
-struct Entry(Option<Value>);
+pub(crate) struct Entry(pub(crate) Option<Value>);
 
 impl<'de> Deserialize<'de> for Entry {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

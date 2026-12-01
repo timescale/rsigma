@@ -165,7 +165,7 @@ Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_
 | `rsigma_alert_pipeline_duration_seconds` | histogram | none | Alert-pipeline stage duration in seconds. |
 | `rsigma_alert_pipeline_restore_skipped_total` | counter | `kind` (`dedup`, `incident`, `silence`, `inhibit_source`), `reason` (`unreadable`, `over_limit`) | Alert-pipeline snapshot entries left out on restore: `unreadable` for an entry that does not parse, `over_limit` for a silence over the API's size, regex, or count limits. The rest of the snapshot still restores. Every series is registered at startup. {{ added "unreleased" }} |
 
-## Risk-based alerting (9 metrics)
+## Risk-based alerting (10 metrics)
 
 Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_risk_annotations_total`, `rsigma_risk_evictions_total`, and `rsigma_risk_incidents_emitted_total`, plus the `rsigma_risk_entities_open` and `rsigma_risk_state_entries` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--risk` is passed or any event fires. See the [Risk-Based Alerting](../guide/risk-based-alerting.md) guide.
 
@@ -180,6 +180,7 @@ Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_
 | `rsigma_risk_incidents_emitted_total` | counter | `trigger` (`score`, `tactic_count`) | Risk incidents emitted by trigger. |
 | `rsigma_risk_incident_results_total` | counter | none | Total risk incident records emitted. |
 | `rsigma_risk_layer_duration_seconds` | histogram | none | Risk-layer stage duration in seconds. |
+| `rsigma_state_restore_skipped_total` | counter | `kind` (`risk_entity`, `risk_sample`) | Risk snapshot entries left out on restore because they do not parse: `risk_entity` for a whole entity, `risk_sample` for one sample contribution of an entity that otherwise restores with its window aggregates. The rest of the snapshot still restores. Both series are registered at startup. {{ added "unreleased" }} |
 
 ## OTLP (4 metrics)
 

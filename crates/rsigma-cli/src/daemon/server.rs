@@ -1275,9 +1275,17 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // entries past their window at boot.
                 if restore_state && let Some(ref store) = state_store {
                     match store.load_risk().await {
-                        Ok(Some(snap)) => {
+                        Ok(Some((snap, skips))) => {
                             let version = snap.version;
                             let now = chrono::Utc::now().timestamp();
+                            metrics.record_risk_restore_skips(&skips);
+                            if skips.entities > 0 || skips.contributions > 0 {
+                                tracing::warn!(
+                                    entities = skips.entities,
+                                    samples = skips.contributions,
+                                    "Left out unreadable risk snapshot entries"
+                                );
+                            }
                             let restored = risk_state
                                 .write()
                                 .map(|mut state| {
