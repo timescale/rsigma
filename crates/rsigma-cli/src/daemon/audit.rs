@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +55,9 @@ pub struct AuditConfig {
     pub max_age: Duration,
     pub max_body_bytes: usize,
     pub rate_limit: Option<AuditRateLimit>,
+    /// Tenants the operator configured (in token, source, or ruleset
+    /// bindings). Only these are recorded as the target of a write.
+    pub known_tenants: Arc<HashSet<rsigma_eval::TenantId>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -166,6 +170,15 @@ impl AuditLog {
 
     pub fn max_body_bytes(&self) -> usize {
         self.config.max_body_bytes
+    }
+
+    /// The tenant to record for a write the handler reports as aimed at
+    /// `target`: the target when the operator configured it, otherwise none,
+    /// so made-up tenant ids never become audit groups.
+    fn known_target(&self, target: Option<&AuditTarget>) -> Option<String> {
+        target
+            .filter(|target| self.config.known_tenants.contains(&target.0))
+            .map(|target| target.0.as_str().to_string())
     }
 
     /// Admit one audited write by `token`, or return how long until it would
@@ -421,8 +434,9 @@ fn rate_limited(wait: Duration) -> Response {
 }
 
 /// The tenant a write affected, set by the handler as a response extension.
-/// The audit row records it when the caller's token has no tenant of its own,
-/// so an `all_tenants` write shows up in that tenant's audit reads.
+/// The audit row records it when the caller's token has no tenant of its own
+/// and the operator configured the tenant, so an `all_tenants` write shows up
+/// in that tenant's audit reads.
 #[derive(Debug, Clone)]
 pub struct AuditTarget(pub rsigma_eval::TenantId);
 
@@ -517,10 +531,7 @@ pub async fn audit_middleware(
     let request = Request::from_parts(parts, Body::from(body_bytes));
     let response = next.run(request).await;
     let status = response.status().as_u16();
-    let target = response
-        .extensions()
-        .get::<AuditTarget>()
-        .map(|target| target.0.as_str().to_string());
+    let target = log.known_target(response.extensions().get::<AuditTarget>());
 
     emit(&log, status, payload_digest, target);
 

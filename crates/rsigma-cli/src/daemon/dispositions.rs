@@ -23,8 +23,9 @@ use super::metrics::Metrics;
 /// How often the background pruner rolls the window forward for idle rules.
 const PRUNE_INTERVAL_SECS: u64 = 60;
 
-/// Whether a loaded rule carries a given rule identity.
-pub type RuleCatalog = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Whether a loaded rule carries a given rule identity and evaluates the
+/// given tenant's events.
+pub type RuleCatalog = Arc<dyn Fn(Option<&rsigma_eval::TenantId>, &str) -> bool + Send + Sync>;
 
 /// Why a batch was refused as a whole.
 #[derive(Debug)]
@@ -99,7 +100,10 @@ impl DispositionState {
         }
     }
 
-    /// Refuse dispositions for rule ids `catalog` does not know.
+    /// Refuse dispositions for rule ids `catalog` does not know for the
+    /// disposition's tenant. A rule only another tenant runs is refused
+    /// exactly like an unknown one, so a refusal reveals nothing about other
+    /// tenants' rules.
     pub fn set_rule_catalog(&mut self, catalog: RuleCatalog) {
         self.rules = Some(catalog);
     }
@@ -252,7 +256,7 @@ impl DispositionState {
         let mut any_duplicate = false;
         for d in targets {
             if let (Some(rules), Some(rule_id)) = (&self.rules, d.rule_id.as_deref())
-                && !rules(rule_id)
+                && !rules(d.tenant.as_ref(), rule_id)
             {
                 self.reject(
                     source,
@@ -758,7 +762,7 @@ mod tests {
     }
 
     fn known_rules(state: &mut DispositionState, ids: &'static [&'static str]) {
-        state.set_rule_catalog(Arc::new(move |id: &str| ids.contains(&id)));
+        state.set_rule_catalog(Arc::new(move |_, id: &str| ids.contains(&id)));
     }
 
     #[test]
@@ -785,6 +789,43 @@ mod tests {
             .ingest(r#"{"rule_id":"r1","verdict":"false_positive"}"#, "api")
             .unwrap();
         assert_eq!(summary.accepted, 1);
+    }
+
+    #[test]
+    fn other_tenant_rule_same_response_as_unknown() {
+        let mut state = state(1);
+        let a = rsigma_eval::TenantId::new("tenant-a").unwrap();
+        let b = rsigma_eval::TenantId::new("tenant-b").unwrap();
+        let owner = a.clone();
+        state.set_rule_catalog(Arc::new(move |tenant, id: &str| {
+            id == "a-only" && tenant.is_none_or(|t| *t == owner)
+        }));
+        let post = |rule: &str, tenant: &rsigma_eval::TenantId| {
+            let body = format!(r#"{{"rule_id":"{rule}","verdict":"false_positive"}}"#);
+            let raws = state.parse_request(&body).unwrap();
+            serde_json::to_value(state.ingest_raws(raws, "api", Some(tenant.clone()))).unwrap()
+        };
+        let errors = || {
+            state
+                .metrics
+                .disposition_ingest_errors_total
+                .with_label_values(&["unknown_rule"])
+                .get()
+        };
+
+        let unknown = post("bogus", &b);
+        assert_eq!(errors(), 1);
+        let other_tenant = post("a-only", &b);
+        assert_eq!(errors(), 2, "counted under the same reason");
+        assert_eq!(
+            other_tenant.to_string(),
+            unknown.to_string().replace("bogus", "a-only"),
+            "a rule only another tenant runs is refused like an unknown one"
+        );
+        assert!(state.view()["rules"].as_array().unwrap().is_empty());
+        assert_eq!(state.metrics.disposition_tracked_rules.get(), 0);
+
+        assert_eq!(post("a-only", &a)["accepted"], 1);
     }
 
     #[test]

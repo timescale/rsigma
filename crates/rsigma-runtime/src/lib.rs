@@ -100,7 +100,9 @@ pub use egress::{
     EgressDenial, EgressFilteredResolver, EgressPolicy, ProxyRoutes, default_egress_policy,
     set_default_egress_policy,
 };
-pub use engine::{EngineStats, RoutingSpec, RuntimeEngine, RuntimePlaceholderPolicy, SourceFetch};
+pub use engine::{
+    EngineStats, RoutingSpec, RuleIdentities, RuntimeEngine, RuntimePlaceholderPolicy, SourceFetch,
+};
 pub use enrichment::config::{
     CircuitBreakerFile, EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile,
     build_enrichers, build_enrichers_full, load_enrichers_file, parse_enrichers_config,

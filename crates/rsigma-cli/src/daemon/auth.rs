@@ -500,6 +500,11 @@ impl ApiAuth {
         })
     }
 
+    /// The tenants tokens are bound to.
+    pub fn tenants(&self) -> impl Iterator<Item = &rsigma_eval::TenantId> {
+        self.tokens.iter().filter_map(|token| token.tenant.as_ref())
+    }
+
     /// Whether every route except `/healthz` and `/readyz` needs a token:
     /// no `anonymous_permissions` are granted.
     pub fn requires_token_everywhere(&self) -> bool {

@@ -303,7 +303,7 @@ Append-only log of control-plane mutations (silences, dispositions, reload, sour
 
 Auth denials (`401`/`403`) are tracked separately via `rsigma_api_auth_failures_total`, not in this log.
 
-With tenancy enabled, each entry also stores `tenant`: the token's tenant, or, for an `all_tenants` token, the tenant that its silence create, silence delete, or disposition write affected. A tenant token reads only its tenant's entries, so it also sees writes made on its behalf; an `all_tenants` token can narrow a read with `?tenant=<id>`. {{ added "0.28.0" }}
+With tenancy enabled, each entry also stores `tenant`: the token's tenant, or, for an `all_tenants` token, the tenant that its silence create, silence delete, or disposition write affected. A tenant token reads only its tenant's entries, so it also sees writes made on its behalf; an `all_tenants` token can narrow a read with `?tenant=<id>`. {{ added "0.28.0" }} An `all_tenants` write is recorded under its target tenant only when the operator configured that tenant (in a token, `daemon.input.tenant`, `nats_tenants`, or ruleset binding); a write aimed at any other tenant id is recorded with no `tenant`, so only `all_tenants` tokens read it. {{ added "unreleased" }}
 
 ### `GET /api/v1/audit`
 
@@ -330,7 +330,7 @@ curl -sS 'http://127.0.0.1:9090/api/v1/audit?limit=50'
 }
 ```
 
-Rows older than `max_age` (default 720h) are deleted on daemon startup and on every state-save interval (default 30s), and `max_entries` (default 10000) is applied then and on every recorded write: when a write takes the table past it, the same transaction shares `max_entries` among principals, where a principal is one token within one tenant (anonymous requests form one principal): each keeps its newest rows up to a common share, the largest at which every principal's rows fit in `max_entries`. A principal with fewer rows than the share keeps them all and passes its unused share on, and the rows left after the even split go to the most recently active principals, so a caller writing far more than `max_entries` evicts only its own rows and the table never holds more than `max_entries`. With more principals than `max_entries`, the `max_entries` most recently active principals keep their newest row each. Rows removed by either rule are counted in `rsigma_audit_evicted_total`, and count-cap evictions are logged as a warning at most once a minute. {{ added "unreleased" }}
+Rows older than `max_age` (default 720h) are deleted on daemon startup and on every state-save interval (default 30s), and `max_entries` (default 10000) is applied then and on every recorded write: when a write takes the table past it, the same transaction shares `max_entries` among principals, where a principal is one token, whatever tenants its writes name (anonymous requests form one principal): each keeps its newest rows up to a common share, the largest at which every principal's rows fit in `max_entries`. A principal with fewer rows than the share keeps them all and passes its unused share on, and the rows left after the even split go to the most recently active principals, so a caller writing far more than `max_entries` evicts only its own rows and the table never holds more than `max_entries`. With more principals than `max_entries`, the `max_entries` most recently active principals keep their newest row each. Rows removed by either rule are counted in `rsigma_audit_evicted_total`, and count-cap evictions are logged as a warning at most once a minute. {{ added "unreleased" }}
 
 Audited writes are rate limited per token with `daemon.api.audit.rate_limit` (default 600 `requests` per `1m`, with a burst of `requests`; `requests: 0` turns the limit off). A write over the limit is refused with `429` and a `Retry-After` header before its handler runs, counted in `rsigma_audit_rate_limited_total`, and not recorded on its own. Instead, the refusals of one window are recorded as one summary row with `method` and `endpoint` set to `*`, `status` `429`, and a `rejected` count, written when the window ends (or at shutdown). {{ added "unreleased" }}
 
@@ -359,7 +359,7 @@ curl -sS -X POST http://127.0.0.1:9090/api/v1/dispositions \
 
 A record is counted as `rejected`, with the reason in `errors`, when: {{ added "unreleased" }}
 
-- its `rule_id` is not a loaded detection or correlation rule (the rule's id, or its title when it has none);
+- its `rule_id` is not a loaded detection or correlation rule (the rule's id, or its title when it has none). With tenancy enabled, a rule counts only when a ruleset that evaluates the disposition's tenant holds it (an unbound ruleset or one bound to that tenant); a rule that only another tenant's rulesets hold gets the same `rule_id '<id>' is not a loaded rule` error, status, and counts as an unknown one, so a tenant cannot learn which rules other tenants run. {{ added "unreleased" }}
 - `rule_id`, `fingerprint`, `incident_id`, or `analyst` is over 256 bytes;
 - its `timestamp` is more than 5 minutes in the future (a timestamp up to 5 minutes ahead is placed at ingest time) or older than the rolling window;
 - it would start counting a rule new to its tenant while that tenant already counts `daemon.dispositions.max_rules` (default 10000) rules, or while the store already counts `daemon.dispositions.max_rules_total` (default 100000) rules across all tenants.

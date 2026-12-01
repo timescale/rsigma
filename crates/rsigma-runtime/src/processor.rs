@@ -126,7 +126,7 @@ pub struct LogProcessor {
     idle: Mutex<HashMap<Option<rsigma_eval::TenantId>, IdleRef>>,
     /// Identities of the loaded rules, kept beside the engine so a lookup
     /// never waits on a batch holding the engine lock.
-    rule_identities: ArcSwap<std::collections::HashSet<String>>,
+    rule_identities: ArcSwap<crate::engine::RuleIdentities>,
     /// Runtime placeholder budget run-outs of the engines this processor
     /// swapped out, so the total keeps counting across reloads.
     retired_budget_exceeded: std::sync::atomic::AtomicU64,
@@ -234,9 +234,11 @@ impl LogProcessor {
     }
 
     /// Whether a loaded detection or correlation rule carries `rule_id` (its
-    /// id, or its title when it has none) on its results.
-    pub fn knows_rule(&self, rule_id: &str) -> bool {
-        self.rule_identities.load().contains(rule_id)
+    /// id, or its title when it has none) on its results and evaluates
+    /// `tenant`'s events: some ruleset holding it is unbound or bound to
+    /// `tenant`. With no tenant, any loaded rule counts.
+    pub fn knows_rule(&self, tenant: Option<&TenantId>, rule_id: &str) -> bool {
+        self.rule_identities.load().evaluates(tenant, rule_id)
     }
 
     /// Load a snapshot of the current engine, for example to inspect its
@@ -2932,6 +2934,77 @@ transformations:
                 ("cloud".to_string(), 1),
                 ("cloud".to_string(), 1),
             ]
+        );
+    }
+
+    #[test]
+    fn reload_updates_catalog() {
+        use crate::RulesetBinding;
+        use rsigma_eval::TenantId;
+
+        let rule = |id: &str| {
+            format!(
+                "title: Rule {id}\nid: {id}\nlogsource:\n    category: test\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "shared"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("a/rule.yml"), rule("a-rule")).unwrap();
+        std::fs::write(dir.path().join("b/rule.yml"), rule("both")).unwrap();
+        std::fs::write(dir.path().join("shared/rule.yml"), rule("shared-rule")).unwrap();
+        let tenant = |id: &str| TenantId::new(id).unwrap();
+        let binding = |name: &str, tenants: Vec<TenantId>| RulesetBinding {
+            name: name.to_string(),
+            spec: rsigma_parser::ruleset::RulesetSpec {
+                sources: vec![dir.path().join(name)],
+                ..Default::default()
+            },
+            pipelines: Vec::new(),
+            when_schemas: Vec::new(),
+            tenants,
+        };
+        let bindings = vec![
+            binding("a", vec![tenant("a")]),
+            binding("b", vec![tenant("b")]),
+            binding("shared", Vec::new()),
+        ];
+        let mut engine =
+            RuntimeEngine::with_rulesets(bindings, CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+        let (a, b, c) = (tenant("a"), tenant("b"), tenant("c"));
+
+        assert!(proc.knows_rule(Some(&a), "a-rule"));
+        assert!(!proc.knows_rule(Some(&b), "a-rule"));
+        assert!(proc.knows_rule(None, "a-rule"));
+        assert!(!proc.knows_rule(Some(&a), "both"));
+        for t in [&a, &b, &c] {
+            assert!(proc.knows_rule(Some(t), "shared-rule"));
+        }
+        assert!(!proc.knows_rule(None, "missing"));
+
+        std::fs::write(
+            dir.path().join("a/rule.yml"),
+            format!("{}---\n{}", rule("both"), rule("a-new")),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("shared/rule.yml"), rule("a-rule")).unwrap();
+        proc.reload_rules().unwrap();
+
+        assert!(proc.knows_rule(Some(&a), "both"));
+        assert!(proc.knows_rule(Some(&b), "both"));
+        assert!(!proc.knows_rule(Some(&c), "both"));
+        assert!(proc.knows_rule(Some(&a), "a-new"));
+        assert!(!proc.knows_rule(Some(&b), "a-new"));
+        assert!(
+            proc.knows_rule(Some(&c), "a-rule"),
+            "an unbound ruleset now holds it"
+        );
+        assert!(
+            !proc.knows_rule(Some(&a), "shared-rule"),
+            "gone after reload"
         );
     }
 

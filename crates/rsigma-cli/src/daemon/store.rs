@@ -228,7 +228,7 @@ pub struct AuditPrune {
     pub by_age: u64,
     /// Rows past a principal's share of `max_entries`.
     pub by_count: u64,
-    /// Principals (token within tenant) with records after the age prune.
+    /// Principals (acting tokens) with records after the age prune.
     pub principals: usize,
 }
 
@@ -266,7 +266,7 @@ fn prune_audit_by_count(
 ) -> Result<AuditPrune, String> {
     let mut counts: Vec<u64> = {
         let mut stmt = tx
-            .prepare("SELECT COUNT(*) FROM rsigma_audit_log GROUP BY tenant, token")
+            .prepare("SELECT COUNT(*) FROM rsigma_audit_log GROUP BY token")
             .map_err(|e| format!("count audit principals: {e}"))?;
         stmt.query_map([], |row| row.get::<_, i64>(0))
             .map_err(|e| format!("count audit principals: {e}"))?
@@ -282,7 +282,7 @@ fn prune_audit_by_count(
             .execute(
                 "WITH ranked AS (
                     SELECT id, ROW_NUMBER() OVER (
-                        PARTITION BY tenant, token ORDER BY id DESC
+                        PARTITION BY token ORDER BY id DESC
                     ) AS newest
                     FROM rsigma_audit_log
                  ),
@@ -715,8 +715,10 @@ impl SqliteStateStore {
     }
 
     /// Drop records older than `age_cutoff_ts`, then share `max_entries`
-    /// among the principals (one token within one tenant) that have records,
-    /// so the table never holds more than `max_entries` rows.
+    /// among the principals (acting tokens) that have records, so the table
+    /// never holds more than `max_entries` rows. A token's rows share one
+    /// principal whatever tenant each names, so writes aimed at many tenants
+    /// cannot crowd out other tokens.
     ///
     /// Each principal keeps its newest records up to a common cap (see
     /// [`audit_principal_cap`]). A principal with fewer records than the cap
@@ -1450,6 +1452,34 @@ mod tests {
 
         // A second prune with nothing new changes nothing.
         assert_eq!(store.prune_audit(100, 0).await.unwrap().by_count, 0);
+    }
+
+    #[tokio::test]
+    async fn flood_across_many_targets_does_not_evict_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db")).unwrap();
+        for ts in 0..5 {
+            store
+                .insert_audit(&audit_row(ts, Some("a-op"), Some("tenant-a")), 20)
+                .await
+                .unwrap();
+        }
+        for ts in 0..200 {
+            let target = format!("target-{ts}");
+            let pruned = store
+                .insert_audit(&audit_row(100 + ts, Some("admin"), Some(&target)), 20)
+                .await
+                .unwrap();
+            assert!(pruned.principals <= 2, "{pruned:?}");
+        }
+        let (kept_a, _) = store
+            .query_audit(1, 0, None, None, Some("tenant-a".into()))
+            .await
+            .unwrap();
+        assert_eq!(kept_a, 5, "one token's writes share one principal");
+        let (total, rows) = store.query_audit(1, 0, None, None, None).await.unwrap();
+        assert_eq!(total, 20);
+        assert_eq!(rows[0].tenant.as_deref(), Some("target-199"));
     }
 
     #[tokio::test]
