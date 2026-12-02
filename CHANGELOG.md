@@ -4,19 +4,35 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-- Fired deadman correlations no longer leave their suppression entries in memory forever: an entry is dropped when its group fires without suppression, and otherwise once its suppression window passes on that tenant's own clock (#863)
-- A shed batch still runs its `template`, `lookup`, `stix`, and `mmdb` enrichers, and a detection whose dedup, `group_by`, or risk-object selector reads the field of a skipped or shed enricher is no longer folded into a different detection or credited to an entity; it counts in `rsigma_alert_identity_incomplete_total` (#862)
-- A `dns` enricher's circuit breaker now opens only when its resolver cannot be reached, since an event picks the zone whose owner decides SERVFAIL, REFUSED, timeouts, and slow answers, and when its cooldown ends it asks the resolver for the root zone's `NS` records instead of using a detection's query as the probe (#861)
-- An `http` enricher no longer sends a request whose rendered URL or header value is over 8 KiB or whose rendered body is over 1 MiB, and such a request, or one the client cannot build, applies `on_error` without counting against the circuit breaker (#861)
-- A `command` enricher no longer starts a command whose rendered arguments or environment values contain a NUL byte or add up to more than 128 KiB, and its timeouts, slow runs, and argv the system refuses as invalid or too long no longer count against the circuit breaker (#861)
-- An enricher skipped by its open circuit breaker or shed for want of capacity now leaves its `inject_field` absent and records `skipped` or `shed` under its id in the result's top-level `enrichment_status`, so no selector, matcher, or entity graph reads the status as an enriched value, and an `entity_graph` selector that resolves to an object or array no longer forms a join edge (#860)
-- PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches (#859)
-
 ### Command enrichers take event values only through `env` (#864)
 
 **Breaking changes:** command enrichers can no longer place event values in argv; use env instead.
 
 Migration: move each event value from argv into env and read it as `"$NAME"` (sh) or `$env:NAME` (pwsh). Put `--` before it where the tool supports it. See docs: [Passing event values safely](https://rsigma.io/guide/enrichers/#passing-event-values-safely).
+
+### Fired deadman correlations release their suppression entries (#863)
+
+Fired deadman correlations no longer leave their suppression entries in memory forever. An entry is dropped when its group fires without suppression, and otherwise once its suppression window passes on that tenant's own clock.
+
+### Shed batches keep their in-memory enrichers, and incomplete identities never fold detections together (#862)
+
+A shed batch still runs its `template`, `lookup`, `stix`, and `mmdb` enrichers. A detection whose dedup, `group_by`, or risk-object selector reads the field of a skipped or shed enricher is no longer folded into a different detection or credited to an entity; it counts in `rsigma_alert_identity_incomplete_total`.
+
+### `dns`, `http`, and `command` circuit breakers count only failures the upstream causes (#861)
+
+A `dns` enricher's circuit breaker now opens only when its resolver cannot be reached, since an event picks the zone whose owner decides SERVFAIL, REFUSED, timeouts, and slow answers. When its cooldown ends, it asks the resolver for the root zone's `NS` records instead of using a detection's query as the probe.
+
+An `http` enricher no longer sends a request whose rendered URL or header value is over 8 KiB or whose rendered body is over 1 MiB. Such a request, or one the client cannot build, applies `on_error` without counting against the circuit breaker.
+
+A `command` enricher no longer starts a command whose rendered arguments or environment values contain a NUL byte or add up to more than 128 KiB. Its timeouts, slow runs, and argv the system refuses as invalid or too long no longer count against the circuit breaker.
+
+### Skipped and shed enrichers no longer write their status into enriched fields (#860)
+
+An enricher skipped by its open circuit breaker or shed for want of capacity now leaves its `inject_field` absent and records `skipped` or `shed` under its id in the result's top-level `enrichment_status`, so no selector, matcher, or entity graph reads the status as an enriched value. An `entity_graph` selector that resolves to an object or array no longer forms a join edge.
+
+### PostgreSQL substring field references no longer miss matches past 1024 values (#859)
+
+PostgreSQL substring field references no longer hide matches in rows with more than 1024 values; such rows are returned as matches.
 
 ### A new state database is created with one commit (#858)
 
