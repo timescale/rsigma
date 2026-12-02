@@ -286,13 +286,8 @@ path = "fuzz_targets/fuzz_syslog_header_lookup.rs"
 doc = false
 
 [[bin]]
-name = "fuzz_command_argv"
-path = "fuzz_targets/fuzz_command_argv.rs"
-doc = false
-
-[[bin]]
-name = "fuzz_command_argv_clusters"
-path = "fuzz_targets/fuzz_command_argv_clusters.rs"
+name = "fuzz_command_strict"
+path = "fuzz_targets/fuzz_command_strict.rs"
 doc = false
 
 [[bin]]

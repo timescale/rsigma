@@ -1,5 +1,0 @@
-gawk
--i
-inplace
-{print "${detection.fields.Host}"}
-/tmp/x

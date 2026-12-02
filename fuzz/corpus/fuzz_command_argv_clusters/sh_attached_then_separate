@@ -1,5 +1,0 @@
-sh
--oerrexit
--o
-noglob
-${detection.fields.x}

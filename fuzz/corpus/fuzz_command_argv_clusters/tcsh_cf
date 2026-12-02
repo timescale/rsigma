@@ -1,3 +1,0 @@
-tcsh
--cf
-echo ${detection.fields.x}

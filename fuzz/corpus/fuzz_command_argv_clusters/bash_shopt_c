@@ -1,4 +1,0 @@
-bash
--Oc
-extglob
-echo ${detection.fields.x}

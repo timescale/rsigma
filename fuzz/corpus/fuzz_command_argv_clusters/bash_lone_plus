@@ -1,4 +1,0 @@
-bash
-+
--c
-${detection.fields.x}

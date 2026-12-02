@@ -1,5 +1,0 @@
-ash
---rcfile
--o
-errexit
-${detection.fields.x}

@@ -1,8 +1,0 @@
-kubectl
-get
-pod
-${detection.fields.Host}
--n
-prod
--o
-json

@@ -1,5 +1,0 @@
-sudo
-VAR=1
-sh
--c
-${detection.fields.Host}

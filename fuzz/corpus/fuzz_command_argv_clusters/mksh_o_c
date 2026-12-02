@@ -1,4 +1,0 @@
-mksh
--xo
--c
-${detection.fields.x}

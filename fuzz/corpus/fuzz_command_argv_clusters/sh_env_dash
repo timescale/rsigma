@@ -1,3 +1,0 @@
-sh
--${RSIGMA_UNSET}
-${detection.fields.x}

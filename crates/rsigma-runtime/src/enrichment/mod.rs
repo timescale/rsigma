@@ -114,7 +114,7 @@ use crate::log_throttle::WarnThrottle;
 use crate::metrics::{MetricsHook, NoopMetrics};
 
 mod command;
-mod command_argv;
+mod command_rules;
 pub mod config;
 #[cfg(feature = "dns-enrich")]
 mod dns;
@@ -132,8 +132,6 @@ mod tests;
 
 pub use crate::scope::Scope;
 pub use command::{CommandEnricher, OutputFormat};
-#[doc(hidden)]
-pub use command_argv::{command_argv_expand_env, command_argv_render, command_argv_roles};
 #[cfg(feature = "dns-enrich")]
 pub use dns::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DNS_RECORD_TYPES};
 pub(crate) use http::validate_header_names;
