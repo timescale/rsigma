@@ -1269,6 +1269,7 @@ async fn command_template_expansion_for_correlation_kind() {
     );
 }
 
+#[cfg(unix)]
 fn env_command_enricher(argv: &[&str], name: &str, value: &str) -> CommandEnricher {
     CommandEnricher::new(
         "cmd".to_string(),
@@ -1283,6 +1284,7 @@ fn env_command_enricher(argv: &[&str], name: &str, value: &str) -> CommandEnrich
     )
 }
 
+#[cfg(unix)]
 fn detection_with(field: &str, value: &str) -> EvaluationResult {
     let mut result = detection("rule-x", "ps -ef");
     if let ResultBody::Detection(body) = &mut result.body {
@@ -1367,6 +1369,7 @@ async fn whois_example_rejects_leading_dash() {
     );
 }
 
+#[cfg(unix)]
 fn command_enricher(argv: &[&str]) -> CommandEnricher {
     CommandEnricher::new(
         "cmd".to_string(),
