@@ -1,3 +1,0 @@
-tcsh
--f${RSIGMA_UNSET}
-${detection.fields.x}

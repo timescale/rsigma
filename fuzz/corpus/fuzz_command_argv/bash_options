@@ -1,7 +1,0 @@
-bash
--o
-pipefail
--ec
-lookup "$1"
-sh
-${detection.fields.Host}

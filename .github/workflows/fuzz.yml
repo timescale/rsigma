@@ -128,9 +128,7 @@ jobs:
             max_len: 65536
           - target: fuzz_enrichers_config
             max_len: 65536
-          - target: fuzz_command_argv
-            max_len: 4096
-          - target: fuzz_command_argv_clusters
+          - target: fuzz_command_strict
             max_len: 1024
           - target: fuzz_extract_jq
             max_len: 4096

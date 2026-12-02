@@ -446,14 +446,6 @@ enrichers:
     kind: detection
     type: command
     inject_field: out
-    command: ["/bin/echo", "${detection.fields.SourceIp}"]
-"#,
-        r#"
-enrichers:
-  - id: e
-    kind: detection
-    type: command
-    inject_field: out
     command: ["/bin/echo"]
     env:
       IP: "${detection.fields.SourceIp}"
@@ -1420,7 +1412,8 @@ enrichers:
   - id: owner_cmd
     kind: detection
     type: command
-    command: ["/usr/bin/lookup", "${detection.event.User}"]
+    command: ["/usr/bin/lookup"]
+    env: { USER_NAME: "${detection.event.User}" }
     inject_field: owner
   - id: runbook
     kind: detection
@@ -2770,7 +2763,11 @@ fn echo_user_enricher(program: &str) -> Box<dyn Enricher> {
         "echo".to_string(),
         EnricherKind::Detection,
         "owner".to_string(),
-        vec![program.to_string(), "${detection.event.User}".to_string()],
+        vec![
+            program.to_string(),
+            "-c".to_string(),
+            "printf '%s' \"$USER_NAME\"".to_string(),
+        ],
         HashMap::from([(
             "USER_NAME".to_string(),
             "${detection.event.User}".to_string(),
@@ -2786,7 +2783,7 @@ fn echo_user_enricher(program: &str) -> Box<dyn Enricher> {
 #[tokio::test(flavor = "multi_thread")]
 async fn command_nul_or_oversize_arg_never_opens_breaker() {
     let metrics = Arc::new(CircuitMetrics::default());
-    let pipeline = EnrichmentPipeline::new(vec![echo_user_enricher("/bin/echo")], 4)
+    let pipeline = EnrichmentPipeline::new(vec![echo_user_enricher("/bin/sh")], 4)
         .with_metrics(metrics.clone());
     for i in 0..30 {
         for bad in [

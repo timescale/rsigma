@@ -1,5 +1,0 @@
-env
--
-sh
--s
-${detection.fields.Hos4}

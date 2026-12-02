@@ -1,5 +1,0 @@
-timeout
---signal=KILL
-5
-lookup
-${detection.fields.Host}

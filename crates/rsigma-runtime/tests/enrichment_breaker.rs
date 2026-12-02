@@ -195,7 +195,8 @@ enrichers:
     kind: detection
     type: command
     inject_field: owner
-    command: ["false", "${detection.fields.User}"]
+    command: ["false"]
+    env: { USER_NAME: "${detection.fields.User}" }
     on_error: null
 "#,
     );

@@ -556,41 +556,61 @@ Each enricher instance owns its own response cache: two enrichers hitting the sa
 
 Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB; a command that writes more is stopped and the call fails) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached. A command whose rendered arguments or environment values contain a NUL byte, or add up to more than 128 KiB, is not started, and `on_error` applies. {{ added "unreleased" }}
 
+No `${detection.*}` or `${correlation.*}` reference may appear anywhere in `command`, whatever the program: such a config fails at load with `command[N] uses an event value; pass it through env instead`. `${ENV_VAR}` references in the argv stay allowed, since the daemon's environment is the operator's. Event values reach the command only through `env` values, which the program reads as data. {{ added "unreleased" }}
+
+#### Passing event values safely
+
+{{ added "unreleased" }}
+
+- Event values go in `env`, never in argv.
+- In shell wrappers, always quote: `"$VAR"`. Never use unquoted `$VAR`, `eval`, `sh -c "$VAR"`, or backticks.
+- Always put `--` before the value when the tool supports it, so a value starting with `-` is read as data, not an option. If the tool has no `--`, prefix the value instead (for example `./"$FILE"` for file paths) or reject a leading `-` in the script: `case "$VAR" in -*) exit 1;; esac`.
+- Windows: use `pwsh` with `$env:VAR`, or `cmd /V:ON` with `!VAR!`. Never `%VAR%` in `cmd` (rsigma refuses it).
+- Prefer the built-in `http`, `dns`, and `mmdb` enrichers over a command wrapper where one fits.
+
+rsigma cannot see how your script passes the value on. Quoting and `--` inside the script are your responsibility.
+
 ```yaml
-- id: ip_reputation
+# sh
+- id: domain_ips
   kind: detection
   type: command
-  inject_field: ip_reputation
-  command:
-    - "/usr/local/bin/check-ip-rep"
-    - "${detection.fields.SourceIp}"
-  env:
-    REP_LOCAL_DB: "/var/lib/iprep.db"
-  output: json                     # json (default) | raw
-  timeout: 3s
-  on_error: skip
+  inject_field: domain_ips
+  command: ["sh", "-c", "exec dig +short -- \"$DOMAIN\""]
+  env: { DOMAIN: "${detection.fields.Domain}" }
+  output: raw
+
+# sh, tool without `--`: the script exits 1 on a leading `-`, and on_error applies
+- id: host_whois
+  kind: detection
+  type: command
+  inject_field: host_whois
+  command: ["sh", "-c", "case \"$HOST\" in -*) exit 1;; esac; exec whois \"$HOST\""]
+  env: { HOST: "${detection.fields.Host}" }
+  output: raw
+
+# pwsh
+- id: domain_dns
+  kind: detection
+  type: command
+  inject_field: domain_dns
+  command: ["pwsh", "-NoProfile", "-Command", "Resolve-DnsName -Name $env:DOMAIN | ConvertTo-Json"]
+  env: { DOMAIN: "${detection.fields.Domain}" }
+
+# python
+- id: command_line_length
+  kind: detection
+  type: command
+  inject_field: command_line_length
+  command: ["python3", "-c", "import os,sys,json; print(json.dumps({'len': len(os.environ['VALUE'])}))"]
+  env: { VALUE: "${detection.fields.CommandLine}" }
 ```
 
-The argv runs without a shell, so each rendered element reaches the program as exactly one argument. These rules keep an event value from becoming more than data: {{ added "unreleased" }}
+The `env` map has rules of its own, and a config that breaks one fails at load: {{ added "unreleased" }}
 
-- The argv is read the way each program listed below reads its own arguments: short options grouped or with attached values (`-pe`, `-ofile`), long options with separate or `=` values (`--user svc`, `--user=svc`), `--`, and sub-commands. Wrappers are followed into the command they run, and that command is read the same way.
-- Shells read option groups their own way, and the check follows each one. In bash, dash, and busybox ash, every `-o` or `-O` in a group takes the next argument after the group, in order, so `bash -euoc pipefail SCRIPT` runs SCRIPT. zsh, yash, ksh93, and mksh take the rest of the group as the value (`-oerrexit`) or the next argument when `-o` ends the group, and ksh93 and mksh do not take a next argument that starts with `-` or `+` (`ksh -o -c CMD` runs CMD). `sh` may be any of these shells, `ash` busybox ash or another ash, and `ksh` ksh93, mksh, or OpenBSD ksh, so a reference may appear only where every one of them takes data. A lone `-` ends the options of every shell; a lone `+` ends them in zsh and the ksh family, and bash, dash, and ash skip it. `+s` turns reading the script from stdin off again. The long options a shell may take are `--rcfile`, `--init-file`, `--profile`, and `--emulate` with a value, and `--login`, `--noprofile`, `--norc`, `--posix`, `--restricted`, `--verbose`, `--version`, `--help`, `--debugger`, `--dump-strings`, `--dump-po-strings`, `--noediting`, `--pretty-print`, `--interactive`, `--no-rcs`, `--no-globalrcs`, and `--privileged`; any other long option is unknown.
-- In `csh` and `tcsh`, every `-c` in the option groups takes the next argument after the group as the command, whatever it starts with (`tcsh -cf CMD`, `csh -fcb CMD`), and the last `-c` wins. `-b` ends the options after its group, and `--` does not end them, because BSD `csh` reads it as an empty group. The operands after the options are the command's `argv`.
-- In `perl`, `-e` and `-E` take the rest of their group or the next argument, and switches after that value are still read, so every `-e` in `perl -le CODE -e CODE` is code. `-l` takes the octal digits attached to it and `-0` octal digits, or `x` and the rest of the group, and then the group goes on (`-lne`, `-l0e`, `-0777e`). The first operand ends the switches, so a `-e` after it is data in `@ARGV`.
-- `powershell` and `pwsh` trim spaces from each argument and read a parameter name after `/`, `-`, or an en dash, em dash, or horizontal bar (U+2013, U+2014, U+2015), single or doubled, so ` -Command`, and `Command` after an en dash, both mean `-Command`. After `-File -`, or a first operand of `-` for `pwsh`, PowerShell reads commands from stdin, and the parameters after it are still its own, so `pwsh -File - -c CMD` runs CMD.
-- A `${detection.*}` or `${correlation.*}` reference may appear only where the program that receives it takes data: an argument a script or inline code receives, an input file of `awk`, `sed`, or `jq`, an argument of a program not listed here, or the value of an option that takes data (`awk -v`, `jq --arg`). Everywhere else in the argv of a listed program, the config fails at load:
-  - The program, `command[0]`, and the program a wrapper runs.
-  - Code: the script or script path of `sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `yash`, `ash`, `fish`, `csh`, and `tcsh`; everything after `cmd /c`, `/k`, or `/r`; every argument to `powershell`, and to `pwsh` except the script after `-File` (or as the first operand) and its parameters, with any unambiguous prefix of a parameter name read as that parameter; the inline code, script path, and loaded modules of Python, Perl, Ruby, Lua, PHP, Node.js, Bun, Deno, Tcl, `expect`, `osascript`, and `Rscript` (`-c`, `-m`, `-e`, `-E`, `-r`, `-p`, `--eval`, `--require`, `--import`, `-M`, `-I`, `-l`, `-W`, `deno eval`, `bun run`, and similar); the `awk`, `sed`, `jq`, and `yq` program, including `-f`, `-e`, `--source`, `--expression`, `-i` and `-l` libraries, `-L` library paths, and the expression after `yq eval`; `env -S` and `--split-string`; and the command line `su -c`, `flock -c`, `sudo -s`, `sudo -i`, `watch` (without `-x`), and `wsl` (without `--exec`) hand to a shell.
-  - Options and operands a wrapper or interpreter reads itself, such as a `sudo` user, a `timeout` duration, a `chroot` directory, a `nice` adjustment, or a `python -X` setting.
-  - Any option or sub-command of a listed program that the parser does not know, and everything after it, because its meaning cannot be checked.
-- Wrappers followed: `env`, `sudo`, `doas`, `su`, `runuser`, `timeout`, `nice`, `nohup`, `setsid`, `unbuffer`, `caffeinate`, `stdbuf`, `time`, `ionice`, `chrt`, `taskset`, `flock`, `chroot`, `xargs`, `pkexec`, `watch -x`, `wsl --exec`, and `busybox`. `ssh`, `script`, `parallel`, `systemd-run`, `nsenter`, `unshare`, `firejail`, `bwrap`, `runas`, `mshta`, `cscript`, and `wscript` run a command from their arguments with grammars of their own, so none of their arguments can use a reference. A command a wrapper would run that starts with `-` cannot be checked, so it and everything after it cannot use a reference either.
-- Container and cluster CLIs: `docker`, `podman`, and `nerdctl` read-only sub-commands (`inspect`, `logs`, `ps`, `images`, `ls`, `top`, `port`, `stats`, `history`, `info`, `version`, `search`, `diff`, also under `container` and `image`) take data as their operands; their `--format` template and global options such as `-H` do not. `exec` is a wrapper: the container name and the `exec` options are its own, `-e`/`--env` follows the environment variable rules below (attached as `-eNAME=value` and `--env=NAME=value` too), and the command after the container is read as above. With `-l`/`--latest` there is no container name, so the first operand is the command. `kubectl` and `oc` read-only sub-commands (`get`, `describe`, `logs`, `top`, `explain`, `api-resources`, `api-versions`, `version`, `cluster-info`, `events`, `auth`) take data as their operands, and `exec POD [--] COMMAND` follows the command it runs. Every other sub-command, such as `run`, `compose`, or `debug`, cannot use a reference. {{ added "unreleased" }}
-- An environment variable that can make a program load code cannot take its value from a reference, in the `env` map or as a `NAME=value` argument of `env` or `sudo`: `PATH`, `LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `BASH_FUNC_*`, `SHELLOPTS`, `PS4`, `IFS`, `PYTHON*`, `NODE_*`, `PERL*`, `RUBY*`, `LUA_*`, `PHP*`, `GIT_*`, `JAVA_TOOL_OPTIONS`, `CLASSPATH`, `EDITOR`, `PAGER`, `LESS*`, `COMSPEC`, `PATHEXT`, and similar, compared without regard to case. Nor can the name of a `NAME=value` argument, a `-e`/`--env` value without an `=` (which names the whole variable), or a variable with an empty name. A `cmd` command line also cannot expand an `env` entry that uses a reference as `%NAME%`, because `cmd` expands it before parsing; `!NAME!` with `/V:ON` expands after parsing.
-- An argument whose first character comes from an event value is refused when the value starts with `-`, or with an en dash, em dash, or horizontal bar (U+2013, U+2014, U+2015), which PowerShell also reads as `-`, unless a `--` of the program that receives it comes earlier, so the value cannot pose as an option. Environment references before the event value that render empty leave the event value first. A `--` that belongs to a wrapper, or that a shell script receives as `$0`, does not count. The value of an option that takes one (`jq --arg name VALUE`) is exempt. The call fails with a fetch error and `on_error` applies.
-
-Pass event values as separate arguments, which shells and interpreters read as data: `["sh", "-c", "lookup \"$1\"", "sh", "${detection.fields.Host}"]`, `["python3", "/opt/lookup.py", "--", "${detection.fields.Host}"]`, or through `env` for PowerShell (`$env:HOST`).
-
-Other programs read each argument however they choose. A program that runs one of its arguments as code, and is not listed above, must not receive event values in that argument.
+- Keys are literal. A key containing `${` fails with `env key must be literal`.
+- A variable that can make a program load code cannot take an event value: `PATH`, `LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `BASH_FUNC_*`, `SHELLOPTS`, `PS4`, `IFS`, `PYTHON*`, `NODE_*`, `PERL*`, `RUBY*`, `LUA_*`, `PHP*`, `GIT_*`, `JAVA_TOOL_OPTIONS`, `CLASSPATH`, `EDITOR`, `PAGER`, `LESS*`, `COMSPEC`, `PATHEXT`, and similar, compared without regard to case. Such a config fails with `env NAME loads code; it cannot take an event value`; pass the value in another variable.
+- When the program is `cmd` (the file name of `command[0]` in any case, with or without `.exe` or `.com`), no argv entry may expand a variable that holds an event value as `%NAME%`, `%NAME:~...%`, or `%NAME:...=...%`, because `cmd` expands those before it parses its command line. Use `!NAME!` with `/V:ON`, which expands after parsing.
 
 ## Composing enrichers (recipes)
 

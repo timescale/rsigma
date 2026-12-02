@@ -1,5 +1,0 @@
-env
--
-sh
--c
-${detection.fields.Host}

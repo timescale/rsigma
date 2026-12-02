@@ -1,4 +1,0 @@
-busybox
-sh
--c
-${detection.fields.Host}

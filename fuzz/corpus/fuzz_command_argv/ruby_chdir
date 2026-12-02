@@ -1,5 +1,0 @@
-ruby
--C
-/tmp
--e
-${detection.fields.Host}

@@ -1,2 +1,0 @@
-awk
---source={print "${detection.fields.Host}"}

@@ -1,5 +1,0 @@
-perl
--le
-print 1
--e
-${detection.fields.x}

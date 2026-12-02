@@ -6604,6 +6604,121 @@ correlation:
 }
 
 #[test]
+fn fired_deadman_groups_do_not_accumulate_last_alert() {
+    let yaml = r#"---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+"#;
+    let groups = 10_000;
+    for suppress in [None, Some(300)] {
+        let config = CorrelationConfig {
+            suppress,
+            ..CorrelationConfig::default()
+        };
+        let mut engine = absence_engine(yaml, config);
+        assert!(groups < engine.config.max_state_entries);
+        for i in 0..groups {
+            hit(&mut engine, "a", &format!("user{i}"), 100);
+        }
+        assert_eq!(engine.advance_clock(None, 161).len(), groups);
+        assert_eq!(engine.state_count(), 0);
+        // A group keeps its alert only for its suppress window.
+        let kept = if suppress.is_some() { groups } else { 0 };
+        assert_eq!(engine.last_alert.len(), kept, "suppress {suppress:?}");
+
+        assert!(engine.advance_clock(None, 460).is_empty());
+        assert_eq!(engine.last_alert.len(), 0, "suppress {suppress:?}");
+    }
+}
+
+#[test]
+fn suppression_still_honored_before_expiry() {
+    let yaml = r#"---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+rsigma.suppress: 300s
+---
+title: Many B
+correlation:
+    type: event_count
+    rules: [b]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 1000
+"#;
+    let tenant_a = TenantId::new("a").unwrap();
+    let tenant_b = TenantId::new("b").unwrap();
+    let send = |engine: &mut CorrelationEngine, tenant: &TenantId, action: &str, user: &str, ts| {
+        let event = json!({"Action": action, "User": user});
+        engine
+            .process_event_at_for_tenant(&JsonEvent::borrow(&event), ts, Some(tenant))
+            .into_iter()
+            .filter(|r| r.header.rule_title == "Silent")
+            .count()
+    };
+    let tick = |engine: &mut CorrelationEngine, tenant: &TenantId, ts| {
+        engine
+            .advance_clock(Some(tenant), ts)
+            .into_iter()
+            .filter(|r| r.header.rule_title == "Silent")
+            .count()
+    };
+
+    // Tenant B running far ahead does not end tenant A's suppression early.
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    send(&mut engine, &tenant_a, "a", "host", 100);
+    assert_eq!(tick(&mut engine, &tenant_a, 161), 1);
+    send(&mut engine, &tenant_b, "a", "host", 900);
+    assert_eq!(tick(&mut engine, &tenant_b, 1000), 1);
+    assert_eq!(send(&mut engine, &tenant_a, "a", "host", 200), 0);
+    assert_eq!(
+        tick(&mut engine, &tenant_a, 261),
+        0,
+        "A's 160 alert still suppresses 260"
+    );
+    assert_eq!(send(&mut engine, &tenant_a, "a", "host", 500), 0);
+    assert_eq!(
+        tick(&mut engine, &tenant_a, 561),
+        1,
+        "suppression ends at 460"
+    );
+
+    // An alert fired by an idle tick lies ahead of every event so far. A
+    // lagging tenant's events and ticks, which also reclaim through the
+    // state cap, must not treat it as expired.
+    let mut engine = absence_engine(
+        yaml,
+        CorrelationConfig {
+            max_state_entries: 2,
+            max_absence_entries: 2,
+            ..CorrelationConfig::default()
+        },
+    );
+    send(&mut engine, &tenant_a, "a", "host", 300);
+    send(&mut engine, &tenant_b, "a", "host", 500);
+    assert_eq!(tick(&mut engine, &tenant_b, 561), 1);
+    for (user, ts) in [("u1", 301), ("u2", 302), ("u3", 303)] {
+        send(&mut engine, &tenant_a, "b", user, ts);
+    }
+    assert_eq!(tick(&mut engine, &tenant_a, 304), 0);
+    assert_eq!(send(&mut engine, &tenant_b, "a", "host", 600), 0);
+    assert_eq!(
+        tick(&mut engine, &tenant_b, 661),
+        0,
+        "B's 560 alert still suppresses 660"
+    );
+}
+
+#[test]
 fn fallback_timestamps_do_not_advance_the_clock() {
     let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
     let event = json!({"Action": "a", "User": "alice"});

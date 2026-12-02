@@ -124,8 +124,6 @@ pub use enrichment::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DN
 pub use enrichment::{MIN_TEXT_SEARCH_CHARS, StixEnricher, StixEnricherQuery};
 #[cfg(feature = "mmdb-enrich")]
 pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
-#[doc(hidden)]
-pub use enrichment::{command_argv_expand_env, command_argv_render, command_argv_roles};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};

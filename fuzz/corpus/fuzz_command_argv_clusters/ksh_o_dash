@@ -1,4 +1,0 @@
-ksh
--o
--c
-${detection.fields.x}

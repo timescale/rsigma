@@ -1,3 +1,0 @@
-env
-LD_PRELOAD=${detection.fields.Host}
-lookup

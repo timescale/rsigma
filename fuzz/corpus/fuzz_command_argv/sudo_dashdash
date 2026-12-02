@@ -1,7 +1,0 @@
-sudo
--u
-svc
---
-lookup
---
-${detection.fields.Host}

@@ -1,3 +1,0 @@
-pwsh
-–Command
-${detection.fields.Host}

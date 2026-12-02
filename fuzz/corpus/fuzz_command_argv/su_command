@@ -1,6 +1,0 @@
-su
-nobody
--c
-lookup "$1"
-sh
-${detection.fields.Host}
