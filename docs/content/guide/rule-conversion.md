@@ -108,7 +108,7 @@ The PostgreSQL backend is the most fully featured. It uses native operators that
 | `re` | `~` (case-sensitive regex), `~*` with `i` |
 | `cidr` | `field::inet <<= 'value'::cidr` |
 | `exists` | `IS NOT NULL` / `IS NULL` |
-| `fieldref` | every value of one field against every value of the other, as text: `lower(a) = lower(b)` for two strings, an `EXISTS` over both fields' values otherwise {{ added "unreleased" }} With `contains`, `startswith`, or `endswith`, a row where either field has more than 1024 values is returned as a match. {{ added "unreleased" }} |
+| `fieldref` | every value of one field against every value of the other, as text: `lower(a) = lower(b)` for two strings, an `EXISTS` over both fields' values otherwise {{ added "unreleased" }} With `contains`, `startswith`, or `endswith`, a row where either field has more than 1024 values is returned for the whole rule, regardless of its other conditions. {{ added "unreleased" }} |
 | keywords | `to_tsvector() @@ plainto_tsquery()` |
 
 ### Basic conversion
