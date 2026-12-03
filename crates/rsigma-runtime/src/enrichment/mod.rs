@@ -35,7 +35,8 @@
 //! timeout); a call still waiting then is shed: the result is delivered
 //! without that enricher and records status `shed`. A batch shed whole by
 //! [`EnrichmentPipeline::shed`] still runs the enrichers that only read
-//! memory. Once it has its permits
+//! memory, and one shed by [`EnrichmentPipeline::shed_all`] runs none. Once
+//! it has its permits
 //! the call has the enricher's full timeout. Within a single result the
 //! enricher chain runs in order. Output order is preserved.
 //!
@@ -1074,7 +1075,8 @@ impl EnrichmentPipeline {
     /// enricher that applies still runs, under its `on_miss` and `on_error`
     /// policies, so a result no calling enricher applies to is enriched in
     /// full and not shed. For a caller, like the daemon's sink, that cannot
-    /// start enriching a batch in time.
+    /// start enriching a batch in time. A caller flooded with more shed
+    /// batches than it can run uses [`Self::shed_all`] instead.
     pub async fn shed(&self, results: &mut Vec<EvaluationResult>, waited: Duration) {
         let mut dropped = Vec::new();
         for (idx, result) in results.iter_mut().enumerate() {
@@ -1108,6 +1110,29 @@ impl EnrichmentPipeline {
                 idx += 1;
                 keep
             });
+        }
+    }
+
+    /// Deliver `results` without running any enricher: every enricher that
+    /// applies to a result, whether it calls out or only reads memory,
+    /// records status `shed` in the result's `enrichment_status`, and
+    /// `waited` as its duration. For a caller, like the daemon's sink, that
+    /// already runs as many [`Self::shed`] batches as it allows.
+    pub fn shed_all(&self, results: &mut [EvaluationResult], waited: Duration) {
+        for result in results.iter_mut() {
+            for enricher in &self.enrichers {
+                if !enricher.kind().matches(&result.body) || !enricher.scope().matches(result) {
+                    continue;
+                }
+                self.metrics.on_enrichment_shed(enricher.id());
+                mark_unenriched(result, enricher.id(), Unenriched::Shed);
+                self.metrics.on_enrichment_completed(
+                    enricher.id(),
+                    enricher.kind().as_str(),
+                    Unenriched::Shed.status(),
+                    waited.as_secs_f64(),
+                );
+            }
         }
     }
 
