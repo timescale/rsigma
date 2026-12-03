@@ -3555,19 +3555,18 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                     let expr = format!(
                         "(CASE WHEN jsonb_typeof({a}) = 'string' AND jsonb_typeof({b}) = 'string' THEN {fast} ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT {a} UNION ALL"
                     );
-                    let prefix = if neq {
-                        format!("SELECT * FROM security_events WHERE ({expr}")
-                    } else {
-                        format!("SELECT * FROM security_events WHERE {expr}")
-                    };
+                    let substring = !modifier.is_empty();
+                    let open = "(".repeat(usize::from(neq) + usize::from(substring));
+                    let prefix = format!("SELECT * FROM security_events WHERE {open}{expr}");
                     assert!(q.starts_with(&prefix), "{modifiers}: {q}");
                     assert!(
                         q.contains(&format!("__sigma_b_c(v) AS (SELECT {b} UNION ALL")),
                         "{modifiers}: {q}"
                     );
                     // Equality intersects the two sides' texts; a substring
-                    // operator compares their pairs, or matches when either
-                    // side has more than 1024 of them.
+                    // operator compares the pairs of the first 1024 of them,
+                    // and the query also returns a row where either side has
+                    // more.
                     let tail = if modifier.is_empty() {
                         assert!(
                             q.contains(
@@ -3592,14 +3591,29 @@ fn fieldref_compares_every_candidate_in_both_modes() {
                                 "{modifiers}: {q}"
                             );
                         }
-                        assert!(!q.contains("LIMIT 1024"), "{modifiers}: {q}");
+                        assert_eq!(
+                            q.matches(" LIMIT 1024) AS __sigma_").count(),
+                            2,
+                            "{modifiers}: {q}"
+                        );
                         format!(
-                            "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) AS __sigma_b_l WHERE COALESCE({slow}, false)) END) END)"
+                            "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean') LIMIT 1024) AS __sigma_b_l WHERE COALESCE({slow}, false)) END)"
                         )
                     };
-                    if neq {
+                    let tail = if neq {
+                        format!("{tail}) IS NOT TRUE")
+                    } else {
+                        tail
+                    };
+                    if substring {
+                        let over_cap = format!(
+                            "{tail}) OR ((CASE WHEN jsonb_typeof({a}) = 'string' AND jsonb_typeof({b}) = 'string' THEN false ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT {a} UNION ALL"
+                        );
+                        assert!(q.contains(&over_cap), "{modifiers}: {q}");
                         assert!(
-                            q.ends_with(&format!("{tail}) IS NOT TRUE")),
+                            q.ends_with(
+                                "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_b_n) > 1024) END))"
+                            ),
                             "{modifiers}: {q}"
                         );
                     } else {

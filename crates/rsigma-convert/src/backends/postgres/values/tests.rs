@@ -277,7 +277,8 @@ fn booleans_accept_the_evaluators_words_and_numbers() {
 
 #[test]
 fn field_ref_compares_single_strings_directly() {
-    let sql = field_ref(&key("A"), &key("B"), IrStrOp::Exact, true);
+    let (sql, over_cap) = field_ref(&key("A"), &key("B"), IrStrOp::Exact, true);
+    assert_eq!(over_cap, None);
     assert!(sql.starts_with(
         "(CASE WHEN jsonb_typeof(data->'A') = 'string' AND jsonb_typeof(data->'B') = 'string' \
          THEN lower((data->>'A')) = lower((data->>'B')) ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT data->'A'"
@@ -289,36 +290,45 @@ fn field_ref_compares_single_strings_directly() {
     assert!(
         sql.ends_with("WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) END)")
     );
-    let cased = field_ref(&key("A"), &key("B"), IrStrOp::EndsWith, false);
+    let (cased, _) = field_ref(&key("A"), &key("B"), IrStrOp::EndsWith, false);
     assert!(cased.contains("THEN right((data->>'A'), char_length((data->>'B'))) = (data->>'B')"));
     assert!(!cased.contains("lower("));
 }
 
 #[test]
-fn field_ref_substrings_match_past_the_candidate_cap() {
-    let sql = field_ref(&key("A"), &key("B"), IrStrOp::Contains, true);
+fn field_ref_substrings_return_their_over_cap_test() {
+    let (sql, over_cap) = field_ref(&key("A"), &key("B"), IrStrOp::Contains, true);
     assert!(!sql.contains("INTERSECT"), "{sql}");
-    assert!(!sql.contains("LIMIT 1024"), "{sql}");
-    assert_eq!(sql.matches(" LIMIT 1025) AS __sigma_").count(), 2, "{sql}");
+    assert!(!sql.contains("LIMIT 1025"), "{sql}");
+    assert!(!sql.contains("THEN true"), "{sql}");
+    assert!(
+        sql.contains("SELECT 1 FROM (SELECT __sigma_a_s.t AS t FROM __sigma_a_c AS __sigma_a_r")
+    );
     assert!(sql.contains(
-        "SELECT 1 WHERE CASE WHEN (SELECT count(*) FROM (SELECT 1 FROM __sigma_a_c AS __sigma_a_r CROSS JOIN LATERAL"
-    ));
-    assert!(sql.contains(
-        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_a_n) > 1024 \
-         OR (SELECT count(*) FROM (SELECT 1 FROM __sigma_b_c AS __sigma_b_r CROSS JOIN LATERAL"
-    ));
-    assert!(sql.contains(
-        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_b_n) > 1024 \
-         THEN true ELSE EXISTS (SELECT 1 FROM (SELECT __sigma_a_s.t AS t FROM __sigma_a_c AS __sigma_a_r"
-    ));
-    assert!(sql.contains(
-        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean')) AS __sigma_a_l, \
+        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') LIMIT 1024) AS __sigma_a_l, \
          (SELECT __sigma_b_s.t AS t FROM __sigma_b_c AS __sigma_b_r"
     ));
     assert!(sql.ends_with(
-        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) AS __sigma_b_l \
-         WHERE COALESCE(strpos(__sigma_a_l.t, __sigma_b_l.t) > 0, false)) END) END)"
+        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean') LIMIT 1024) AS __sigma_b_l \
+         WHERE COALESCE(strpos(__sigma_a_l.t, __sigma_b_l.t) > 0, false)) END)"
     ));
+
+    let over_cap = over_cap.expect("a substring operator has an over-cap test");
+    assert!(over_cap.starts_with(
+        "(CASE WHEN jsonb_typeof(data->'A') = 'string' AND jsonb_typeof(data->'B') = 'string' \
+         THEN false ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT data->'A'"
+    ));
+    assert!(over_cap.contains(
+        "SELECT 1 WHERE (SELECT count(*) FROM (SELECT 1 FROM __sigma_a_c AS __sigma_a_r CROSS JOIN LATERAL"
+    ));
+    assert!(over_cap.contains(
+        "WHERE jsonb_typeof(__sigma_a_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_a_n) > 1024 \
+         OR (SELECT count(*) FROM (SELECT 1 FROM __sigma_b_c AS __sigma_b_r CROSS JOIN LATERAL"
+    ));
+    assert!(over_cap.ends_with(
+        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_b_n) > 1024) END)"
+    ));
+    assert!(!over_cap.contains("strpos"), "{over_cap}");
 }
 
 #[test]
