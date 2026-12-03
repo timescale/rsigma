@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Shed batches stay bounded under a flood, and an open circuit breaker still serves cached values
+### Shed batches stay bounded under a flood, and an open circuit breaker still serves cached values (#869)
 
 The daemon's sink now runs at most as many shed batches at once as it enriches batches, and queues sixteen times as many behind them. A batch shed while that queue is full is delivered at once without running any enricher, with `shed` in `enrichment_status` for every enricher that applies. Before, every shed batch started its own task, so a flood of detections for a slow upstream could start tasks without bound.
 
