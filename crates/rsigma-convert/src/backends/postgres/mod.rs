@@ -41,6 +41,15 @@ use crate::state::{ConversionScope, ConversionState, ConvertResult, ScopedObject
 /// a keyword search over flat columns uses to reference the whole row.
 const ROW_RELATION_STATE: &str = "_postgres_row_relation";
 
+/// Conversion state key holding the over-cap tests of the query's substring
+/// field references, which `finish_query` ORs onto the whole condition.
+const OVER_CAP_STATE: &str = "_postgres_over_cap";
+
+/// Conversion state key holding the over-cap tests of the array block whose
+/// body is being converted, as `[test, columns]` arrays, which the block
+/// lifts out of its element scope.
+const ELEMENT_OVER_CAP_STATE: &str = "_postgres_element_over_cap";
+
 fn validate_sql_identifier(s: &str) -> Result<()> {
     static RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_$]*$").unwrap());
@@ -730,6 +739,94 @@ impl PostgresBackend {
         }
     }
 
+    /// Record `test`, the over-cap test of a field reference over `sources`.
+    /// Inside an array block it waits for the block to lift it out of the
+    /// element scope; otherwise it becomes a subquery predicate that the
+    /// query ORs onto its condition.
+    fn add_over_cap(
+        &self,
+        test: String,
+        sources: &[&Source],
+        state: &mut ConversionState,
+    ) -> Result<()> {
+        let (key, entry) = if Self::element_alias(state).is_some() {
+            let columns: Vec<String> = sources
+                .iter()
+                .flat_map(|src| self.source_columns(src))
+                .collect();
+            (ELEMENT_OVER_CAP_STATE, serde_json::json!([test, columns]))
+        } else {
+            let test = self.subquery_predicate(state, sources, |_, _| Ok(test))?;
+            (OVER_CAP_STATE, serde_json::Value::from(test))
+        };
+        if let serde_json::Value::Array(tests) = state
+            .processing_state
+            .entry(key.to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            && !tests.contains(&entry)
+        {
+            tests.push(entry);
+        }
+        Ok(())
+    }
+
+    /// Take the over-cap tests recorded for the array block whose body is
+    /// being converted, leaving those of any enclosing block.
+    fn take_element_over_caps(state: &mut ConversionState) -> Option<serde_json::Value> {
+        state.processing_state.remove(ELEMENT_OVER_CAP_STATE)
+    }
+
+    /// Put back the over-cap tests of an enclosing array block that
+    /// [`take_element_over_caps`](Self::take_element_over_caps) took.
+    fn restore_element_over_caps(state: &mut ConversionState, tests: Option<serde_json::Value>) {
+        match tests {
+            Some(v) => state
+                .processing_state
+                .insert(ELEMENT_OVER_CAP_STATE.to_string(), v),
+            None => state.processing_state.remove(ELEMENT_OVER_CAP_STATE),
+        };
+    }
+
+    /// Lift `tests`, the over-cap tests recorded in the body of the array
+    /// block over `src` whose members and alias are `from`, out of its
+    /// element scope: the row is over the cap when any member is.
+    fn lift_over_caps(
+        &self,
+        tests: serde_json::Value,
+        from: &str,
+        src: &Source,
+        state: &mut ConversionState,
+    ) -> Result<()> {
+        let mut preds = Vec::new();
+        let mut columns: Vec<&str> = Vec::new();
+        for entry in tests.as_array().into_iter().flatten() {
+            let Some([test, cols]) = entry.as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            preds.extend(test.as_str());
+            for column in cols
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str())
+            {
+                if !columns.contains(&column) {
+                    columns.push(column);
+                }
+            }
+        }
+        if preds.is_empty() {
+            return Ok(());
+        }
+        let test = format!("EXISTS (SELECT 1 FROM {from} WHERE {})", preds.join(" OR "));
+        let read: Vec<Source> = columns
+            .iter()
+            .map(|c| Source::Value(format!("to_jsonb({c})")))
+            .collect();
+        let sources: Vec<&Source> = std::iter::once(src).chain(&read).collect();
+        self.add_over_cap(test, &sources, state)
+    }
+
     /// The value matcher an IR matcher denotes, if it is one.
     fn value_matcher<'a>(matcher: &'a IrMatcher) -> Result<Option<ValueMatcher<'a>>> {
         let num = |n: &IrNumber| match n {
@@ -1318,9 +1415,12 @@ impl Backend for PostgresBackend {
             None => Source::Value(format!("to_jsonb({})", self.quote_column(field1)?)),
         };
         let b = self.referenced_source(field2, state)?;
-        let sql = values::field_ref(&a, &b, op, case_insensitive);
-        self.subquery_predicate(state, &[&a, &b], |_, _| Ok(sql))
-            .map(ConvertResult::Query)
+        let (sql, over_cap) = values::field_ref(&a, &b, op, case_insensitive);
+        let sql = self.subquery_predicate(state, &[&a, &b], |_, _| Ok(sql))?;
+        if let Some(over_cap) = over_cap {
+            self.add_over_cap(over_cap, &[&a, &b], state)?;
+        }
+        Ok(ConvertResult::Query(sql))
     }
 
     fn convert_keyword_str(
@@ -1376,6 +1476,13 @@ impl Backend for PostgresBackend {
         state: &ConversionState,
     ) -> Result<String> {
         let qualified = self.resolve_table(&rule.custom_attributes, &state.processing_state)?;
+        let query = match state.processing_state.get(OVER_CAP_STATE) {
+            Some(serde_json::Value::Array(caps)) if !caps.is_empty() => {
+                let caps: Vec<&str> = caps.iter().filter_map(serde_json::Value::as_str).collect();
+                format!("({query}) OR ({})", caps.join(" OR "))
+            }
+            _ => query,
+        };
 
         if let Some(tmpl) = state.get_state_str("query_expression_template") {
             return template::render(tmpl, &query, &qualified, rule);

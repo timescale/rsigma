@@ -151,19 +151,24 @@ impl PostgresBackend {
         let src = self
             .source(field, state)?
             .ok_or(ConvertError::UnsupportedArrayMatching)?;
-        self.subquery_predicate(state, &[&src], |backend, state| {
+        let mut over_caps = None;
+        let sql = self.subquery_predicate(state, &[&src], |backend, state| {
             let members = src.members();
             let alias = format!("__sigma_e{}", next_array_alias_seq(state));
             let outer = state
                 .processing_state
                 .insert(ELEMENT_KEY.to_string(), alias.clone().into());
+            let outer_caps = Self::take_element_over_caps(state);
             let body = crate::ir_convert::default_convert_ir_detection(backend, body, state);
+            let caps = Self::take_element_over_caps(state);
+            Self::restore_element_over_caps(state, outer_caps);
             match outer {
                 Some(v) => state.processing_state.insert(ELEMENT_KEY.to_string(), v),
                 None => state.processing_state.remove(ELEMENT_KEY),
             };
             let body = body?;
             let from = format!("jsonb_array_elements({members}) AS {alias}");
+            over_caps = caps.map(|caps| (caps, from.clone()));
             Ok(match quantifier {
                 ArrayQuantifier::Any => format!("EXISTS (SELECT 1 FROM {from} WHERE {body})"),
                 ArrayQuantifier::All => format!(
@@ -175,6 +180,10 @@ impl PostgresBackend {
                 }
                 ArrayQuantifier::None => format!("NOT EXISTS (SELECT 1 FROM {from} WHERE {body})"),
             })
-        })
+        })?;
+        if let Some((caps, from)) = over_caps {
+            self.lift_over_caps(caps, &from, &src, state)?;
+        }
+        Ok(sql)
     }
 }

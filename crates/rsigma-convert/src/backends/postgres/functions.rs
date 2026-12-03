@@ -52,22 +52,32 @@ fn column_of(expr: &str) -> Option<&str> {
 }
 
 impl PostgresBackend {
-    /// Record, while a helper body is being built, the columns `src` reads.
-    pub(super) fn note_refs(&self, src: &Source, state: &mut ConversionState) {
+    /// The columns `src` reads, which a helper over it takes as parameters.
+    pub(super) fn source_columns(&self, src: &Source) -> Vec<String> {
         if self.json_field.is_some() {
-            return;
+            return Vec::new();
         }
         let exprs = match src {
             Source::Value(v) => vec![v],
             Source::Path { base, root, .. } => std::iter::once(base).chain(root).collect(),
-            Source::Key { .. } => return,
+            Source::Key { .. } => return Vec::new(),
         };
+        exprs
+            .into_iter()
+            .filter_map(|e| column_of(e))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Record, while a helper body is being built, the columns `src` reads.
+    pub(super) fn note_refs(&self, src: &Source, state: &mut ConversionState) {
+        let columns = self.source_columns(src);
         let Some(serde_json::Value::Array(refs)) = state.processing_state.get_mut(REFS_STATE)
         else {
             return;
         };
-        for column in exprs.into_iter().filter_map(|e| column_of(e)) {
-            if !refs.iter().any(|r| r.as_str() == Some(column)) {
+        for column in columns {
+            if !refs.iter().any(|r| r.as_str() == Some(column.as_str())) {
                 refs.push(column.into());
             }
         }

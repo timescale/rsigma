@@ -721,10 +721,17 @@ pub(super) const FIELD_REF_SUBSTRING_CANDIDATES: usize = 1024;
 /// of `b`, as text, with a direct comparison when both are single strings.
 /// Equality intersects the two sets of texts, which PostgreSQL does by
 /// hashing or sorting, so its work grows with the number of candidates
-/// rather than of pairs. A substring operator has to test pairs, so a row
-/// where either field has more than [`FIELD_REF_SUBSTRING_CANDIDATES`]
-/// candidates matches without comparing them.
-pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: bool) -> String {
+/// rather than of pairs. A substring operator has to test pairs, so it
+/// compares only the first [`FIELD_REF_SUBSTRING_CANDIDATES`] candidates of
+/// each field, and also returns the test for a row where either field has
+/// more, which the query ORs onto its whole condition so no negation can
+/// turn it off.
+pub(super) fn field_ref(
+    a: &Source,
+    b: &Source,
+    op: IrStrOp,
+    case_insensitive: bool,
+) -> (String, Option<String>) {
     let lower = |x: String| {
         if case_insensitive {
             format!("lower({x})")
@@ -752,10 +759,21 @@ pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: b
     };
     let (ctes_a, from_a, typed_a, t_a) = side("__sigma_a", a);
     let (ctes_b, from_b, typed_b, t_b) = side("__sigma_b", b);
-    let exists = match op {
-        IrStrOp::Exact => format!(
-            "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT {t_a} FROM {from_a} WHERE {typed_a} \
-             INTERSECT SELECT {t_b} FROM {from_b} WHERE {typed_b})"
+    let fast = |src: &Source| {
+        let (x, guard) = src.direct();
+        format!(
+            "jsonb_typeof({x}) = 'string'{}",
+            guard.map(|g| format!(" AND {g}")).unwrap_or_default()
+        )
+    };
+    let both_fast = format!("{} AND {}", fast(a), fast(b));
+    let (exists, over_cap) = match op {
+        IrStrOp::Exact => (
+            format!(
+                "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT {t_a} FROM {from_a} WHERE {typed_a} \
+                 INTERSECT SELECT {t_b} FROM {from_b} WHERE {typed_b})"
+            ),
+            None,
         ),
         _ => {
             let n = FIELD_REF_SUBSTRING_CANDIDATES;
@@ -765,35 +783,31 @@ pub(super) fn field_ref(a: &Source, b: &Source, op: IrStrOp, case_insensitive: b
                     n + 1
                 )
             };
-            format!(
-                "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 WHERE CASE \
-                 WHEN {} OR {} THEN true \
-                 ELSE EXISTS (SELECT 1 FROM \
-                 (SELECT {t_a} AS t FROM {from_a} WHERE {typed_a}) AS __sigma_a_l, \
-                 (SELECT {t_b} AS t FROM {from_b} WHERE {typed_b}) AS __sigma_b_l \
-                 WHERE COALESCE({}, false)) END)",
-                over("__sigma_a", &from_a, &typed_a),
-                over("__sigma_b", &from_b, &typed_b),
-                cmp("__sigma_a_l.t", "__sigma_b_l.t")
+            (
+                format!(
+                    "EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 FROM \
+                     (SELECT {t_a} AS t FROM {from_a} WHERE {typed_a} LIMIT {n}) AS __sigma_a_l, \
+                     (SELECT {t_b} AS t FROM {from_b} WHERE {typed_b} LIMIT {n}) AS __sigma_b_l \
+                     WHERE COALESCE({}, false))",
+                    cmp("__sigma_a_l.t", "__sigma_b_l.t")
+                ),
+                Some(format!(
+                    "(CASE WHEN {both_fast} THEN false ELSE \
+                     EXISTS (WITH RECURSIVE {ctes_a}, {ctes_b} SELECT 1 WHERE {} OR {}) END)",
+                    over("__sigma_a", &from_a, &typed_a),
+                    over("__sigma_b", &from_b, &typed_b),
+                )),
             )
         }
     };
-    let fast = |src: &Source| {
-        let (x, guard) = src.direct();
-        format!(
-            "jsonb_typeof({x}) = 'string'{}",
-            guard.map(|g| format!(" AND {g}")).unwrap_or_default()
-        )
-    };
-    format!(
-        "(CASE WHEN {} AND {} THEN {} ELSE {exists} END)",
-        fast(a),
-        fast(b),
+    let sql = format!(
+        "(CASE WHEN {both_fast} THEN {} ELSE {exists} END)",
         cmp(
             &lower(format!("({})", a.direct_text())),
             &lower(format!("({})", b.direct_text()))
         )
-    )
+    );
+    (sql, over_cap)
 }
 
 #[cfg(test)]
