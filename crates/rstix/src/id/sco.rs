@@ -330,6 +330,21 @@ mod tests {
     }
 
     #[test]
+    fn integer_beyond_max_safe_integer_matches_python_stix2() {
+        let file = serde_json::json!({
+            "name": "a.exe",
+            "extensions": {
+                "windows-pebinary-ext": {
+                    "pe_type": "exe",
+                    "optional_header": { "size_of_heap_reserve": u64::MAX }
+                }
+            }
+        });
+        let id = generate_sco_id(ScoKind::File, &file).expect("file id");
+        assert_eq!(id.as_str(), "file--c054c297-a07f-5ddb-b952-32987c90d6e1");
+    }
+
+    #[test]
     fn generated_id_has_expected_prefix_and_is_stable_for_non_process() {
         let full = serde_json::json!({ "value": "example.com" });
         let id1 = generate_sco_id(ScoKind::DomainName, &full).expect("id");
