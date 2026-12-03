@@ -431,7 +431,7 @@ pub struct EnrichmentPipeline {
     failure_logs: Arc<FailureLogs>,
     failure_cache: Option<Arc<FailureCache>>,
     in_flight: Arc<InFlight>,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 /// When an enricher's circuit breaker opens, and what it does to the
@@ -876,11 +876,12 @@ impl EnrichmentPipeline {
         } else {
             max_concurrent_enrichments
         };
-        let mut enrichment_fields = HashMap::new();
+        let mut enrichment_fields: HashMap<Vec<String>, Vec<String>> = HashMap::new();
         for enricher in &enrichers {
             enrichment_fields
                 .entry(crate::selector::split_path(enricher.inject_field()))
-                .or_insert_with(|| enricher.id().to_string());
+                .or_default()
+                .push(enricher.id().to_string());
         }
         let mut pipeline = Self {
             enrichers,
@@ -1044,12 +1045,11 @@ impl EnrichmentPipeline {
         self.enrichers.len()
     }
 
-    /// The id of the enricher that writes each `inject_field` path, as the
-    /// `enrichment.<path>` selectors split it; the first enricher wins a path
-    /// several write. Pass it to
+    /// The ids of the enrichers that write each `inject_field` path, as the
+    /// `enrichment.<path>` selectors split it, in configured order. Pass it to
     /// [`build_alert_pipeline`](crate::build_alert_pipeline) and
     /// [`build_risk_layer`](crate::build_risk_layer).
-    pub fn enrichment_fields(&self) -> Arc<HashMap<Vec<String>, String>> {
+    pub fn enrichment_fields(&self) -> Arc<HashMap<Vec<String>, Vec<String>>> {
         Arc::clone(&self.enrichment_fields)
     }
 

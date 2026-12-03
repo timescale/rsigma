@@ -613,7 +613,7 @@ fn watch_dir_for_file(path: &Path) -> PathBuf {
 fn checked_alert_pipeline(
     path: &Path,
     input: &super::tenancy::InputSubjects,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 ) -> Result<AlertPipeline, String> {
     let pipeline = load_alert_pipeline_file(path)
         .and_then(|file| build_alert_pipeline(file, enrichment_fields))
@@ -629,7 +629,7 @@ fn checked_alert_pipeline(
 fn checked_risk_layer(
     path: &Path,
     input: &super::tenancy::InputSubjects,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 ) -> Result<RiskLayer, String> {
     let layer = load_risk_file(path)
         .and_then(|file| build_risk_layer(file, enrichment_fields))
@@ -647,7 +647,7 @@ fn checked_risk_layer(
 /// enrichment pipeline, empty without one.
 fn enrichment_fields_of(
     swap: &ArcSwap<Option<Arc<EnrichmentPipeline>>>,
-) -> Arc<HashMap<Vec<String>, String>> {
+) -> Arc<HashMap<Vec<String>, Vec<String>>> {
     swap.load()
         .as_ref()
         .as_ref()
