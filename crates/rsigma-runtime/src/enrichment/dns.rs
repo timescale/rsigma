@@ -1197,10 +1197,12 @@ mod tests {
             RecordType::TXT,
             vec![(
                 name("example.com."),
-                RData::TXT(hickory_resolver::proto::rr::rdata::TXT::from_bytes(vec![
-                    &b"v=spf1 ip4:192.0.2.0/24"[..],
-                    &b" -all"[..],
-                ])),
+                RData::TXT(
+                    hickory_resolver::proto::rr::rdata::TXT::try_new(
+                        [&b"v=spf1 ip4:192.0.2.0/24"[..], &b" -all"[..]].into_iter(),
+                    )
+                    .unwrap(),
+                ),
             )],
         );
         let wire = message.to_vec().unwrap();

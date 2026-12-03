@@ -180,10 +180,10 @@ fn answer(request: &Message, query: &Query) -> Message {
         ("example.com.", RecordType::TXT) => {
             response.add_answer(record(
                 "example.com.",
-                RData::TXT(TXT::from_bytes(vec![
-                    &b"v=spf1 ip4:192.0.2.0/24"[..],
-                    &b" -all"[..],
-                ])),
+                RData::TXT(
+                    TXT::try_new([&b"v=spf1 ip4:192.0.2.0/24"[..], &b" -all"[..]].into_iter())
+                        .expect("TXT character strings fit"),
+                ),
             ));
         }
         ("example.com.", RecordType::NS) => {
