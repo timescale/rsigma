@@ -105,8 +105,8 @@ pub struct RiskLayer {
     emit_risk_events: bool,
     nats_subject: Option<String>,
     incident: Option<IncidentConfig>,
-    /// The enricher id behind each `inject_field` path.
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    /// The ids of the enrichers behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 impl RiskLayer {
@@ -120,7 +120,7 @@ impl RiskLayer {
         emit_risk_events: bool,
         nats_subject: Option<String>,
         incident: Option<IncidentConfig>,
-        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+        enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
     ) -> Self {
         RiskLayer {
             scope,
@@ -721,7 +721,7 @@ mod tests {
             "score:\n  default_score: 60\nobjects:\n  - type: country\n    selector: enrichment.geo.country\n  - type: src_ip\n    selector: match.SourceIp\nincident:\n  score_threshold: 100\n",
         )
         .unwrap();
-        let fields = HashMap::from([(vec!["geo".to_string()], "geoip".to_string())]);
+        let fields = HashMap::from([(vec!["geo".to_string()], vec!["geoip".to_string()])]);
         let p = build_risk_layer(file, Arc::new(fields)).unwrap();
         let metrics = crate::metrics::IncompleteIdentities::default();
         let mut st = RiskState::default();

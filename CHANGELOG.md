@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Every enricher that writes a shared `inject_field` counts when it is skipped or shed (#865)
+
+When several enrichers write the same `inject_field`, a detection for which any of them was skipped or shed now has an incomplete dedup, `group_by`, or risk-object identity on that field. Before, only the first of them counted, so a value another one never computed could still fold different detections together or name a risk entity.
+
+`EnrichmentPipeline::enrichment_fields` now returns, and `build_alert_pipeline` and `build_risk_layer` now take, an `Arc<HashMap<Vec<String>, Vec<String>>>` that lists the id of every enricher writing each `inject_field` path.
+
 ### Command enrichers take event values only through `env` (#864)
 
 **Breaking changes:** command enrichers can no longer place event values in argv; use env instead.

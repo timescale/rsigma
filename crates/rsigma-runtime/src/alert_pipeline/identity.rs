@@ -248,7 +248,7 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
         Self::build(
             Some(RuleIdentity::of(result)),
@@ -278,7 +278,7 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
         Self::build(None, names, selectors, result, enrichment_fields)
     }
@@ -288,7 +288,7 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
         let incomplete = selectors
             .iter()

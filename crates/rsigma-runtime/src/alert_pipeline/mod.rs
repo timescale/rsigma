@@ -99,8 +99,8 @@ pub struct AlertPipeline {
     max_silences: usize,
     silence_limits: SilenceLimits,
     tenant_quotas: AlertTenantQuotas,
-    /// The enricher id behind each `inject_field` path.
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    /// The ids of the enrichers behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 /// Per-tenant caps on alert-pipeline state. `None` leaves only the global cap
@@ -129,7 +129,7 @@ impl AlertPipeline {
         inhibit: Option<InhibitConfig>,
         max_silences: usize,
         silence_limits: SilenceLimits,
-        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+        enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
     ) -> Self {
         AlertPipeline {
             scope,
@@ -1048,8 +1048,8 @@ mod tests {
     fn enriched_pipeline(yaml: &str) -> AlertPipeline {
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
         let fields = HashMap::from([
-            (vec!["geo".to_string()], "geoip".to_string()),
-            (vec!["asn".to_string()], "asn_lookup".to_string()),
+            (vec!["geo".to_string()], vec!["geoip".to_string()]),
+            (vec!["asn".to_string()], vec!["asn_lookup".to_string()]),
         ]);
         build_alert_pipeline(file, Arc::new(fields)).unwrap()
     }

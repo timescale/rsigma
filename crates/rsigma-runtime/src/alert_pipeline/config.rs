@@ -334,7 +334,8 @@ pub fn parse_alert_pipeline_config(text: &str) -> Result<AlertPipeline, AlertPip
 
 /// Validate a parsed file into a runnable [`AlertPipeline`].
 ///
-/// `enrichment_fields` maps each enricher's `inject_field` path to its id
+/// `enrichment_fields` maps each `inject_field` path to the ids of the
+/// enrichers that write it
 /// ([`EnrichmentPipeline::enrichment_fields`](crate::EnrichmentPipeline::enrichment_fields)),
 /// empty when no enrichers are configured. A dedup or `group_by` selector
 /// that reads the field of an enricher the result's `enrichment_status`
@@ -342,7 +343,7 @@ pub fn parse_alert_pipeline_config(text: &str) -> Result<AlertPipeline, AlertPip
 /// content as well and never folds into a different result.
 pub fn build_alert_pipeline(
     file: AlertPipelineFile,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 ) -> Result<AlertPipeline, AlertPipelineConfigError> {
     let scope = match file.scope {
         Some(s) => {

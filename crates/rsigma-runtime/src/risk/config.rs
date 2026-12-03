@@ -257,14 +257,15 @@ pub fn parse_risk_config(text: &str) -> Result<RiskLayer, RiskConfigError> {
 
 /// Validate a parsed file into a runnable [`RiskLayer`].
 ///
-/// `enrichment_fields` maps each enricher's `inject_field` path to its id
+/// `enrichment_fields` maps each `inject_field` path to the ids of the
+/// enrichers that write it
 /// ([`EnrichmentPipeline::enrichment_fields`](crate::EnrichmentPipeline::enrichment_fields)),
 /// empty when no enrichers are configured. An object selector that reads
 /// the field of an enricher the result's `enrichment_status` lists yields
 /// no risk object for that result.
 pub fn build_risk_layer(
     file: RiskFile,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 ) -> Result<RiskLayer, RiskConfigError> {
     let scope = match file.scope {
         Some(s) => {
