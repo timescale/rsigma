@@ -159,7 +159,7 @@ You should see `rsigma {{ rsigma.version }}`, the Cargo features compiled into t
 
 ## Shell completions
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 `rsigma completions` prints a tab-completion script for your shell, detected from the `SHELL` environment variable, or for the shell you name (`bash`, `zsh`, `fish`, `powershell`, `elvish`). For example, with Fish:
 

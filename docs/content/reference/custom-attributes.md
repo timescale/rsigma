@@ -15,16 +15,16 @@ CLI flags and library API calls always take precedence over `custom_attributes` 
 
 | Attribute | Effect | Equivalent CLI flag | Scope |
 |-----------|--------|---------------------|-------|
-| `rsigma.timestamp_field` | Prepends a field name to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`. The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "unreleased" }} | `--timestamp-field` | Engine |
+| `rsigma.timestamp_field` | Prepends a field name to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`. The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "0.29.0" }} | `--timestamp-field` | Engine |
 | `rsigma.suppress` | Suppression window for repeated correlation alerts. Duration string: `5m`, `1h`, `30s`. | `--suppress` | Engine + per-correlation |
 | `rsigma.action` | Post-fire action: `alert` (keep state, re-alert) or `reset` (clear window). | `--action` | Engine + per-correlation |
-| `rsigma.window` | Correlation window mode: `sliding`, `tumbling`, or `session`. Overrides `correlation.window`. See [Correlation Rules](../guide/correlations.md#time-windows). {{ added "unreleased" }} | None | Per-correlation |
-| `rsigma.gap` | Inactivity gap that closes a session window. Duration string: `5m`, `30s`. Required with `rsigma.window: session`. On any other window mode, a gap set by a pipeline or overlay is dropped, and one written in the rule is an error. Overrides `correlation.gap`. {{ added "unreleased" }} | None | Per-correlation |
+| `rsigma.window` | Correlation window mode: `sliding`, `tumbling`, or `session`. Overrides `correlation.window`. See [Correlation Rules](../guide/correlations.md#time-windows). {{ added "0.29.0" }} | None | Per-correlation |
+| `rsigma.gap` | Inactivity gap that closes a session window. Duration string: `5m`, `30s`. Required with `rsigma.window: session`. On any other window mode, a gap set by a pipeline or overlay is dropped, and one written in the rule is an error. Overrides `correlation.gap`. {{ added "0.29.0" }} | None | Per-correlation |
 | `rsigma.include_event` | Embed the full event JSON in detection output for this rule. `"true"` or `"false"`. | `--include-event` | Per-rule |
 | `rsigma.correlation_event_mode` | Correlation event inclusion: `none`, `full` (deflate-compressed bodies), `refs` (timestamp + ID only). On a chained parent, also makes its child correlations retain events for it, while their own output keeps their own mode. {{ added "0.28.0" }} | `--correlation-event-mode` | Per-correlation |
 | `rsigma.max_correlation_events` | Cap on events stored per correlation window for this rule. Integer. On a chained parent, also raises its child correlations' retention cap to at least this value. {{ added "0.28.0" }} | `--max-correlation-events` | Per-correlation |
-| `rsigma.max_group_entries` | Cap on retained entries within a single group's window state for this rule (timestamps, value pairs, or per-rule hits). Oldest entries are dropped; session windows keep their span anchor. Integer, quoted. Without it or the flag, the cap is 10,000, raised to one more than the largest threshold of an `event_count` or `value_count` condition. {{ added "unreleased" }} For `value_count` an entry is a distinct value, and for the temporal types hits in the same second are one entry. {{ added "unreleased" }} | `--max-group-entries` | Per-correlation |
-| `rsigma.absence_grace` | Delay past an absence correlation's deadline before it fires. Duration string such as `30s`; `0s` is allowed and is the default. Read at compile time, so it works at the top level, in this block, and from pipelines and overlays. An unparseable value on an absence correlation is a compile error; on any other correlation it has no effect. See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities). {{ added "unreleased" }} | None | Per-correlation |
+| `rsigma.max_group_entries` | Cap on retained entries within a single group's window state for this rule (timestamps, value pairs, or per-rule hits). Oldest entries are dropped; session windows keep their span anchor. Integer, quoted. Without it or the flag, the cap is 10,000, raised to one more than the largest threshold of an `event_count` or `value_count` condition. {{ added "0.29.0" }} For `value_count` an entry is a distinct value, and for the temporal types hits in the same second are one entry. {{ added "0.29.0" }} | `--max-group-entries` | Per-correlation |
+| `rsigma.absence_grace` | Delay past an absence correlation's deadline before it fires. Duration string such as `30s`; `0s` is allowed and is the default. Read at compile time, so it works at the top level, in this block, and from pipelines and overlays. An unparseable value on an absence correlation is a compile error; on any other correlation it has no effect. See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities). {{ added "0.29.0" }} | None | Per-correlation |
 | `rsigma.exemplars` | Embedded example events that should or should not match this rule. The engine never interprets them at match time; [`rule test`](../cli/rule/test.md) executes them. | `rule test` | Per-rule |
 
 ### Example: keep full events for a brute-force rule, default for everything else
@@ -172,13 +172,13 @@ The generated SQL targets `siem.process_events` instead of the default `security
 
 ## Names that match a standard key
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 A custom attribute named after a standard key of a detection, correlation, or filter rule (such as `title`, `level`, `correlation`, or `filter`), or after the collection key `action`, never sets that key. Inside the `custom_attributes:` block, the parser keeps it as a custom attribute and reports a `CustomAttribute` warning, the same for all three document kinds. A top-level key that is standard only for another document kind, such as the `logsource` an `action: global` template merges into a correlation, is kept as a custom attribute without a warning. When RSigma writes a rule back out (for example `ruleset build` or reverse conversion), such an attribute goes under the `custom_attributes:` block so it reads back unchanged; every other custom attribute stays a top-level key. Ruleset overlays refuse to set these names.
 
 ## Writing attributes back out
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 When RSigma writes a rule back out (`ruleset build`, reverse conversion, drafts, and the rules it stages for sigma-cli), every custom attribute reads back as the same value:
 

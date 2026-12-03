@@ -20,7 +20,7 @@ Loads rules from a file or directory, optionally applies one or more processing 
 
 Each run starts with empty correlation state. To carry correlation windows between runs, use [daemon batch runs](daemon.md#batch-runs).
 
-NDJSON from stdin or `@path` is read one event per line, as the daemon reads stdin: a line over 1 MiB is skipped with a note on stderr, a line that is not valid UTF-8 is evaluated with the invalid bytes replaced by `U+FFFD`, and a read error ends the input after the lines before it. Skipped lines still count in the `Processed N events` summary. {{ added "unreleased" }}
+NDJSON from stdin or `@path` is read one event per line, as the daemon reads stdin: a line over 1 MiB is skipped with a note on stderr, a line that is not valid UTF-8 is evaluated with the invalid bytes replaced by `U+FFFD`, and a read error ends the input after the lines before it. Skipped lines still count in the `Processed N events` summary. {{ added "0.29.0" }}
 
 This is the right tool for ad-hoc threat hunting, forensic replay over `.evtx` and NDJSON files, and any "run rules against this data, then exit" workflow. For a long-running daemon with hot-reload and metrics, use [`engine daemon`](daemon.md). For per-rule assertions over a corpus (a CI fixture harness with expected-vs-actual fire counts and a JUnit report), use [`rule backtest`](../rule/backtest.md).
 
@@ -32,7 +32,7 @@ For a narrative tutorial see [Evaluating Rules](../../guide/evaluating-rules.md)
 
 | Flag | Description |
 |------|-------------|
-| `-r, --rules <RULES>` | Path to a Sigma rule file or directory of rules (recursive). May also be supplied via `eval.rules` in a config file. Conflicts with `--ruleset`. Each real file loads once, and links that resolve outside the directory are skipped with a warning unless the global `--follow-external-links` is set ([Directory loading](../../reference/security.md#directory-loading)). {{ added "unreleased" }} |
+| `-r, --rules <RULES>` | Path to a Sigma rule file or directory of rules (recursive). May also be supplied via `eval.rules` in a config file. Conflicts with `--ruleset`. Each real file loads once, and links that resolve outside the directory are skipped with a warning unless the global `--follow-external-links` is set ([Directory loading](../../reference/security.md#directory-loading)). {{ added "0.29.0" }} |
 | `--ruleset <NAME>` | Named ruleset from the configuration to evaluate. Repeatable: several rulesets are evaluated side by side and every result carries its ruleset name. May also be supplied via `eval.ruleset` (one name) or `eval.rulesets` (several names, with optional `when` schema bindings). Conflicts with `--rules`. {{ added "0.28.0" }} |
 
 ### Configuration
@@ -47,7 +47,7 @@ For a narrative tutorial see [Evaluating Rules](../../guide/evaluating-rules.md)
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-e, --event <EVENT>` | stdin | Single event as a JSON string, or `@path` to read NDJSON or `.evtx`. Without this flag, reads NDJSON from stdin. |
-| `--jq <JQ>` | unset | `jq` filter to extract the event payload from each input object. Example: `--jq '.event'`, `--jq '.records[]'`. Mutually exclusive with `--jsonpath`. The `env` builtin is not available. {{ added "0.27.0" }} Neither are `halt` and `halt_error`, which would end the process. {{ added "unreleased" }} |
+| `--jq <JQ>` | unset | `jq` filter to extract the event payload from each input object. Example: `--jq '.event'`, `--jq '.records[]'`. Mutually exclusive with `--jsonpath`. The `env` builtin is not available. {{ added "0.27.0" }} Neither are `halt` and `halt_error`, which would end the process. {{ added "0.29.0" }} |
 | `--jsonpath <JSONPATH>` | unset | JSONPath ([RFC 9535](https://www.rfc-editor.org/rfc/rfc9535)) query to extract the event payload. Example: `--jsonpath '$.event'`, `--jsonpath '$.records[*]'`. |
 | `--input-format <FORMAT>` | `auto` | Input log format: `auto`, `json`, `syslog`, `plain`. With the `logfmt` and `cef` features: also `logfmt`, `cef`. |
 | `--syslog-tz <OFFSET>` | `+00:00` | Timezone offset for RFC 3164 syslog parsing. Format: `+HH:MM` or `-HH:MM`. |
@@ -65,16 +65,16 @@ Dynamic sources referenced by pipelines are not resolved by `engine eval`. Dynam
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--runtime-placeholders <POLICY>` | `warn` | What to do with rules that fill [`expand` placeholders](../../reference/modifiers.md#placeholders-and-expand) from event fields at match time, which an event without those fields never matches. `warn` prints one line per rule to stderr after loading, `allow` prints nothing, and `reject` refuses the rules as compile errors and exits `2`. `-q` silences the warning too. Config key: `eval.runtime_placeholders`. {{ added "unreleased" }} |
-| `--runtime-placeholder-budget <STEPS>` | `1000000` | Steps one rule evaluation may spend on runtime placeholder and `fieldref` comparisons; see [Runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). A comparison that runs out is undecided: a rule left undecided fires with `"evaluation": "undecided_budget"`, a filter left undecided does not suppress the detection, and each rule that ran out is named on stderr when the input ends (`-q` silences it). Config-file equivalent: `eval.runtime_placeholder_budget`. {{ added "unreleased" }} |
+| `--runtime-placeholders <POLICY>` | `warn` | What to do with rules that fill [`expand` placeholders](../../reference/modifiers.md#placeholders-and-expand) from event fields at match time, which an event without those fields never matches. `warn` prints one line per rule to stderr after loading, `allow` prints nothing, and `reject` refuses the rules as compile errors and exits `2`. `-q` silences the warning too. Config key: `eval.runtime_placeholders`. {{ added "0.29.0" }} |
+| `--runtime-placeholder-budget <STEPS>` | `1000000` | Steps one rule evaluation may spend on runtime placeholder and `fieldref` comparisons; see [Runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). A comparison that runs out is undecided: a rule left undecided fires with `"evaluation": "undecided_budget"`, a filter left undecided does not suppress the detection, and each rule that ran out is named on stderr when the input ends (`-q` silences it). Config-file equivalent: `eval.runtime_placeholder_budget`. {{ added "0.29.0" }} |
 
-The warning names the rule, its id, and its placeholders: {{ added "unreleased" }}
+The warning names the rule, its id, and its placeholders: {{ added "0.29.0" }}
 
 ```text
 warning: rule 'ADCS - Certighost CDC Chase Certificate Request (CVE-2026-54121)' (c4a1f389-2e6b-4d9a-8f0c-b73e5a12d947) fills %known_cdcs% from event fields at match time; an event without those fields does not match the item. Define them with a value_placeholders pipeline to use fixed values, or pass --runtime-placeholders allow to silence this.
 ```
 
-A rule whose runtime placeholder matches ran out of the budget is named once the input ends: {{ added "unreleased" }}
+A rule whose runtime placeholder matches ran out of the budget is named once the input ends: {{ added "0.29.0" }}
 
 ```text
 warning: rule 'Known DCs' (6b1b0a52-0000-4000-8000-000000000001) ran out of its runtime placeholder budget of 5 steps on 1 event; a rule left undecided fired with evaluation undecided_budget and a filter left undecided did not suppress it. Raise --runtime-placeholder-budget to let them finish.
@@ -103,12 +103,12 @@ The global `--output-format`, `--color`, `--quiet`, and `--no-stats` flags apply
 | `--action <ACTION>` | `alert` | Post-fire action for correlations: `alert` (keep state, re-alert on next match) or `reset` (clear window state). |
 | `--correlation-event-mode <MODE>` | `none` | Whether to embed contributing events in correlation output: `none`, `full` (deflate-compressed full bodies), `refs` (timestamp + ID only). Results with events also carry `event_sources`, and chained correlations carry the events their child correlations retained. {{ added "0.28.0" }} |
 | `--max-correlation-events <N>` | `10` | Cap on stored events per correlation window when `--correlation-event-mode` is not `none`. Oldest evicted. A chained parent applies its own cap to the events its children deliver. {{ added "0.28.0" }} |
-| `--max-state-entries <N>` | `100000` | Hard cap on correlation state entries across all correlations and group keys. When reached, the stalest entries are evicted to 90% capacity and a warning is logged. Absence groups with a pending obligation or an armed deadman do not count; `--max-absence-entries` bounds them. {{ added "unreleased" }} |
-| `--max-group-entries <N>` | unset | Cap on retained entries within a single correlation group's window state. Bounds within-window growth of chatty groups; oldest entries are dropped (session windows keep their span anchor). Unset = 10,000, raised to one more than the largest threshold of an `event_count` or `value_count` condition. {{ added "unreleased" }} Equivalent to the `rsigma.max_group_entries` custom attribute. |
-| `--max-absence-entries <N>` | `100000` | Hard cap on absence groups with a pending obligation or an armed deadman. A hit that would make a group pending at the cap is refused and counted instead of evicting a pending deadline. {{ added "unreleased" }} Must not be larger than `--max-state-entries`, or eval exits with code 3; left at its default, it follows a lower `--max-state-entries`. {{ added "unreleased" }} |
-| `--max-future-skew <DURATION>` | `5m` | How far an event timestamp may be ahead of the wall clock. An event further ahead is skipped for correlation (detections still fire); a smaller lead is clamped to the wall clock. {{ added "unreleased" }} |
-| `--timestamp-field <FIELD>` | unset | Field name to prepend to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`. Repeatable. The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "unreleased" }} |
-| `--dump-correlation-state` | off | After replaying all events and finalizing pending absence obligations, print the final correlation window state (per correlation and group: current aggregate vs threshold, window entries, last alert, seconds to eviction) to stderr as JSON, for offline "why didn't it fire?" diagnosis. Correlation mode only; ignored with `--schema-routing`. In ruleset mode the output is keyed by ruleset name, even with one ruleset, and it is printed with `--schema-routing` too and for rulesets without correlations. {{ added "0.28.0" }} Absence groups report their pending obligations, the next deadline, an armed deadman deadline, and the tenant clock. {{ added "unreleased" }} |
+| `--max-state-entries <N>` | `100000` | Hard cap on correlation state entries across all correlations and group keys. When reached, the stalest entries are evicted to 90% capacity and a warning is logged. Absence groups with a pending obligation or an armed deadman do not count; `--max-absence-entries` bounds them. {{ added "0.29.0" }} |
+| `--max-group-entries <N>` | unset | Cap on retained entries within a single correlation group's window state. Bounds within-window growth of chatty groups; oldest entries are dropped (session windows keep their span anchor). Unset = 10,000, raised to one more than the largest threshold of an `event_count` or `value_count` condition. {{ added "0.29.0" }} Equivalent to the `rsigma.max_group_entries` custom attribute. |
+| `--max-absence-entries <N>` | `100000` | Hard cap on absence groups with a pending obligation or an armed deadman. A hit that would make a group pending at the cap is refused and counted instead of evicting a pending deadline. {{ added "0.29.0" }} Must not be larger than `--max-state-entries`, or eval exits with code 3; left at its default, it follows a lower `--max-state-entries`. {{ added "0.29.0" }} |
+| `--max-future-skew <DURATION>` | `5m` | How far an event timestamp may be ahead of the wall clock. An event further ahead is skipped for correlation (detections still fire); a smaller lead is clamped to the wall clock. {{ added "0.29.0" }} |
+| `--timestamp-field <FIELD>` | unset | Field name to prepend to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`. Repeatable. The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "0.29.0" }} |
+| `--dump-correlation-state` | off | After replaying all events and finalizing pending absence obligations, print the final correlation window state (per correlation and group: current aggregate vs threshold, window entries, last alert, seconds to eviction) to stderr as JSON, for offline "why didn't it fire?" diagnosis. Correlation mode only; ignored with `--schema-routing`. In ruleset mode the output is keyed by ruleset name, even with one ruleset, and it is printed with `--schema-routing` too and for rulesets without correlations. {{ added "0.28.0" }} Absence groups report their pending obligations, the next deadline, an armed deadman deadline, and the tenant clock. {{ added "0.29.0" }} |
 
 ### Performance (advanced)
 
@@ -125,7 +125,7 @@ The same gap and broken-coverage signals exposed by the daemon's `/api/v1/fields
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--observe-fields` | off | Record the field keys of every evaluated event and emit a coverage report at end-of-run. The report has the same JSON shape as `GET /api/v1/fields`, so the same `jq` queries work against either runtime (suited for CI gap analysis). |
-| `--observe-fields-max-keys <N>` | `10000` | Hard ceiling on distinct field names tracked. New keys are dropped after the cap (and counted via `overflow_dropped` in the report). Paths over 512 bytes and the paths past 4,096 (or 256 KiB) in one event are not tracked either, and count in `oversized_keys` and `truncated_events`. {{ added "unreleased" }} |
+| `--observe-fields-max-keys <N>` | `10000` | Hard ceiling on distinct field names tracked. New keys are dropped after the cap (and counted via `overflow_dropped` in the report). Paths over 512 bytes and the paths past 4,096 (or 256 KiB) in one event are not tracked either, and count in `oversized_keys` and `truncated_events`. {{ added "0.29.0" }} |
 | `--observe-fields-report <PATH>` | unset | Write the report to a file. When omitted (and `--observe-fields` is set), the report goes to stderr so detections on stdout stay machine-consumable. |
 
 ```bash
@@ -276,7 +276,7 @@ rsigma engine eval -r rules/ --suppress 5m --action reset \
 |------|---------|
 | `0` | Events processed cleanly. With `--fail-on-detection`, no rule fired. Per-rule parse errors are logged as warnings but do not change the exit code. |
 | `1` | With `--fail-on-detection`, at least one detection or correlation fired. |
-| `2` | The rules path or `--event @path` file could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "unreleased" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
+| `2` | The rules path or `--event @path` file could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "0.29.0" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
 | `3` | Configuration error: missing `--rules`/`--ruleset`/`eval.rules`/`eval.ruleset`/`eval.rulesets`, an unknown or broken ruleset, a duplicate name, an unknown `when` schema, an invalid schema-routing combination, bad `-p`, malformed `--suppress`, invalid `--jq` filter, bad logsource options, etc. |
 
 ## See also

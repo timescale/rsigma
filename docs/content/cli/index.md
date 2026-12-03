@@ -23,7 +23,7 @@ This reference documents every subcommand with its flag table, verified examples
 | [`mcp`](mcp/serve.md) | `serve` | Run the Model Context Protocol server for agent tooling (`mcp` feature) |
 | [`taxii`](taxii/sync.md) | `sync`, `store` | TAXII collection sync and local bundle import into a STIX store (`taxii-sync` feature) |
 | [`config`](config/init.md) | `init`, `validate`, `show`, `schema`, `path`, `reload` | Scaffold, validate, introspect, and reload the YAML config file |
-| [`completions`](completions.md) | | Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish {{ added "unreleased" }} |
+| [`completions`](completions.md) | | Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish {{ added "0.29.0" }} |
 
 ## Global flags
 
@@ -36,7 +36,7 @@ Every subcommand accepts six global flags. The first five share the same layered
 | `--color` | `auto` | `auto`, `always`, `never` | Controls ANSI color on human-readable paths (lint findings, summaries). Honors [`NO_COLOR`](https://no-color.org/) when `auto`. |
 | `--quiet` / `-q` | off | flag | Suppress every non-data line (progress, summary, fallback warnings). Errors still go to stderr. |
 | `--no-stats` | off | flag | Suppress only the trailing summary/stats line. Progress messages still appear. |
-| `--follow-external-links` | off | flag | Follow symlinks and junctions in rule, ruleset, pipeline source, and corpus directories that resolve outside the directory being loaded, instead of skipping them with a warning. Cycles are still detected and each file still loads once. It has no environment variable or config key, so a project config file cannot turn it on. See [Directory loading](../reference/security.md#directory-loading). {{ added "unreleased" }} |
+| `--follow-external-links` | off | flag | Follow symlinks and junctions in rule, ruleset, pipeline source, and corpus directories that resolve outside the directory being loaded, instead of skipping them with a warning. Cycles are still detected and each file still loads once. It has no environment variable or config key, so a project config file cannot turn it on. See [Directory loading](../reference/security.md#directory-loading). {{ added "0.29.0" }} |
 
 `--log-format` adds the diagnostic-log stream alongside the existing stdout/stderr output; it never replaces them. See [Observability](../guide/observability.md) for the full RUST_LOG target catalog. For the output formats and color resolution model see the [Output reference](../reference/output.md).
 

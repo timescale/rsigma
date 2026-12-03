@@ -20,7 +20,7 @@ LynxDB is a log analytics engine with its own search language (SPL2 syntax). The
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `array_fields` | none | Comma-separated fields whose values are JSON arrays (`-O array_fields=QueryResults,Tags`, or the pipeline state key `array_fields` as a string or a list). LynxDB reads an array field as null, and `json_extract` returns the array as JSON text in which an element and an object member look the same, so no query can match an element. A rule that matches on a declared field, including through `fieldref` or an array block, fails with `field 'F' holds arrays, which LynxDB reads as null, so it cannot be matched` instead of converting into a query that never matches. {{ added "unreleased" }} |
+| `array_fields` | none | Comma-separated fields whose values are JSON arrays (`-O array_fields=QueryResults,Tags`, or the pipeline state key `array_fields` as a string or a list). LynxDB reads an array field as null, and `json_extract` returns the array as JSON text in which an element and an object member look the same, so no query can match an element. A rule that matches on a declared field, including through `fieldref` or an array block, fails with `field 'F' holds arrays, which LynxDB reads as null, so it cannot be matched` instead of converting into a query that never matches. {{ added "0.29.0" }} |
 
 The target index is set through pipeline `set_state`:
 
@@ -37,7 +37,7 @@ Defaults:
 |------|---------|
 | Index | `main` |
 
-The state key `index` must be one LynxDB source name: `*`, or letters, digits, `_`, `.`, `:`, `-`, and `*` globs (`web-logs`, `2xlog`, `logs*`). Any other value, such as one with spaces, quotes, commas, or `|`, fails conversion. {{ added "unreleased" }} A custom index gets baked into the `FROM <index>` prefix of every generated query.
+The state key `index` must be one LynxDB source name: `*`, or letters, digits, `_`, `.`, `:`, `-`, and `*` globs (`web-logs`, `2xlog`, `logs*`). Any other value, such as one with spaces, quotes, commas, or `|`, fails conversion. {{ added "0.29.0" }} A custom index gets baked into the `FROM <index>` prefix of every generated query.
 
 ## Search or where
 
@@ -61,7 +61,7 @@ Verified against the LynxDB backend's golden tests at [`crates/rsigma-convert/sr
 | `contains`, `startswith`, `endswith` | `field=*"value"*`, `field="value"*`, `field=*"value"` | `match(field, "(?i)value")`, anchored with `^` or `$` |
 | Wildcards `*` and `?` | `field="pre"*`, with the literal quoted and the wildcards outside the quotes | `.*` and `.` in the `match()` regex |
 | Case-sensitive (`cased` modifier) | | `match(field, "^Value$")` (no `(?i)`) |
-| Regex (`re` modifier) | | `match(field, "pattern")`; the `i`, `m`, and `s` flags are prepended as an inline group, such as `(?i)pattern`. LynxDB's RE2 refuses a repetition count above 1000, also as a product of nested counts, so a longer count is rewritten into a sequence of repetitions that each fit and match the same strings. {{ added "unreleased" }} The rewritten repetitions of one pattern may total at most 64 KiB; a rule past that fails conversion with a regex error naming the repetition, instead of expanding a count near 2^32 into gigabytes. {{ added "unreleased" }} |
+| Regex (`re` modifier) | | `match(field, "pattern")`; the `i`, `m`, and `s` flags are prepended as an inline group, such as `(?i)pattern`. LynxDB's RE2 refuses a repetition count above 1000, also as a product of nested counts, so a longer count is rewritten into a sequence of repetitions that each fit and match the same strings. {{ added "0.29.0" }} The rewritten repetitions of one pattern may total at most 64 KiB; a rule past that fails conversion with a regex error naming the repetition, instead of expanding a count near 2^32 into gigabytes. {{ added "0.29.0" }} |
 | CIDR (`cidr` modifier) | | `cidrmatch("cidr", field)` |
 | Numeric equality | `field=4688` | `coalesce(tonumber(field)=4688, false)` |
 | `lt`, `lte`, `gt`, `gte` | | `coalesce(tonumber(field)>1000, false)` |
@@ -70,7 +70,7 @@ Verified against the LynxDB backend's golden tests at [`crates/rsigma-convert/sr
 | Empty string | | `coalesce(json_extract(_raw, "field")="", false)` |
 | `exists: true`/`false` | `field=*`/`NOT field=*` | `isnotnull(json_extract(_raw, "field"))`/`isnull(...)` |
 | Value list (`field` with multiple values) | `field="val1" OR field="val2"` | `match(field, "(?i)^val1$") OR match(field, "(?i)^val2$")` |
-| Keywords | `"keyword"`, without outer wildcards, since a keyword already matches a substring | `match(_raw, "(?i)keyword")`, with the keyword escaped as serde_json writes it in the raw JSON; a wildcard matches within one JSON string. A `cased` keyword drops the `(?i)`. {{ added "unreleased" }} A keyword with `base64` or `base64offset` always renders this way, since its encoded forms sit inside longer words, which `search` misses. {{ added "unreleased" }} |
+| Keywords | `"keyword"`, without outer wildcards, since a keyword already matches a substring | `match(_raw, "(?i)keyword")`, with the keyword escaped as serde_json writes it in the raw JSON; a wildcard matches within one JSON string. A `cased` keyword drops the `(?i)`. {{ added "0.29.0" }} A keyword with `base64` or `base64offset` always renders this way, since its encoded forms sit inside longer words, which `search` misses. {{ added "0.29.0" }} |
 | Boolean `AND`, `OR`, `NOT` | Parenthesized where the non-standard precedence (`NOT > OR > AND`) requires it: an `AND` under an `OR`, and a compound operand of `NOT`. | Standard precedence. |
 
 Field names render bare, because LynxDB has no quoted identifier syntax. A field name must start with a letter or `_` and contain only letters, digits, `_`, `.`, `:`, and `-`, such as `cs-uri-query` or `winlog.event_data.Image`. Any other field name fails conversion with `invalid LynxDB field name`, since LynxDB would not read it as one field. {{ added "0.28.0" }}
@@ -202,8 +202,8 @@ The CIDR check puts the whole condition in `where`, so the `Action` equality ren
 | Feature | Status |
 |---------|--------|
 | Correlation rules | Not supported. Each correlation fails with `UnsupportedCorrelation`; the detection rules it references still convert. {{ added "0.24.0" }} |
-| Field-to-field comparison (`fieldref`) | Not supported: LynxDB reads JSON array fields as null and has no function to compare two fields element by element, so it cannot match what [`fieldref`](../modifiers.md#fieldref) matches. {{ added "unreleased" }} |
-| Array values | LynxDB reads a JSON array field as null (`typeof` is `null`, `mvcount` is 0), so a value matcher never matches an array element. Declare such fields with `array_fields` to have the rules rejected. {{ added "unreleased" }} No LynxDB query can match array elements as `engine eval` does: `json`, `mvexpand`, and `json_extract(_raw, ...)` return an object or a nested array element as its JSON text, a string indistinguishable from a string element with the same text (`[{"k":"a"}]` and `["{\"k\":\"a\"}"]` both yield the string `{"k":"a"}`, with `typeof` `string`), while `engine eval` skips the object and matches the string; and `mvexpand` expands one level into rows, so `neq` and `not` would need a per-event aggregate. {{ added "unreleased" }} |
+| Field-to-field comparison (`fieldref`) | Not supported: LynxDB reads JSON array fields as null and has no function to compare two fields element by element, so it cannot match what [`fieldref`](../modifiers.md#fieldref) matches. {{ added "0.29.0" }} |
+| Array values | LynxDB reads a JSON array field as null (`typeof` is `null`, `mvcount` is 0), so a value matcher never matches an array element. Declare such fields with `array_fields` to have the rules rejected. {{ added "0.29.0" }} No LynxDB query can match array elements as `engine eval` does: `json`, `mvexpand`, and `json_extract(_raw, ...)` return an object or a nested array element as its JSON text, a string indistinguishable from a string element with the same text (`[{"k":"a"}]` and `["{\"k\":\"a\"}"]` both yield the string `{"k":"a"}`, with `typeof` `string`), while `engine eval` skips the object and matches the string; and `mvexpand` expands one level into rows, so `neq` and `not` would need a per-event aggregate. {{ added "0.29.0" }} |
 | Field names outside LynxDB identifier syntax | Not supported. A field name with spaces, quotes, operators, brackets, or non-ASCII letters fails conversion; map it to a plain name with a `field_name_mapping` pipeline. {{ added "0.28.0" }} |
 | Fields with mixed value types | LynxDB stores each column with a single type, so a field holding numbers in some events and strings or booleans in others loses values once events are flushed to segments. For example, a boolean in a numeric field turns every value into 0 or 1. {{ added "0.24.0" }} |
 | Keywords that are part of a word | LynxDB skips a segment whose bloom filter lacks the tokens of a keyword, so a keyword such as `hoami` misses `whoami` in events flushed to segments, in both `search` and `where` queries. {{ added "0.24.0" }} |

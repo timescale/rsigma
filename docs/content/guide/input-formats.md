@@ -53,7 +53,7 @@ tail -f /var/log/syslog | rsigma engine eval -r rules/ --input-format syslog
 
 ### Header fields
 
-The header fields are readable under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "unreleased" }}
+The header fields are readable under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "0.29.0" }}
 
 | Field | From |
 |-------|------|
@@ -69,10 +69,10 @@ The message body can neither replace these fields nor supply one the header lack
 
 Each body shape also keeps the names it had before:
 
-- **Plain body:** `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, each structured-data parameter as `<id>.<param>`, and the body as `_raw`. A structured-data parameter whose `<id>.<param>` would be a `syslog.*` header name (an element with ID `syslog` and a parameter named after a header field, or an ID starting with `syslog.sd.`) is kept only as `syslog.sd.<id>.<param>`. The retained event holds these fields plus the `syslog.*` names. {{ added "unreleased" }}
-- **JSON body:** the body's own fields, plus `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, and `severity` as on a plain body, `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` for each header value present. {{ added "unreleased" }}
+- **Plain body:** `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, each structured-data parameter as `<id>.<param>`, and the body as `_raw`. A structured-data parameter whose `<id>.<param>` would be a `syslog.*` header name (an element with ID `syslog` and a parameter named after a header field, or an ID starting with `syslog.sd.`) is kept only as `syslog.sd.<id>.<param>`. The retained event holds these fields plus the `syslog.*` names. {{ added "0.29.0" }}
+- **JSON body:** the body's own fields, plus `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, and `severity` as on a plain body, `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` for each header value present. {{ added "0.29.0" }}
 
-On a JSON body, only body content that could answer a header name moves to `body.<key>`; every other body key stays where it is: {{ added "unreleased" }}
+On a JSON body, only body content that could answer a header name moves to `body.<key>`; every other body key stays where it is: {{ added "0.29.0" }}
 
 - A top-level `syslog` key moves whole to `body.syslog`, whatever its value: an object, an array (a field path reads every element of an array, so `{"syslog": [{"hostname": "x"}]}` could otherwise answer `syslog.hostname`), or a scalar. A path below it, such as `body.syslog.note`, does not resolve; match `body.syslog` itself.
 - A top-level `syslog.<field>` key (one of the seven header fields above) or `syslog.sd.<...>` key moves, so `{"syslog.hostname": "x"}` becomes `body.syslog.hostname`.
@@ -111,7 +111,7 @@ When `--input-format auto`, RSigma only attempts syslog on lines that start with
 
 `logfmt` is the `key=value key="quoted value"` format used by Go services. Hand-rolled parser, zero external dependencies, supports escaped quotes and bare keys.
 
-Inside a quoted value, `\"` is a literal quote and `\\` a literal backslash; any other backslash, including one at the end of an unterminated value, is kept as written. Values are UTF-8 text, so `user="José"` and `user=José` yield the same `José`, and a rule with a non-ASCII value matches either form. {{ added "unreleased" }}
+Inside a quoted value, `\"` is a literal quote and `\\` a literal backslash; any other backslash, including one at the end of an unterminated value, is kept as written. Values are UTF-8 text, so `user="José"` and `user=José` yield the same `José`, and a rule with a non-ASCII value matches either form. {{ added "0.29.0" }}
 
 ```bash
 rsigma engine eval -r rules/ --input-format logfmt < app.log
@@ -123,7 +123,7 @@ Build with the `logfmt` feature:
 cargo install --locked rsigma --features logfmt
 ```
 
-A key that appears more than once keeps its first value, for rules, for the retained event, and for selectors and templates alike. The daemon counts the dropped repeats in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
+A key that appears more than once keeps its first value, for rules, for the retained event, and for selectors and templates alike. The daemon counts the dropped repeats in `rsigma_input_duplicate_fields_total`. {{ added "0.29.0" }}
 
 Auto-detect does not consider logfmt because the format is ambiguous against plain text. Pass `--input-format logfmt` explicitly.
 
@@ -140,9 +140,9 @@ The parser produces:
 - `cef_version`, `deviceVendor`, `deviceProduct`, `deviceVersion`, `signatureId`, `name`, and `severity` (the seven header fields).
 - Every extension key/value pair as a top-level field.
 
-An extension never replaces a header field: an extension named `name`, `severity`, or another header field name is dropped, and a repeated extension key keeps its first value. Rules, the retained event, selectors, and templates all see the same value, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
+An extension never replaces a header field: an extension named `name`, `severity`, or another header field name is dropped, and a repeated extension key keeps its first value. Rules, the retained event, selectors, and templates all see the same value, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. {{ added "0.29.0" }}
 
-In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "unreleased" }}
+In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "0.29.0" }}
 
 Build with the `cef` feature:
 
@@ -217,7 +217,7 @@ OpenTelemetry Protocol log ingestion is wired into the daemon's API server, not 
 rsigma engine daemon -r rules/ --input http --api-addr 127.0.0.1:9090
 ```
 
-When the daemon is built with `daemon-otlp`, the OTLP endpoints are always active regardless of `--input`. You can pair OTLP ingestion with NATS or stdin input on the same daemon. OTLP records are decoded as JSON whatever `--input-format` is set to; the flag applies to the primary source only. {{ added "unreleased" }}
+When the daemon is built with `daemon-otlp`, the OTLP endpoints are always active regardless of `--input`. You can pair OTLP ingestion with NATS or stdin input on the same daemon. OTLP records are decoded as JSON whatever `--input-format` is set to; the flag applies to the primary source only. {{ added "0.29.0" }}
 
 ```bash
 curl -X POST http://localhost:9090/v1/logs \
@@ -242,7 +242,7 @@ LogRecord fields are flattened into a JSON event:
 
 Key-value map bodies are flattened to top-level fields so a Sigma rule against `EventID` works against an OTLP log whose `body` is `{"EventID": 4625, ...}`.
 
-A body map key or attribute that names a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`, even when the record leaves that field unset), a resource attribute path, or `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a record, resource, or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "unreleased" }}
+A body map key or attribute that names a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`, even when the record leaves that field unset), a resource attribute path, or `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a record, resource, or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "0.29.0" }}
 
 Build with `daemon-otlp`:
 
@@ -260,7 +260,7 @@ The fallback. Each line wraps as a `PlainEvent`, for keyword matching. Use this 
 rsigma engine eval -r rules/ --input-format plain < unstructured.log
 ```
 
-Plain text is the fastest format because there is no structured parsing. Keywords match anywhere in the line. The line is also the field `_raw`, as on a syslog event with a plain body, so a selection on `_raw` matches it, and the retained event, selectors, and templates read the same value. Every other field is absent. {{ added "unreleased" }}
+Plain text is the fastest format because there is no structured parsing. Keywords match anywhere in the line. The line is also the field `_raw`, as on a syslog event with a plain body, so a selection on `_raw` matches it, and the retained event, selectors, and templates read the same value. Every other field is absent. {{ added "0.29.0" }}
 
 ## Auto-detect
 
@@ -281,7 +281,7 @@ Correlation windows need a timestamp. RSigma tries a configurable list of fields
 
 1. `@timestamp` (ECS, Elastic-style)
 2. `timestamp`
-3. `syslog.timestamp` (the syslog header) {{ added "unreleased" }}
+3. `syslog.timestamp` (the syslog header) {{ added "0.29.0" }}
 4. `EventTime` (Sysmon)
 5. `TimeCreated` (Windows Event Log)
 6. `eventTime` (Okta, AWS CloudTrail)

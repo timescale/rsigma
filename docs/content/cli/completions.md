@@ -4,7 +4,7 @@ description: "Reference for rsigma completions: print a tab-completion script fo
 
 # `rsigma completions`
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 Print a tab-completion script for your shell. It completes every command group, subcommand, and flag, and the values of flags with a fixed set of choices (for example `--output-format`).
 

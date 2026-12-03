@@ -205,7 +205,7 @@ Notes on the choices:
 
 - **One replica, `Recreate`.** Correlation state is per process and lives in one SQLite file on a `ReadWriteOnce` volume, so two pods must never run against it at once. `Recreate` stops the old pod before the new one starts.
 - **Grace period above the drain timeout.** Kubernetes sends `SIGTERM`, the daemon drains in-flight events for up to `drain_timeout` seconds and writes the final state snapshot, and only then exits. `terminationGracePeriodSeconds` must be longer, or the kubelet kills the process before the snapshot lands.
-- **Probes.** `/healthz` and `/readyz` answer whatever `Host` the kubelet sends, so probes by pod IP keep working when the daemon runs without a token and the rest of the API accepts only the hosts in `--api-allowed-host` (see [Host and Origin validation](../cli/engine/daemon.md#host-and-origin-validation)). {{ added "unreleased" }} `/healthz` answers as soon as the listener is up. `/readyz` returns `503` until the rules are loaded and again after a failed reload, which takes the pod out of the Service without restarting it; the previous rules keep running. See the [endpoint summary](../reference/http-api.md#endpoint-summary).
+- **Probes.** `/healthz` and `/readyz` answer whatever `Host` the kubelet sends, so probes by pod IP keep working when the daemon runs without a token and the rest of the API accepts only the hosts in `--api-allowed-host` (see [Host and Origin validation](../cli/engine/daemon.md#host-and-origin-validation)). {{ added "0.29.0" }} `/healthz` answers as soon as the listener is up. `/readyz` returns `503` until the rules are loaded and again after a failed reload, which takes the pod out of the Service without restarting it; the previous rules keep running. See the [endpoint summary](../reference/http-api.md#endpoint-summary).
 - **Security context.** The image is `FROM scratch` and already runs as uid `65534`; the pod spec enforces it, drops every capability, and makes the root filesystem read-only. `fsGroup` makes the state volume writable. The image passes the Kubernetes "restricted" Pod Security Standard with this spec.
 - **Pin the image.** Use a version tag or digest rather than `latest`, and verify the cosign signature as described in [Docker](docker.md#verify-the-signature).
 
@@ -213,7 +213,7 @@ The container has no shell, so `kubectl exec` works only for the `rsigma` binary
 
 ## Reloading rules
 
-Kubernetes updates a mounted ConfigMap by swapping a hidden `..data` symlink rather than rewriting the rule files in place, so do not rely on the daemon's file watcher to notice. Each rule loads once, although the mount reaches it through the visible file, `..data`, and the timestamped directory: those links stay inside the mounted directory. {{ added "unreleased" }} Trigger the reload explicitly once the kubelet has synced the new ConfigMap (up to a minute or so):
+Kubernetes updates a mounted ConfigMap by swapping a hidden `..data` symlink rather than rewriting the rule files in place, so do not rely on the daemon's file watcher to notice. Each rule loads once, although the mount reaches it through the visible file, `..data`, and the timestamped directory: those links stay inside the mounted directory. {{ added "0.29.0" }} Trigger the reload explicitly once the kubelet has synced the new ConfigMap (up to a minute or so):
 
 ```bash
 kubectl -n rsigma port-forward deploy/rsigma 9090:9090 &

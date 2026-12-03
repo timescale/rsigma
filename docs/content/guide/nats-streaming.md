@@ -78,9 +78,9 @@ rsigma engine daemon -r rules/ \
     --nats-require-tls
 ```
 
-A client certificate also requires TLS, so `--nats-tls-cert` alone refuses a server that does not negotiate TLS. TLS then applies to every server the client connects to, including servers the cluster announces and reconnects, and servers the cluster announces are verified against a host name the client trusts. {{ added "unreleased" }}
+A client certificate also requires TLS, so `--nats-tls-cert` alone refuses a server that does not negotiate TLS. TLS then applies to every server the client connects to, including servers the cluster announces and reconnects, and servers the cluster announces are verified against a host name the client trusts. {{ added "0.29.0" }}
 
-The same authentication and TLS settings apply to `type: nats` [dynamic sources](../reference/dynamic-sources.md#nats), their push subscriptions, and the `rsigma.control.resolve` control subject, which listens on the server of the `nats://` input. A source on a server without TLS fails under `--nats-require-tls` instead of falling back to cleartext. [`pipeline resolve`](../cli/pipeline/resolve.md) and [`rule validate --resolve-sources`](../cli/rule/validate.md) take the same `--nats-*` flags and environment variables. {{ added "unreleased" }}
+The same authentication and TLS settings apply to `type: nats` [dynamic sources](../reference/dynamic-sources.md#nats), their push subscriptions, and the `rsigma.control.resolve` control subject, which listens on the server of the `nats://` input. A source on a server without TLS fails under `--nats-require-tls` instead of falling back to cleartext. [`pipeline resolve`](../cli/pipeline/resolve.md) and [`rule validate --resolve-sources`](../cli/rule/validate.md) take the same `--nats-*` flags and environment variables. {{ added "0.29.0" }}
 
 ## At-least-once delivery
 

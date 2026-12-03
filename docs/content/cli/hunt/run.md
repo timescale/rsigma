@@ -22,7 +22,7 @@ rsigma is a read-only client of a store it already generates queries for; it doe
 
 ### Session and transactions
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 Before any hunt SQL runs, the session also sets `standard_conforming_strings = on` and reads it back with `SHOW`. If it reads anything else, as behind a connection pooler that drops session settings, the hunt fails with exit code `3`. The generated literals read the same under either setting, since a value with a backslash renders as an `E'...'` constant.
 
@@ -76,9 +76,9 @@ Hunts run detection rules only. Correlation rules are rejected with an error, be
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dsn <DSN>` | `$RSIGMA_HUNT_DSN` | PostgreSQL connection string (URL or keyword form). Required for `--emit events`. The password is never rendered in logs or errors; messages show a DSN rebuilt from the non-secret fields. `sslmode` is honored (`disable`, `prefer` with plaintext fallback, `require`); TLS uses rustls with the system root store. A dedicated read-only role is recommended but not relied upon. TLS always verifies the server certificate chain and host name, so `require` behaves like libpq's `verify-full`; pass `--tls-ca` instead of libpq's `sslrootcert` for a private CA. With `prefer`, the default, a connection to a host other than `localhost`, a loopback address, or a Unix socket that ends up unencrypted because the server declined TLS prints a warning on stderr; add `sslmode=require` to refuse it. {{ added "unreleased" }} |
-| `--tls-ca <PATH>` | system roots | PEM file of CA certificates that verify the server's TLS certificate, used instead of the system root store, for an archive whose certificate a private CA signed. A file that cannot be read or holds no certificate fails the hunt with exit code `3`. {{ added "unreleased" }} |
-| `--timeout <DURATION>` | `60s` | Server-side `statement_timeout` for the hunt session, rendered as an integer millisecond literal. Must be between `1ms` and `2147483647ms` (a sub-millisecond value would truncate to `0`, which disables the server timeout). Validated on every path, including `--emit sql`. Each query's transaction sets it again with `SET LOCAL`. The same duration bounds connecting, including the TLS handshake and authentication, and is the default `connect_timeout` when the DSN sets none. Each query also has a client-side deadline five seconds past it, so a server that stops answering fails the hunt instead of hanging it. {{ added "unreleased" }} |
+| `--dsn <DSN>` | `$RSIGMA_HUNT_DSN` | PostgreSQL connection string (URL or keyword form). Required for `--emit events`. The password is never rendered in logs or errors; messages show a DSN rebuilt from the non-secret fields. `sslmode` is honored (`disable`, `prefer` with plaintext fallback, `require`); TLS uses rustls with the system root store. A dedicated read-only role is recommended but not relied upon. TLS always verifies the server certificate chain and host name, so `require` behaves like libpq's `verify-full`; pass `--tls-ca` instead of libpq's `sslrootcert` for a private CA. With `prefer`, the default, a connection to a host other than `localhost`, a loopback address, or a Unix socket that ends up unencrypted because the server declined TLS prints a warning on stderr; add `sslmode=require` to refuse it. {{ added "0.29.0" }} |
+| `--tls-ca <PATH>` | system roots | PEM file of CA certificates that verify the server's TLS certificate, used instead of the system root store, for an archive whose certificate a private CA signed. A file that cannot be read or holds no certificate fails the hunt with exit code `3`. {{ added "0.29.0" }} |
+| `--timeout <DURATION>` | `60s` | Server-side `statement_timeout` for the hunt session, rendered as an integer millisecond literal. Must be between `1ms` and `2147483647ms` (a sub-millisecond value would truncate to `0`, which disables the server timeout). Validated on every path, including `--emit sql`. Each query's transaction sets it again with `SET LOCAL`. The same duration bounds connecting, including the TLS handshake and authentication, and is the default `connect_timeout` when the DSN sets none. Each query also has a client-side deadline five seconds past it, so a server that stops answering fails the hunt instead of hanging it. {{ added "0.29.0" }} |
 
 ### Query shaping
 
@@ -123,7 +123,7 @@ rsigma hunt run -r rules/ -t postgres -O table=okta_events -O json_field=data \
 SELECT * FROM (SELECT * FROM okta_events WHERE data->>'Image' ILIKE '/usr/bin/curl') AS __hunt WHERE time >= '2026-07-01T00:00:00+00:00'::timestamptz ORDER BY time LIMIT 1000;
 ```
 
-Each query has exactly one `-- rule:` header line. Line breaks and control characters in a rule title or id are written as spaces, so rule text cannot end the comment and add SQL. {{ added "unreleased" }}
+Each query has exactly one `-- rule:` header line. Line breaks and control characters in a rule title or id are written as spaces, so rule text cannot end the comment and add SQL. {{ added "0.29.0" }}
 
 ### Feed a draft
 
