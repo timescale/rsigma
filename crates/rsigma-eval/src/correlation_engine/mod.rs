@@ -1653,6 +1653,7 @@ impl<L> CorrelationEngine<L> {
                 absence: emission.absence,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
 
         self.last_alert.insert(key.clone(), emission.alert_ts);

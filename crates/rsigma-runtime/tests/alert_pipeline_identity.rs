@@ -49,6 +49,7 @@ fn detection(rule: &str, fields: Vec<(&str, Value)>, level: Level) -> Evaluation
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 

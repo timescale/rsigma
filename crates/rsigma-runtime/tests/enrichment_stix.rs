@@ -38,6 +38,7 @@ fn detection_with_hash(hash: &str) -> EvaluationResult {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 
@@ -348,6 +349,7 @@ async fn stix_enricher_skips_correlation_results_for_detection_kind() {
             absence: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }];
     pipeline.run(&mut results).await;
     assert!(results[0].header.enrichments.is_none());

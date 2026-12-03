@@ -53,6 +53,7 @@ fn result(spec: &SilenceSpec, value: &str) -> EvaluationResult {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 

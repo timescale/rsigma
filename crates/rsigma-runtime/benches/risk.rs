@@ -43,6 +43,7 @@ fn detection(ip: &str, level: Level) -> EvaluationResult {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 

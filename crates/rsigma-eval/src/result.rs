@@ -45,6 +45,12 @@ pub struct EvaluationResult {
     /// engine-emitted results and skipped on serialize when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub enrichment_status: BTreeMap<String, &'static str>,
+    /// SHA-256 of the result's header and body, taken by downstream
+    /// middleware once enrichment has finished and before anything strips
+    /// the event, for a result whose `enrichment_status` is not empty.
+    /// `None` for engine-emitted results; never serialized.
+    #[serde(skip)]
+    pub identity_digest: Option<[u8; 32]>,
 }
 
 impl EvaluationResult {
@@ -461,6 +467,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -493,6 +500,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -517,6 +525,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         assert!(det.is_detection());
         assert!(!det.is_correlation());
@@ -536,6 +545,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         assert!(corr.is_correlation());
         assert!(!corr.is_detection());

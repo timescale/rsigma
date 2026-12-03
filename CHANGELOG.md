@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Detections that differ only in their event no longer fold together when an enricher was skipped or shed (#867)
+
+When a dedup or `group_by` identity is incomplete because an enricher was skipped or shed, its content digest now covers the detection's event whenever one was retained, including an event kept only for an enricher and not delivered. Before, the daemon stripped such an event before taking the digest, so two detections of one rule that differed only in fields the rule did not match folded into one alert or incident.
+
+`EvaluationResult` has a new `identity_digest: Option<[u8; 32]>` field, never serialized and `None` for engine-emitted results, and `record_identity_digest` sets it for a result with a non-empty `enrichment_status`. Code that builds `EvaluationResult` with a struct literal needs to set the new field.
+
 ### Silences, inhibition, and entity graphs never act on enrichment values that were not computed (#866)
 
 A silence matcher that reads the field of an enricher skipped or shed for a detection no longer matches it under any operator, so a `!=`, `=~`, or `!~` silence no longer mutes the detection on a value that was never looked up. An inhibition rule whose `equal` selector reads such a field neither inhibits nor is inhibited by the detection, an `entity_graph` entity on such a field adds no join edge even when another enricher wrote a value there, and a dedup or `group_by` identity records the field as not computed. Each counts in `rsigma_alert_identity_incomplete_total` under the new `entity_graph`, `inhibit`, and `silence` stages.
