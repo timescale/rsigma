@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Detections that differ only in their event no longer fold together when an enricher was skipped or shed
+### Detections that differ only in their event no longer fold together when an enricher was skipped or shed (#867)
 
 When a dedup or `group_by` identity is incomplete because an enricher was skipped or shed, its content digest now covers the detection's event whenever one was retained, including an event kept only for an enricher and not delivered. Before, the daemon stripped such an event before taking the digest, so two detections of one rule that differed only in fields the rule did not match folded into one alert or incident.
 
