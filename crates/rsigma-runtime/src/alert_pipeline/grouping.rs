@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use super::identity::{self, IdentityKey};
 use super::strip_event_payloads;
-use crate::selector::Selector;
+use crate::selector::{Resolution, Selector};
 
 /// Whether the layer groups by key equality or by entity union-find.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +334,7 @@ impl IncidentStore {
             None,
             None,
             now,
+            &HashMap::new(),
             &mut on_guard,
             TenantCap::none(),
         )
@@ -341,7 +342,9 @@ impl IncidentStore {
 
     /// [`Self::assign`], recording the result's OCSF finding uid on the
     /// retained sample. In `group_by` mode, `slot` carries the result's group
-    /// identity when the caller already computed it.
+    /// identity when the caller already computed it. In `entity_graph` mode,
+    /// an entity selector that reads the field of an enricher the result's
+    /// `enrichment_status` lists, per `enrichment_fields`, adds no edge.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn assign_with_finding_uid(
         &mut self,
@@ -350,6 +353,7 @@ impl IncidentStore {
         slot: Option<GroupSlot>,
         finding_uid: Option<&str>,
         now: i64,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
         mut on_guard: impl FnMut(OvermergeGuard),
         mut tenant_cap: TenantCap<impl FnMut()>,
     ) -> Option<String> {
@@ -366,6 +370,7 @@ impl IncidentStore {
                 result,
                 finding_uid,
                 now,
+                enrichment_fields,
                 &mut on_guard,
                 &mut tenant_cap,
             ),
@@ -450,12 +455,14 @@ impl IncidentStore {
         Some(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assign_entity_graph(
         &mut self,
         cfg: &GroupConfig,
         result: &EvaluationResult,
         finding_uid: Option<&str>,
         now: i64,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
         on_guard: &mut impl FnMut(OvermergeGuard),
         tenant_cap: &mut TenantCap<impl FnMut()>,
     ) -> Option<String> {
@@ -465,11 +472,10 @@ impl IncidentStore {
         let tenant = result.header.tenant_id.clone();
         let mut pairs: Vec<(Option<TenantId>, String, String)> = Vec::new();
         for sel in &cfg.entities {
-            let Some(value) = sel
-                .resolve(result)
-                .as_ref()
-                .and_then(crate::risk::scalar_to_string)
-            else {
+            let Resolution::Value(value) = sel.resolve_checked(result, enrichment_fields) else {
+                continue;
+            };
+            let Some(value) = crate::risk::scalar_to_string(&value) else {
                 continue;
             };
             if cfg.stop_values.contains(&value) {
@@ -1257,12 +1263,22 @@ mod tests {
                 None,
                 Some("uid-1"),
                 0,
+                &HashMap::new(),
                 |_| {},
                 TenantCap::none(),
             )
             .unwrap();
         let r2 = detection("r2", "10.0.0.1", "bob", Level::Low);
-        store.assign_with_finding_uid(&results_cfg, &r2, None, None, 1, |_| {}, TenantCap::none());
+        store.assign_with_finding_uid(
+            &results_cfg,
+            &r2,
+            None,
+            None,
+            1,
+            &HashMap::new(),
+            |_| {},
+            TenantCap::none(),
+        );
         let r3 = detection("r3", "10.0.0.1", "carol", Level::Low);
         store.assign_with_finding_uid(
             &results_cfg,
@@ -1270,6 +1286,7 @@ mod tests {
             None,
             Some("uid-3"),
             2,
+            &HashMap::new(),
             |_| {},
             TenantCap::none(),
         );
@@ -1299,13 +1316,32 @@ mod tests {
         };
         let mut store = IncidentStore::default();
         let a = detection("r", "10.0.0.1", "alice", Level::High);
-        store.assign_with_finding_uid(&cfg, &a, None, Some("uid-a"), 0, |_| {}, TenantCap::none());
+        let none = HashMap::new();
+        store.assign_with_finding_uid(
+            &cfg,
+            &a,
+            None,
+            Some("uid-a"),
+            0,
+            &none,
+            |_| {},
+            TenantCap::none(),
+        );
         let b = detection("r", "10.0.0.2", "bob", Level::High);
-        store.assign_with_finding_uid(&cfg, &b, None, None, 1, |_| {}, TenantCap::none());
+        store.assign_with_finding_uid(&cfg, &b, None, None, 1, &none, |_| {}, TenantCap::none());
         // Bridges both incidents.
         let c = detection("r", "10.0.0.2", "alice", Level::High);
         let id = store
-            .assign_with_finding_uid(&cfg, &c, None, Some("uid-c"), 2, |_| {}, TenantCap::none())
+            .assign_with_finding_uid(
+                &cfg,
+                &c,
+                None,
+                Some("uid-c"),
+                2,
+                &none,
+                |_| {},
+                TenantCap::none(),
+            )
             .unwrap();
         assert_eq!(store.len(), 1);
 

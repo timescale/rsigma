@@ -325,7 +325,7 @@ impl AlertPipeline {
             // ones about to be silenced) as active sources, so a silenced
             // source still inhibits its targets.
             if let Some(icfg) = self.inhibit.as_ref()
-                && let Some(rule) = state.inhibit.evaluate(
+                && let Some(rule) = state.inhibit.evaluate_counted(
                     icfg,
                     &result,
                     now,
@@ -333,6 +333,7 @@ impl AlertPipeline {
                     |rule| {
                         metrics.on_inhibit_source_refused(rule);
                     },
+                    metrics,
                 )
             {
                 metrics.on_alert_pipeline_inhibited(&rule);
@@ -341,7 +342,11 @@ impl AlertPipeline {
 
             // Silencing: an active silence mutes the result before dedup, so a
             // silenced result neither emits nor opens an incident.
-            if state.silences.active_match(&result, now).is_some() {
+            if state
+                .silences
+                .active_match_counted(&result, now, metrics)
+                .is_some()
+            {
                 metrics.on_alert_pipeline_silenced();
                 continue;
             }
@@ -439,12 +444,21 @@ impl AlertPipeline {
                     on_evict: || metrics.on_tenant_quota_eviction("incidents"),
                 };
                 let slot = group_slot.or_else(|| group_slot_for(&result));
+                if gcfg.mode == GroupMode::EntityGraph
+                    && gcfg
+                        .entities
+                        .iter()
+                        .any(|sel| sel.is_unenriched(&result, &self.enrichment_fields))
+                {
+                    metrics.on_alert_identity_incomplete("entity_graph");
+                }
                 if let Some(id) = state.incidents.assign_with_finding_uid(
                     gcfg,
                     &result,
                     slot,
                     finding_uid.as_deref().filter(|uid| !uid.is_empty()),
                     now,
+                    &self.enrichment_fields,
                     |guard| {
                         metrics.on_alert_pipeline_overmerge(guard_label(guard));
                     },
@@ -1133,6 +1147,173 @@ mod tests {
         assert_eq!(kept.len(), 1, "both share the AS the asn enricher found");
         assert_eq!(st.dedup.len(), 1);
         assert_eq!(metrics.count("dedup"), 0);
+    }
+
+    /// Runs every consumer of selector values on a detection whose `geoip`
+    /// enricher was shed. `geo` is written by `geoip` and `geo_backup`, so
+    /// the shed detection either holds the country `geo_backup` wrote or no
+    /// country at all; neither is a value any consumer may act on.
+    #[test]
+    fn unenriched_never_acts_as_value() {
+        let fields: Arc<HashMap<Vec<String>, Vec<String>>> = Arc::new(HashMap::from([(
+            vec!["geo".to_string()],
+            vec!["geoip".to_string(), "geo_backup".to_string()],
+        )]));
+        let with_geo = |mut r: EvaluationResult| {
+            r.header.enrichments = Some(serde_json::Map::from_iter([(
+                "geo".to_string(),
+                serde_json::json!({"country": "US"}),
+            )]));
+            r
+        };
+        let complete = |ip: &str, level: Level| with_geo(detection(ip, level));
+        let shed = |ip: &str, level: Level, written: bool| {
+            let mut r = detection(ip, level);
+            if written {
+                r = with_geo(r);
+            }
+            r.enrichment_status.insert("geoip".to_string(), "shed");
+            r
+        };
+        let build = |yaml: &str| {
+            let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
+            let p = build_alert_pipeline(file, Arc::clone(&fields)).unwrap();
+            let mut st = AlertPipelineState::default();
+            st.set_enrichment_fields(Arc::clone(&fields));
+            st.silences.set_static(p.static_silences().to_vec());
+            (p, st)
+        };
+        let inhibit = "inhibit_rules:\n  - name: crit\n    source_match:\n      - selector: level\n        op: \"=\"\n        value: critical\n    target_match:\n      - selector: level\n        op: \"=\"\n        value: high\n    equal: [enrichment.geo.country]\n    duration: 5m\n";
+
+        type Case<'a> = (&'a str, Box<dyn Fn(bool) + 'a>);
+        let cases: Vec<Case> = vec![
+            (
+                "identity",
+                Box::new(|written| {
+                    let metrics = crate::metrics::IncompleteIdentities::default();
+                    let (p, mut st) = build(
+                        "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+                    );
+                    let kept = p.process(
+                        vec![
+                            shed("10.0.0.1", Level::High, written),
+                            shed("10.0.0.2", Level::High, written),
+                            complete("10.0.0.1", Level::High),
+                        ],
+                        &mut st,
+                        0,
+                        &metrics,
+                    );
+                    assert_eq!(kept.len(), 3, "no fold");
+                    assert_eq!(metrics.count("dedup"), 2);
+                }),
+            ),
+            (
+                "entity_graph",
+                Box::new(|written| {
+                    let metrics = crate::metrics::IncompleteIdentities::default();
+                    let (p, mut st) = build(
+                        "group:\n  mode: entity_graph\n  entities: [enrichment.geo.country]\n",
+                    );
+                    p.process(
+                        vec![
+                            shed("10.0.0.1", Level::High, written),
+                            complete("10.0.0.2", Level::High),
+                        ],
+                        &mut st,
+                        0,
+                        &metrics,
+                    );
+                    assert_eq!(st.incidents.len(), 2, "no edge");
+                    assert_eq!(metrics.count("entity_graph"), 1);
+                }),
+            ),
+            (
+                "inhibit",
+                Box::new(|written| {
+                    for (source, target, muted) in [
+                        (
+                            shed("10.0.0.1", Level::Critical, written),
+                            complete("10.0.0.1", Level::High),
+                            false,
+                        ),
+                        (
+                            complete("10.0.0.1", Level::Critical),
+                            shed("10.0.0.1", Level::High, written),
+                            false,
+                        ),
+                        (
+                            shed("10.0.0.1", Level::Critical, written),
+                            shed("10.0.0.1", Level::High, written),
+                            false,
+                        ),
+                        (
+                            complete("10.0.0.1", Level::Critical),
+                            complete("10.0.0.1", Level::High),
+                            true,
+                        ),
+                    ] {
+                        let metrics = crate::metrics::IncompleteIdentities::default();
+                        let (p, mut st) = build(inhibit);
+                        let kept = p.process(vec![source, target], &mut st, 0, &metrics);
+                        assert_eq!(kept.len(), if muted { 1 } else { 2 }, "muted: {muted}");
+                        assert_eq!(metrics.count("inhibit") > 0, !muted);
+                    }
+                }),
+            ),
+            (
+                "silence",
+                Box::new(|written| {
+                    for (op, value) in [("!=", "x"), ("=~", ".*"), ("!~", "x")] {
+                        let metrics = crate::metrics::IncompleteIdentities::default();
+                        let (p, mut st) = build(&format!(
+                            "silences:\n  - matchers:\n      - selector: enrichment.geo.country\n        op: \"{op}\"\n        value: \"{value}\"\n"
+                        ));
+                        let kept = p.process(
+                            vec![
+                                shed("10.0.0.1", Level::High, written),
+                                complete("10.0.0.2", Level::High),
+                            ],
+                            &mut st,
+                            0,
+                            &metrics,
+                        );
+                        assert_eq!(kept.len(), 1, "{op} {value}");
+                        assert!(
+                            !kept[0].enrichment_status.is_empty(),
+                            "{op} {value}: the shed result is not silenced"
+                        );
+                        assert_eq!(metrics.count("silence"), 1, "{op} {value}");
+                    }
+                }),
+            ),
+            (
+                "risk",
+                Box::new(|written| {
+                    let file: crate::RiskFile = yaml_serde::from_str(
+                        "score:\n  default_score: 10\nobjects:\n  - type: country\n    selector: enrichment.geo.country\n",
+                    )
+                    .unwrap();
+                    let layer = crate::build_risk_layer(file, Arc::clone(&fields)).unwrap();
+                    let metrics = crate::metrics::IncompleteIdentities::default();
+                    let out = layer.process(
+                        vec![shed("10.0.0.1", Level::High, written)],
+                        &mut crate::RiskState::default(),
+                        0,
+                        &metrics,
+                    );
+                    let enrichments = out.kept[0].header.enrichments.as_ref().unwrap();
+                    assert_eq!(enrichments.get("risk.objects"), None, "no entity");
+                    assert_eq!(metrics.count("risk"), 1);
+                }),
+            ),
+        ];
+        for (consumer, case) in &cases {
+            for written in [true, false] {
+                eprintln!("consumer {consumer}, value written: {written}");
+                case(written);
+            }
+        }
     }
 
     #[test]

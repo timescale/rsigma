@@ -199,16 +199,7 @@ impl Selector {
         result: &EvaluationResult,
         fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Resolution {
-        if let Selector::Enrichment(path) = self
-            && !result.enrichment_status.is_empty()
-            && (1..=path.len())
-                .rev()
-                .find_map(|len| fields.get(&path[..len]))
-                .is_some_and(|ids| {
-                    ids.iter()
-                        .any(|id| result.enrichment_status.contains_key(id))
-                })
-        {
+        if self.is_unenriched(result, fields) {
             return Resolution::Unenriched;
         }
         match self.resolve(result) {
@@ -217,17 +208,25 @@ impl Selector {
         }
     }
 
-    /// Whether this selector reads the field of an enricher that `result`'s
-    /// `enrichment_status` lists as skipped or shed, as
-    /// [`resolve_checked`](Self::resolve_checked) decides it.
-    pub(crate) fn reads_unenriched(
+    /// Whether [`resolve_checked`](Self::resolve_checked) finds this
+    /// selector [`Unenriched`](Resolution::Unenriched), without resolving
+    /// its value.
+    pub(crate) fn is_unenriched(
         &self,
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
+        fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> bool {
-        matches!(self, Selector::Enrichment(_))
-            && !result.enrichment_status.is_empty()
-            && self.resolve_checked(result, enrichment_fields) == Resolution::Unenriched
+        let Selector::Enrichment(path) = self else {
+            return false;
+        };
+        !result.enrichment_status.is_empty()
+            && (1..=path.len())
+                .rev()
+                .find_map(|len| fields.get(&path[..len]))
+                .is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| result.enrichment_status.contains_key(id))
+                })
     }
 
     /// Resolve this selector to the text matchers compare: a string value

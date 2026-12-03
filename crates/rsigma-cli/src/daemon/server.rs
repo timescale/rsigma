@@ -1154,6 +1154,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     state
                         .silences
                         .set_static(pipeline.static_silences().to_vec());
+                    state.set_enrichment_fields(enrichment_fields.clone());
                 }
                 // Restore persisted alert-pipeline state (unless --clear-state),
                 // pruning entries past their window at boot.
@@ -2133,6 +2134,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         state
                             .silences
                             .set_static(new_pipeline.static_silences().to_vec());
+                        state.set_enrichment_fields(reload_enrichment_fields.clone());
                         new_pipeline.enforce_caps(&mut state);
                         reload_alert_pipeline_swap.store(Arc::new(Some(Arc::new(new_pipeline))));
                         drop(state);
