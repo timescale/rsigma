@@ -343,23 +343,30 @@ impl Enricher for HttpEnricher {
         Some(key)
     }
 
-    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
-        let url = render_enricher_template_url(&self.url, result);
-        let body = self
-            .body
-            .as_ref()
-            .map(|b| render_enricher_template_json(b, result));
+    async fn cached(&self, result: &EvaluationResult) -> Option<Value> {
+        if self.cache.is_disabled() {
+            return None;
+        }
+        let (url, body, headers) = self.render(result);
+        if oversize_problem(&url, &headers, body.as_deref()).is_some() {
+            return None;
+        }
+        let cache_key = CacheKey::new(&self.method, &url, body.as_deref().map(str::as_bytes))
+            .with_headers(&headers);
+        if let Some(miss_cache) = &self.miss_cache
+            && miss_cache.peek(&cache_key).is_some()
+        {
+            return None;
+        }
+        let cached = self.cache.peek(&cache_key)?;
+        let extracted = self.maybe_extract(cached, result).await.ok()?;
+        self.cache.record_hit(&cache_key);
+        self.metrics.on_enrichment_http_cache_hit(&self.id);
+        Some(self.or_default(extracted))
+    }
 
-        let headers: Vec<(String, String)> = self
-            .headers
-            .iter()
-            .map(|(name, value_template)| {
-                (
-                    name.clone(),
-                    sanitize_header_value(render_enricher_template(value_template, result)),
-                )
-            })
-            .collect();
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        let (url, body, headers) = self.render(result);
         if let Some(problem) = oversize_problem(&url, &headers, body.as_deref()) {
             return Err(EnrichError {
                 enricher_id: self.id.clone(),
@@ -570,13 +577,37 @@ impl HttpEnricher {
         }
     }
 
-    /// Inject `value`, or the configured default when `value` is `null`.
-    fn inject_result(&self, result: &mut EvaluationResult, value: Value) {
-        let value = match (&self.default, value.is_null()) {
+    /// The request's URL, body, and header values, rendered for `result`.
+    fn render(&self, result: &EvaluationResult) -> (String, Option<String>, Vec<(String, String)>) {
+        let url = render_enricher_template_url(&self.url, result);
+        let body = self
+            .body
+            .as_ref()
+            .map(|b| render_enricher_template_json(b, result));
+        let headers = self
+            .headers
+            .iter()
+            .map(|(name, value_template)| {
+                (
+                    name.clone(),
+                    sanitize_header_value(render_enricher_template(value_template, result)),
+                )
+            })
+            .collect();
+        (url, body, headers)
+    }
+
+    /// `value`, or the configured default when `value` is `null`.
+    fn or_default(&self, value: Value) -> Value {
+        match (&self.default, value.is_null()) {
             (Some(default), true) => default.clone(),
             _ => value,
-        };
-        inject_enrichment(result, &self.inject_field, value);
+        }
+    }
+
+    /// Inject `value`, or the configured default when `value` is `null`.
+    fn inject_result(&self, result: &mut EvaluationResult, value: Value) {
+        inject_enrichment(result, &self.inject_field, self.or_default(value));
     }
 
     /// Apply the configured `extract` expression to `value`. Returns the

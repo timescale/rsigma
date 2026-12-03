@@ -59,14 +59,18 @@
 //! [`CircuitBreakerConfig::failures`] of them unhealthy, and at least half
 //! of them unhealthy. For
 //! [`CircuitBreakerConfig::cooldown`] it then skips every call of that
-//! enricher: the result records status `skipped` and is delivered, or
+//! enricher that [`Enricher::cached`] cannot answer: the result records
+//! status `skipped` and is delivered, or
 //! dropped under [`OnBreakerOpen::Drop`], without the enricher's `on_error`
 //! policy. Then the enricher's [`probe`](Enricher::probe) checks the
 //! upstream, or, for an enricher without one, one call goes through as a
 //! probe: if it is healthy the breaker closes, otherwise it stays open for
 //! another cooldown. A stream of distinct requests to a dead upstream
 //! therefore costs a few timeouts, not one per request, while requests that
-//! fail on their own merits cannot open it.
+//! fail on their own merits cannot open it. The pipeline asks
+//! [`Enricher::cached`] before the breaker, and injects a value it returns
+//! as a success without a permit or a breaker record, so an open breaker
+//! still serves the `http` and `dns` response caches.
 //!
 //! # Skipped and shed results
 //!
@@ -370,6 +374,18 @@ pub trait Enricher: Send + Sync {
     /// [`Self::timeout`], and running past it counts as `Some(false)`.
     /// Defaults to `None`, which makes the next call the probe.
     async fn probe(&self) -> Option<bool> {
+        None
+    }
+
+    /// The value [`Self::enrich`] would inject for `result`, when this
+    /// enricher already holds a fresh, unexpired success for its request,
+    /// such as an entry in its response cache. The pipeline asks an
+    /// enricher that [calls out](Self::calls_out) before it consults the
+    /// circuit breaker, so an open breaker still serves cached values. A
+    /// value returned here is injected as a success without taking a permit
+    /// or counting toward the breaker; `None` lets the call go ahead as
+    /// usual. Defaults to `None`.
+    async fn cached(&self, _result: &EvaluationResult) -> Option<serde_json::Value> {
         None
     }
 
@@ -1157,8 +1173,9 @@ impl EnrichmentPipeline {
     ///    result's body variant.
     /// 3. Skips enrichers whose [`Scope`] excludes this result.
     /// 4. Applies a cached failure for the enricher's
-    ///    [`request_key`](Enricher::request_key) without calling it, skips
-    ///    the enricher while its circuit breaker is open, or, for an
+    ///    [`request_key`](Enricher::request_key) without calling it, injects
+    ///    the value [`Enricher::cached`] returns for an enricher that calls
+    ///    out, skips the enricher while its circuit breaker is open, or, for an
     ///    enricher that calls out, waits up to the queue timeout for its
     ///    permits (shedding the call when none comes free) and then wraps
     ///    the `enrich()` call in [`tokio::time::timeout`] using the
@@ -1325,6 +1342,17 @@ impl EnrichmentPipeline {
                 return self.unenriched(index, enricher, result, how, elapsed);
             }
             None => {
+                if enricher.calls_out()
+                    && let Some(value) = enricher.cached(result).await
+                {
+                    if let Some(leader) = leader {
+                        leader.publish(SharedOutcome::Done(Some(value.clone())));
+                    }
+                    inject_enrichment(result, &inject_field, value);
+                    let elapsed = started.elapsed().as_secs_f64();
+                    metrics.on_enrichment_completed(&id, kind_label, "success", elapsed);
+                    return EnrichOutcome::Ok;
+                }
                 let breaker = self.breakers.get(index).and_then(Option::as_deref);
                 let mut probe = None;
                 match breaker.map(|b| b.admit(tokio::time::Instant::now())) {

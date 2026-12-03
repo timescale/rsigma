@@ -311,6 +311,37 @@ impl HttpResponseCache {
         (CacheOutcome::Hit, Some(value))
     }
 
+    /// The value under `key` when it is present and within TTL, without
+    /// counting a lookup, marking it used, or expiring anything.
+    /// [`Self::record_hit`] counts it once the caller serves it.
+    pub(crate) fn peek(&self, key: &CacheKey) -> Option<serde_json::Value> {
+        if self.is_disabled() {
+            return None;
+        }
+        let cutoff = self.cutoff(Instant::now());
+        let state = self.inner.state.lock();
+        state
+            .entries
+            .get(&key.digest())
+            .filter(|entry| cutoff.is_none_or(|cutoff| entry.stored_at > cutoff))
+            .map(|entry| entry.value.clone())
+    }
+
+    /// Count a hit on `key` and mark it used, as [`Self::lookup`] does for
+    /// a value it returns.
+    pub(crate) fn record_hit(&self, key: &CacheKey) {
+        let digest = key.digest();
+        let mut state = self.inner.state.lock();
+        state.stats.hits += 1;
+        let used = state.next();
+        let Some(entry) = state.entries.get_mut(&digest) else {
+            return;
+        };
+        let previous = std::mem::replace(&mut entry.used, used);
+        state.recency.remove(&previous);
+        state.recency.insert(used, digest);
+    }
+
     /// Insert `value` under `key`, charging the size of its JSON text to
     /// the byte budget. No-op when the cache is disabled.
     pub fn insert(&self, key: CacheKey, value: serde_json::Value) {
