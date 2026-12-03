@@ -222,8 +222,9 @@ pub trait MetricsHook: Send + Sync {
     /// An entity-graph guard suppressed a join. `guard` is `stop_value` or
     /// `cardinality_ceiling`.
     fn on_alert_pipeline_overmerge(&self, _guard: &str) {}
-    /// A result's identity read an enrichment field whose enricher was
-    /// skipped or shed for it. `stage` is `dedup`, `group`, or `risk`.
+    /// A result's selector read an enrichment field whose enricher was
+    /// skipped or shed for it. `stage` is `dedup`, `group`, `entity_graph`,
+    /// `inhibit`, `silence`, or `risk`.
     fn on_alert_identity_incomplete(&self, _stage: &str) {}
 
     /// A result was muted by an active silence.

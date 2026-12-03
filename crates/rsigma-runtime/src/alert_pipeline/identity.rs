@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::selector::Selector;
+use crate::selector::{Resolution, Selector};
 
 /// One selector's resolved value inside an [`IdentityKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ pub(crate) enum KeyValue {
     String(String),
     /// An array or object as canonical JSON (object keys sorted).
     Json(String),
+    /// The selector reads the field of an enricher that was skipped or shed
+    /// for the result, so its value was not computed.
+    Unenriched,
 }
 
 impl KeyValue {
@@ -290,17 +293,20 @@ impl IdentityKey {
         result: &EvaluationResult,
         enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
-        let incomplete = selectors
+        let values: Vec<KeyValue> = selectors
             .iter()
-            .any(|sel| sel.reads_unenriched(result, enrichment_fields));
+            .map(|sel| match sel.resolve_checked(result, enrichment_fields) {
+                Resolution::Value(value) => KeyValue::of(Some(value)),
+                Resolution::Absent => KeyValue::Absent,
+                Resolution::Unenriched => KeyValue::Unenriched,
+            })
+            .collect();
+        let incomplete = values.contains(&KeyValue::Unenriched);
         Self::from_parts(KeyParts {
             tenant: result.header.tenant_id.clone(),
             rule,
             names: Arc::clone(names),
-            values: selectors
-                .iter()
-                .map(|sel| KeyValue::of(sel.resolve(result)))
-                .collect(),
+            values,
             content: incomplete.then(|| content_digest(result)),
         })
     }
@@ -358,6 +364,7 @@ impl IdentityKey {
                 KeyValue::Number(n) => put(&mut hasher, 3, n),
                 KeyValue::String(s) => put(&mut hasher, 4, s),
                 KeyValue::Json(j) => put(&mut hasher, 5, j),
+                KeyValue::Unenriched => hasher.update([7]),
             }
         }
         if let Some(content) = &parts.content {

@@ -9,6 +9,7 @@
 //! runtime over `POST /api/v1/silences` (independent of the config file).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -483,6 +484,8 @@ pub struct SilenceStore {
     untenanted: Vec<usize>,
     /// Positions in `silences` of each tenant's silences, in order.
     by_tenant: HashMap<TenantId, Vec<usize>>,
+    /// The ids of the enrichers behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 /// Why [`SilenceStore::insert_api`] refused a silence.
@@ -517,6 +520,13 @@ pub enum SilenceRemoval {
 }
 
 impl SilenceStore {
+    /// Set the map from each `inject_field` path to the ids of the enrichers
+    /// that write it. A matcher that reads the field of an enricher the
+    /// result's `enrichment_status` lists then never matches the result.
+    pub fn set_enrichment_fields(&mut self, fields: Arc<HashMap<Vec<String>, Vec<String>>>) {
+        self.enrichment_fields = fields;
+    }
+
     /// True when no silences are tracked.
     pub fn is_empty(&self) -> bool {
         self.silences.is_empty()
@@ -714,9 +724,27 @@ impl SilenceStore {
 
     /// The id of the first active silence muting the result, if any. Only
     /// the result's tenant's silences and the untenanted ones are checked,
-    /// and each selector is resolved once for all of them.
+    /// and each selector is resolved once for all of them. A matcher that
+    /// reads the field of an enricher the result's `enrichment_status` lists
+    /// does not match (see [`Self::set_enrichment_fields`]).
     pub fn active_match(&self, result: &EvaluationResult, now: i64) -> Option<&str> {
-        self.active_match_in(&mut Resolved::new(result), now)
+        self.active_match_counted(result, now, &crate::NoopMetrics)
+    }
+
+    /// [`Self::active_match`], counting the result in `metrics` under the
+    /// `silence` stage when a matcher read a field that was not computed.
+    pub(crate) fn active_match_counted(
+        &self,
+        result: &EvaluationResult,
+        now: i64,
+        metrics: &dyn crate::MetricsHook,
+    ) -> Option<&str> {
+        let mut resolved = Resolved::checked(result, &self.enrichment_fields);
+        let id = self.active_match_in(&mut resolved, now);
+        if resolved.read_unenriched() {
+            metrics.on_alert_identity_incomplete("silence");
+        }
+        id
     }
 
     fn active_match_in<'s>(&'s self, resolved: &mut Resolved<'s, '_>, now: i64) -> Option<&'s str> {

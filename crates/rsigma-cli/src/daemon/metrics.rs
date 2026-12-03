@@ -1420,7 +1420,7 @@ impl Metrics {
         let alert_identity_incomplete_total = IntCounterVec::new(
             Opts::new(
                 "rsigma_alert_identity_incomplete_total",
-                "Results whose dedup, group, or risk identity read the field of a skipped or shed enricher, by stage",
+                "Results whose dedup, group, entity graph, inhibition, silence, or risk selectors read the field of a skipped or shed enricher, by stage",
             ),
             &["stage"],
         )
@@ -1437,7 +1437,14 @@ impl Metrics {
                 .with_label_values(&[guard])
                 .inc_by(0);
         }
-        for stage in ["dedup", "group", "risk"] {
+        for stage in [
+            "dedup",
+            "group",
+            "entity_graph",
+            "inhibit",
+            "silence",
+            "risk",
+        ] {
             alert_identity_incomplete_total
                 .with_label_values(&[stage])
                 .inc_by(0);

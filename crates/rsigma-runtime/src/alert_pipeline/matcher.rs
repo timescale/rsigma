@@ -150,7 +150,11 @@ impl Matcher {
 
     /// True when this matcher matches the result `resolved` belongs to.
     fn matches_in<'s>(&'s self, resolved: &mut Resolved<'s, '_>) -> bool {
-        let text = resolved.text(&self.selector);
+        let text = match resolved.text(&self.selector) {
+            Text::Value(text) => text.as_ref(),
+            Text::Absent => "",
+            Text::Unenriched => return false,
+        };
         let Some(regex) = &self.regex else {
             return match self.op {
                 MatchOp::Ne => text != self.value,
@@ -182,11 +186,26 @@ impl Matcher {
     }
 }
 
+/// What a selector resolves to, as the text matchers compare.
+enum Text<'r> {
+    /// A string value as itself, any other value as its JSON text.
+    Value(Cow<'r, str>),
+    /// The selector resolved to nothing; matchers compare `""`.
+    Absent,
+    /// The selector reads the field of an enricher that was skipped or shed
+    /// for the result; no matcher matches it.
+    Unenriched,
+}
+
 /// The selector values of one result, each resolved once into the text
 /// matchers compare and shared by every matcher evaluated against it.
 pub(crate) struct Resolved<'s, 'r> {
     result: &'r EvaluationResult,
-    texts: HashMap<&'s Selector, Option<Cow<'r, str>>>,
+    /// The enrichers behind each `inject_field` path, when values that were
+    /// not computed are to be told apart.
+    fields: Option<&'s HashMap<Vec<String>, Vec<String>>>,
+    texts: HashMap<&'s Selector, Text<'r>>,
+    unenriched: bool,
     #[cfg(test)]
     pub(crate) resolutions: usize,
     #[cfg(test)]
@@ -194,14 +213,31 @@ pub(crate) struct Resolved<'s, 'r> {
 }
 
 impl<'s, 'r> Resolved<'s, 'r> {
+    /// A cache that reads every value as written, so a value that was not
+    /// computed matches like any other.
     pub(crate) fn new(result: &'r EvaluationResult) -> Self {
         Resolved {
             result,
+            fields: None,
             texts: HashMap::new(),
+            unenriched: false,
             #[cfg(test)]
             resolutions: 0,
             #[cfg(test)]
             regex_searches: 0,
+        }
+    }
+
+    /// A cache in which a selector that reads the field of an enricher the
+    /// result's `enrichment_status` lists matches nothing. `fields` maps each
+    /// `inject_field` path to the ids of the enrichers that write it.
+    pub(crate) fn checked(
+        result: &'r EvaluationResult,
+        fields: &'s HashMap<Vec<String>, Vec<String>>,
+    ) -> Self {
+        Resolved {
+            fields: Some(fields),
+            ..Resolved::new(result)
         }
     }
 
@@ -210,22 +246,32 @@ impl<'s, 'r> Resolved<'s, 'r> {
         self.result
     }
 
-    /// The text `selector` resolves to, or `""` when it resolves to nothing.
-    fn text(&mut self, selector: &'s Selector) -> &str {
+    /// Whether a matcher read a selector that was not computed.
+    pub(crate) fn read_unenriched(&self) -> bool {
+        self.unenriched
+    }
+
+    /// What `selector` resolves to.
+    fn text(&mut self, selector: &'s Selector) -> &Text<'r> {
         let result = self.result;
+        let fields = self.fields;
         #[cfg(test)]
         let resolutions = &mut self.resolutions;
-        self.texts
-            .entry(selector)
-            .or_insert_with(|| {
-                #[cfg(test)]
-                {
-                    *resolutions += 1;
-                }
-                selector.resolve_text(result)
-            })
-            .as_deref()
-            .unwrap_or_default()
+        let text = self.texts.entry(selector).or_insert_with(|| {
+            #[cfg(test)]
+            {
+                *resolutions += 1;
+            }
+            if fields.is_some_and(|fields| selector.is_unenriched(result, fields)) {
+                return Text::Unenriched;
+            }
+            match selector.resolve_text(result) {
+                Some(text) => Text::Value(text),
+                None => Text::Absent,
+            }
+        });
+        self.unenriched |= matches!(text, Text::Unenriched);
+        text
     }
 }
 

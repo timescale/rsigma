@@ -46,6 +46,7 @@ use rsigma_eval::{EvaluationResult, ProcessResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::selector::Resolution;
 use crate::{MetricsHook, Scope};
 
 use accumulator::Contribution;
@@ -208,8 +209,9 @@ impl RiskLayer {
 
             let score = self.score.resolve(&result);
             let unenriched = |o: &ObjectSelector| {
-                o.selector
-                    .reads_unenriched(&result, &self.enrichment_fields)
+                !result.enrichment_status.is_empty()
+                    && o.selector.resolve_checked(&result, &self.enrichment_fields)
+                        == Resolution::Unenriched
             };
             let objects = if self.objects.iter().any(unenriched) {
                 metrics.on_alert_identity_incomplete("risk");

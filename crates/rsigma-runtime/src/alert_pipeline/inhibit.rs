@@ -18,6 +18,7 @@
 //! not inhibit itself.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rsigma_eval::EvaluationResult;
@@ -26,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::matcher::MatcherSet;
-use crate::selector::Selector;
+use crate::selector::{Resolution, Selector};
+use crate::{MetricsHook, NoopMetrics};
 
 /// Persisted form of one active inhibition source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,9 +73,19 @@ pub struct InhibitStore {
     sources: HashMap<SourceKey, i64>,
     /// Tracked sources per tenant, for the per-tenant cap.
     tenant_counts: HashMap<Option<TenantId>, usize>,
+    /// The ids of the enrichers behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 impl InhibitStore {
+    /// Set the map from each `inject_field` path to the ids of the enrichers
+    /// that write it. A result whose `equal` selector of a rule reads the
+    /// field of an enricher its `enrichment_status` lists then neither
+    /// inhibits nor is inhibited by that rule.
+    pub fn set_enrichment_fields(&mut self, fields: Arc<HashMap<Vec<String>, Vec<String>>>) {
+        self.enrichment_fields = fields;
+    }
+
     /// True when no active sources are tracked.
     pub fn is_empty(&self) -> bool {
         self.sources.is_empty()
@@ -90,22 +102,41 @@ impl InhibitStore {
         result: &EvaluationResult,
         now: i64,
         max_per_tenant: Option<usize>,
+        on_refused: impl FnMut(&str),
+    ) -> Option<String> {
+        self.evaluate_counted(cfg, result, now, max_per_tenant, on_refused, &NoopMetrics)
+    }
+
+    /// [`Self::evaluate`], counting the result in `metrics` under the
+    /// `inhibit` stage when a rule's `equal` selector read a field that was
+    /// not computed, so the rule was left out for it.
+    pub(crate) fn evaluate_counted(
+        &mut self,
+        cfg: &InhibitConfig,
+        result: &EvaluationResult,
+        now: i64,
+        max_per_tenant: Option<usize>,
         mut on_refused: impl FnMut(&str),
+        metrics: &dyn MetricsHook,
     ) -> Option<String> {
         let tenant = result.header.tenant_id.clone();
+        let mut unenriched = false;
         // 1. Inhibited target? Checked against sources from prior results.
         for rule in &cfg.rules {
             // Self-inhibition guard: a result that is itself a source of this
             // rule is never inhibited by it.
             if rule.target_match.matches(result) && !rule.source_match.matches(result) {
-                let key = (
-                    rule.name.clone(),
-                    tenant.clone(),
-                    equal_key(&rule.equal, result),
-                );
+                let Some(equal) = equal_key(&rule.equal, result, &self.enrichment_fields) else {
+                    unenriched = true;
+                    continue;
+                };
+                let key = (rule.name.clone(), tenant.clone(), equal);
                 if let Some(&last) = self.sources.get(&key)
                     && now - last < rule.duration.as_secs() as i64
                 {
+                    if unenriched {
+                        metrics.on_alert_identity_incomplete("inhibit");
+                    }
                     return Some(rule.name.clone());
                 }
             }
@@ -113,11 +144,11 @@ impl InhibitStore {
         // 2. Not inhibited: record as a source where applicable.
         for rule in &cfg.rules {
             if rule.source_match.matches(result) {
-                let key = (
-                    rule.name.clone(),
-                    tenant.clone(),
-                    equal_key(&rule.equal, result),
-                );
+                let Some(equal) = equal_key(&rule.equal, result, &self.enrichment_fields) else {
+                    unenriched = true;
+                    continue;
+                };
+                let key = (rule.name.clone(), tenant.clone(), equal);
                 if let Some(last) = self.sources.get_mut(&key) {
                     *last = now;
                 } else if self.sources.len() < cfg.max_sources
@@ -129,6 +160,9 @@ impl InhibitStore {
                     on_refused(&rule.name);
                 }
             }
+        }
+        if unenriched {
+            metrics.on_alert_identity_incomplete("inhibit");
         }
         None
     }
@@ -261,25 +295,29 @@ impl InhibitStore {
 }
 
 /// The `equal` selector values of a result as one key (absent selectors
-/// resolve to the empty string, matching the matcher semantics).
+/// resolve to the empty string, matching the matcher semantics), or `None`
+/// when a selector reads the field of an enricher the result's
+/// `enrichment_status` lists, per `fields`.
 ///
 /// Values free of `\u{1f}` are each prefixed with it, as snapshots have always
 /// stored them. When a value contains one, that plain form could shift values
 /// across selectors, so the key is instead `n + 1` separators followed by each
 /// value as `<byte length>:<value>`. A plain key holds exactly `n` separators
 /// and a length-prefixed key at least `n + 2`, so the two forms never meet.
-fn equal_key(equal: &[Selector], result: &EvaluationResult) -> String {
+fn equal_key(
+    equal: &[Selector],
+    result: &EvaluationResult,
+    fields: &HashMap<Vec<String>, Vec<String>>,
+) -> Option<String> {
     let values: Vec<String> = equal
         .iter()
-        .map(|sel| {
-            sel.resolve(result)
-                .map(|v| match v {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                })
-                .unwrap_or_default()
+        .map(|sel| match sel.resolve_checked(result, fields) {
+            Resolution::Value(Value::String(s)) => Some(s),
+            Resolution::Value(other) => Some(other.to_string()),
+            Resolution::Absent => Some(String::new()),
+            Resolution::Unenriched => None,
         })
-        .collect();
+        .collect::<Option<_>>()?;
     let mut buf = String::new();
     if values.iter().any(|v| v.contains('\u{1f}')) {
         buf.extend(std::iter::repeat_n('\u{1f}', values.len() + 1));
@@ -294,7 +332,7 @@ fn equal_key(equal: &[Selector], result: &EvaluationResult) -> String {
             buf.push_str(value);
         }
     }
-    buf
+    Some(buf)
 }
 
 /// True when `key` is an [`equal_key`] of `n` values, in the plain form or,
@@ -677,7 +715,7 @@ mod tests {
         let cfg = two_field_cfg();
         let target = two_field_detection("x", "y", Level::High);
         assert_eq!(
-            equal_key(&cfg.rules[0].equal, &target),
+            equal_key(&cfg.rules[0].equal, &target, &HashMap::new()).unwrap(),
             "\u{1f}x\u{1f}y",
             "keys without a separator keep the form older snapshots stored"
         );
@@ -708,7 +746,9 @@ mod tests {
         let shifted = equal_key(
             &cfg.rules[0].equal,
             &two_field_detection("x\u{1f}y", "z", Level::Critical),
-        );
+            &HashMap::new(),
+        )
+        .unwrap();
         for (key, version, kept) in [
             ("\u{1f}x\u{1f}y\u{1f}z", 2, false),
             ("\u{1f}x", 2, false),

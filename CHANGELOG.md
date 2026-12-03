@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Silences, inhibition, and entity graphs never act on enrichment values that were not computed (#866)
+
+A silence matcher that reads the field of an enricher skipped or shed for a detection no longer matches it under any operator, so a `!=`, `=~`, or `!~` silence no longer mutes the detection on a value that was never looked up. An inhibition rule whose `equal` selector reads such a field neither inhibits nor is inhibited by the detection, an `entity_graph` entity on such a field adds no join edge even when another enricher wrote a value there, and a dedup or `group_by` identity records the field as not computed. Each counts in `rsigma_alert_identity_incomplete_total` under the new `entity_graph`, `inhibit`, and `silence` stages.
+
+`AlertPipelineState::set_enrichment_fields`, `SilenceStore::set_enrichment_fields`, and `InhibitStore::set_enrichment_fields` take the map from `EnrichmentPipeline::enrichment_fields`; set it whenever the alert pipeline is built or rebuilt.
+
 ### Every enricher that writes a shared `inject_field` counts when it is skipped or shed (#865)
 
 When several enrichers write the same `inject_field`, a detection for which any of them was skipped or shed now has an incomplete dedup, `group_by`, or risk-object identity on that field. Before, only the first of them counted, so a value another one never computed could still fold different detections together or name a risk entity.
