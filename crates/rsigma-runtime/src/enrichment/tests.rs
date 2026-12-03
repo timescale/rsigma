@@ -2759,6 +2759,131 @@ async fn http_5xx_still_opens_breaker() {
     assert_eq!(server.received_requests().await.unwrap().len(), 20);
 }
 
+/// A server that answers `alice` and fails every other user with a 503.
+async fn alice_only_server() -> wiremock::MockServer {
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("user", "alice"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"name": "alice-owner"})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn alice_requests(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.query() == Some("user=alice"))
+        .count()
+}
+
+/// An HTTP enricher with a response cache.
+fn cached_http_enricher(
+    server: &wiremock::MockServer,
+    extract: Option<rsigma_eval::pipeline::sources::ExtractExpr>,
+) -> Box<dyn Enricher> {
+    Box::new(super::HttpEnricher::new(
+        "cmdb".to_string(),
+        EnricherKind::Detection,
+        "owner".to_string(),
+        "GET".to_string(),
+        format!("{}/owner?user=${{detection.event.User}}", server.uri()),
+        Vec::new(),
+        None,
+        Duration::from_secs(5),
+        OnError::Null,
+        Scope::default(),
+        extract,
+        crate::build_default_http_client().unwrap(),
+        crate::HttpResponseCache::new(Duration::from_secs(60)),
+    ))
+}
+
+/// Enrich each of `warm`, open the breaker with failing calls for other
+/// users, then enrich `alice` with the breaker open.
+async fn alice_with_breaker_open(enricher: Box<dyn Enricher>, warm: &[&str]) -> EvaluationResult {
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(vec![enricher], 4)
+        .with_failure_cache_ttl(Duration::ZERO)
+        .with_metrics(metrics.clone());
+    for user in warm {
+        let mut results = vec![detection_for(user)];
+        pipeline.run(&mut results).await;
+    }
+    for i in 0..20 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    assert_eq!(
+        metrics.changes.lock().clone(),
+        vec![("cmdb".to_string(), true)]
+    );
+    let mut results = vec![detection_for("alice")];
+    pipeline.run(&mut results).await;
+    results.remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breaker_open_serves_cached_value() {
+    use rsigma_eval::pipeline::sources::ExtractExpr;
+
+    for (extract, expected) in [
+        (None, serde_json::json!({"name": "alice-owner"})),
+        (
+            Some(ExtractExpr::Jq(".name".to_string())),
+            serde_json::json!("alice-owner"),
+        ),
+    ] {
+        let server = alice_only_server().await;
+        let result =
+            alice_with_breaker_open(cached_http_enricher(&server, extract), &["alice"]).await;
+        assert_eq!(owner_of(&result), Some(&expected));
+        assert!(result.enrichment_status.is_empty(), "{result:?}");
+        assert_eq!(alice_requests(&server).await, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breaker_open_cache_miss_still_skipped() {
+    let server = alice_only_server().await;
+    let result = alice_with_breaker_open(cached_http_enricher(&server, None), &[]).await;
+    assert_eq!(owner_of(&result), None);
+    assert_eq!(
+        result.enrichment_status,
+        BTreeMap::from([("cmdb".to_string(), "skipped")])
+    );
+    assert_eq!(alice_requests(&server).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breaker_open_cached_extract_error_skipped() {
+    use rsigma_eval::pipeline::sources::ExtractExpr;
+
+    let server = alice_only_server().await;
+    let extract = ExtractExpr::Jq(".name | tonumber".to_string());
+    let result =
+        alice_with_breaker_open(cached_http_enricher(&server, Some(extract)), &["alice"]).await;
+    assert_eq!(owner_of(&result), None);
+    assert_eq!(
+        result.enrichment_status,
+        BTreeMap::from([("cmdb".to_string(), "skipped")])
+    );
+    assert_eq!(alice_requests(&server).await, 1);
+}
+
 #[cfg(unix)]
 fn echo_user_enricher(program: &str) -> Box<dyn Enricher> {
     Box::new(super::CommandEnricher::new(

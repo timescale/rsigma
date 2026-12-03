@@ -9,8 +9,13 @@
 //! enricher that applies and calls out, after the enrichers that only read
 //! memory have run. When the waiting line is full,
 //! the batch that has waited longest is shed to make room, so intake never
-//! stops for enrichment. Ordered delivery keeps arrival order instead, so
-//! the sink stops taking batches while every slot is busy.
+//! stops for enrichment. Under a flood, as many shed batches run their
+//! in-memory enrichers at once as there are slots, the rest queue behind
+//! them up to the size of the waiting line, and a batch shed while that
+//! queue is full is delivered at once without running any enricher, with
+//! status `shed` for every enricher that applies. Ordered delivery keeps
+//! arrival order instead, so the sink stops taking batches while every slot
+//! is busy.
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -77,8 +82,13 @@ const WAITING_PER_SLOT: usize = 16;
 pub(crate) struct EnrichmentIntake<T> {
     running: Running<Delivery<T>>,
     waiting: VecDeque<Waiting<T>>,
-    /// Shed batches whose in-memory enrichers are still running.
+    /// Shed batches whose in-memory enrichers are still running, at most
+    /// `slots` of them, and finished ones not yet handed on.
     shedding: FuturesUnordered<JoinHandle<Delivery<T>>>,
+    /// Shed batches waiting for one of `shedding` to finish.
+    to_shed: VecDeque<Waiting<T>>,
+    /// Shed batches delivered without running any enricher.
+    flooded: VecDeque<Delivery<T>>,
     /// Batches enriched at once.
     slots: usize,
     sleep: Option<Pin<Box<Sleep>>>,
@@ -94,6 +104,8 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
             },
             waiting: VecDeque::new(),
             shedding: FuturesUnordered::new(),
+            to_shed: VecDeque::new(),
+            flooded: VecDeque::new(),
             slots: 1,
             sleep: None,
         }
@@ -104,7 +116,11 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.running.len() == 0 && self.waiting.is_empty() && self.shedding.is_empty()
+        self.running.len() == 0
+            && self.waiting.is_empty()
+            && self.shedding.is_empty()
+            && self.to_shed.is_empty()
+            && self.flooded.is_empty()
     }
 
     /// Whether the sink should take another batch now, with `slots`
@@ -161,6 +177,28 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
     }
 
     fn shed(&mut self, waiting: Waiting<T>) {
+        if self.shed_tasks_running() < self.slots {
+            self.spawn_shed(waiting);
+        } else if self.to_shed.len() < self.slots.saturating_mul(WAITING_PER_SLOT) {
+            self.to_shed.push_back(waiting);
+        } else {
+            let Waiting {
+                mut results,
+                token,
+                pipeline,
+                queued,
+                ..
+            } = waiting;
+            pipeline.shed_all(&mut results, queued.elapsed());
+            self.flooded.push_back(Delivery {
+                results,
+                token,
+                enriched: true,
+            });
+        }
+    }
+
+    fn spawn_shed(&mut self, waiting: Waiting<T>) {
         let Waiting {
             mut results,
             token,
@@ -177,6 +215,25 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
                 enriched: true,
             }
         }));
+    }
+
+    /// Shed tasks still running. A finished one stays in `shedding` until
+    /// `next` hands its batch on.
+    fn shed_tasks_running(&self) -> usize {
+        self.shedding
+            .iter()
+            .filter(|task| !task.is_finished())
+            .count()
+    }
+
+    /// Start queued shed batches while fewer than `slots` run.
+    fn promote_shed(&mut self) {
+        while self.shed_tasks_running() < self.slots {
+            let Some(waiting) = self.to_shed.pop_front() else {
+                break;
+            };
+            self.spawn_shed(waiting);
+        }
     }
 
     /// The next batch ready for the sinks: one whose enrichment finished, or
@@ -217,10 +274,15 @@ impl<T: Send + 'static> EnrichmentIntake<T> {
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<Delivery<T>, JoinError>> {
         loop {
             self.promote();
+            self.promote_shed();
+            if let Some(flooded) = self.flooded.pop_front() {
+                return Poll::Ready(Ok(flooded));
+            }
             if let Poll::Ready(Some(done)) = self.running.poll_next(cx) {
                 return Poll::Ready(done);
             }
             if let Poll::Ready(Some(done)) = Pin::new(&mut self.shedding).poll_next(cx) {
+                self.promote_shed();
                 return Poll::Ready(done);
             }
             let Some(deadline) = self.waiting.front().map(|w| w.deadline) else {
@@ -593,7 +655,19 @@ mod tests {
                 "memory-rule"
             }
         };
-        let delivered = saturate(&pipeline, rule, 2 * (2 + WAITING_PER_SLOT + 8)).await;
+        // In-memory-only batches below the flood line; shed_bound_full_delivers_marked_without_running covers the flood line.
+        let batches = 2 * (2 + WAITING_PER_SLOT + 8);
+        let mut intake = EnrichmentIntake::new(false);
+        let mut delivered = Vec::new();
+        for i in 0..batches {
+            let batch = vec![detection(rule(i), &format!("user-{i}"))];
+            delivered.extend(intake.push(Some(pipeline.clone()), batch, i, 1));
+            tokio::task::yield_now().await;
+        }
+        while !intake.is_empty() {
+            delivered.push(intake.next().await.unwrap());
+        }
+        assert_eq!(delivered.len(), batches);
         assert!(
             delivered
                 .iter()
@@ -612,5 +686,148 @@ mod tests {
                 Some(&serde_json::json!({"owner": "it"}))
             );
         }
+    }
+
+    /// Reads memory only, and records each user it ran for.
+    struct Recorder {
+        ran: Arc<std::sync::Mutex<Vec<String>>>,
+        scope: Scope,
+    }
+
+    #[async_trait::async_trait]
+    impl Enricher for Recorder {
+        fn kind(&self) -> EnricherKind {
+            EnricherKind::Detection
+        }
+        fn id(&self) -> &str {
+            "recorder"
+        }
+        fn inject_field(&self) -> &str {
+            "recorded"
+        }
+        fn scope(&self) -> &Scope {
+            &self.scope
+        }
+        fn calls_out(&self) -> bool {
+            false
+        }
+        async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+            self.ran.lock().unwrap().push(user(result).to_string());
+            rsigma_runtime::enrichment::inject_enrichment(result, "recorded", true.into());
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shed_tasks_bounded_under_flood() {
+        let timeout = Duration::from_secs(1);
+        let pipeline = Arc::new(EnrichmentPipeline::new(
+            vec![
+                Box::new(SlowUpstream {
+                    delay: timeout * 9 / 10,
+                    timeout,
+                    scope: Scope::default(),
+                    calls: Arc::default(),
+                }),
+                runbook(),
+            ],
+            2,
+        ));
+        let slots = 2;
+        let batches = 20 * slots * WAITING_PER_SLOT;
+        let mut intake = EnrichmentIntake::new(false);
+        let mut delivered = Vec::new();
+        for i in 0..batches {
+            let batch = vec![detection("slow-rule", &format!("user-{i}"))];
+            delivered.extend(intake.push(Some(pipeline.clone()), batch, i, slots));
+            assert!(intake.running.len() <= slots);
+            assert!(
+                intake.shed_tasks_running() <= slots,
+                "{} shed tasks after batch {i}",
+                intake.shed_tasks_running()
+            );
+        }
+        while !intake.is_empty() {
+            delivered.push(intake.next().await.unwrap());
+            assert!(intake.running.len() <= slots);
+            assert!(intake.shed_tasks_running() <= slots);
+        }
+        assert_eq!(delivered.len(), batches);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shed_bound_full_delivers_marked_without_running() {
+        let timeout = Duration::from_secs(1);
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pipeline = Arc::new(EnrichmentPipeline::new(
+            vec![
+                Box::new(SlowUpstream {
+                    delay: timeout * 9 / 10,
+                    timeout,
+                    scope: Scope::default(),
+                    calls: Arc::default(),
+                }),
+                Box::new(Recorder {
+                    ran: ran.clone(),
+                    scope: Scope::default(),
+                }),
+            ],
+            1,
+        ));
+        let slots = 1;
+        // One running batch, a full waiting line, one shed task and a full
+        // queue of shed batches; every batch after that floods.
+        let filled = 2 * slots + 2 * slots * WAITING_PER_SLOT;
+        let flooded = 8;
+        let mut intake = EnrichmentIntake::new(false);
+        let mut delivered = Vec::new();
+        for i in 0..filled + flooded {
+            let batch = vec![detection("slow-rule", &format!("user-{i}"))];
+            delivered.extend(intake.push(Some(pipeline.clone()), batch, i, slots));
+            assert!(intake.running.len() <= slots);
+            assert!(intake.shed_tasks_running() <= slots);
+        }
+        assert!(delivered.is_empty());
+
+        let sent = Instant::now();
+        for _ in 0..flooded {
+            delivered.push(intake.next().await.unwrap());
+        }
+        assert_eq!(
+            sent.elapsed(),
+            Duration::ZERO,
+            "a flooded batch is delivered at once"
+        );
+        while !intake.is_empty() {
+            delivered.push(intake.next().await.unwrap());
+            assert!(intake.shed_tasks_running() <= slots);
+        }
+        assert_eq!(delivered.len(), filled + flooded);
+
+        let ran = ran.lock().unwrap().clone();
+        let marked = std::collections::BTreeMap::from([
+            ("recorder".to_string(), "shed"),
+            ("slow".to_string(), "shed"),
+        ]);
+        let unrun: Vec<&Delivery<usize>> = delivered
+            .iter()
+            .filter(|d| d.results[0].enrichment_status == marked)
+            .collect();
+        assert_eq!(unrun.len(), flooded, "the batches past the queue flood");
+        for delivery in &delivered[..flooded] {
+            assert_eq!(delivery.results[0].enrichment_status, marked);
+        }
+        for delivery in unrun {
+            let result = &delivery.results[0];
+            assert!(delivery.enriched);
+            assert_eq!(field(result, "recorded"), None);
+            assert_eq!(field(result, "owner"), None);
+            assert!(!ran.iter().any(|u| u == user(result)), "{result:?}");
+        }
+        assert_eq!(
+            ran.len(),
+            filled,
+            "every other batch ran the in-memory enricher"
+        );
     }
 }

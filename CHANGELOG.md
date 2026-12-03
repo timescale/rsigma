@@ -4,6 +4,14 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Shed batches stay bounded under a flood, and an open circuit breaker still serves cached values (#869)
+
+The daemon's sink now runs at most as many shed batches at once as it enriches batches, and queues sixteen times as many behind them. A batch shed while that queue is full is delivered at once without running any enricher, with `shed` in `enrichment_status` for every enricher that applies. Before, every shed batch started its own task, so a flood of detections for a slow upstream could start tasks without bound.
+
+An `http` or `dns` enricher whose circuit breaker is open now still injects a fresh success from its response cache, with `extract` and `default` applied, instead of recording `skipped`. A cache hit no longer takes a call slot or counts toward the breaker. Only a detection whose request is not in the cache, or whose cached value fails its `extract`, is skipped.
+
+`Enricher` has a new async `cached` method (default `None`) that returns a value the enricher already holds for a result's request, and `EnrichmentPipeline::shed_all` delivers results without running any enricher. Both are additive.
+
 ### PostgreSQL rows past the substring field reference cap survive negation (#868)
 
 A row where either field of a substring `fieldref` has more than 1024 scalar values was returned only because the `fieldref` read as true, so `not`, `|neq`, `not 1 of`, or an array block such as `[none]` turned it into false and dropped the row, and an `[all]` block dropped it when another element did not match. The `fieldref` now compares the first 1024 values of each field, and the query returns such rows for the whole rule, regardless of its other conditions, in every output format and storage mode.
