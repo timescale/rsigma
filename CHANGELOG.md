@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Silences, inhibition, and entity graphs never act on enrichment values that were not computed
+### Silences, inhibition, and entity graphs never act on enrichment values that were not computed (#866)
 
 A silence matcher that reads the field of an enricher skipped or shed for a detection no longer matches it under any operator, so a `!=`, `=~`, or `!~` silence no longer mutes the detection on a value that was never looked up. An inhibition rule whose `equal` selector reads such a field neither inhibits nor is inhibited by the detection, an `entity_graph` entity on such a field adds no join edge even when another enricher wrote a value there, and a dedup or `group_by` identity records the field as not computed. Each counts in `rsigma_alert_identity_incomplete_total` under the new `entity_graph`, `inhibit`, and `silence` stages.
 
