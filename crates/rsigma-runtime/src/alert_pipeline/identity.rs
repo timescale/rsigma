@@ -113,6 +113,7 @@ impl RuleIdentity {
 ///         evaluation: None,
 ///     }),
 ///     enrichment_status: Default::default(),
+///     identity_digest: None,
 /// };
 /// let by = [Selector::parse("match.Port").unwrap()];
 /// assert_eq!(
@@ -395,10 +396,33 @@ impl IdentityKey {
     }
 }
 
-/// SHA-256 over the canonical JSON of the result's header (its enrichments
-/// included) and body, in hex. Skipped and shed enrichers wrote nothing, so
-/// only the fields that were enriched take part.
+/// Record the digest an incomplete identity keys `result` on, as
+/// [`EvaluationResult::identity_digest`], while the result still holds its
+/// event.
+///
+/// Call it once enrichment has finished and before anything strips the
+/// event. It does nothing for a result whose `enrichment_status` is empty,
+/// or whose digest is already recorded.
+pub fn record_identity_digest(result: &mut EvaluationResult) {
+    if result.identity_digest.is_none() && !result.enrichment_status.is_empty() {
+        result.identity_digest = Some(digest_of(result));
+    }
+}
+
+/// The result's recorded [`EvaluationResult::identity_digest`], or else the
+/// digest of the result as it is now, in hex.
 fn content_digest(result: &EvaluationResult) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in result.identity_digest.unwrap_or_else(|| digest_of(result)) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// SHA-256 over the canonical JSON of the result's header (its enrichments
+/// included) and body (its event included, when retained). Skipped and shed
+/// enrichers wrote nothing, so only the fields that were enriched take part.
+fn digest_of(result: &EvaluationResult) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"rsigma.content.v1");
     for (tag, value) in [
@@ -409,11 +433,7 @@ fn content_digest(result: &EvaluationResult) -> String {
         canonical_json(&value.unwrap_or(Value::Null), &mut text);
         put(&mut hasher, tag, &text);
     }
-    let mut out = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    hasher.finalize().into()
 }
 
 /// A tagged, length-prefixed field, so no field can run into the next.
@@ -684,6 +704,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -829,6 +850,39 @@ mod tests {
                 Some(key)
             );
         }
+    }
+
+    #[test]
+    fn identical_results_still_fold() {
+        let by = sels(&["rule", "enrichment.geo"]);
+        let fields = HashMap::from([(vec!["geo".to_string()], vec!["geoip".to_string()])]);
+        let shed = || {
+            let mut r = result(vec![("A", json!("x"))]);
+            r.enrichment_status.insert("geoip".to_string(), "shed");
+            if let ResultBody::Detection(d) = &mut r.body {
+                d.event = Some(json!({"User": "alice"}));
+            }
+            r
+        };
+        let key =
+            |r: &EvaluationResult| IdentityKey::dedup_named(&selector_names(&by), &by, r, &fields);
+        assert_eq!(key(&shed()), key(&shed()));
+
+        let (mut a, mut b) = (shed(), shed());
+        for r in [&mut a, &mut b] {
+            record_identity_digest(r);
+            assert!(r.identity_digest.is_some());
+            super::super::strip_event_payloads(r);
+        }
+        let (ka, kb) = (key(&a), key(&b));
+        assert!(ka.is_incomplete());
+        assert_eq!(ka, kb);
+        assert_eq!(ka.display_id(0), kb.display_id(0));
+        assert_eq!(
+            ka,
+            key(&shed()),
+            "the recorded digest is the digest of the unstripped result"
+        );
     }
 
     #[test]

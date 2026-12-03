@@ -635,6 +635,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -748,6 +749,7 @@ mod tests {
                     evaluation: None,
                 }),
                 enrichment_status: Default::default(),
+                identity_digest: None,
             };
             let err = enricher.enrich(&mut result).await.unwrap_err();
             assert!(

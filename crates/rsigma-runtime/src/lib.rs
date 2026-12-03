@@ -80,8 +80,8 @@ pub use alert_pipeline::{
     SILENCE_REGEX_LIMITS, SILENCE_REGEX_MEMORY_OPERATOR_RESERVE, SNAPSHOT_VERSION, Silence,
     SilenceError, SilenceLimits, SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec,
     SilenceState, SilenceStore, SilenceView, SnapshotSkips, TickOutput, build_alert_pipeline,
-    load_alert_pipeline_file, parse_alert_pipeline_config, strip_auto_retained_event,
-    strip_event_payloads,
+    load_alert_pipeline_file, parse_alert_pipeline_config, record_identity_digest,
+    strip_auto_retained_event, strip_event_payloads,
 };
 pub use capture::{
     AdmittedEvent, AdmittedMatch, CaptureConfig, CaptureConfigError, CaptureIncompatibility,

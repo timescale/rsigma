@@ -522,6 +522,7 @@ where
                     .then_some(crate::result::Evaluation::UndecidedBudget),
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }),
         ran_out,
     }

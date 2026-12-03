@@ -48,6 +48,7 @@ fn detection_result() -> EvaluationResult {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn correlation_result() -> EvaluationResult {
             absence: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 

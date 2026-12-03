@@ -731,6 +731,78 @@ fn a_fast_detection_is_delivered_without_waiting_for_slow_ones() {
     );
 }
 
+/// Two detections of one rule that differ only in a field the rule did not
+/// match, both shed by the enricher whose field the dedup fingerprint reads.
+/// The event is retained only because the enricher reads it, and is stripped
+/// before the alert pipeline runs.
+#[test]
+fn distinct_events_same_rule_shed_do_not_fold() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let upstream = owner_upstream(&rt);
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    std::fs::write(&rule, common::SIMPLE_RULE).unwrap();
+    let enrichers = dir.path().join("enrichers.yml");
+    std::fs::write(
+        &enrichers,
+        owner_enrichers_yaml(
+            &upstream.uri(),
+            "3s",
+            "max_concurrent_per_enricher: 1\nqueue_timeout: 300ms",
+        ),
+    )
+    .unwrap();
+    let alert_pipeline = dir.path().join("alert-pipeline.yml");
+    std::fs::write(
+        &alert_pipeline,
+        "dedup:\n  fingerprint: [rule, enrichment.owner]\n  resolve_timeout: 1h\n",
+    )
+    .unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.to_str().unwrap(),
+        "--enrichers",
+        enrichers.to_str().unwrap(),
+        "--alert-pipeline",
+        alert_pipeline.to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+        "--output",
+        &format!("file://{}", output.path().display()),
+    ]);
+    // A reload builds a fresh pipeline; let the file watcher's startup
+    // reload pass first.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // The blocker holds the enricher's only slot until its 3s timeout, so
+    // the next two wait past the 300ms queue timeout and are shed.
+    post_user(&daemon, "slow-blocker");
+    std::thread::sleep(Duration::from_millis(200));
+    post_user(&daemon, "slow-a");
+    post_user(&daemon, "slow-b");
+
+    let lines = sink_lines(&output, 3, Duration::from_secs(10));
+    let shed: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|l| l["enrichment_status"]["owner"] == "shed")
+        .collect();
+    assert_eq!(shed.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|l| l.get("event").is_none()), "{lines:?}");
+    let (_, metrics) = common::http_get(&daemon.url("/metrics"));
+    assert!(
+        metrics.contains("rsigma_dedup_results_total{action=\"folded\"} 0"),
+        "{metrics}"
+    );
+}
+
 #[test]
 fn a_timed_out_request_is_not_retried_within_the_failure_cache_ttl() {
     let rt = tokio::runtime::Builder::new_current_thread()

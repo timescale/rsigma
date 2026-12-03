@@ -22,7 +22,7 @@ use rsigma_runtime::{
     RoutingSpec, RuntimeEngine, SchemaClassifier, SchemaObserver, Silence, SilenceError,
     SilenceRejection, SilenceRemoval, SilenceSpec, Sink, SinkFormat, StdinReadStatus, StdinSource,
     StdoutSink, build_alert_pipeline, build_risk_layer, load_alert_pipeline_file, load_risk_file,
-    load_schema_signatures, spawn_source, strip_auto_retained_event,
+    load_schema_signatures, record_identity_digest, spawn_source, strip_auto_retained_event,
 };
 
 use super::auth::AuthIdentity;
@@ -3187,6 +3187,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     let _ = empty_ack_tx.send(token);
                 }
                 continue;
+            }
+            for r in &mut result {
+                record_identity_digest(r);
             }
             if strip_retained_for_enrichment {
                 for r in &mut result {

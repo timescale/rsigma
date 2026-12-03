@@ -38,7 +38,7 @@ pub use dedup::DedupStore;
 pub use grouping::{
     Caps, GroupMode, IncidentRef, IncidentResult, IncidentStore, IncludeMode, SampleMode,
 };
-pub use identity::IdentityKey;
+pub use identity::{IdentityKey, record_identity_digest};
 pub use matcher::{MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec, RegexLimits};
 pub use silence::{
     DEFAULT_MAX_SILENCE_DURATION, MAX_SILENCE_COMMENT_BYTES, MAX_SILENCE_MATCHERS,
@@ -970,6 +970,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -1369,6 +1370,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();
@@ -1437,6 +1439,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         let before = serde_json::to_value(&result.body).unwrap();
         strip_auto_retained_event(&mut result);
@@ -1993,6 +1996,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         p.process_with_capture(vec![correlation], &mut st, 0, &NoopMetrics, Some(&mut sink));
         assert_eq!(

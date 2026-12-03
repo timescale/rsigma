@@ -211,6 +211,7 @@ fn detection_with_matched_fields_and_risk_enrichments() {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     };
 
     check_both_versions("detection", |opts| {
@@ -231,6 +232,7 @@ fn detection_from_a_named_ruleset_keeps_the_ruleset() {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     };
 
     check_both_versions("detection_ruleset", |opts| {
@@ -262,6 +264,7 @@ fn correlation_with_group_key() {
             absence: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     };
 
     check_both_versions("correlation", |opts| {
@@ -312,6 +315,7 @@ fn correlation_with_event_refs_and_sources() {
             absence: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     };
 
     check_both_versions("correlation_event_refs", |opts| {
@@ -705,6 +709,7 @@ fn correlation_detection() -> EvaluationResult {
             absence: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 
@@ -741,6 +746,7 @@ fn enriched_detection() -> EvaluationResult {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     }
 }
 
@@ -775,6 +781,7 @@ fn minted_uids_are_unique_across_a_batch() {
             evaluation: None,
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     };
 
     let uids: Vec<String> = (0..8)
@@ -885,6 +892,7 @@ fn absence_correlation_detail_is_unmapped() {
             }),
         }),
         enrichment_status: Default::default(),
+        identity_digest: None,
     };
 
     check_both_versions("correlation_absence", |opts| {

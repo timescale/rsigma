@@ -261,6 +261,7 @@ impl RiskLayer {
             }
 
             if self.strip_event {
+                crate::record_identity_digest(&mut result);
                 strip_event_payloads(&mut result);
             }
             out.kept.push(result);
@@ -491,6 +492,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -816,6 +818,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();

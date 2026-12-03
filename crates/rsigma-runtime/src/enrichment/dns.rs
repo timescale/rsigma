@@ -443,6 +443,7 @@ enum QueryOutcome {
 ///         evaluation: None,
 ///     }),
 ///     enrichment_status: Default::default(),
+///     identity_digest: None,
 /// };
 /// enricher.enrich(&mut result).await.unwrap();
 /// # }
@@ -756,6 +757,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
