@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### PostgreSQL rows past the substring field reference cap survive negation
+### PostgreSQL rows past the substring field reference cap survive negation (#868)
 
 A row where either field of a substring `fieldref` has more than 1024 scalar values was returned only because the `fieldref` read as true, so `not`, `|neq`, `not 1 of`, or an array block such as `[none]` turned it into false and dropped the row, and an `[all]` block dropped it when another element did not match. The `fieldref` now compares the first 1024 values of each field, and the query returns such rows for the whole rule, regardless of its other conditions, in every output format and storage mode.
 
