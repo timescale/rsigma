@@ -570,6 +570,10 @@ pub(crate) struct TlsPartial {
     pub client_ca: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
+    /// Key exchange policy for the listener: `prefer-pq`, `require-pq`, or
+    /// `cnsa2`. Default: prefer-pq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx_policy: Option<String>,
     /// Serve plaintext on a non-loopback TCP address. Applies to every build,
     /// with or without `daemon-tls`. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,6 +591,7 @@ impl Merge for TlsPartial {
             key: over.key.or(self.key),
             client_ca: over.client_ca.or(self.client_ca),
             min_version: over.min_version.or(self.min_version),
+            kx_policy: over.kx_policy.or(self.kx_policy),
             allow_plaintext: over.allow_plaintext.or(self.allow_plaintext),
             handshake_timeout: over.handshake_timeout.or(self.handshake_timeout),
         }

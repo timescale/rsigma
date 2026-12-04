@@ -30,6 +30,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use x509_parser::prelude::FromDer;
 
+use crate::tls_policy::TlsKxPolicy;
+
 /// Operator-supplied configuration assembled from CLI flags.
 ///
 /// `cert_path` / `key_path` are required; the rest are optional.
@@ -42,6 +44,7 @@ pub struct TlsCliConfig {
     pub key_password: Option<String>,
     pub client_ca_path: Option<PathBuf>,
     pub min_version: TlsMinVersion,
+    pub kx_policy: TlsKxPolicy,
 }
 
 /// Minimum TLS protocol version accepted by the server.
@@ -129,6 +132,12 @@ pub enum TlsError {
     Rustls(rustls::Error),
     InvalidClientCa(PathBuf, String),
     InvalidCertificate(PathBuf, String),
+    KxPolicyNeedsTls13(TlsKxPolicy),
+    Cnsa2Certificate {
+        path: PathBuf,
+        index: usize,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for TlsError {
@@ -149,15 +158,79 @@ impl std::fmt::Display for TlsError {
             Self::InvalidCertificate(p, e) => {
                 write!(f, "invalid certificate {}: {e}", p.display())
             }
+            Self::KxPolicyNeedsTls13(policy) => write!(
+                f,
+                "--tls-kx-policy {policy} requires --tls-min-version 1.3; TLS 1.2 cannot negotiate ML-KEM"
+            ),
+            Self::Cnsa2Certificate {
+                path,
+                index,
+                reason,
+            } => write!(
+                f,
+                "certificate #{index} in {} is not CNSA 2.0 compliant: {reason}",
+                path.display()
+            ),
         }
     }
 }
 
 impl std::error::Error for TlsError {}
 
-/// The crypto provider the listener uses.
-fn server_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+/// Reject a post-quantum policy combined with a TLS 1.2 minimum.
+fn check_kx_policy(min_version: TlsMinVersion, policy: TlsKxPolicy) -> Result<(), TlsError> {
+    if min_version == TlsMinVersion::V1_2 && policy != TlsKxPolicy::PreferPq {
+        return Err(TlsError::KxPolicyNeedsTls13(policy));
+    }
+    Ok(())
+}
+
+/// Check every certificate in `certs` against the CNSA 2.0 certificate rules:
+/// an ECDSA P-384 or ML-DSA-87 subject public key and an ecdsa-with-SHA384 or
+/// ML-DSA-87 signature algorithm.
+fn check_cnsa2_chain(certs: &[CertificateDer<'_>]) -> Result<(), (usize, String)> {
+    const EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+    const SECP384R1: &str = "1.3.132.0.34";
+    const ML_DSA_87: &str = "2.16.840.1.101.3.4.3.19";
+    const ECDSA_WITH_SHA384: &str = "1.2.840.10045.4.3.3";
+
+    for (index, der) in certs.iter().enumerate() {
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der.as_ref())
+            .map_err(|e| (index, format!("cannot parse the certificate: {e}")))?;
+        let spki = cert.public_key();
+        let key_oid = spki.algorithm.algorithm.to_id_string();
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|params| params.as_oid().ok())
+            .map(|oid| oid.to_id_string());
+        let p384 = key_oid == EC_PUBLIC_KEY && curve.as_deref() == Some(SECP384R1);
+        if !p384 && key_oid != ML_DSA_87 {
+            let curve = curve.map(|curve| format!(" ({curve})")).unwrap_or_default();
+            return Err((
+                index,
+                format!(
+                    "subject public key is {key_oid}{curve}, expected ECDSA P-384 or ML-DSA-87"
+                ),
+            ));
+        }
+        let signature_oid = cert.signature_algorithm.algorithm.to_id_string();
+        if signature_oid != ECDSA_WITH_SHA384 && signature_oid != ML_DSA_87 {
+            return Err((
+                index,
+                format!(
+                    "signature algorithm is {signature_oid}, expected ecdsa-with-SHA384 or ML-DSA-87"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The crypto provider the listener uses for `policy`.
+fn server_provider(policy: TlsKxPolicy) -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(policy.provider())
 }
 
 /// Build a `rustls::ServerConfig` from the CLI config.
@@ -166,10 +239,19 @@ fn build_server_config(cli: &TlsCliConfig) -> Result<ServerConfig, TlsError> {
         return Err(TlsError::EncryptedKeyUnsupported(cli.key_path.clone()));
     }
 
+    check_kx_policy(cli.min_version, cli.kx_policy)?;
+
     let certs = load_certs(&cli.cert_path)?;
+    if cli.kx_policy == TlsKxPolicy::Cnsa2 {
+        check_cnsa2_chain(&certs).map_err(|(index, reason)| TlsError::Cnsa2Certificate {
+            path: cli.cert_path.clone(),
+            index,
+            reason,
+        })?;
+    }
     let key = load_private_key(&cli.key_path)?;
 
-    let provider = server_provider();
+    let provider = server_provider(cli.kx_policy);
 
     let protocol_versions: &[&rustls::SupportedProtocolVersion] = match cli.min_version {
         TlsMinVersion::V1_2 => rustls::ALL_VERSIONS,
@@ -184,10 +266,12 @@ fn build_server_config(cli: &TlsCliConfig) -> Result<ServerConfig, TlsError> {
         let roots = load_client_ca_roots(ca_path)?;
         // Use the listener's provider for mTLS verification too, so client
         // chains are held to the same algorithms as server chains.
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), server_provider())
-                .build()
-                .map_err(|e| TlsError::InvalidClientCa(ca_path.clone(), e.to_string()))?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            server_provider(cli.kx_policy),
+        )
+        .build()
+        .map_err(|e| TlsError::InvalidClientCa(ca_path.clone(), e.to_string()))?;
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
@@ -521,6 +605,82 @@ impl tokio::io::AsyncWrite for TrackedTlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, RsaKeySize};
+
+    fn tls_config(cert: PathBuf, key: PathBuf, kx_policy: TlsKxPolicy) -> TlsCliConfig {
+        TlsCliConfig {
+            cert_path: cert,
+            key_path: key,
+            key_password: None,
+            client_ca_path: None,
+            min_version: TlsMinVersion::V1_3,
+            kx_policy,
+        }
+    }
+
+    fn mint_leaf(
+        leaf_alg: &'static rcgen::SignatureAlgorithm,
+        ca_alg: &'static rcgen::SignatureAlgorithm,
+    ) -> CertificateDer<'static> {
+        let ca_key = KeyPair::generate_for(ca_alg).expect("ca key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let _ = ca_params.self_signed(&ca_key).expect("ca cert");
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate_for(leaf_alg).expect("leaf key");
+        let leaf_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        leaf_params
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf cert")
+            .der()
+            .clone()
+    }
+
+    fn mint_rsa3072_leaf() -> CertificateDer<'static> {
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("ca key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let _ = ca_params.self_signed(&ca_key).expect("ca cert");
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf_key = KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, RsaKeySize::_3072)
+            .expect("rsa leaf key");
+        let leaf_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        leaf_params
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf cert")
+            .der()
+            .clone()
+    }
+
+    fn mint_p384_leaf_and_p256_intermediate() -> Vec<CertificateDer<'static>> {
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("root key");
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).expect("root params");
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let _ = root_params.self_signed(&root_key).expect("root cert");
+        let root_issuer = Issuer::new(root_params, root_key);
+
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("leaf key");
+        let leaf_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        let leaf = leaf_params
+            .signed_by(&leaf_key, &root_issuer)
+            .expect("leaf cert")
+            .der()
+            .clone();
+
+        let inter_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("inter key");
+        let mut inter_params = CertificateParams::new(Vec::<String>::new()).expect("inter params");
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let intermediate = inter_params
+            .signed_by(&inter_key, &root_issuer)
+            .expect("intermediate cert")
+            .der()
+            .clone();
+
+        vec![leaf, intermediate]
+    }
 
     #[test]
     fn parse_min_version() {
@@ -531,26 +691,23 @@ mod tests {
 
     #[test]
     fn missing_cert_file_is_clear_error() {
-        let cli = TlsCliConfig {
-            cert_path: PathBuf::from("/nonexistent/cert.pem"),
-            key_path: PathBuf::from("/nonexistent/key.pem"),
-            key_password: None,
-            client_ca_path: None,
-            min_version: TlsMinVersion::V1_3,
-        };
+        let cli = tls_config(
+            PathBuf::from("/nonexistent/cert.pem"),
+            PathBuf::from("/nonexistent/key.pem"),
+            TlsKxPolicy::PreferPq,
+        );
         let err = TlsState::from_paths(cli).err().expect("expected an error");
         assert!(matches!(err, TlsError::Io(_, _)));
     }
 
     #[test]
     fn default_server_config_prefers_hybrid_ml_kem() {
-        use rcgen::{CertificateParams, KeyPair};
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
         let key = KeyPair::generate().expect("key");
         let params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
         let cert = params.self_signed(&key).expect("cert");
-        let config = ServerConfig::builder_with_provider(server_provider())
+        let config = ServerConfig::builder_with_provider(server_provider(TlsKxPolicy::PreferPq))
             .with_safe_default_protocol_versions()
             .expect("versions")
             .with_no_client_auth()
@@ -567,15 +724,114 @@ mod tests {
 
     #[test]
     fn encrypted_key_is_rejected_with_guidance() {
-        let cli = TlsCliConfig {
-            cert_path: PathBuf::from("/nonexistent/cert.pem"),
-            key_path: PathBuf::from("/nonexistent/key.pem"),
-            key_password: Some("hunter2".to_string()),
-            client_ca_path: None,
-            min_version: TlsMinVersion::V1_3,
-        };
+        let mut cli = tls_config(
+            PathBuf::from("/nonexistent/cert.pem"),
+            PathBuf::from("/nonexistent/key.pem"),
+            TlsKxPolicy::PreferPq,
+        );
+        cli.key_password = Some("hunter2".to_string());
         let err = TlsState::from_paths(cli).err().expect("expected an error");
         assert!(matches!(err, TlsError::EncryptedKeyUnsupported(_)));
         assert!(err.to_string().contains("openssl"));
+    }
+
+    #[test]
+    fn cnsa2_accepts_a_p384_chain() {
+        let leaf = mint_leaf(
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+        );
+        check_cnsa2_chain(&[leaf]).expect("P-384 with SHA-384");
+    }
+
+    #[test]
+    fn cnsa2_accepts_an_ml_dsa_87_chain() {
+        let leaf = mint_leaf(&rcgen::PKCS_ML_DSA_87, &rcgen::PKCS_ML_DSA_87);
+        check_cnsa2_chain(&[leaf]).expect("ML-DSA-87");
+    }
+
+    #[test]
+    fn cnsa2_rejects_a_p384_leaf_signed_by_a_p256_key() {
+        let leaf = mint_leaf(
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+        );
+        let (index, reason) = check_cnsa2_chain(&[leaf]).unwrap_err();
+        assert_eq!(index, 0);
+        assert!(reason.contains("signature algorithm"), "{reason}");
+    }
+
+    #[test]
+    fn cnsa2_rejects_a_p256_intermediate_at_its_index() {
+        let chain = mint_p384_leaf_and_p256_intermediate();
+        let (index, reason) = check_cnsa2_chain(&chain).unwrap_err();
+        assert_eq!(index, 1);
+        assert!(reason.contains("subject public key"), "{reason}");
+    }
+
+    #[test]
+    fn cnsa2_rejects_a_p256_leaf() {
+        let leaf = mint_leaf(
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+        );
+        let (index, _) = check_cnsa2_chain(&[leaf]).unwrap_err();
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn cnsa2_rejects_an_rsa_3072_leaf() {
+        let leaf = mint_rsa3072_leaf();
+        let (index, reason) = check_cnsa2_chain(&[leaf]).unwrap_err();
+        assert_eq!(index, 0);
+        assert!(reason.contains("1.2.840.113549.1.1.1"), "{reason}");
+    }
+
+    #[test]
+    fn cnsa2_rejects_an_ml_dsa_65_leaf() {
+        let leaf = mint_leaf(&rcgen::PKCS_ML_DSA_65, &rcgen::PKCS_ML_DSA_65);
+        let (index, reason) = check_cnsa2_chain(&[leaf]).unwrap_err();
+        assert_eq!(index, 0);
+        assert!(reason.contains("subject public key"), "{reason}");
+    }
+
+    #[test]
+    fn cnsa2_client_verifier_accepts_a_p384_client_certificate() {
+        use rcgen::ExtendedKeyUsagePurpose;
+        use rustls::pki_types::UnixTime;
+
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            server_provider(TlsKxPolicy::Cnsa2),
+        )
+        .build()
+        .unwrap();
+        verifier
+            .verify_client_cert(&client_cert.der().clone(), &[], UnixTime::now())
+            .expect("P-384 client certificate");
+    }
+
+    #[test]
+    fn post_quantum_policies_require_tls13() {
+        for policy in [TlsKxPolicy::RequirePq, TlsKxPolicy::Cnsa2] {
+            let err = check_kx_policy(TlsMinVersion::V1_2, policy).unwrap_err();
+            assert!(matches!(err, TlsError::KxPolicyNeedsTls13(_)));
+            assert!(err.to_string().contains("requires --tls-min-version 1.3"));
+            check_kx_policy(TlsMinVersion::V1_3, policy).expect("TLS 1.3");
+        }
+        check_kx_policy(TlsMinVersion::V1_2, TlsKxPolicy::PreferPq).expect("TLS 1.2 allowed");
     }
 }

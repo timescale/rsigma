@@ -143,6 +143,16 @@ pub(crate) struct McpServeArgs {
     )]
     pub tls_handshake_timeout: std::time::Duration,
 
+    /// Key exchange policy for the MCP HTTP TLS listener: `prefer-pq`,
+    /// `require-pq`, or `cnsa2`.
+    #[cfg(feature = "daemon-tls")]
+    #[arg(
+        long = "tls-kx-policy",
+        value_name = "POLICY",
+        default_value = crate::config::defaults::TLS_KX_POLICY
+    )]
+    pub tls_kx_policy: String,
+
     /// Allow binding plaintext HTTP on a non-loopback address without TLS.
     #[arg(long = "allow-plaintext")]
     pub allow_plaintext: bool,
@@ -486,12 +496,15 @@ async fn serve_http_tls(
 ) -> anyhow::Result<()> {
     use crate::daemon::tls::{RustlsListener, TlsCliConfig, TlsListenerMetrics, TlsState};
 
+    let kx_policy = crate::tls_policy::TlsKxPolicy::parse("--tls-kx-policy", &args.tls_kx_policy)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let cli = TlsCliConfig {
         cert_path: args.tls_cert.clone().expect("tls_cert present"),
         key_path: args.tls_key.clone().expect("tls_key present"),
         key_password: None,
         client_ca_path: None,
         min_version: Default::default(),
+        kx_policy,
     };
     let tls_state = TlsState::from_paths(cli).map_err(|e| anyhow::anyhow!("{e}"))?;
 

@@ -753,6 +753,16 @@ pub(crate) struct DaemonArgs {
     )]
     pub tls_min_version: String,
 
+    /// Key exchange policy for the API listener: `prefer-pq`, `require-pq`,
+    /// or `cnsa2`. Config key: `daemon.api.tls.kx_policy`.
+    #[cfg(feature = "daemon-tls")]
+    #[arg(
+        long = "tls-kx-policy",
+        value_name = "POLICY",
+        default_value = config::defaults::TLS_KX_POLICY
+    )]
+    pub tls_kx_policy: String,
+
     /// How long a client may take to complete the TLS handshake before the
     /// connection is closed (e.g. `10s`). Handshakes run off the accept path,
     /// so a stalled client never delays others. Config key:
@@ -1041,6 +1051,8 @@ pub(crate) fn cmd_daemon(
         #[cfg(feature = "daemon-tls")]
         tls_min_version,
         #[cfg(feature = "daemon-tls")]
+        tls_kx_policy,
+        #[cfg(feature = "daemon-tls")]
         tls_handshake_timeout,
         allow_plaintext,
         allow_unauthenticated,
@@ -1119,6 +1131,7 @@ pub(crate) fn cmd_daemon(
         key_password: tls_key_password,
         client_ca: tls_client_ca,
         min_version: tls_min_version,
+        kx_policy: tls_kx_policy,
         handshake_timeout: tls_handshake_timeout,
     };
 
@@ -1741,6 +1754,11 @@ fn apply_daemon_config(
             {
                 args.tls_min_version = v;
             }
+            if !explicit("tls_kx_policy")
+                && let Some(v) = tls.kx_policy
+            {
+                args.tls_kx_policy = v;
+            }
             if !explicit("tls_handshake_timeout")
                 && let Some(v) = tls.handshake_timeout
             {
@@ -2138,6 +2156,7 @@ pub(crate) struct TlsCliArgs {
     pub key_password: Option<String>,
     pub client_ca: Option<PathBuf>,
     pub min_version: String,
+    pub kx_policy: String,
     pub handshake_timeout: String,
 }
 
@@ -2843,12 +2862,19 @@ fn build_tls_state(
                 eprintln!("{e}");
                 process::exit(exit_code::CONFIG_ERROR);
             });
+            let kx_policy =
+                crate::tls_policy::TlsKxPolicy::parse("--tls-kx-policy", &args.kx_policy)
+                    .unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        process::exit(exit_code::CONFIG_ERROR);
+                    });
             let cli_cfg = TlsCliConfig {
                 cert_path: cert.clone(),
                 key_path: key.clone(),
                 key_password: args.key_password.clone(),
                 client_ca_path: args.client_ca.clone(),
                 min_version,
+                kx_policy,
             };
             match TlsState::from_paths(cli_cfg) {
                 Ok(state) => Some(state),
