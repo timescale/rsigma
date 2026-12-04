@@ -155,6 +155,11 @@ impl std::fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// The crypto provider the listener uses.
+fn server_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// Build a `rustls::ServerConfig` from the CLI config.
 fn build_server_config(cli: &TlsCliConfig) -> Result<ServerConfig, TlsError> {
     if cli.key_password.is_some() {
@@ -164,9 +169,7 @@ fn build_server_config(cli: &TlsCliConfig) -> Result<ServerConfig, TlsError> {
     let certs = load_certs(&cli.cert_path)?;
     let key = load_private_key(&cli.key_path)?;
 
-    // Pin the aws-lc-rs provider for consistency with NATS client TLS
-    // and to inherit upstream FIPS-mode work.
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = server_provider();
 
     let protocol_versions: &[&rustls::SupportedProtocolVersion] = match cli.min_version {
         TlsMinVersion::V1_2 => rustls::ALL_VERSIONS,
@@ -179,16 +182,12 @@ fn build_server_config(cli: &TlsCliConfig) -> Result<ServerConfig, TlsError> {
 
     let builder = if let Some(ca_path) = cli.client_ca_path.as_ref() {
         let roots = load_client_ca_roots(ca_path)?;
-        // Pass the aws-lc-rs provider explicitly so the builder does not
-        // try (and fail, when both `ring` and `aws-lc-rs` are in the
-        // dependency tree) to discover the process-level
-        // `CryptoProvider`.
-        let verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        )
-        .build()
-        .map_err(|e| TlsError::InvalidClientCa(ca_path.clone(), e.to_string()))?;
+        // Use the listener's provider for mTLS verification too, so client
+        // chains are held to the same algorithms as server chains.
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), server_provider())
+                .build()
+                .map_err(|e| TlsError::InvalidClientCa(ca_path.clone(), e.to_string()))?;
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
@@ -541,6 +540,29 @@ mod tests {
         };
         let err = TlsState::from_paths(cli).err().expect("expected an error");
         assert!(matches!(err, TlsError::Io(_, _)));
+    }
+
+    #[test]
+    fn default_server_config_prefers_hybrid_ml_kem() {
+        use rcgen::{CertificateParams, KeyPair};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let key = KeyPair::generate().expect("key");
+        let params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        let cert = params.self_signed(&key).expect("cert");
+        let config = ServerConfig::builder_with_provider(server_provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .expect("server config");
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 
     #[test]

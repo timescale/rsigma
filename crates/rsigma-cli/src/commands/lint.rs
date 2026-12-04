@@ -485,6 +485,7 @@ fn download_schema() -> Result<String, String> {
     {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
+            .tls_config(crate::tls_policy::ureq_tls_config())
             .build()
             .into();
         agent

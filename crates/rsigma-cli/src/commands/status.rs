@@ -96,7 +96,11 @@ pub(crate) fn cmd_status(args: StatusArgs, ctx: OutputCtx) {
     let addr = config::resolve_daemon_addr(args.addr, args.config.as_deref());
     let url = config::api_url(&addr, "/api/v1/status");
 
-    let resp = match ureq::get(&url).call() {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::tls_policy::ureq_tls_config())
+        .build()
+        .into();
+    let resp = match agent.get(&url).call() {
         Ok(resp) => resp,
         Err(ureq::Error::StatusCode(code)) => {
             eprintln!("status failed: {url} returned HTTP {code}");

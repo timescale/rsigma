@@ -97,6 +97,7 @@ pub(crate) fn cmd_incidents_export(args: IncidentsExportArgs, ctx: OutputCtx) {
     // reaches the operator instead of being reduced to a status code.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .tls_config(crate::tls_policy::ureq_tls_config())
         .build()
         .into();
 

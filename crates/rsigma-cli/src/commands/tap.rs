@@ -68,6 +68,7 @@ pub(crate) fn cmd_tap(args: TapArgs, ctx: OutputCtx) {
     // error hint (503 disabled, 409 cap, 400 bad params) can be shown.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .tls_config(crate::tls_policy::ureq_tls_config())
         .build()
         .into();
 

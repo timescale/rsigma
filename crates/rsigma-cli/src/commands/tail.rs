@@ -54,6 +54,7 @@ pub(crate) fn cmd_tail(args: TailArgs, ctx: OutputCtx) {
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .tls_config(crate::tls_policy::ureq_tls_config())
         .build()
         .into();
 

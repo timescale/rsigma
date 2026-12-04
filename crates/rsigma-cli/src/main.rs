@@ -20,6 +20,7 @@ pub(crate) mod output;
 pub(crate) mod rule_meta;
 mod ruleset;
 pub(crate) mod runtime_placeholders;
+pub(crate) mod tls_policy;
 
 use std::path::PathBuf;
 use std::process;
@@ -317,13 +318,8 @@ enum PipelineCommands {
 }
 
 fn main() {
-    // async-nats builds its rustls ClientConfig from the process-default
-    // CryptoProvider, and every build links aws-lc-rs (jsonschema's reqwest,
-    // ureq) beside async-nats' ring, so rustls cannot choose one. Pin
-    // aws-lc-rs, the provider the daemon's API listener uses, before any NATS
-    // connection: the daemon's, and a dynamic NATS source's (`pipeline
-    // resolve`, `rule validate --source`).
-    #[cfg(feature = "daemon-nats")]
+    // reqwest, tonic, async-nats, and ureq build their TLS configs from the
+    // process default. Install aws-lc-rs before anything else runs.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // `rsigma --features` has no subcommand, so clap would reject it. Detect

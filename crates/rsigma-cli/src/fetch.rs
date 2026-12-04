@@ -154,6 +154,7 @@ mod http {
             let config = ureq::Agent::config_builder()
                 .max_redirects(0)
                 .http_status_as_error(false)
+                .tls_config(crate::tls_policy::ureq_tls_config())
                 .proxy(proxy)
                 .build();
             let agent = ureq::Agent::with_parts(

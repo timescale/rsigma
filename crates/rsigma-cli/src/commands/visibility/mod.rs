@@ -274,7 +274,11 @@ fn fetch_observed(addr: &str, config: Option<&Path>) -> Result<String, String> {
         &addr,
         &format!("/api/v1/fields?limit={DAEMON_FIELDS_LIMIT}"),
     );
-    match ureq::get(&url).call() {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::tls_policy::ureq_tls_config())
+        .build()
+        .into();
+    match agent.get(&url).call() {
         Ok(resp) => resp
             .into_body()
             .read_to_string()
