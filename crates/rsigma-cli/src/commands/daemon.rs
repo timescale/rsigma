@@ -2630,6 +2630,7 @@ fn run_daemon(
         alert_pipeline_path,
         risk_path,
         webhook_paths,
+        source_paths,
         source_registry,
         tap,
         tail,

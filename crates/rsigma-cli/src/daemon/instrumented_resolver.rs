@@ -45,7 +45,6 @@ impl InstrumentedResolver {
     }
 
     /// Drop prepared TAXII definitions that are no longer declared.
-    #[allow(dead_code)]
     pub fn retain_taxii(&self, sources: &[rsigma_eval::pipeline::sources::DynamicSource]) {
         self.inner.retain_taxii(sources);
     }
@@ -125,14 +124,7 @@ impl SourceResolver for InstrumentedResolver {
                     );
                 }
                 Err(e) => {
-                    let error_kind = match &e.kind {
-                        rsigma_runtime::SourceErrorKind::Fetch(_) => "Fetch",
-                        rsigma_runtime::SourceErrorKind::Parse(_) => "Parse",
-                        rsigma_runtime::SourceErrorKind::Extract(_) => "Extract",
-                        rsigma_runtime::SourceErrorKind::Timeout => "Timeout",
-                        rsigma_runtime::SourceErrorKind::ResourceLimit(_) => "ResourceLimit",
-                        rsigma_runtime::SourceErrorKind::Panic(_) => "Panic",
-                    };
+                    let error_kind = super::metrics::source_error_kind(&e.kind);
                     self.metrics
                         .source_resolve_errors
                         .with_label_values(&[source.id.as_str(), error_kind])
@@ -153,7 +145,7 @@ impl SourceResolver for InstrumentedResolver {
     }
 }
 
-fn source_type_label(st: &SourceType) -> &'static str {
+pub(crate) fn source_type_label(st: &SourceType) -> &'static str {
     match st {
         SourceType::File { .. } => "file",
         SourceType::Command { .. } => "command",

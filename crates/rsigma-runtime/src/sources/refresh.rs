@@ -1369,13 +1369,12 @@ mod tests {
         let mut results = scheduler.result_receiver();
         let control = scheduler.control();
         let requests = scheduler.requests();
-        let handle = scheduler.run(
-            vec![http_source("feed")],
-            Arc::new(DefaultSourceResolver::new()),
-        );
+        let registry = Arc::new(WatchlistRegistry::from_sources(&[]));
+        let resolver = hanging(&registry);
+        let handle = scheduler.run(vec![http_source("feed")], resolver);
 
         requests.request_source("feed");
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let diff = control
             .reconfigure(vec![file_source("feed", path)])

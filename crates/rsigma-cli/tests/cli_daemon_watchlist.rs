@@ -8,7 +8,8 @@ use crate::common;
 use std::time::{Duration, Instant};
 
 use common::{
-    DaemonProcess, http_get, http_get_bearer, http_post, http_post_bearer, poll_until, temp_file,
+    DaemonProcess, http_get, http_get_bearer, http_post, http_post_bearer, poll_until,
+    retry_reload, temp_file,
 };
 
 const RULE: &str = include_str!("fixtures/watchlist/rule.yml");
@@ -239,6 +240,65 @@ fn push_then_delete_and_replace_change_what_matches() {
             "rsigma_watchlist_changes_total{op=\"add\",source_id=\"c2_ips\"}"
         ) >= 1,
         "{metrics}"
+    );
+}
+
+#[test]
+fn a_watchlist_added_and_removed_at_runtime_expires_and_is_forgotten() {
+    let rule = temp_file(".yml", STATIC_RULE);
+    let sources = temp_file(".yml", "sources: []\n");
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.path().to_str().unwrap(),
+        "--source",
+        sources.path().to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ]);
+
+    std::fs::write(
+        sources.path(),
+        "sources:\n  - id: c2_ips\n    type: watchlist\n    max_indicators: 10\n",
+    )
+    .unwrap();
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get(&daemon.url("/api/v1/sources"));
+        body.contains("c2_ips").then_some(())
+    })
+    .expect("the runtime watchlist is declared");
+
+    let (status, body) = push(
+        &daemon,
+        r#"{"indicators":[{"value":"198.51.100.7","ttl":"1s"}]}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // The sweeper runs without a watchlist at startup, so the short ttl is
+    // applied.
+    poll_until(Duration::from_secs(30), || {
+        let (_, body) = http_get(&daemon.url("/api/v1/sources/c2_ips/indicators"));
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        (value["total"].as_u64() == Some(0)).then_some(())
+    })
+    .expect("the short-lived indicator expired");
+
+    std::fs::write(sources.path(), "sources: []\n").unwrap();
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        let (status, _) = push(&daemon, r#"{"indicators":["203.0.113.9"]}"#);
+        (status == 404).then_some(())
+    })
+    .expect("the removed watchlist rejects pushes");
+
+    let (_, metrics) = http_get(&daemon.url("/metrics"));
+    assert!(
+        !metrics.contains(r#"rsigma_watchlist_indicators{source_id="c2_ips"}"#),
+        "the removed watchlist's metric is gone"
     );
 }
 

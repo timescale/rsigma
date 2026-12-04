@@ -63,6 +63,7 @@ pub struct Metrics {
     pub source_cache_hits: IntCounter,
     pub source_last_resolved: GaugeVec,
     pub source_rebuilds_total: IntCounterVec,
+    pub source_reloads_total: IntCounterVec,
     pub watchlist_indicators: IntGaugeVec,
     pub watchlist_changes_total: IntCounterVec,
     pub watchlist_refresh_pending: IntGaugeVec,
@@ -756,6 +757,19 @@ impl Metrics {
         let _ = source_rebuilds_total.with_label_values(&["error"]);
         registry
             .register(Box::new(source_rebuilds_total.clone()))
+            .unwrap();
+        let source_reloads_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_source_reloads_total",
+                "Reloads that changed the declared dynamic sources",
+            ),
+            &["result"],
+        )
+        .unwrap();
+        let _ = source_reloads_total.with_label_values(&["success"]);
+        let _ = source_reloads_total.with_label_values(&["error"]);
+        registry
+            .register(Box::new(source_reloads_total.clone()))
             .unwrap();
         let watchlist_indicators = IntGaugeVec::new(
             Opts::new(
@@ -2028,6 +2042,7 @@ impl Metrics {
             source_cache_hits,
             source_last_resolved,
             source_rebuilds_total,
+            source_reloads_total,
             watchlist_indicators,
             watchlist_changes_total,
             watchlist_refresh_pending,
@@ -2280,6 +2295,79 @@ impl Metrics {
     pub fn update_cross_rule_ac_metrics(&self, unindexed_fields: usize) {
         self.cross_rule_ac_unindexed_fields
             .set(i64::try_from(unindexed_fields).unwrap_or(i64::MAX));
+    }
+
+    /// Remove every metric series that belongs to `source`.
+    ///
+    /// A source's series are per-source labels, so a removed source would
+    /// otherwise leave them behind forever.
+    pub fn forget_source(&self, source: &rsigma_eval::pipeline::sources::DynamicSource) {
+        let id = source.id.as_str();
+        for source_type in SOURCE_TYPE_LABELS {
+            let _ = self
+                .source_resolves_total
+                .remove_label_values(&[id, source_type]);
+        }
+        for kind in SOURCE_ERROR_KINDS {
+            let _ = self.source_resolve_errors.remove_label_values(&[id, kind]);
+        }
+        let _ = self.source_last_resolved.remove_label_values(&[id]);
+        self.forget_watchlist_series(id);
+        self.forget_stix_series(id);
+    }
+
+    /// Remove the series of `old` that its replacement `new`, a changed
+    /// definition with the same ID, no longer produces.
+    ///
+    /// Only the old `source_type` label goes from the resolve counter, and the
+    /// watchlist and STIX families go only when `new` is not one, so the
+    /// series the new definition already wrote stay.
+    pub fn forget_replaced_source(
+        &self,
+        old: &rsigma_eval::pipeline::sources::DynamicSource,
+        new: &rsigma_eval::pipeline::sources::DynamicSource,
+    ) {
+        use rsigma_eval::pipeline::sources::SourceType;
+        let id = old.id.as_str();
+        let old_type = super::instrumented_resolver::source_type_label(&old.source_type);
+        if old_type != super::instrumented_resolver::source_type_label(&new.source_type) {
+            let _ = self
+                .source_resolves_total
+                .remove_label_values(&[id, old_type]);
+        }
+        if matches!(old.source_type, SourceType::Watchlist { .. })
+            && !matches!(new.source_type, SourceType::Watchlist { .. })
+        {
+            self.forget_watchlist_series(id);
+        }
+        if super::source_reload::declares_stix(old) && !super::source_reload::declares_stix(new) {
+            self.forget_stix_series(id);
+        }
+    }
+
+    fn forget_watchlist_series(&self, id: &str) {
+        let _ = self.watchlist_indicators.remove_label_values(&[id]);
+        let _ = self.watchlist_refresh_pending.remove_label_values(&[id]);
+        let _ = self
+            .watchlist_refresh_delay_seconds
+            .remove_label_values(&[id]);
+        for op in WATCHLIST_OPS {
+            let _ = self.watchlist_changes_total.remove_label_values(&[id, op]);
+        }
+    }
+
+    #[cfg_attr(not(feature = "stix-source"), allow(unused_variables))]
+    fn forget_stix_series(&self, id: &str) {
+        #[cfg(feature = "stix-source")]
+        {
+            let _ = self.stix_source_indicators.remove_label_values(&[id]);
+            let _ = self.stix_source_objects_total.remove_label_values(&[id]);
+            for reason in STIX_SKIP_REASONS {
+                let _ = self
+                    .stix_source_skipped_total
+                    .remove_label_values(&[id, reason]);
+            }
+        }
     }
 
     pub fn encode(&self) -> String {
@@ -2914,6 +3002,35 @@ impl MetricsHook for Metrics {
     }
 }
 
+/// Error labels a source resolution records.
+pub(crate) const SOURCE_ERROR_KINDS: &[&str] = &[
+    "Fetch",
+    "Parse",
+    "Extract",
+    "Timeout",
+    "ResourceLimit",
+    "Panic",
+];
+
+/// Every `source_type` label a source may resolve under.
+pub(crate) const SOURCE_TYPE_LABELS: &[&str] =
+    &["file", "command", "http", "nats", "watchlist", "taxii"];
+
+/// Watchlist change operations.
+pub(crate) const WATCHLIST_OPS: &[&str] = &["add", "update", "remove", "expire"];
+
+/// The metric label for a source resolution error.
+pub(crate) fn source_error_kind(kind: &rsigma_runtime::SourceErrorKind) -> &'static str {
+    match kind {
+        rsigma_runtime::SourceErrorKind::Fetch(_) => "Fetch",
+        rsigma_runtime::SourceErrorKind::Parse(_) => "Parse",
+        rsigma_runtime::SourceErrorKind::Extract(_) => "Extract",
+        rsigma_runtime::SourceErrorKind::Timeout => "Timeout",
+        rsigma_runtime::SourceErrorKind::ResourceLimit(_) => "ResourceLimit",
+        rsigma_runtime::SourceErrorKind::Panic(_) => "Panic",
+    }
+}
+
 #[cfg(feature = "stix-source")]
 const STIX_SKIP_REASONS: &[&str] = &[
     "revoked",
@@ -3013,6 +3130,87 @@ mod tests {
         assert!(output.contains("rsigma_correlation_matches_by_rule_total"));
         assert!(output.contains(r#"rule_title="Corr Rule""#));
         assert!(output.contains(r#"correlation_type="event_count""#));
+        assert!(output.contains("rsigma_source_reloads_total"));
+        assert!(output.contains(r#"result="success""#));
+        assert!(output.contains(r#"result="error""#));
+    }
+
+    fn source(id: &str) -> rsigma_eval::pipeline::sources::DynamicSource {
+        rsigma_eval::pipeline::sources::DynamicSource {
+            id: id.to_owned(),
+            source_type: rsigma_eval::pipeline::sources::SourceType::File {
+                path: std::path::PathBuf::from("feed.json"),
+                format: rsigma_eval::pipeline::sources::DataFormat::Json,
+                extract: None,
+                stix: None,
+            },
+            refresh: rsigma_eval::pipeline::sources::RefreshPolicy::Once,
+            timeout: None,
+            on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        }
+    }
+
+    #[test]
+    fn forgetting_a_source_removes_its_series() {
+        let m = Metrics::new();
+        let feed = source("feed");
+        m.source_resolves_total
+            .with_label_values(&["feed", "file"])
+            .inc();
+        m.source_resolve_errors
+            .with_label_values(&["feed", "Fetch"])
+            .inc();
+        m.source_last_resolved.with_label_values(&["feed"]).set(1.0);
+        m.watchlist_indicators.with_label_values(&["feed"]).set(2);
+        m.watchlist_refresh_pending
+            .with_label_values(&["feed"])
+            .set(1);
+        m.watchlist_refresh_delay_seconds
+            .with_label_values(&["feed"])
+            .observe(0.1);
+        m.watchlist_changes_total
+            .with_label_values(&["feed", "add"])
+            .inc();
+        assert!(m.encode().contains(r#"source_id="feed""#));
+
+        m.forget_source(&feed);
+        assert!(!m.encode().contains(r#"source_id="feed""#));
+    }
+
+    #[test]
+    fn replacing_a_source_keeps_the_series_of_the_new_definition() {
+        let m = Metrics::new();
+        let old = source("feed");
+        let mut new = source("feed");
+        new.source_type = rsigma_eval::pipeline::sources::SourceType::Watchlist {
+            max_indicators: 10,
+            max_value_length: 64,
+            default_ttl: None,
+        };
+        m.source_resolves_total
+            .with_label_values(&["feed", "file"])
+            .inc();
+        m.source_resolves_total
+            .with_label_values(&["feed", "watchlist"])
+            .inc();
+        m.source_last_resolved.with_label_values(&["feed"]).set(1.0);
+        m.watchlist_indicators.with_label_values(&["feed"]).set(0);
+
+        m.forget_replaced_source(&old, &new);
+        let output = m.encode();
+        assert!(!output.contains(r#"source_id="feed",source_type="file""#));
+        assert!(output.contains(r#"source_id="feed",source_type="watchlist""#));
+        assert!(output.contains(r#"rsigma_source_last_resolved_timestamp{source_id="feed"}"#));
+        assert!(output.contains(r#"rsigma_watchlist_indicators{source_id="feed"}"#));
+
+        m.forget_replaced_source(&new, &old);
+        assert!(
+            !m.encode()
+                .contains(r#"rsigma_watchlist_indicators{source_id="feed"}"#)
+        );
     }
 
     #[test]

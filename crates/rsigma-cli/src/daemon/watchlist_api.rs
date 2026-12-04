@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
@@ -51,7 +52,7 @@ pub(crate) type PersistFn = Arc<
 #[derive(Clone)]
 pub(crate) struct WatchlistApi {
     registry: Arc<WatchlistRegistry>,
-    sources: Arc<DaemonSourceRegistry>,
+    sources: Arc<ArcSwap<DaemonSourceRegistry>>,
     trigger: Option<RefreshRequests>,
     metrics: Arc<Metrics>,
     persist: Option<PersistFn>,
@@ -60,7 +61,7 @@ pub(crate) struct WatchlistApi {
 impl WatchlistApi {
     pub(crate) fn new(
         registry: Arc<WatchlistRegistry>,
-        sources: Arc<DaemonSourceRegistry>,
+        sources: Arc<ArcSwap<DaemonSourceRegistry>>,
         trigger: Option<RefreshRequests>,
         metrics: Arc<Metrics>,
     ) -> Self {
@@ -239,7 +240,7 @@ impl WatchlistApi {
     }
 
     fn require_watchlist(&self, source_id: &str) -> Result<(), Box<Response>> {
-        match self.sources.get(source_id) {
+        match self.sources.load().get(source_id) {
             None => Err(api_error(StatusCode::NOT_FOUND, "unknown source")),
             Some(entry) => match entry.source.source_type {
                 SourceType::Watchlist { .. } => Ok(()),
@@ -406,7 +407,7 @@ pub(crate) fn preregister_metrics(metrics: &Metrics, ids: &[String]) {
             .watchlist_refresh_pending
             .with_label_values(&[id.as_str()])
             .set(0);
-        for op in ["add", "update", "remove", "expire"] {
+        for op in super::metrics::WATCHLIST_OPS {
             let _ = metrics
                 .watchlist_changes_total
                 .with_label_values(&[id.as_str(), op]);
@@ -435,7 +436,7 @@ pub(crate) fn spawn_sweeper(
             let _guard = writes.lock().await;
             let api = WatchlistApi {
                 registry: registry.clone(),
-                sources: Arc::new(DaemonSourceRegistry::empty()),
+                sources: Arc::new(ArcSwap::from_pointee(DaemonSourceRegistry::empty())),
                 trigger: trigger.clone(),
                 metrics: metrics.clone(),
                 persist: None,
@@ -662,7 +663,9 @@ mod tests {
             .collect();
         WatchlistApi::new(
             Arc::new(WatchlistRegistry::from_sources(&owned)),
-            Arc::new(DaemonSourceRegistry::from_external(external).unwrap()),
+            Arc::new(ArcSwap::from_pointee(
+                DaemonSourceRegistry::from_external(external).unwrap(),
+            )),
             None,
             Arc::new(Metrics::new()),
         )
