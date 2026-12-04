@@ -4647,6 +4647,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "rustls-webpki",
  "schemars 1.2.3",
  "serde",
  "serde_ignored",

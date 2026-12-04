@@ -86,6 +86,16 @@ struct Cli {
     #[arg(long = "output-format", value_enum, global = true)]
     output_format: Option<output::OutputFormat>,
 
+    /// Key exchange policy for every outbound TLS connection.
+    ///
+    /// Values: `prefer-pq` (hybrid ML-KEM first, classical peers still work,
+    /// the default), `require-pq` (post-quantum groups only), `cnsa2`
+    /// (ML-KEM-1024, AES-256-GCM, and P-384 or ML-DSA-87 certificates only).
+    /// Resolution: flag > `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY` >
+    /// `global.tls_client_kx_policy` in the config file > `prefer-pq`.
+    #[arg(long = "tls-client-kx-policy", value_name = "POLICY", global = true)]
+    tls_client_kx_policy: Option<String>,
+
     /// Color policy for human-friendly output (lint findings, summaries).
     ///
     /// Values: `auto` (color on a TTY when `NO_COLOR` is unset, the default),
@@ -318,10 +328,6 @@ enum PipelineCommands {
 }
 
 fn main() {
-    // reqwest, tonic, async-nats, and ureq build their TLS configs from the
-    // process default. Install aws-lc-rs before anything else runs.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     // `rsigma --features` has no subcommand, so clap would reject it. Detect
     // that invocation before `get_matches` and print the compile-time list.
     if features::requested(std::env::args().skip(1)) {
@@ -362,6 +368,21 @@ fn main() {
     // discovered config file (or an explicit --config path) or
     // RSIGMA_GLOBAL__LOG_FORMAT.
     let cfg_override = scan_config_flag();
+    // Every outbound TLS client builds its config from the process default.
+    // Resolve the client key exchange policy before any command runs.
+    let policy_value = cli
+        .tls_client_kx_policy
+        .clone()
+        .or_else(|| config::discovered_tls_client_kx_policy(cfg_override.as_deref()))
+        .unwrap_or_else(|| tls_policy::TlsKxPolicy::PreferPq.as_str().to_string());
+    let policy = match tls_policy::TlsKxPolicy::parse("--tls-client-kx-policy", &policy_value) {
+        Ok(policy) => policy,
+        Err(message) => {
+            eprintln!("{message}");
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+    };
+    let _ = policy.provider().install_default();
     let log_format = cli.log_format.or_else(|| {
         config::discovered_log_format(cfg_override.as_deref()).and_then(|s| parse_log_format(&s))
     });

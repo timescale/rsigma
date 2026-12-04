@@ -197,6 +197,10 @@ pub(crate) struct GlobalPartial {
     /// `tsv` (maps to `--output-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
+    /// Key exchange policy for every outbound TLS connection: `prefer-pq`,
+    /// `require-pq`, or `cnsa2` (maps to `--tls-client-kx-policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_kx_policy: Option<String>,
     /// Let outputs a project file names replace existing files rsigma did
     /// not write. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +213,7 @@ impl Merge for GlobalPartial {
             log_format: over.log_format.or(self.log_format),
             color: over.color.or(self.color),
             output_format: over.output_format.or(self.output_format),
+            tls_client_kx_policy: over.tls_client_kx_policy.or(self.tls_client_kx_policy),
             allow_project_overwrite: over
                 .allow_project_overwrite
                 .or(self.allow_project_overwrite),

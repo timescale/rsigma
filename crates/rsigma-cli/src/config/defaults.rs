@@ -155,6 +155,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             log_format: Some(LOG_FORMAT.to_string()),
             color: None,
             output_format: None,
+            tls_client_kx_policy: None,
             allow_project_overwrite: None,
         }),
         daemon: Some(DaemonPartial {

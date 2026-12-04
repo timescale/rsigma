@@ -22,6 +22,9 @@ global:
   # Default structured output format: json | ndjson | table | csv | tsv.
   # Default behavior (when unset): pretty JSON on a TTY, NDJSON when piped.
   # output_format: json
+  # Key exchange policy for every outbound TLS connection:
+  # prefer-pq | require-pq | cnsa2. Default: prefer-pq.
+  # tls_client_kx_policy: prefer-pq
 
 daemon:
   # Path to a Sigma rule file or directory.
