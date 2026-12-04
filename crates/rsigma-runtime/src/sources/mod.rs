@@ -891,9 +891,35 @@ pub async fn resolve_all_cache_first_with_previous(
     sources: &[DynamicSource],
     previous: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>, SourceError> {
+    resolve_all_cache_first_pinned(
+        resolver,
+        sources,
+        previous,
+        &std::collections::HashMap::new(),
+    )
+    .await
+}
+
+/// Resolve sources from the cache, but use a pinned value where one exists.
+///
+/// A value in `pinned` wins over the cache and over `previous`, so a source
+/// change rebuild uses exactly the values it fetched before the rules were
+/// built, even if an older definition of the source refreshed meanwhile.
+/// Every other source resolves as in
+/// [`resolve_all_cache_first_with_previous`].
+pub async fn resolve_all_cache_first_pinned(
+    resolver: &dyn SourceResolver,
+    sources: &[DynamicSource],
+    previous: &std::collections::HashMap<String, serde_json::Value>,
+    pinned: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, SourceError> {
     let mut resolved = std::collections::HashMap::new();
     let mut misses = Vec::new();
     for source in sources {
+        if let Some(value) = pinned.get(&source.id) {
+            resolved.insert(source.id.clone(), value.clone());
+            continue;
+        }
         if let Some(cached) = resolver.cached(&source.id) {
             resolved.insert(source.id.clone(), cached);
             continue;

@@ -1003,7 +1003,27 @@ impl LogProcessor {
     /// stays on a fresh fetch for the next full reload.
     pub fn rebuild_from_sources(&self) -> Result<crate::engine::EngineStats, String> {
         let (new_engine, stats) =
-            self.prepare_reload_with(crate::engine::SourceFetch::CacheFirst)?;
+            self.prepare_reload_with(crate::engine::SourceFetch::CacheFirst, None)?;
+        self.commit_reload(new_engine);
+        Ok(stats)
+    }
+
+    /// Rebuild rules against a new set of dynamic sources.
+    ///
+    /// `sources` replace the external source declarations, and `pinned`
+    /// provides the values those rules are built with, overriding the cache
+    /// and the running rules' values for those IDs. Other sources resolve
+    /// cache-first. A failure leaves the running engine and its sources in
+    /// place.
+    pub fn rebuild_with_sources(
+        &self,
+        sources: Vec<rsigma_eval::pipeline::sources::DynamicSource>,
+        pinned: std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<crate::engine::EngineStats, String> {
+        let (new_engine, stats) = self.prepare_reload_with(
+            crate::engine::SourceFetch::CacheFirst,
+            Some((sources, pinned)),
+        )?;
         self.commit_reload(new_engine);
         Ok(stats)
     }
@@ -1020,12 +1040,16 @@ impl LogProcessor {
     /// lock, so rule parsing and dynamic-source resolution do not stall
     /// processing.
     fn prepare_reload(&self) -> Result<(RuntimeEngine, crate::engine::EngineStats), String> {
-        self.prepare_reload_with(crate::engine::SourceFetch::Fresh)
+        self.prepare_reload_with(crate::engine::SourceFetch::Fresh, None)
     }
 
     fn prepare_reload_with(
         &self,
         fetch: crate::engine::SourceFetch,
+        source_override: Option<(
+            Vec<rsigma_eval::pipeline::sources::DynamicSource>,
+            std::collections::HashMap<String, serde_json::Value>,
+        )>,
     ) -> Result<(RuntimeEngine, crate::engine::EngineStats), String> {
         // Snapshot the old engine's configuration AND tuning so the
         // replacement reaches `load_rules()` with the same flags. Daemon
@@ -1041,8 +1065,24 @@ impl LogProcessor {
         let corr_config = old.corr_config().clone();
         let include_event = old.include_event();
         let resolver = old.source_resolver().cloned();
-        let external_sources = old.external_sources().to_vec();
-        let resolved_sources = old.resolved_sources();
+        let external_sources = match &source_override {
+            Some((sources, _)) => sources.clone(),
+            None => old.external_sources().to_vec(),
+        };
+        let mut resolved_sources = old.resolved_sources();
+        let mut fetch = fetch;
+        if let Some((sources, pinned)) = &source_override {
+            resolved_sources = std::sync::Arc::new(
+                resolved_sources
+                    .iter()
+                    .filter(|(id, _)| {
+                        sources.iter().any(|source| source.id == **id) && !pinned.contains_key(*id)
+                    })
+                    .map(|(id, value)| (id.clone(), value.clone()))
+                    .collect(),
+            );
+            fetch = crate::engine::SourceFetch::CacheFirst;
+        }
         let allow_remote_include = old.allow_remote_include();
         let strict_rules = old.strict_rules();
         let runtime_placeholders = old.runtime_placeholder_policy();
@@ -1088,6 +1128,9 @@ impl LogProcessor {
         new_engine.set_source_fetch(fetch);
         new_engine.set_external_sources(external_sources);
         new_engine.set_resolved_sources(resolved_sources);
+        if let Some((_, pinned)) = &source_override {
+            new_engine.set_pinned_sources(pinned.clone());
+        }
         // Carry the schema-routing spec so hot-reload rebuilds the router
         // instead of silently dropping back to a single engine.
         new_engine.set_routing(routing);
@@ -1095,6 +1138,7 @@ impl LogProcessor {
         new_engine.set_logsource_extractor(logsource_extractor);
         let stats = new_engine.load_rules()?;
         new_engine.set_source_fetch(crate::engine::SourceFetch::Fresh);
+        new_engine.set_pinned_sources(std::collections::HashMap::new());
         Ok((new_engine, stats))
     }
 
@@ -2709,6 +2753,200 @@ detection:
             results[0].detection_count() > 0,
             "CEF deviceVendor=Security should match"
         );
+    }
+
+    struct CachedResolver {
+        values: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sources::SourceResolver for CachedResolver {
+        fn cached(&self, source_id: &str) -> Option<serde_json::Value> {
+            self.values.lock().unwrap().get(source_id).cloned()
+        }
+
+        fn store_cached(&self, source_id: &str, value: serde_json::Value) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(source_id.to_owned(), value);
+        }
+
+        async fn resolve(
+            &self,
+            source: &rsigma_eval::pipeline::sources::DynamicSource,
+        ) -> Result<crate::sources::ResolvedValue, crate::sources::SourceError> {
+            let data = self
+                .values
+                .lock()
+                .unwrap()
+                .get(&source.id)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            Ok(crate::sources::ResolvedValue {
+                data,
+                resolved_at: std::time::Instant::now(),
+                from_cache: false,
+            })
+        }
+    }
+
+    fn feed_source(path: std::path::PathBuf) -> rsigma_eval::pipeline::sources::DynamicSource {
+        rsigma_eval::pipeline::sources::DynamicSource {
+            id: "feed".to_string(),
+            source_type: rsigma_eval::pipeline::sources::SourceType::File {
+                path,
+                format: rsigma_eval::pipeline::sources::DataFormat::Json,
+                extract: None,
+                stix: None,
+            },
+            refresh: rsigma_eval::pipeline::sources::RefreshPolicy::Once,
+            timeout: None,
+            on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        }
+    }
+
+    fn dynamic_processor(dir: &tempfile::TempDir, resolver: Arc<CachedResolver>) -> LogProcessor {
+        let rule_path = dir.path().join("rule.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Feed
+id: 11111111-1111-1111-1111-111111111111
+status: experimental
+logsource:
+    category: test
+detection:
+    selection:
+        Image|expand: '%feed%'
+    condition: selection
+"#,
+        )
+        .unwrap();
+        let pipeline_path = dir.path().join("pipeline.yml");
+        std::fs::write(
+            &pipeline_path,
+            r#"
+name: dynamic_pipeline
+priority: 10
+vars:
+  feed: "${source.feed}"
+transformations:
+  - type: value_placeholders
+"#,
+        )
+        .unwrap();
+        let pipeline = rsigma_eval::parse_pipeline_file(&pipeline_path).unwrap();
+        let mut engine = RuntimeEngine::new(
+            rule_path,
+            vec![pipeline],
+            CorrelationConfig::default(),
+            false,
+        );
+        engine.set_source_resolver(resolver);
+        engine.set_external_sources(vec![feed_source(dir.path().join("unused.json"))]);
+        engine.load_rules().unwrap();
+        LogProcessor::new(engine, Arc::new(NoopMetrics))
+    }
+
+    fn detects(proc: &LogProcessor, image: &str) -> bool {
+        let batch = vec![format!(r#"{{"Image": "{image}"}}"#)];
+        proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() > 0
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_value_wins_over_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = Arc::new(CachedResolver {
+            values: std::sync::Mutex::new(std::collections::HashMap::from([(
+                "feed".to_string(),
+                serde_json::json!(["198.51.100.7"]),
+            )])),
+        });
+        let proc = dynamic_processor(&dir, resolver);
+
+        proc.rebuild_with_sources(
+            vec![feed_source(dir.path().join("unused.json"))],
+            std::collections::HashMap::from([(
+                "feed".to_string(),
+                serde_json::json!(["203.0.113.9"]),
+            )]),
+        )
+        .expect("rebuild with a pinned value");
+
+        assert!(detects(&proc, "203.0.113.9"), "the pinned value is used");
+        assert!(!detects(&proc, "198.51.100.7"), "the cache value is not");
+        std::mem::forget(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_new_source_set_is_carried_into_later_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = Arc::new(CachedResolver {
+            values: std::sync::Mutex::new(std::collections::HashMap::from([(
+                "feed".to_string(),
+                serde_json::json!(["198.51.100.7"]),
+            )])),
+        });
+        let proc = dynamic_processor(&dir, resolver);
+        let replacement = dir.path().join("replacement.json");
+
+        proc.rebuild_with_sources(
+            vec![feed_source(replacement.clone())],
+            std::collections::HashMap::new(),
+        )
+        .expect("rebuild against the new source");
+        {
+            let engine = proc.engine_snapshot();
+            let engine = engine.read();
+            assert_eq!(
+                engine.external_sources()[0].source_type,
+                rsigma_eval::pipeline::sources::SourceType::File {
+                    path: replacement.clone(),
+                    format: rsigma_eval::pipeline::sources::DataFormat::Json,
+                    extract: None,
+                    stix: None,
+                }
+            );
+        }
+
+        proc.rebuild_from_sources()
+            .expect("a later cache-first rebuild keeps the set");
+        {
+            let engine = proc.engine_snapshot();
+            let engine = engine.read();
+            assert!(matches!(
+                &engine.external_sources()[0].source_type,
+                rsigma_eval::pipeline::sources::SourceType::File { path, .. }
+                    if *path == replacement
+            ));
+        }
+        std::mem::forget(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_source_rejects_the_rebuild_and_keeps_the_old_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = Arc::new(CachedResolver {
+            values: std::sync::Mutex::new(std::collections::HashMap::from([(
+                "feed".to_string(),
+                serde_json::json!(["198.51.100.7"]),
+            )])),
+        });
+        let proc = dynamic_processor(&dir, resolver);
+
+        let err = proc
+            .rebuild_with_sources(Vec::new(), std::collections::HashMap::new())
+            .expect_err("the pipeline still uses the removed source");
+        assert!(err.contains("unresolved source placeholder"), "got: {err}");
+        assert!(
+            detects(&proc, "198.51.100.7"),
+            "the old engine still matches"
+        );
+        std::mem::forget(dir);
     }
 
     struct FailOnSecondFetch {
