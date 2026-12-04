@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### `map_cidr` pipeline transformation
+### `map_cidr` pipeline transformation (#877)
 
 Pipelines can use the new `map_cidr` transformation to replace or expand networks in `cidr` detection items, which extends the private network ranges in every rule without listing rule IDs. It has the shape of `map_string`, but it compares networks rather than text: a value matches a key when both parse to the same network, so `fe80::/10` and `fe80:0::/10` are the same network, and there is no containment matching, in either direction. A matched value is replaced by the first replacement, and the other replacements are inserted right after it, in order. A network the item already lists is not duplicated, and a matched value whose replacement is listed earlier disappears instead of becoming a duplicate. `map_string` still skips `cidr` values, as pySigma does.
 
