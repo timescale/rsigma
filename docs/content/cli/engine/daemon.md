@@ -335,7 +335,8 @@ On that machine and these lanes:
 | `--nats-tls-key <FILE>` | unset | TLS client private key for mutual TLS with NATS. |
 | `--nats-tls-ca <FILE>` | unset | CA certificate (PEM) the NATS server's certificate must chain to, trusted instead of the system's roots. Like a client certificate, it requires TLS. {{ added "unreleased" }} |
 | `--nats-require-tls` | off | Refuse to connect to a NATS server that does not negotiate TLS. |
-| `--replay-from-sequence <SEQ>` | unset | Replay from a specific JetStream sequence number. |
+| `--replay-from-sequence <SEQ>` | unset | Replay from a specific JetStream sequence number. Refused with more than one `daemon.input.nats_tenants` entry, whose streams are numbered apart. |
+| `--tenant-replay-from-sequence <TENANT>=<SEQ>` | unset | Replay one tenant's stream from a sequence number of that stream; repeat it per tenant. Only with `daemon.input.nats_tenants`; the other tenants resume. {{ added "unreleased" }} |
 | `--replay-from-time <TIMESTAMP>` | unset | Replay from a wall-clock time (ISO 8601: `2026-05-15T10:00:00Z`). |
 | `--replay-from-latest` | off | Start from the last existing message in the stream, then deliver new ones. |
 | `--consumer-group <NAME>` | `RSIGMA_CONSUMER_GROUP` | Consumer group name for JetStream load balancing across daemon instances. |

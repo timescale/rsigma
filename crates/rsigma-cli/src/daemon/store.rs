@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ use rsigma_runtime::{AlertPipelineSnapshot, DispositionSnapshot, RiskStateSnapsh
 /// informed decision about whether to restore state during replay:
 /// restoring is safe when the replay starts *after* the stored position,
 /// but would cause double-counting when replaying backwards.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourcePosition {
     /// JetStream stream sequence of the last acked message.
     pub sequence: u64,
@@ -25,6 +26,11 @@ pub struct StateCut {
     pub correlation: Option<CorrelationSnapshot>,
     /// Source position the correlation snapshot covers, stored with it.
     pub position: Option<SourcePosition>,
+    /// The position in each JetStream stream the snapshot covers, by stream
+    /// name, when the daemon reads several (`daemon.input.nats_tenants`).
+    /// Each stream numbers its messages on its own, so `position`, the
+    /// highest of them, cannot place any one stream.
+    pub stream_positions: BTreeMap<String, SourcePosition>,
     pub alert_pipeline: Option<AlertPipelineSnapshot>,
     pub risk: Option<RiskStateSnapshot>,
     pub dispositions: Option<DispositionSnapshot>,
@@ -124,6 +130,10 @@ fn expected_definitions() -> std::collections::HashMap<String, Vec<String>> {
         forms.push(append(
             &base,
             "source_sequence integer,source_timestamp integer",
+        ));
+        forms.push(append(
+            &base,
+            "source_sequence integer,source_timestamp integer,source_positions text",
         ));
     }
     if let Some(forms) = expected.get_mut("rsigma_audit_log") {
@@ -386,6 +396,16 @@ impl SqliteStateStore {
                 "State store schema migrated",
             );
         }
+        if !has_column("source_positions")? {
+            conn.execute_batch(
+                "ALTER TABLE rsigma_correlation_state ADD COLUMN source_positions TEXT;",
+            )
+            .map_err(|e| format!("migrate source positions column: {e}"))?;
+            tracing::debug!(
+                added_columns = "source_positions",
+                "State store schema migrated",
+            );
+        }
 
         let audit_has_tenant = {
             let mut stmt = conn
@@ -447,6 +467,14 @@ impl SqliteStateStore {
             .sum();
         let seq = state.position.map(|p| p.sequence as i64);
         let ts = state.position.map(|p| p.timestamp);
+        let positions = if state.stream_positions.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&state.stream_positions)
+                    .map_err(|e| format!("serialize source positions: {e}"))?,
+            )
+        };
         let conn = self.conn.clone();
         let updated_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -461,12 +489,14 @@ impl SqliteStateStore {
             if let Some(json) = &correlation {
                 tx.execute(
                     "INSERT INTO rsigma_correlation_state
-                        (id, snapshot, updated_at, source_sequence, source_timestamp)
-                     VALUES (1, ?1, ?2, ?3, ?4)
+                        (id, snapshot, updated_at, source_sequence, source_timestamp,
+                         source_positions)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (id) DO UPDATE SET
                         snapshot = ?1, updated_at = ?2,
-                        source_sequence = ?3, source_timestamp = ?4",
-                    rusqlite::params![json, updated_at, seq, ts],
+                        source_sequence = ?3, source_timestamp = ?4,
+                        source_positions = ?5",
+                    rusqlite::params![json, updated_at, seq, ts, positions],
                 )
                 .map_err(|e| format!("save snapshot: {e}"))?;
             }
@@ -532,6 +562,35 @@ impl SqliteStateStore {
                 Ok(Some((snapshot, position)))
             } else {
                 Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Load the position in each stream the stored correlation snapshot
+    /// covers, by stream name. Empty when nothing is saved, or when the
+    /// snapshot was saved from a single source or by an earlier build.
+    #[cfg_attr(not(feature = "daemon-nats"), allow(dead_code))]
+    pub async fn load_stream_positions(&self) -> Result<BTreeMap<String, SourcePosition>, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let json: Option<String> = c
+                .query_row(
+                    "SELECT source_positions FROM rsigma_correlation_state WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(e),
+                })
+                .map_err(|e| format!("load source positions: {e}"))?;
+            match json {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| format!("deserialize source positions: {e}")),
+                None => Ok(BTreeMap::new()),
             }
         })
         .await
@@ -1006,6 +1065,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_stream_keeps_its_own_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("test.db")).unwrap();
+        assert!(store.load_stream_positions().await.unwrap().is_empty());
+
+        let acme = SourcePosition {
+            sequence: 50_000,
+            timestamp: 5000,
+        };
+        let globex = SourcePosition {
+            sequence: 900,
+            timestamp: 4000,
+        };
+        let positions = BTreeMap::from([
+            ("rsigma-tenants-acme-events".to_string(), acme),
+            ("rsigma-tenants-globex-events".to_string(), globex),
+        ]);
+        store
+            .save_all(&StateCut {
+                correlation: Some(empty_snapshot()),
+                position: Some(acme),
+                stream_positions: positions.clone(),
+                ..StateCut::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_stream_positions().await.unwrap(), positions);
+
+        // A save from a single source clears them.
+        save_correlation(&store, empty_snapshot(), Some(acme)).await;
+        assert!(store.load_stream_positions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn position_updates_on_subsequent_save() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("test.db");
@@ -1327,6 +1420,7 @@ mod tests {
                 sequence: 7,
                 timestamp: 70,
             }),
+            stream_positions: BTreeMap::new(),
             alert_pipeline: Some(alert_pipeline),
             risk: Some(risk_snapshot()),
             dispositions: Some(dispositions),

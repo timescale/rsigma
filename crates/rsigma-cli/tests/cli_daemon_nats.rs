@@ -954,3 +954,254 @@ sources:
         "the failed source is reported: {stdout}"
     );
 }
+
+const TENANT_ADMIN: &str = "all-tenants-admin-0123456789abcdef01";
+
+const TENANT_RULES: &str = r#"
+title: Failed Login
+id: 00000000-0000-0000-0000-000000000020
+status: test
+logsource:
+    category: auth
+    product: generic
+detection:
+    selection:
+        EventType: login_failure
+    condition: selection
+level: low
+---
+title: Brute Force
+correlation:
+    type: event_count
+    rules:
+        - 00000000-0000-0000-0000-000000000020
+    group-by:
+        - src_ip
+    timespan: 5m
+    condition:
+        gte: 3
+level: high
+"#;
+
+/// A config with tenancy on and one NATS stream per tenant: `acme` reads
+/// `e2e.tenants.acme`, `globex` reads `e2e.tenants.globex`.
+fn two_tenant_config(dir: &std::path::Path, nats_url: &str) -> std::path::PathBuf {
+    let rules = dir.join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("rules.yml"), TENANT_RULES).unwrap();
+    let config = dir.join("rsigma.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"rulesets:
+  shared:
+    sources: ["{rules}"]
+daemon:
+  rulesets:
+    - shared
+  tenancy:
+    enabled: true
+  input:
+    source: {nats_url}
+    nats_tenants:
+      - subject: e2e.tenants.acme
+        tenant: acme
+      - subject: e2e.tenants.globex
+        tenant: globex
+  output:
+    sinks: ["{nats_url}/e2e.tenants.out"]
+  api:
+    addr: 127.0.0.1:0
+    auth:
+      tokens:
+        - name: admin
+          role: admin
+          token_env: TENANT_ADMIN
+          all_tenants: true
+"#,
+            rules = rules.display().to_string().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+fn spawn_two_tenants(
+    config: &std::path::Path,
+    db: &std::path::Path,
+    extra: &[&str],
+) -> common::DaemonProcess {
+    let mut args = vec![
+        "engine",
+        "daemon",
+        "--config",
+        config.to_str().unwrap(),
+        "--api-addr",
+        "127.0.0.1:0",
+        "--state-db",
+        db.to_str().unwrap(),
+        "--state-save-interval",
+        "1",
+        "--no-detections",
+    ];
+    args.extend_from_slice(extra);
+    common::DaemonProcess::spawn_with_env(&args, &[("TENANT_ADMIN", TENANT_ADMIN)])
+}
+
+/// The stored position of each stream, by stream name, or `None` while the
+/// database, its row, or the column is not written yet.
+fn try_read_stream_positions(db_path: &std::path::Path) -> Option<serde_json::Value> {
+    let conn = rusqlite::Connection::open(db_path).ok()?;
+    let json: String = conn
+        .query_row(
+            "SELECT source_positions FROM rsigma_correlation_state WHERE id = 1",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()?;
+    serde_json::from_str(&json).ok()
+}
+
+fn stream_sequence(positions: &serde_json::Value, stream: &str) -> Option<i64> {
+    positions[stream]["sequence"].as_i64()
+}
+
+/// Two tenants, each on its own stream, at different sequences. The daemon
+/// stores each stream's position, and keeps a quiet stream's position across a
+/// restart in which only the other tenant receives events. A forward replay of
+/// the quiet tenant then restores its state, and a backward one clears that
+/// tenant's correlation state only: the other tenant's restored state carries
+/// its correlation across the restart.
+#[tokio::test]
+async fn daemon_nats_tenants_keep_a_position_per_stream_and_restore_per_tenant() {
+    skip_without_docker!();
+    let (_container, nats_url) = start_nats_jetstream().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = two_tenant_config(dir.path(), &nats_url);
+    let db_path = dir.path().join("state.db");
+    let client = async_nats::connect(&nats_url).await.unwrap();
+    let login = |n: u32| format!(r#"{{"EventType":"login_failure","src_ip":"10.0.0.1","n":{n}}}"#);
+
+    // --- Run 1: acme's stream reaches sequence 4, globex's sequence 2. ---
+    let daemon = spawn_two_tenants(&config, &db_path, &[]);
+    // acme: two old messages first, so its two failed logins sit at 3 and 4.
+    publish_and_flush(&client, "e2e.tenants.acme", r#"{"EventType":"other"}"#).await;
+    publish_and_flush(&client, "e2e.tenants.acme", r#"{"EventType":"other"}"#).await;
+    for n in 1..=2 {
+        publish_and_flush(&client, "e2e.tenants.acme", &login(n)).await;
+        publish_and_flush(&client, "e2e.tenants.globex", &login(n)).await;
+    }
+
+    let acme = "rsigma-e2e-tenants-acme";
+    let globex = "rsigma-e2e-tenants-globex";
+    let positions = poll_positions(&db_path, &[(acme, 4), (globex, 2)])
+        .await
+        .expect("each tenant's stream position should be stored");
+    drop(daemon);
+    assert_eq!(stream_sequence(&positions, acme), Some(4));
+    assert_eq!(stream_sequence(&positions, globex), Some(2));
+    // The single position is the highest of the two streams, and places neither.
+    let (global, _) = read_source_position(&db_path);
+    assert_eq!(global, Some(4));
+
+    // --- Run 2: resume, and only acme receives an event (its sequence 5).
+    // globex's stream acks nothing, yet keeps its stored position. ---
+    let daemon = spawn_two_tenants(&config, &db_path, &[]);
+    publish_and_flush(&client, "e2e.tenants.acme", r#"{"EventType":"other"}"#).await;
+    let positions = poll_positions(&db_path, &[(acme, 5)])
+        .await
+        .expect("acme's new position should be stored");
+    drop(daemon);
+    assert_eq!(stream_sequence(&positions, globex), Some(2));
+    let (global, _) = read_source_position(&db_path);
+    assert_eq!(global, Some(5));
+
+    // --- Run 3: globex replays forward from 3, past everything it acked; acme
+    // resumes. Both tenants' state is restored. ---
+    let mut output = client
+        .subscribe("e2e.tenants.out".to_string())
+        .await
+        .unwrap();
+    let replay = ["--tenant-replay-from-sequence", "globex=3"];
+    let daemon = spawn_two_tenants(&config, &db_path, &replay);
+    let lines = daemon.stderr_lines();
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("Correlation state of these tenants cleared")),
+        "a forward replay should clear no tenant's state: {lines:?}"
+    );
+
+    // globex kept its two failed logins: its third fires at the threshold.
+    publish_and_flush(&client, "e2e.tenants.globex", &login(3)).await;
+    let fired = collect_messages(&mut output, 1, Duration::from_secs(10)).await;
+    let positions = poll_positions(&db_path, &[(acme, 5), (globex, 3)]).await;
+    drop(daemon);
+    let first: serde_json::Value = serde_json::from_str(
+        fired
+            .first()
+            .expect("globex's restored state should fire the correlation on its next login"),
+    )
+    .unwrap();
+    assert_eq!(first["rule_title"], "Brute Force");
+    assert_eq!(first["tenant_id"], "globex");
+    assert_eq!(first["aggregated_value"].as_f64(), Some(3.0));
+    assert!(
+        positions.is_some(),
+        "acme's position should survive a run in which its stream acked nothing"
+    );
+
+    // --- Run 4: globex replays its own stream from 2, before its stored
+    // position, and rereads only two failed logins; acme resumes. ---
+    let mut output = client
+        .subscribe("e2e.tenants.out".to_string())
+        .await
+        .unwrap();
+    let replay = ["--tenant-replay-from-sequence", "globex=2"];
+    let daemon = spawn_two_tenants(&config, &db_path, &replay);
+    let cleared = daemon
+        .stderr_lines()
+        .into_iter()
+        .find(|line| line.contains("Correlation state of these tenants cleared"))
+        .expect("the daemon should say which tenants' state it cleared");
+    assert!(cleared.contains("globex"), "{cleared}");
+    assert!(!cleared.contains("acme"), "{cleared}");
+
+    // acme kept its two failed logins: its first new one is the third, and the
+    // correlation fires at exactly the threshold.
+    publish_and_flush(&client, "e2e.tenants.acme", &login(3)).await;
+    let fired = collect_messages(&mut output, 1, Duration::from_secs(10)).await;
+    drop(daemon);
+    let first: serde_json::Value = serde_json::from_str(
+        fired
+            .first()
+            .expect("acme's restored state should fire the correlation on its next login"),
+    )
+    .unwrap();
+    assert_eq!(first["rule_title"], "Brute Force");
+    assert_eq!(first["tenant_id"], "acme");
+    assert_eq!(first["aggregated_value"].as_f64(), Some(3.0));
+}
+
+/// Poll the state DB until every named stream's stored sequence reaches its
+/// minimum, or 15 s pass.
+async fn poll_positions(
+    db_path: &std::path::Path,
+    minimums: &[(&str, i64)],
+) -> Option<serde_json::Value> {
+    let end = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(positions) = try_read_stream_positions(db_path)
+            && minimums.iter().all(|(stream, min)| {
+                stream_sequence(&positions, stream).is_some_and(|seq| seq >= *min)
+            })
+        {
+            return Some(positions);
+        }
+        if tokio::time::Instant::now() >= end {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

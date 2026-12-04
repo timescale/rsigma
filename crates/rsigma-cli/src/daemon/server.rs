@@ -1014,19 +1014,77 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // restores; the correlation block below refines this for the NATS
     // backward-replay case. The alert-pipeline restore reuses the decision.
     let mut restore_state = config.state_restore_mode != StateRestoreMode::ForceClear;
+    // The stored positions the restored correlation state covers. The acked
+    // positions start from them, so a stream that acks nothing before the next
+    // save keeps its position instead of losing it.
+    let mut seed_position: Option<SourcePosition> = None;
+    let mut seed_stream_positions: BTreeMap<String, SourcePosition> = BTreeMap::new();
     if let Some(ref store) = state_store {
         match store.load().await {
             Ok(Some((snapshot, stored_position))) => {
-                let should_restore = decide_state_restore(
-                    config.state_restore_mode,
-                    stored_position,
-                    #[cfg(feature = "daemon-nats")]
-                    &config.replay_policy,
+                // With one stream per tenant (`nats_tenants`), each tenant is
+                // decided against its own stream's stored position and its own
+                // replay start: the streams number their messages apart.
+                #[cfg(feature = "daemon-nats")]
+                let (should_restore, cleared, streams) = if config.nats_tenants.is_empty() {
+                    let restore = decide_state_restore(
+                        config.state_restore_mode,
+                        stored_position,
+                        &config.replay_policy,
+                    );
+                    (restore, Vec::new(), BTreeMap::new())
+                } else {
+                    let mut stored = store.load_stream_positions().await.unwrap_or_else(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            "Stored stream positions could not be read; deciding each tenant without one"
+                        );
+                        BTreeMap::new()
+                    });
+                    single_stream_fallback(&config.nats_tenants, &mut stored, stored_position);
+                    let cleared = tenants_not_restored(
+                        config.state_restore_mode,
+                        &config.nats_tenants,
+                        &stored,
+                        &config.replay_policy,
+                    );
+                    let streams =
+                        restored_stream_positions(&config.nats_tenants, &cleared, &stored);
+                    (cleared.len() < config.nats_tenants.len(), cleared, streams)
+                };
+                #[cfg(not(feature = "daemon-nats"))]
+                let (should_restore, cleared, streams) = (
+                    decide_state_restore(config.state_restore_mode, stored_position),
+                    Vec::<TenantId>::new(),
+                    BTreeMap::new(),
                 );
-                restore_state = should_restore;
+                #[cfg(feature = "daemon-nats")]
+                let snapshot = if should_restore && !cleared.is_empty() {
+                    let mut snapshot = snapshot;
+                    without_tenants(&mut snapshot, &cleared);
+                    let names: Vec<&str> = cleared.iter().map(TenantId::as_str).collect();
+                    tracing::info!(
+                        tenants = %names.join(","),
+                        "Correlation state of these tenants cleared, the other tenants' restored; alert-pipeline, risk, and disposition state start fresh"
+                    );
+                    snapshot
+                } else {
+                    snapshot
+                };
+                // Alert-pipeline, risk, and disposition state are restored only
+                // when every tenant's correlation state is.
+                restore_state = should_restore && cleared.is_empty();
                 if should_restore {
                     let stats = processor.import_state_detailed(&snapshot);
                     if let Some(stats) = &stats {
+                        // The acked positions start from the stored ones this
+                        // state covers: the global one only when every
+                        // tenant's state was restored, as a cleared tenant's
+                        // no longer covers its stream's old position.
+                        seed_stream_positions = streams;
+                        if cleared.is_empty() {
+                            seed_position = stored_position;
+                        }
                         if stats.discarded_untenanted > 0 || stats.discarded_tenanted > 0 {
                             tracing::warn!(
                                 untenanted = stats.discarded_untenanted,
@@ -2226,13 +2284,18 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // High-water mark for the last acked NATS stream position.
     // Updated by the ack task, read by the periodic/shutdown state saver.
-    let high_water_seq = Arc::new(AtomicU64::new(0));
-    let high_water_ts = Arc::new(AtomicI64::new(0));
+    // Both start from the positions the restored state covers.
+    let high_water_seq = Arc::new(AtomicU64::new(seed_position.map_or(0, |p| p.sequence)));
+    let high_water_ts = Arc::new(AtomicI64::new(seed_position.map_or(0, |p| p.timestamp)));
+    // The same position per stream, when the daemon reads one stream per
+    // tenant (`nats_tenants`): each stream numbers its messages on its own.
+    let stream_positions: StreamPositions = Arc::new(std::sync::Mutex::new(seed_stream_positions));
 
     let state_sources = StateSources {
         processor: processor.clone(),
         high_water_seq: high_water_seq.clone(),
         high_water_ts: high_water_ts.clone(),
+        stream_positions: stream_positions.clone(),
         alert_pipeline: alert_pipeline_swap.clone(),
         alert_state: alert_state.clone(),
         risk_layer: risk_swap.clone(),
@@ -2316,7 +2379,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 match rsigma_runtime::NatsSource::connect(
                     &nats_cfg,
                     &binding.subject,
-                    &config.replay_policy,
+                    &binding_replay_policy(binding, &config.replay_policy),
                     durable.as_deref(),
                 )
                 .await
@@ -3399,10 +3462,18 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // the high-water mark used by the state saver.
     #[cfg(feature = "daemon-nats")]
     let (ack_hw_seq, ack_hw_ts) = (high_water_seq.clone(), high_water_ts.clone());
+    // One stream per tenant: keep each stream's position as well.
+    #[cfg(feature = "daemon-nats")]
+    let ack_stream_positions = (!config.nats_tenants.is_empty()).then(|| stream_positions.clone());
     let ack_handle = tokio::spawn(async move {
         while let Some(token) = ack_rx.recv().await {
             #[cfg(feature = "daemon-nats")]
-            if let Some((seq, ts)) = token.nats_stream_position() {
+            if let Some((stream, seq, ts)) = token.nats_stream_source() {
+                // Like the high-water mark, moved only after the event was
+                // evaluated, and read before the snapshots are taken.
+                if let Some(positions) = &ack_stream_positions {
+                    advance_stream_position(positions, stream, seq, ts);
+                }
                 // Release pairs with the saver's acquire load of the sequence,
                 // so a saver that sees this position also sees the evaluation
                 // that preceded the ack.
@@ -3612,6 +3683,7 @@ struct StateSources {
     processor: Arc<LogProcessor>,
     high_water_seq: Arc<AtomicU64>,
     high_water_ts: Arc<AtomicI64>,
+    stream_positions: StreamPositions,
     alert_pipeline: Arc<ArcSwap<Option<Arc<AlertPipeline>>>>,
     alert_state: Arc<std::sync::RwLock<AlertPipelineState>>,
     risk_layer: Arc<ArcSwap<Option<Arc<RiskLayer>>>>,
@@ -3624,10 +3696,20 @@ impl StateSources {
     /// [`SqliteStateStore::save_all`].
     fn capture(&self) -> StateCut {
         capture_cut(
-            || source_position_from_atomics(&self.high_water_seq, &self.high_water_ts),
+            || {
+                let positions = self
+                    .stream_positions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    source_position_from_atomics(&self.high_water_seq, &self.high_water_ts),
+                    positions.clone(),
+                )
+            },
             || StateCut {
                 correlation: self.processor.export_state(),
                 position: None,
+                stream_positions: BTreeMap::new(),
                 alert_pipeline: self.alert_pipeline.load_full().as_ref().as_ref().map(|p| {
                     let st = self.alert_state.read().unwrap_or_else(|e| e.into_inner());
                     p.snapshot(&st)
@@ -3665,13 +3747,43 @@ fn spawn_input_source<S: rsigma_runtime::EventSource>(
 /// snapshots are synchronous, so they are taken back to back with no `.await`
 /// in between.
 fn capture_cut(
-    position: impl FnOnce() -> Option<SourcePosition>,
+    position: impl FnOnce() -> (Option<SourcePosition>, BTreeMap<String, SourcePosition>),
     snapshots: impl FnOnce() -> StateCut,
 ) -> StateCut {
-    let position = position();
+    let (position, stream_positions) = position();
     StateCut {
         position,
+        stream_positions,
         ..snapshots()
+    }
+}
+
+/// The acked position in each stream the daemon reads, by stream name.
+type StreamPositions = Arc<std::sync::Mutex<BTreeMap<String, SourcePosition>>>;
+
+/// Move `stream`'s position forward to an acked message.
+#[cfg(feature = "daemon-nats")]
+fn advance_stream_position(
+    positions: &std::sync::Mutex<BTreeMap<String, SourcePosition>>,
+    stream: &str,
+    sequence: u64,
+    timestamp: i64,
+) {
+    let mut positions = positions.lock().unwrap_or_else(|e| e.into_inner());
+    match positions.get_mut(stream) {
+        Some(position) => {
+            position.sequence = position.sequence.max(sequence);
+            position.timestamp = position.timestamp.max(timestamp);
+        }
+        None => {
+            positions.insert(
+                stream.to_string(),
+                SourcePosition {
+                    sequence,
+                    timestamp,
+                },
+            );
+        }
     }
 }
 
@@ -4339,6 +4451,89 @@ fn configured_tenants(config: &DaemonConfig) -> std::collections::HashSet<rsigma
 // ---------------------------------------------------------------------------
 // State restore decision
 // ---------------------------------------------------------------------------
+
+/// The replay policy of one tenant's stream: its own
+/// `--tenant-replay-from-sequence`, or else the daemon's.
+#[cfg(feature = "daemon-nats")]
+fn binding_replay_policy(
+    binding: &super::tenancy::NatsTenantBinding,
+    replay_policy: &rsigma_runtime::ReplayPolicy,
+) -> rsigma_runtime::ReplayPolicy {
+    match binding.replay_from_sequence {
+        Some(sequence) => rsigma_runtime::ReplayPolicy::FromSequence(sequence),
+        None => replay_policy.clone(),
+    }
+}
+
+/// With one stream per tenant, decide each tenant's restore against its own
+/// stream's stored position and its own replay start. Returns the tenants
+/// whose correlation state is not restored.
+#[cfg(feature = "daemon-nats")]
+fn tenants_not_restored(
+    mode: StateRestoreMode,
+    bindings: &[super::tenancy::NatsTenantBinding],
+    stored: &BTreeMap<String, SourcePosition>,
+    replay_policy: &rsigma_runtime::ReplayPolicy,
+) -> Vec<TenantId> {
+    bindings
+        .iter()
+        .filter(|binding| {
+            let stream = rsigma_runtime::nats_stream_name(&binding.subject);
+            let policy = binding_replay_policy(binding, replay_policy);
+            !decide_state_restore(mode, stored.get(&stream).copied(), &policy)
+        })
+        .map(|binding| binding.tenant.clone())
+        .collect()
+}
+
+/// With a single `nats_tenants` entry, the global position is that entry's
+/// stream's position. A database saved before stream positions were stored
+/// holds only the global one, so it stands for the stream's.
+#[cfg(feature = "daemon-nats")]
+fn single_stream_fallback(
+    bindings: &[super::tenancy::NatsTenantBinding],
+    stored: &mut BTreeMap<String, SourcePosition>,
+    stored_position: Option<SourcePosition>,
+) {
+    if let ([binding], Some(position)) = (bindings, stored_position) {
+        stored
+            .entry(rsigma_runtime::nats_stream_name(&binding.subject))
+            .or_insert(position);
+    }
+}
+
+/// The stored positions of the streams whose tenants' correlation state is
+/// restored. A cleared tenant's stream is left out: its state no longer covers
+/// the old position.
+#[cfg(feature = "daemon-nats")]
+fn restored_stream_positions(
+    bindings: &[super::tenancy::NatsTenantBinding],
+    cleared: &[TenantId],
+    stored: &BTreeMap<String, SourcePosition>,
+) -> BTreeMap<String, SourcePosition> {
+    bindings
+        .iter()
+        .filter(|binding| !cleared.contains(&binding.tenant))
+        .filter_map(|binding| {
+            let stream = rsigma_runtime::nats_stream_name(&binding.subject);
+            stored.get(&stream).map(|position| (stream, *position))
+        })
+        .collect()
+}
+
+/// Drop `tenants`' entries from a correlation snapshot, in every ruleset.
+#[cfg(feature = "daemon-nats")]
+fn without_tenants(snapshot: &mut rsigma_eval::CorrelationSnapshot, tenants: &[TenantId]) {
+    snapshot.tenants.retain(|entry| {
+        entry
+            .tenant
+            .as_ref()
+            .is_none_or(|tenant| !tenants.contains(tenant))
+    });
+    for nested in snapshot.rulesets.values_mut() {
+        without_tenants(nested, tenants);
+    }
+}
 
 /// Decide whether to restore correlation state from SQLite.
 fn decide_state_restore(
@@ -6791,7 +6986,7 @@ mod tests {
         let seq = AtomicU64::new(5);
         let ts = AtomicI64::new(50);
         let cut = capture_cut(
-            || source_position_from_atomics(&seq, &ts),
+            || (source_position_from_atomics(&seq, &ts), BTreeMap::new()),
             || {
                 // An ack lands while the snapshots are being taken; they may
                 // include its event, but the position must not claim it.
@@ -7012,6 +7207,7 @@ mod tests {
     #[cfg(feature = "daemon-nats")]
     mod nats_auto {
         use super::*;
+        use crate::daemon::tenancy::NatsTenantBinding;
         use rsigma_runtime::ReplayPolicy;
 
         #[test]
@@ -7104,6 +7300,173 @@ mod tests {
                 None,
                 &ReplayPolicy::FromSequence(42),
             ));
+        }
+
+        fn binding(id: &str, replay_from_sequence: Option<u64>) -> NatsTenantBinding {
+            NatsTenantBinding {
+                subject: format!("tenants.{id}.events"),
+                tenant: TenantId::new(id).unwrap(),
+                credentials_file: None,
+                replay_from_sequence,
+            }
+        }
+
+        fn at(id: &str, sequence: u64, timestamp: i64) -> (String, SourcePosition) {
+            (
+                rsigma_runtime::nats_stream_name(&format!("tenants.{id}.events")),
+                SourcePosition {
+                    sequence,
+                    timestamp,
+                },
+            )
+        }
+
+        fn names(tenants: &[TenantId]) -> Vec<&str> {
+            tenants.iter().map(TenantId::as_str).collect()
+        }
+
+        #[test]
+        fn each_tenant_is_decided_against_its_own_stream() {
+            // acme's stream was acked up to 50,000, globex's up to 900.
+            let stored = BTreeMap::from([at("acme", 50_000, 5000), at("globex", 900, 4000)]);
+            let auto = StateRestoreMode::Auto;
+            let resume = &ReplayPolicy::Resume;
+
+            // globex replays forward from 901: restored; acme resumes.
+            let bindings = [binding("acme", None), binding("globex", Some(901))];
+            assert!(tenants_not_restored(auto, &bindings, &stored, resume).is_empty());
+
+            // globex replays its own stream backward: only globex is cleared.
+            let bindings = [binding("acme", None), binding("globex", Some(500))];
+            let cleared = tenants_not_restored(auto, &bindings, &stored, resume);
+            assert_eq!(names(&cleared), ["globex"]);
+
+            // A time between the two streams' last acks: acme's acks reach
+            // past it, so acme is cleared; globex's do not.
+            let between = time::OffsetDateTime::from_unix_timestamp(4500).unwrap();
+            let bindings = [binding("acme", None), binding("globex", None)];
+            let cleared =
+                tenants_not_restored(auto, &bindings, &stored, &ReplayPolicy::FromTime(between));
+            assert_eq!(names(&cleared), ["acme"]);
+
+            // A tenant with no stored position for its stream is not restored
+            // under a replay, as with a single stream.
+            let bindings = [binding("initech", Some(10))];
+            let cleared = tenants_not_restored(auto, &bindings, &stored, resume);
+            assert_eq!(names(&cleared), ["initech"]);
+
+            // --keep-state and --clear-state still decide for every tenant.
+            let bindings = [binding("acme", None), binding("globex", Some(500))];
+            let keep = StateRestoreMode::ForceKeep;
+            assert!(tenants_not_restored(keep, &bindings, &stored, resume).is_empty());
+            let clear = StateRestoreMode::ForceClear;
+            let cleared = tenants_not_restored(clear, &bindings, &stored, resume);
+            assert_eq!(names(&cleared), ["acme", "globex"]);
+        }
+
+        #[test]
+        fn a_restored_stream_keeps_its_stored_position() {
+            let stored = BTreeMap::from([at("acme", 50, 5000), at("globex", 9, 4000)]);
+            let bindings = [binding("acme", None), binding("globex", None)];
+
+            // Both restored: both streams start from their stored position,
+            // so a quiet stream still has one at the next save.
+            let seeded = restored_stream_positions(&bindings, &[], &stored);
+            assert_eq!(seeded, stored);
+
+            // A cleared tenant's stream starts with no position.
+            let cleared = [TenantId::new("globex").unwrap()];
+            let seeded = restored_stream_positions(&bindings, &cleared, &stored);
+            assert_eq!(seeded, BTreeMap::from([at("acme", 50, 5000)]));
+        }
+
+        #[test]
+        fn one_stream_stands_for_the_global_position() {
+            let global = Some(SourcePosition {
+                sequence: 75,
+                timestamp: 7000,
+            });
+
+            // A database saved before stream positions: one entry decides
+            // against the global position, so a forward replay restores.
+            let bindings = [binding("acme", None)];
+            let mut stored = BTreeMap::new();
+            single_stream_fallback(&bindings, &mut stored, global);
+            assert_eq!(stored, BTreeMap::from([at("acme", 75, 7000)]));
+            let forward = &ReplayPolicy::FromSequence(1000);
+            let auto = StateRestoreMode::Auto;
+            assert!(tenants_not_restored(auto, &bindings, &stored, forward).is_empty());
+
+            // A stored stream position wins over the global one.
+            let mut stored = BTreeMap::from([at("acme", 80, 8000)]);
+            single_stream_fallback(&bindings, &mut stored, global);
+            assert_eq!(stored, BTreeMap::from([at("acme", 80, 8000)]));
+
+            // Several streams: the global position belongs to none of them.
+            let bindings = [binding("acme", None), binding("globex", None)];
+            let mut stored = BTreeMap::new();
+            single_stream_fallback(&bindings, &mut stored, global);
+            assert!(stored.is_empty());
+        }
+
+        #[test]
+        fn a_cleared_tenant_leaves_the_snapshot_in_every_ruleset() {
+            let entry = |id: Option<&str>| {
+                rsigma_eval::TenantStateSnapshot::empty(id.map(|id| TenantId::new(id).unwrap()))
+            };
+            let snapshot_of = |tenants, rulesets| rsigma_eval::CorrelationSnapshot {
+                version: 2,
+                windows: HashMap::new(),
+                last_alert: HashMap::new(),
+                event_buffers: HashMap::new(),
+                event_ref_buffers: HashMap::new(),
+                tenants,
+                rulesets,
+            };
+            let nested = snapshot_of(
+                vec![entry(Some("acme")), entry(Some("globex"))],
+                BTreeMap::new(),
+            );
+            let mut snapshot = snapshot_of(
+                vec![entry(None), entry(Some("acme")), entry(Some("globex"))],
+                BTreeMap::from([("windows".to_string(), nested)]),
+            );
+
+            without_tenants(&mut snapshot, &[TenantId::new("globex").unwrap()]);
+
+            fn kept(snapshot: &rsigma_eval::CorrelationSnapshot) -> Vec<Option<&str>> {
+                snapshot
+                    .tenants
+                    .iter()
+                    .map(|entry| entry.tenant.as_ref().map(TenantId::as_str))
+                    .collect()
+            }
+            assert_eq!(kept(&snapshot), [None, Some("acme")]);
+            assert_eq!(kept(&snapshot.rulesets["windows"]), [Some("acme")]);
+        }
+
+        #[test]
+        fn an_ack_moves_only_its_own_stream_forward() {
+            let positions = std::sync::Mutex::new(BTreeMap::new());
+            advance_stream_position(&positions, "rsigma-tenants-acme-events", 10, 100);
+            advance_stream_position(&positions, "rsigma-tenants-globex-events", 3, 90);
+            // An ack that arrives out of order never moves a stream back.
+            advance_stream_position(&positions, "rsigma-tenants-acme-events", 7, 80);
+            let positions = positions.into_inner().unwrap();
+            assert_eq!(
+                positions["rsigma-tenants-acme-events"],
+                SourcePosition {
+                    sequence: 10,
+                    timestamp: 100,
+                }
+            );
+            assert_eq!(
+                positions["rsigma-tenants-globex-events"],
+                SourcePosition {
+                    sequence: 3,
+                    timestamp: 90,
+                }
+            );
         }
     }
 

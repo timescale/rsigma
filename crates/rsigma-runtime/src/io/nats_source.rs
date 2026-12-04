@@ -24,6 +24,16 @@ pub(crate) fn derive_nats_name(prefix: &str, subject: &str) -> String {
     format!("{}-{}", prefix, sanitized.trim_end_matches('-'))
 }
 
+/// The name of the JetStream stream a [`NatsSource`] reads for `subject`, the
+/// `stream` an [`AckToken::nats_stream_source`] reports for its messages.
+///
+/// ```
+/// assert_eq!(rsigma_runtime::nats_stream_name("tenants.acme.>"), "rsigma-tenants-acme");
+/// ```
+pub fn nats_stream_name(subject: &str) -> String {
+    derive_nats_name("rsigma", subject)
+}
+
 /// Controls where the NATS consumer starts reading from in the stream.
 #[derive(Debug, Clone, Default)]
 pub enum ReplayPolicy {
@@ -72,7 +82,7 @@ impl NatsSource {
         let client = config.connect().await?;
         let jetstream = jetstream::new(client);
 
-        let stream_name = derive_nats_name("rsigma", subject);
+        let stream_name = nats_stream_name(subject);
         let consumer_name = match consumer_group {
             Some(group) => group.to_string(),
             None => derive_nats_name("rsigma-daemon", subject),

@@ -172,7 +172,7 @@ pub use sources::{
 };
 
 #[cfg(feature = "nats")]
-pub use io::{NatsConnectConfig, NatsSink, NatsSource, ReplayPolicy};
+pub use io::{NatsConnectConfig, NatsSink, NatsSource, ReplayPolicy, nats_stream_name};
 
 #[cfg(feature = "evtx")]
 pub use input::evtx::{EvtxError, EvtxFileReader};

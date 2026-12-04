@@ -81,6 +81,65 @@ pub(crate) struct NatsTenantBinding {
     pub tenant: TenantId,
     #[allow(dead_code)]
     pub credentials_file: Option<PathBuf>,
+    /// Stream sequence this tenant's stream replays from, set by
+    /// `--tenant-replay-from-sequence`. `None` follows the daemon's replay
+    /// policy.
+    #[allow(dead_code)]
+    pub replay_from_sequence: Option<u64>,
+}
+
+/// Check the replay sequences against the `nats_tenants` bindings and attach
+/// each `--tenant-replay-from-sequence <TENANT>=<SEQ>` to its binding.
+///
+/// Each binding reads its own JetStream stream, numbered on its own, so one
+/// `--replay-from-sequence` would point at unrelated events in each stream:
+/// with more than one binding it is refused, and a sequence is given per
+/// tenant instead.
+#[cfg(feature = "daemon-nats")]
+pub(crate) fn apply_replay_sequences(
+    replay_from_sequence: Option<u64>,
+    tenant_sequences: &[String],
+    nats_tenants: &mut [NatsTenantBinding],
+) -> Result<(), String> {
+    if replay_from_sequence.is_some() && nats_tenants.len() > 1 {
+        return Err(format!(
+            "--replay-from-sequence names a position in one stream, and each of the {} daemon.input.nats_tenants entries reads its own stream; give one per tenant with --tenant-replay-from-sequence <TENANT>=<SEQ>",
+            nats_tenants.len()
+        ));
+    }
+    if !tenant_sequences.is_empty() && nats_tenants.is_empty() {
+        return Err(
+            "--tenant-replay-from-sequence requires daemon.input.nats_tenants; with one stream, use --replay-from-sequence".to_string(),
+        );
+    }
+    for value in tenant_sequences {
+        let (raw_tenant, raw_sequence) = value.split_once('=').ok_or_else(|| {
+            format!("--tenant-replay-from-sequence '{value}' is not <TENANT>=<SEQ>")
+        })?;
+        let sequence: u64 = raw_sequence.parse().map_err(|_| {
+            format!(
+                "--tenant-replay-from-sequence '{value}': '{raw_sequence}' is not a stream sequence"
+            )
+        })?;
+        let tenant = TenantId::new(raw_tenant)
+            .map_err(|error| format!("--tenant-replay-from-sequence '{value}': {error}"))?;
+        let binding = nats_tenants
+            .iter_mut()
+            .find(|binding| binding.tenant == tenant)
+            .ok_or_else(|| {
+                format!(
+                    "--tenant-replay-from-sequence names tenant '{}', which no daemon.input.nats_tenants entry binds",
+                    tenant.as_str()
+                )
+            })?;
+        if binding.replay_from_sequence.replace(sequence).is_some() {
+            return Err(format!(
+                "--tenant-replay-from-sequence names tenant '{}' more than once",
+                tenant.as_str()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The inputs the startup refusal checks need.
@@ -576,6 +635,59 @@ mod tests {
         TenantId::new(id).unwrap()
     }
 
+    #[cfg(feature = "daemon-nats")]
+    #[test]
+    fn a_replay_sequence_is_given_per_tenant_stream() {
+        let binding = |subject: &str, id: &str| NatsTenantBinding {
+            subject: subject.to_string(),
+            tenant: tenant(id),
+            credentials_file: None,
+            replay_from_sequence: None,
+        };
+        let two = || {
+            [
+                binding("tenants.acme.events", "acme"),
+                binding("tenants.globex.events", "globex"),
+            ]
+        };
+        let values = |raw: &[&str]| raw.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+
+        // One sequence for one stream is unchanged.
+        let mut one = [binding("tenants.acme.events", "acme")];
+        apply_replay_sequences(Some(42), &[], &mut one).unwrap();
+        apply_replay_sequences(Some(42), &[], &mut []).unwrap();
+
+        // One sequence for several streams is refused.
+        let message = apply_replay_sequences(Some(42), &[], &mut two()).unwrap_err();
+        assert!(
+            message.contains("--tenant-replay-from-sequence"),
+            "{message}"
+        );
+
+        // A sequence per tenant lands on that tenant's binding only.
+        let mut bindings = two();
+        apply_replay_sequences(None, &values(&["globex=900"]), &mut bindings).unwrap();
+        assert_eq!(bindings[0].replay_from_sequence, None);
+        assert_eq!(bindings[1].replay_from_sequence, Some(900));
+
+        for (raw, expected) in [
+            ("globex", "not <TENANT>=<SEQ>"),
+            ("globex=-1", "not a stream sequence"),
+            ("initech=5", "no daemon.input.nats_tenants entry binds"),
+        ] {
+            let message = apply_replay_sequences(None, &values(&[raw]), &mut two()).unwrap_err();
+            assert!(message.contains(expected), "{raw}: {message}");
+        }
+        let message =
+            apply_replay_sequences(None, &values(&["acme=1", "acme=2"]), &mut two()).unwrap_err();
+        assert!(message.contains("more than once"), "{message}");
+        let message = apply_replay_sequences(None, &values(&["acme=1"]), &mut []).unwrap_err();
+        assert!(
+            message.contains("requires daemon.input.nats_tenants"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn subjects_overlap_examples() {
         assert!(subjects_overlap("a.>", "a.b"));
@@ -618,6 +730,7 @@ mod tests {
             subject: "tenants.a.>".to_string(),
             tenant: tenant("a"),
             credentials_file: None,
+            replay_from_sequence: None,
         }];
         let bound = InputSubjects::new("nats://user:pw@nats:4222", &tenants, &sinks);
         assert!(
@@ -788,6 +901,7 @@ mod tests {
             subject: "tenants.a.>".into(),
             tenant: tenant("a"),
             credentials_file: None,
+            replay_from_sequence: None,
         }];
         let mut with_bindings = enabled_validation(&settings, &tokens, "nats://host:4222");
         with_bindings.nats_tenants = &bindings;
@@ -908,6 +1022,7 @@ pub(crate) fn resolve_tenancy_settings(
             subject,
             tenant,
             credentials_file: entry.credentials_file,
+            replay_from_sequence: None,
         });
     }
 

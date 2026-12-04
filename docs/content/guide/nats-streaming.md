@@ -112,7 +112,7 @@ JetStream consumers can start anywhere in the stream history. The daemon exposes
 
 | Flag | Behavior |
 |------|----------|
-| `--replay-from-sequence N` | Start at stream sequence number `N`. Useful for resuming after a known checkpoint. |
+| `--replay-from-sequence N` | Start at stream sequence number `N`. Useful for resuming after a known checkpoint. With `daemon.input.nats_tenants`, see [below](#replay-with-one-stream-per-tenant). |
 | `--replay-from-time TIMESTAMP` | Start from a wall-clock time. ISO 8601 (`2026-05-15T10:00:00Z`). |
 | `--replay-from-latest` | Start at the last message in the stream, then deliver new messages. Maps to JetStream's `DeliverLast` policy. |
 | (none) | Resume from the consumer's last ack position. The default. |
@@ -151,6 +151,22 @@ rsigma engine daemon -r rules/ \
     --replay-from-sequence 1001 \
     --state-db /var/lib/rsigma/state.db
 ```
+
+### Replay with one stream per tenant
+
+{{ added "unreleased" }}
+
+With `daemon.input.nats_tenants`, each tenant reads its own stream, and each stream numbers its messages on its own. The daemon stores the last-acked position of each stream with the snapshot and decides the restore for each tenant against its own stream, with the rules of the table above: a tenant whose replay would count its events twice starts with fresh correlation state, and the other tenants keep theirs. Alert-pipeline, risk, and disposition state are restored only when every tenant's correlation state is. A stream that receives nothing after a restart keeps the stored position its tenant's restored state covers, so the next replay is still decided against it.
+
+A sequence number belongs to one stream, so give it per tenant with `--tenant-replay-from-sequence <TENANT>=<SEQ>`, once for each tenant to replay; the tenants it does not name resume. `--replay-from-sequence` is refused when there is more than one entry. `--replay-from-time` and `--replay-from-latest` apply to every tenant's stream.
+
+```bash
+rsigma engine daemon --config rsigma.yaml \
+    --tenant-replay-from-sequence globex=901 \
+    --state-db /var/lib/rsigma/state.db
+```
+
+A state database saved before stream positions were stored has none. With one entry, its stored position is that entry's stream's, so the restore is decided as before. With more than one, under a replay, every tenant then starts with fresh correlation state, and resuming restores it.
 
 ## Consumer groups
 
