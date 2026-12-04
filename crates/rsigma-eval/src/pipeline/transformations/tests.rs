@@ -2755,3 +2755,329 @@ fn placeholder_values_are_capped_per_rule() {
     assert!(message.contains("65536"), "{message}");
     assert!(message.contains("Many Placeholders"), "{message}");
 }
+
+// ============================================================================
+// MapCidr tests
+// ============================================================================
+
+/// A rule with a single `cidr` item listing the given networks.
+fn make_cidr_rule(field: &str, modifiers: Vec<Modifier>, values: Vec<&str>) -> SigmaRule {
+    let mut rule = make_test_rule();
+    let item = DetectionItem {
+        field: FieldSpec::new(Some(field.to_string()), modifiers),
+        values: values
+            .into_iter()
+            .map(|value| SigmaValue::String(SigmaString::new(value)))
+            .collect(),
+    };
+    rule.detection
+        .named
+        .insert("selection".to_string(), Detection::AllOf(vec![item]));
+    rule
+}
+
+fn map_cidr(entries: &[(&str, &[&str])]) -> Transformation {
+    Transformation::MapCidr {
+        mapping: entries
+            .iter()
+            .map(|(key, values)| {
+                (
+                    key.parse::<ipnet::IpNet>().unwrap(),
+                    values
+                        .iter()
+                        .map(|value| value.parse::<ipnet::IpNet>().unwrap())
+                        .collect(),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn cidr_item_originals(rule: &SigmaRule) -> Vec<String> {
+    let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+        panic!("expected AllOf");
+    };
+    items[0]
+        .values
+        .iter()
+        .map(|value| match value {
+            SigmaValue::String(s) => s.original.clone(),
+            other => panic!("expected a string value, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn test_map_cidr_one_to_one() {
+    let mut rule = make_cidr_rule("SourceIp", vec![Modifier::Cidr], vec!["10.0.0.0/8"]);
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("10.0.0.0/8", &["10.1.0.0/16"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(cidr_item_originals(&rule), ["10.1.0.0/16"]);
+}
+
+#[test]
+fn test_map_cidr_one_to_many_inserts_after_matched_value() {
+    let mut rule = make_cidr_rule(
+        "SourceIp",
+        vec![Modifier::Cidr],
+        vec!["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[(
+        "192.168.0.0/16",
+        &["192.168.0.0/16", "208.118.0.0/16", "208.120.0.0/16"],
+    )]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(
+        cidr_item_originals(&rule),
+        [
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "208.118.0.0/16",
+            "208.120.0.0/16",
+            "172.16.0.0/12"
+        ]
+    );
+}
+
+#[test]
+fn test_map_cidr_matches_ipv6_spelling_equality() {
+    let mut rule = make_cidr_rule("SourceIp", vec![Modifier::Cidr], vec!["fe80:0::/10"]);
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("fe80::/10", &["2001:db8::/32"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(cidr_item_originals(&rule), ["2001:db8::/32"]);
+}
+
+#[test]
+fn test_map_cidr_does_not_match_by_containment() {
+    for (key, value) in [("10.0.0.0/8", "10.1.0.0/16"), ("10.1.0.0/16", "10.0.0.0/8")] {
+        let mut rule = make_cidr_rule("SourceIp", vec![Modifier::Cidr], vec![value]);
+        let mut state = PipelineState::default();
+        let t = map_cidr(&[(key, &["203.0.113.0/24"])]);
+        t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+        assert_eq!(cidr_item_originals(&rule), [value], "{key} vs {value}");
+    }
+}
+
+#[test]
+fn test_map_cidr_leaves_non_cidr_items_alone() {
+    let mut rule = make_test_rule();
+    let items = vec![
+        DetectionItem {
+            field: FieldSpec::new(Some("CommandLine".to_string()), vec![]),
+            values: vec![SigmaValue::String(SigmaString::new("10.0.0.0/8"))],
+        },
+        DetectionItem {
+            field: FieldSpec::new(Some("CommandLine".to_string()), vec![Modifier::Re]),
+            values: vec![SigmaValue::from_raw_string("10.0.0.0/8")],
+        },
+        DetectionItem {
+            field: FieldSpec::new(Some("User".to_string()), vec![Modifier::FieldRef]),
+            values: vec![SigmaValue::String(SigmaString::new("10.0.0.0/8"))],
+        },
+    ];
+    rule.detection
+        .named
+        .insert("selection".to_string(), Detection::AllOf(items));
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("10.0.0.0/8", &["203.0.113.0/24"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(
+        item_strings(&rule),
+        ["10.0.0.0/8", "10.0.0.0/8", "10.0.0.0/8"]
+    );
+}
+
+#[test]
+fn test_map_cidr_deduplicates_replacements_already_listed() {
+    let mut rule = make_cidr_rule(
+        "SourceIp",
+        vec![Modifier::Cidr],
+        vec!["10.0.0.0/8", "192.168.0.0/16", "209.0.0.0/16"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("192.168.0.0/16", &["192.168.0.0/16", "209.0.0.0/16"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(
+        cidr_item_originals(&rule),
+        ["10.0.0.0/8", "192.168.0.0/16", "209.0.0.0/16"]
+    );
+}
+
+#[test]
+fn test_map_cidr_matched_value_drops_when_first_replacement_seen_earlier() {
+    let mut rule = make_cidr_rule(
+        "SourceIp",
+        vec![Modifier::Cidr],
+        vec!["209.0.0.0/16", "192.168.0.0/16"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("192.168.0.0/16", &["209.0.0.0/16"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(cidr_item_originals(&rule), ["209.0.0.0/16"]);
+}
+
+#[test]
+fn test_map_cidr_ignores_items_without_matching_values() {
+    let mut rule = make_cidr_rule(
+        "SourceIp",
+        vec![Modifier::Cidr],
+        vec!["fe80:0::/10", "2001:db8::/32"],
+    );
+    let original = cidr_item_originals(&rule);
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("203.0.113.0/24", &["198.51.100.0/24"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(cidr_item_originals(&rule), original);
+}
+
+#[test]
+fn test_map_cidr_expands_neq_items() {
+    let mut rule = make_cidr_rule(
+        "SourceIp",
+        vec![Modifier::Cidr, Modifier::Neq],
+        vec!["10.0.0.0/8"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("10.0.0.0/8", &["10.0.0.0/8", "203.0.113.0/24"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(cidr_item_originals(&rule), ["10.0.0.0/8", "203.0.113.0/24"]);
+}
+
+#[test]
+fn test_map_cidr_field_name_conditions_limit_the_change() {
+    let mut rule = make_test_rule();
+    let item = |field: &str| DetectionItem {
+        field: FieldSpec::new(Some(field.to_string()), vec![Modifier::Cidr]),
+        values: vec![SigmaValue::String(SigmaString::new("10.0.0.0/8"))],
+    };
+    rule.detection.named.insert(
+        "selection".to_string(),
+        Detection::AllOf(vec![item("DestinationIp"), item("SourceIp")]),
+    );
+    let mut state = PipelineState::default();
+    let field_conds = vec![FieldNameCondition::IncludeFields {
+        matcher: super::super::conditions::FieldMatcher::Plain(vec!["DestinationIp".to_string()]),
+    }];
+    let t = map_cidr(&[("10.0.0.0/8", &["203.0.113.0/24"])]);
+    t.apply(&mut rule, &mut state, &[], &field_conds, false)
+        .unwrap();
+    let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+        panic!("expected AllOf");
+    };
+    let originals: Vec<String> = items
+        .iter()
+        .map(|item| match &item.values[0] {
+            SigmaValue::String(s) => s.original.clone(),
+            other => panic!("expected a string value, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(originals, ["203.0.113.0/24", "10.0.0.0/8"]);
+}
+
+#[test]
+fn test_map_cidr_maps_items_nested_in_anyof_and_array_match() {
+    let item = |field: &str| DetectionItem {
+        field: FieldSpec::new(Some(field.to_string()), vec![Modifier::Cidr]),
+        values: vec![SigmaValue::String(SigmaString::new("10.0.0.0/8"))],
+    };
+    let mut rule = make_test_rule();
+    rule.detection.named.insert(
+        "any_of".to_string(),
+        Detection::AnyOf(vec![Detection::AllOf(vec![item("SourceIp")])]),
+    );
+    rule.detection.named.insert(
+        "block".to_string(),
+        Detection::ArrayMatch {
+            field: "Connections".to_string(),
+            quantifier: rsigma_parser::ArrayQuantifier::Any,
+            body: Box::new(Detection::AllOf(vec![item("DestinationIp")])),
+        },
+    );
+    rule.detection.named.insert(
+        "conditional".to_string(),
+        Detection::Conditional {
+            named: HashMap::from([(
+                "inner".to_string(),
+                Detection::AllOf(vec![item("SourceIp")]),
+            )]),
+            condition: ConditionExpr::Identifier("inner".to_string()),
+        },
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("10.0.0.0/8", &["203.0.113.0/24"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+
+    fn values_in(detection: &Detection) -> Vec<String> {
+        match detection {
+            Detection::AllOf(items) => items
+                .iter()
+                .flat_map(|item| &item.values)
+                .map(|value| match value {
+                    SigmaValue::String(s) => s.original.clone(),
+                    other => panic!("expected a string value, got {other:?}"),
+                })
+                .collect(),
+            Detection::AnyOf(subs) => subs.iter().flat_map(values_in).collect(),
+            Detection::ArrayMatch { body, .. } => values_in(body),
+            Detection::Conditional { named, .. } => named.values().flat_map(values_in).collect(),
+            other => panic!("unexpected detection {other:?}"),
+        }
+    }
+    for name in ["any_of", "block", "conditional"] {
+        assert_eq!(
+            values_in(&rule.detection.named[name]),
+            ["203.0.113.0/24"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn test_map_cidr_leaves_unparseable_values_in_place() {
+    let mut rule = make_cidr_rule(
+        "SourceIp",
+        vec![Modifier::Cidr],
+        vec!["not-a-network", "10.0.0.0/8"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("10.0.0.0/8", &["10.0.0.0/8", "203.0.113.0/24"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(
+        cidr_item_originals(&rule),
+        ["not-a-network", "10.0.0.0/8", "203.0.113.0/24"]
+    );
+}
+
+#[test]
+fn test_map_cidr_all_item_rejects_one_to_many() {
+    let mut rule = make_cidr_rule(
+        "DestinationIp",
+        vec![Modifier::Cidr, Modifier::All],
+        vec!["192.168.0.0/16"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("192.168.0.0/16", &["192.168.0.0/16", "208.118.0.0/16"])]);
+    let message = t
+        .apply(&mut rule, &mut state, &[], &[], false)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("192.168.0.0/16"), "{message}");
+    assert!(message.contains("cidr|all"), "{message}");
+    assert!(message.contains("Test Rule"), "{message}");
+}
+
+#[test]
+fn test_map_cidr_all_item_accepts_one_to_one() {
+    let mut rule = make_cidr_rule(
+        "DestinationIp",
+        vec![Modifier::Cidr, Modifier::All],
+        vec!["192.168.0.0/16"],
+    );
+    let mut state = PipelineState::default();
+    let t = map_cidr(&[("192.168.0.0/16", &["208.118.0.0/16"])]);
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    assert_eq!(cidr_item_originals(&rule), ["208.118.0.0/16"]);
+}

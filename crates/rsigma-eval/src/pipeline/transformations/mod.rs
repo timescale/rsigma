@@ -1,7 +1,7 @@
 //! Pipeline transformations that mutate `SigmaRule` AST nodes.
 //!
-//! All 26 pySigma transformation types are implemented as variants of the
-//! [`Transformation`] enum. Each variant carries its configuration parameters
+//! All 26 pySigma transformation types, plus `map_cidr`, are implemented as
+//! variants of the [`Transformation`] enum. Each variant carries its configuration parameters
 //! and is applied via the [`Transformation::apply`] method.
 
 mod helpers;
@@ -16,6 +16,7 @@ mod tests;
 
 use std::collections::HashMap;
 
+use ipnet::IpNet;
 use regex::Regex;
 
 use rsigma_parser::{SigmaRule, SigmaValue};
@@ -186,6 +187,19 @@ pub enum Transformation {
     MapString {
         mapping: HashMap<String, Vec<String>>,
     },
+
+    /// Map networks in `cidr` detection items via a lookup table.
+    ///
+    /// Matching is network equality: a value matches a key when both parse
+    /// to the same `IpNet`, so spellings like `fe80::/10` and `fe80:0::/10`
+    /// are the same network. There is no containment matching.
+    ///
+    /// A matched value is replaced by the first replacement, and the other
+    /// replacements are inserted right after it, in order. A network that
+    /// already appears earlier in the rebuilt value list is dropped, so a
+    /// replacement that the item already lists is not repeated. A one-to-many
+    /// entry applied to a `cidr|all` item is an error.
+    MapCidr { mapping: HashMap<IpNet, Vec<IpNet>> },
 
     /// Set all values of matching detection items to a fixed value.
     SetValue { value: SigmaValue },
@@ -536,6 +550,17 @@ impl Transformation {
                     field_name_conditions,
                     mapping,
                 );
+                Ok(true)
+            }
+
+            Transformation::MapCidr { mapping } => {
+                helpers::map_cidr_values(
+                    rule,
+                    state,
+                    detection_item_conditions,
+                    field_name_conditions,
+                    mapping,
+                )?;
                 Ok(true)
             }
 

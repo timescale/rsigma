@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use ipnet::IpNet;
 use regex::Regex;
 
 use rsigma_parser::{
@@ -1428,6 +1429,159 @@ fn map_string_expand_values(values: &mut Vec<SigmaValue>, mapping: &HashMap<Stri
 }
 
 // =============================================================================
+// Map CIDR values
+// =============================================================================
+
+pub(super) fn map_cidr_values(
+    rule: &mut SigmaRule,
+    state: &PipelineState,
+    detection_conditions: &[&ConditionSet<DetectionItemCondition>],
+    field_name_conditions: &[&ConditionSet<FieldNameCondition>],
+    mapping: &HashMap<IpNet, Vec<IpNet>>,
+) -> Result<()> {
+    let rule_title = rule.title.clone();
+    for detection in rule.detection.named.values_mut() {
+        map_cidrs_in_detection(
+            detection,
+            state,
+            detection_conditions,
+            field_name_conditions,
+            mapping,
+            &rule_title,
+        )?;
+    }
+    Ok(())
+}
+
+fn map_cidrs_in_detection(
+    detection: &mut Detection,
+    state: &PipelineState,
+    detection_conditions: &[&ConditionSet<DetectionItemCondition>],
+    field_name_conditions: &[&ConditionSet<FieldNameCondition>],
+    mapping: &HashMap<IpNet, Vec<IpNet>>,
+    rule_title: &str,
+) -> Result<()> {
+    match detection {
+        Detection::AllOf(items) => {
+            for item in items.iter_mut() {
+                if is_cidr(item)
+                    && item_conditions_match(
+                        item,
+                        state,
+                        detection_conditions,
+                        field_name_conditions,
+                    )
+                {
+                    let all = item.field.modifiers.contains(&Modifier::All);
+                    map_cidr_expand_values(&mut item.values, all, mapping, rule_title)?;
+                }
+            }
+        }
+        Detection::AnyOf(subs) => {
+            for sub in subs.iter_mut() {
+                map_cidrs_in_detection(
+                    sub,
+                    state,
+                    detection_conditions,
+                    field_name_conditions,
+                    mapping,
+                    rule_title,
+                )?;
+            }
+        }
+        Detection::ArrayMatch { body, .. } => {
+            map_cidrs_in_detection(
+                body.as_mut(),
+                state,
+                detection_conditions,
+                field_name_conditions,
+                mapping,
+                rule_title,
+            )?;
+        }
+        Detection::And(subs) => {
+            for sub in subs.iter_mut() {
+                map_cidrs_in_detection(
+                    sub,
+                    state,
+                    detection_conditions,
+                    field_name_conditions,
+                    mapping,
+                    rule_title,
+                )?;
+            }
+        }
+        Detection::Conditional { named, .. } => {
+            for sub in named.values_mut() {
+                map_cidrs_in_detection(
+                    sub,
+                    state,
+                    detection_conditions,
+                    field_name_conditions,
+                    mapping,
+                    rule_title,
+                )?;
+            }
+        }
+        Detection::Keywords(_) => {}
+    }
+    Ok(())
+}
+
+/// The network a string value parses to. A value that does not parse is left
+/// unchanged, since the compiler reports it.
+fn value_network(value: &SigmaValue) -> Option<IpNet> {
+    let SigmaValue::String(s) = value else {
+        return None;
+    };
+    s.as_plain()?.parse::<IpNet>().ok()
+}
+
+/// Rebuild an item's values when one of them matches a key: a matched value
+/// becomes its replacements, and a network already in the rebuilt list is
+/// dropped. An item with no matching value is not touched.
+fn map_cidr_expand_values(
+    values: &mut Vec<SigmaValue>,
+    all: bool,
+    mapping: &HashMap<IpNet, Vec<IpNet>>,
+    rule_title: &str,
+) -> Result<()> {
+    let networks: Vec<Option<IpNet>> = values.iter().map(value_network).collect();
+    let replacements_of = |net: &Option<IpNet>| net.as_ref().and_then(|net| mapping.get(net));
+    if !networks.iter().any(|net| replacements_of(net).is_some()) {
+        return Ok(());
+    }
+    if all
+        && let Some(net) = networks
+            .iter()
+            .flatten()
+            .find(|net| mapping.get(net).is_some_and(|r| r.len() > 1))
+    {
+        return Err(EvalError::Pipeline(format!(
+            "map_cidr cannot expand {net} into several networks in a cidr|all item (rule: {rule_title})"
+        )));
+    }
+
+    let mut rebuilt = Vec::with_capacity(values.len());
+    let mut seen = HashSet::new();
+    for (value, net) in values.iter().zip(&networks) {
+        if let Some(replacements) = replacements_of(net) {
+            for replacement in replacements {
+                if seen.insert(*replacement) {
+                    rebuilt.push(SigmaValue::String(SigmaString::new(
+                        &replacement.to_string(),
+                    )));
+                }
+            }
+        } else if net.is_none_or(|net| seen.insert(net)) {
+            rebuilt.push(value.clone());
+        }
+    }
+    *values = rebuilt;
+    Ok(())
+}
+
+// =============================================================================
 // Set value
 // =============================================================================
 
@@ -1790,6 +1944,10 @@ fn holds_strings(item: &DetectionItem) -> bool {
         .modifiers
         .iter()
         .any(|m| matches!(m, Modifier::Re | Modifier::Cidr | Modifier::FieldRef))
+}
+
+fn is_cidr(item: &DetectionItem) -> bool {
+    item.field.modifiers.contains(&Modifier::Cidr)
 }
 
 /// pySigma's `match_detection_item`: the detection-item conditions and the
