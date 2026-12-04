@@ -135,8 +135,10 @@ async fn connect(name_the_ca: bool) -> Result<async_nats::Client, async_nats::Er
     let mut ca = tempfile::NamedTempFile::new().unwrap();
     ca.write_all(ca_pem.as_bytes()).unwrap();
     let port = serve(cert, key);
+    // Not `localhost`: it can also resolve to ::1, where nothing listens, and
+    // async-nats reports the error of the last address it tried.
     let config = NatsConnectConfig {
-        url: format!("nats://localhost:{port}"),
+        url: format!("nats://127.0.0.1:{port}"),
         tls_ca: name_the_ca.then(|| ca.path().to_path_buf()),
         require_tls: true,
         ..Default::default()
