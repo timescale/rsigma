@@ -119,7 +119,7 @@ impl OtlpSink {
         tls: Option<OtlpClientTls>,
     ) -> Result<Self, RuntimeError> {
         if tls.is_some() {
-            install_crypto_provider();
+            crate::tls::ensure_crypto_provider();
         }
         let scheme = if tls.is_some() { "https" } else { "http" };
         let transport = match protocol {
@@ -459,16 +459,6 @@ async fn http_partial_success(mut response: reqwest::Response) -> Option<ExportL
     ExportLogsServiceResponse::decode(body.as_slice())
         .ok()?
         .partial_success
-}
-
-/// Pin the process-default rustls `CryptoProvider` to aws-lc-rs.
-///
-/// Both aws-lc-rs (via tonic) and ring (via reqwest) rustls providers are in
-/// the dependency tree, so rustls cannot auto-select a default and any TLS
-/// config build would panic. We pin aws-lc-rs to match the daemon's
-/// server-side TLS. First call wins; later calls are a no-op.
-fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Connects OTLP/gRPC channels only to addresses the egress policy permits.
@@ -1160,7 +1150,7 @@ mod tests {
     async fn grpc_export_over_tls_server_auth() {
         use tonic::transport::{Identity, ServerTlsConfig};
 
-        install_crypto_provider();
+        crate::tls::ensure_crypto_provider();
         let certs = mint_certs();
         let addr = free_port();
         let received = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -1195,7 +1185,7 @@ mod tests {
     async fn grpc_export_over_mutual_tls() {
         use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 
-        install_crypto_provider();
+        crate::tls::ensure_crypto_provider();
         let certs = mint_certs();
         let addr = free_port();
         let received = Arc::new(tokio::sync::Mutex::new(Vec::new()));

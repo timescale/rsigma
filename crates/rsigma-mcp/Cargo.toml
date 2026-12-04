@@ -35,7 +35,7 @@ tempfile = "3"
 # `$serde_json::private::RawValue` as the JSON text in its value.
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 humantime = "2"
 percent-encoding = "2"
 url = "2"
@@ -46,5 +46,5 @@ rmcp = { version = "3.9", features = ["client", "transport-streamable-http-clien
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 insta = { version = "1.46", features = ["json"] }

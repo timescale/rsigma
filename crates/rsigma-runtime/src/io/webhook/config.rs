@@ -677,7 +677,6 @@ fn build_tls_client(
         }
     }
 
-    ensure_crypto_provider();
     let ca = match &tls.ca {
         Some(ca_path) => {
             let pem = std::fs::read(ca_path)
@@ -723,20 +722,6 @@ fn build_tls_client(
     )
     .map(HttpEnricherClient::with_egress)
     .map_err(|e| err(format!("TLS client build failed: {e}")))
-}
-
-/// Pin the process-default rustls `CryptoProvider` when more than one is in the
-/// dependency tree.
-///
-/// With the `otlp` feature, tonic pulls aws-lc-rs and reqwest pulls ring, so
-/// rustls cannot auto-select a default and a TLS client build would panic; pin
-/// aws-lc-rs to match the daemon's other TLS surfaces. Without `otlp` there is
-/// a single provider and reqwest self-configures, so this is a no-op.
-fn ensure_crypto_provider() {
-    #[cfg(feature = "otlp")]
-    {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
 }
 
 fn check_template(

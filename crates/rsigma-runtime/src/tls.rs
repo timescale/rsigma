@@ -4,9 +4,23 @@
 //! Operators select the files with `SSL_CERT_FILE` and `SSL_CERT_DIR`; the
 //! platform store is used otherwise.
 
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::CertificateDer;
+
+/// Install aws-lc-rs as the process-default rustls provider unless one is
+/// already installed.
+///
+/// The crate's outbound clients build their TLS configs from the process
+/// default. An application that installed its own default keeps it; this only
+/// fills the gap.
+pub(crate) fn ensure_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = aws_lc_rs::default_provider().install_default();
+    });
+}
 
 /// Certificates from the operating system's root store, loaded once per
 /// process.
@@ -50,4 +64,25 @@ fn load_system_roots() -> Vec<CertificateDer<'static>> {
         }
     }
     result.certs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn aws_lc_rs_default_kx_groups_prefer_hybrid_ml_kem() {
+        assert_eq!(
+            aws_lc_rs::DEFAULT_KX_GROUPS[0].name(),
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn ensure_crypto_provider_installs_hybrid_first() {
+        ensure_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("provider");
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+    }
 }

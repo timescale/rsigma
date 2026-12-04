@@ -86,7 +86,21 @@ futures-util = "0.3"
 
 # optional
 tokio-stream = { version = "0.1", optional = true }
-async-nats = { version = "0.53", optional = true }
+async-nats = { version = "0.53", optional = true, default-features = false, features = [
+  "server_2_10",
+  "server_2_11",
+  "server_2_12",
+  "server_2_14",
+  "service",
+  "jetstream",
+  "nkeys",
+  "crypto",
+  "object-store",
+  "kv",
+  "websockets",
+  "nuid",
+  "aws-lc-rs",
+] }
 futures = { version = "0.3", optional = true }
 time = { version = "0.3", optional = true }
 evtx = { version = "0.15.1", optional = true, default-features = false }
@@ -96,7 +110,7 @@ opentelemetry-proto = { version = "0.33", default-features = false, features = [
 prost = { version = "0.14", optional = true }
 tonic = { version = "0.14", features = ["gzip", "tls-aws-lc", "tls-native-roots"], optional = true }
 flate2 = { version = "1", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 # Without axum's `json` feature, which turns on serde_json's `raw_value`: that
 # makes every `serde_json::Value` read an object whose first key is
@@ -113,7 +127,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
 jsonschema = "0.61"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 time = "0.3"
 criterion = "0.8"

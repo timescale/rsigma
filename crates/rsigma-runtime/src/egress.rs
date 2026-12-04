@@ -516,6 +516,7 @@ impl EgressClient {
         routes: &ProxyRoutes,
         configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> reqwest::Result<Self> {
+        crate::tls::ensure_crypto_provider();
         let direct = configure(
             reqwest::Client::builder()
                 .no_proxy()
