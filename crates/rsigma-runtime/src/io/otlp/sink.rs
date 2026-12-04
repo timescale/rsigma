@@ -35,12 +35,13 @@ pub enum OtlpProtocol {
 }
 
 /// Client TLS material for an OTLP sink. `Some(OtlpClientTls::default())`
-/// enables TLS and verifies the collector against the bundled webpki roots;
-/// fields add a custom CA, a client identity (mutual TLS), or an SNI override.
+/// enables TLS and verifies the collector against the operating system's root
+/// store; fields add a custom CA, a client identity (mutual TLS), or an SNI
+/// override.
 #[derive(Debug, Clone, Default)]
 pub struct OtlpClientTls {
     /// Custom CA bundle (PEM) to verify the collector against, instead of the
-    /// bundled public roots.
+    /// operating system's roots.
     pub ca_pem: Option<Vec<u8>>,
     /// Client certificate (PEM) for mutual TLS.
     pub client_cert_pem: Option<Vec<u8>>,

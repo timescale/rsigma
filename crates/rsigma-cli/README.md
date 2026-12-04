@@ -72,6 +72,7 @@ These flags work with every subcommand, mirroring how `--log-format` does, and t
 |------|---------|-------------|
 | `--output-format <FORMAT>` | TTY-aware (pretty `json` on a terminal, `ndjson` when piped) | One of `json`, `ndjson`, `table`, `csv`, `tsv`. `engine eval`, `rule fields`, and `rule lint` honour every value; `backend convert` honours `json` (wraps queries) and warns + falls back to raw text for `table`/`csv`/`tsv`. |
 | `--color <CHOICE>` | `auto` | One of `auto`, `always`, `never`. `auto` honours `NO_COLOR` and disables colour when stdout is not a TTY. |
+| `--tls-client-kx-policy <POLICY>` | `prefer-pq` | One of `prefer-pq`, `require-pq`, `cnsa2`. Key exchange policy for every outbound TLS connection. `require-pq` accepts only post-quantum groups; `cnsa2` restricts key exchange to ML-KEM-1024, cipher suites to AES-256-GCM, and certificate algorithms to ECDSA P-384 or ML-DSA-87. Config key: `global.tls_client_kx_policy`; env: `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY`. |
 | `--quiet`, `-q` | off | Suppress every non-data line (progress, stats, fallback warnings). Errors still go to stderr. |
 | `--no-stats` | off | Suppress only the trailing summary; progress messages still appear. |
 | `--log-format <FORMAT>` | unset | When set, initialises a stderr `tracing` subscriber in `text` or `json`. Diagnostic logs only; does not affect stdout. |
@@ -374,9 +375,10 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--tls-key-password` | string | none | Password for an encrypted `--tls-key` (env: `RSIGMA_TLS_KEY_PASSWORD`). Currently rejected with a clear hint pointing at `openssl rsa` for offline decryption. |
 | `--tls-client-ca` | path | none | PEM bundle of trusted CAs for inbound client certificate verification (mTLS). |
 | `--tls-min-version` | string | `"1.3"` | Minimum TLS protocol version: `1.2` or `1.3`. |
+| `--tls-kx-policy` | string | `"prefer-pq"` | Key exchange policy for the API listener: `prefer-pq`, `require-pq`, or `cnsa2`. `require-pq` and `cnsa2` need TLS 1.3; `cnsa2` also requires an ECDSA P-384 or ML-DSA-87 served chain (config: `daemon.api.tls.kx_policy`). |
 | `--tls-handshake-timeout` | duration | `10s` | Time allowed to complete the TLS handshake. Handshakes run off the accept path, at most 256 at once (config: `daemon.api.tls.handshake_timeout`) |
 
-Every build refuses to start on a non-loopback TCP `--api-addr` without `--tls-cert`/`--tls-key` or an explicit `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or an explicit `--allow-unauthenticated`. With TLS configured, the same socket serves HTTP REST, `/metrics`, OTLP/HTTP, and OTLP/gRPC over a single TLS connection via ALPN (advertises both `h2` and `http/1.1`). Crypto provider is `aws-lc-rs`, matching the NATS client TLS path. Certificate hot-reload is cross-platform: any of the hot-reload triggers below re-reads the cert/key from disk and atomically swaps the active `rustls::ServerConfig` via `Arc<ArcSwap<…>>` without dropping inflight TLS connections.
+Every build refuses to start on a non-loopback TCP `--api-addr` without `--tls-cert`/`--tls-key` or an explicit `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or an explicit `--allow-unauthenticated`. With TLS configured, the same socket serves HTTP REST, `/metrics`, OTLP/HTTP, and OTLP/gRPC over a single TLS connection via ALPN (advertises both `h2` and `http/1.1`). Crypto provider is `aws-lc-rs` with hybrid ML-KEM offered first on TLS 1.3; `--tls-kx-policy` can require post-quantum groups or CNSA 2.0 algorithms. Certificate hot-reload is cross-platform: any of the hot-reload triggers below re-reads the cert/key from disk and atomically swaps the active `rustls::ServerConfig` via `Arc<ArcSwap<…>>` without dropping inflight TLS connections.
 
 \* Feature-gated: `logfmt` requires the `logfmt` feature, `cef` requires the `cef` feature.
 

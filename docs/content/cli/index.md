@@ -27,13 +27,14 @@ This reference documents every subcommand with its flag table, verified examples
 
 ## Global flags
 
-Every subcommand accepts six global flags. The first five share the same layered precedence as the rest of the configuration: **flag > `RSIGMA_GLOBAL__*` env > `global.*` in the YAML config > built-in default**. The `--output-format` and `--color` defaults are TTY-aware where a command emits structured or tabular data; see the [Output reference](../reference/output.md) for per-command defaults.
+Every subcommand accepts seven global flags. The output, color, and TLS client policy flags share the same layered precedence as the rest of the configuration: **flag > `RSIGMA_GLOBAL__*` env > `global.*` in the YAML config > built-in default**. The `--output-format` and `--color` defaults are TTY-aware where a command emits structured or tabular data; see the [Output reference](../reference/output.md) for per-command defaults.
 
 | Flag | Default | Values | Effect |
 |------|---------|--------|--------|
 | `--log-format` | unset | `json`, `text` | Emit structured diagnostic logs to stderr via `tracing-subscriber`. Verbosity controlled by `RUST_LOG` (default `info`). Has no effect on `engine daemon`, which always logs JSON. |
 | `--output-format` | TTY-aware | `json`, `ndjson`, `table`, `csv`, `tsv` | Selects the wire format for any tabular data the subcommand emits. Many structured commands default to pretty `json` on a TTY and `ndjson` when piped; human-oriented commands often default to `table`. |
 | `--color` | `auto` | `auto`, `always`, `never` | Controls ANSI color on human-readable paths (lint findings, summaries). Honors [`NO_COLOR`](https://no-color.org/) when `auto`. |
+| `--tls-client-kx-policy` | `prefer-pq` | `prefer-pq`, `require-pq`, `cnsa2` | Key exchange policy for every outbound TLS connection the process opens: HTTP enrichers and sources, webhooks, OTLP export, TAXII, NATS, the daemon client, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL. `prefer-pq` advertises hybrid ML-KEM first while still reaching classical peers; `require-pq` accepts only post-quantum groups; `cnsa2` restricts key exchange to ML-KEM-1024, cipher suites to AES-256-GCM, and certificate algorithms to ECDSA P-384 or ML-DSA-87. Config key: `global.tls_client_kx_policy`; env: `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY`. See [Post-quantum cryptography](../reference/security.md#post-quantum-cryptography). {{ added "unreleased" }} |
 | `--quiet` / `-q` | off | flag | Suppress every non-data line (progress, summary, fallback warnings). Errors still go to stderr. |
 | `--no-stats` | off | flag | Suppress only the trailing summary/stats line. Progress messages still appear. |
 | `--follow-external-links` | off | flag | Follow symlinks and junctions in rule, ruleset, pipeline source, and corpus directories that resolve outside the directory being loaded, instead of skipping them with a warning. Cycles are still detected and each file still loads once. It has no environment variable or config key, so a project config file cannot turn it on. See [Directory loading](../reference/security.md#directory-loading). {{ added "0.29.0" }} |

@@ -177,6 +177,14 @@ daemon:
 
 The daemon refuses to start on a non-loopback address without TLS or `--allow-plaintext`, and without authentication or `--allow-unauthenticated`. {{ added "0.25.0" }} Renewed certificates are picked up on `systemctl reload rsigma`. See [TLS termination](../reference/security.md#tls-termination-for-the-api-listener).
 
+Every outbound TLS client trusts the operating system's store. To trust a private CA for webhooks, HTTP enrichers and sources, OTLP export, or TAXII, point `SSL_CERT_FILE` at a bundle that contains the system roots plus the private CA in the unit's environment:
+
+```ini
+Environment=SSL_CERT_FILE=/etc/rsigma/tls/ca-bundle.crt
+```
+
+`SSL_CERT_FILE` replaces the store rustls-native-certs reads, so include the public roots in the bundle. A webhook `tls.ca` or `--daemon-ca` adds one CA for a single destination without changing the process store. See [Trusted root certificates](../reference/security.md#trusted-root-certificates). {{ added "unreleased" }}
+
 A routable bind needs [bearer-token authentication](../reference/security.md#daemon-api-authentication) (or client certificates with `tls.client_ca`). Put the secret in the environment file, which only root can read:
 
 ```bash
