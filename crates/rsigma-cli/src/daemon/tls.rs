@@ -359,6 +359,8 @@ pub struct TlsListenerMetrics {
     pub active_connections: Arc<prometheus::IntGauge>,
     /// Failed handshakes, by `reason` (`timeout` or `error`).
     pub handshake_failures: prometheus::IntCounterVec,
+    /// Completed handshakes, by negotiated key exchange group.
+    pub handshakes: prometheus::IntCounterVec,
 }
 
 impl TlsListenerMetrics {
@@ -380,6 +382,14 @@ impl TlsListenerMetrics {
                     "Failed TLS handshakes",
                 ),
                 &["reason"],
+            )
+            .expect("valid counter"),
+            handshakes: prometheus::IntCounterVec::new(
+                prometheus::Opts::new(
+                    format!("{prefix}_tls_handshakes_total"),
+                    "Completed TLS handshakes by negotiated key exchange group",
+                ),
+                &["kx_group"],
             )
             .expect("valid counter"),
         }
@@ -411,6 +421,12 @@ impl RustlsListener {
         handshake_timeout: Duration,
     ) -> io::Result<Self> {
         let local_addr = tcp.local_addr()?;
+        for group in &config.load().crypto_provider().kx_groups {
+            metrics
+                .handshakes
+                .with_label_values(&[kx_group_label(Some(group.name()))])
+                .inc_by(0);
+        }
         let (tx, ready) = mpsc::channel(MAX_PENDING_HANDSHAKES);
         let acceptor = tokio::spawn(accept_loop(tcp, config, metrics, handshake_timeout, tx));
         Ok(Self {
@@ -424,6 +440,21 @@ impl RustlsListener {
 impl Drop for RustlsListener {
     fn drop(&mut self) {
         self.acceptor.abort();
+    }
+}
+
+/// The IANA TLS Supported Groups name for a negotiated group.
+fn kx_group_label(group: Option<rustls::NamedGroup>) -> &'static str {
+    match group {
+        Some(rustls::NamedGroup::X25519MLKEM768) => "X25519MLKEM768",
+        Some(rustls::NamedGroup::secp256r1MLKEM768) => "SecP256r1MLKEM768",
+        Some(rustls::NamedGroup::MLKEM768) => "MLKEM768",
+        Some(rustls::NamedGroup::MLKEM1024) => "MLKEM1024",
+        Some(rustls::NamedGroup::X25519) => "x25519",
+        Some(rustls::NamedGroup::secp256r1) => "secp256r1",
+        Some(rustls::NamedGroup::secp384r1) => "secp384r1",
+        Some(_) => "other",
+        None => "none",
     }
 }
 
@@ -461,6 +492,15 @@ async fn accept_loop(
             {
                 Ok(Ok(tls)) => {
                     metrics.active_connections.inc();
+                    let group = tls
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .map(|group| group.name());
+                    metrics
+                        .handshakes
+                        .with_label_values(&[kx_group_label(group)])
+                        .inc();
                     let stream = TrackedTlsStream {
                         inner: tls,
                         counter: metrics.active_connections.clone(),
@@ -733,6 +773,23 @@ mod tests {
         let err = TlsState::from_paths(cli).err().expect("expected an error");
         assert!(matches!(err, TlsError::EncryptedKeyUnsupported(_)));
         assert!(err.to_string().contains("openssl"));
+    }
+
+    #[test]
+    fn kx_group_labels_match_iana_names() {
+        for (group, label) in [
+            (rustls::NamedGroup::X25519, "x25519"),
+            (rustls::NamedGroup::secp256r1, "secp256r1"),
+            (rustls::NamedGroup::secp384r1, "secp384r1"),
+            (rustls::NamedGroup::X25519MLKEM768, "X25519MLKEM768"),
+            (rustls::NamedGroup::secp256r1MLKEM768, "SecP256r1MLKEM768"),
+            (rustls::NamedGroup::MLKEM768, "MLKEM768"),
+            (rustls::NamedGroup::MLKEM1024, "MLKEM1024"),
+            (rustls::NamedGroup::secp521r1, "other"),
+        ] {
+            assert_eq!(kx_group_label(Some(group)), label);
+        }
+        assert_eq!(kx_group_label(None), "none");
     }
 
     #[test]

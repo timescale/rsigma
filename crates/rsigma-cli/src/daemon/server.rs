@@ -3513,6 +3513,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         super::tls::TlsListenerMetrics {
                             active_connections: metrics.tls_active_connections.clone(),
                             handshake_failures: metrics.tls_handshake_failures_total.clone(),
+                            handshakes: metrics.tls_handshakes_total.clone(),
                         },
                         config.api_listener.tls_handshake_timeout,
                     )

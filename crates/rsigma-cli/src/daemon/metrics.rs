@@ -107,6 +107,8 @@ pub struct Metrics {
     pub tls_active_connections: std::sync::Arc<IntGauge>,
     #[cfg(feature = "daemon-tls")]
     pub tls_handshake_failures_total: IntCounterVec,
+    #[cfg(feature = "daemon-tls")]
+    pub tls_handshakes_total: IntCounterVec,
     pub fields_observed_total: IntCounter,
     pub fields_observer_unique_keys: IntGauge,
     pub fields_observer_overflow_dropped_total: IntCounter,
@@ -1135,6 +1137,15 @@ impl Metrics {
         )
         .unwrap();
         #[cfg(feature = "daemon-tls")]
+        let tls_handshakes_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_tls_handshakes_total",
+                "Completed TLS handshakes on the API listener by negotiated key exchange group",
+            ),
+            &["kx_group"],
+        )
+        .unwrap();
+        #[cfg(feature = "daemon-tls")]
         {
             registry
                 .register(Box::new(tls_certificate_expiry_seconds.clone()))
@@ -1149,6 +1160,9 @@ impl Metrics {
             }
             registry
                 .register(Box::new(tls_handshake_failures_total.clone()))
+                .unwrap();
+            registry
+                .register(Box::new(tls_handshakes_total.clone()))
                 .unwrap();
         }
 
@@ -2058,6 +2072,8 @@ impl Metrics {
             tls_active_connections,
             #[cfg(feature = "daemon-tls")]
             tls_handshake_failures_total,
+            #[cfg(feature = "daemon-tls")]
+            tls_handshakes_total,
             fields_observed_total,
             fields_observer_unique_keys,
             fields_observer_overflow_dropped_total,

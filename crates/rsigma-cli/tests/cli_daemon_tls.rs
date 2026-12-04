@@ -1411,6 +1411,153 @@ fn mcp_require_pq_rejects_a_classical_client_and_accepts_hybrid() {
     assert!(status >= 200, "no HTTP response from /mcp");
 }
 
+/// The value of a Prometheus series in a text scrape body.
+fn metric_value(body: &str, series: &str) -> Option<f64> {
+    for line in body.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(series) {
+            return rest.trim().parse::<f64>().ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn handshake_metric_counts_classical_and_hybrid_groups() {
+    let fixture = mint_ca_and_leaf();
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.path().to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+        "--tls-cert",
+        &fixture.cert_path,
+        "--tls-key",
+        &fixture.key_path,
+    ]);
+
+    let classical = client_config_with(
+        fixture.root_store.clone(),
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519]),
+    );
+    https_get(daemon.api_addr(), "/healthz", classical).expect("classical handshake");
+
+    let hybrid = client_config_with(
+        fixture.root_store.clone(),
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]),
+    );
+    https_get(daemon.api_addr(), "/healthz", hybrid).expect("hybrid handshake");
+
+    let scrape = client_config_with(
+        fixture.root_store.clone(),
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]),
+    );
+    let (status, body) = https_get(daemon.api_addr(), "/metrics", scrape).expect("/metrics");
+    assert_eq!(status, 200);
+    assert!(
+        metric_value(&body, r#"rsigma_tls_handshakes_total{kx_group="x25519"}"#).unwrap_or(0.0)
+            >= 1.0,
+        "classical handshake not counted: {body}"
+    );
+    assert!(
+        metric_value(
+            &body,
+            r#"rsigma_tls_handshakes_total{kx_group="X25519MLKEM768"}"#
+        )
+        .unwrap_or(0.0)
+            >= 1.0,
+        "hybrid handshake not counted: {body}"
+    );
+}
+
+#[test]
+fn handshake_metric_counts_mlkem1024_under_cnsa2() {
+    let fixture = mint_ca_and_leaf_for(&rcgen::PKCS_ECDSA_P384_SHA384, time::Duration::days(30));
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.path().to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+        "--tls-cert",
+        &fixture.cert_path,
+        "--tls-key",
+        &fixture.key_path,
+        "--tls-kx-policy",
+        "cnsa2",
+    ]);
+
+    let mlkem = client_config_with(
+        fixture.root_store.clone(),
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024]),
+    );
+    https_get(daemon.api_addr(), "/healthz", mlkem).expect("MLKEM1024 handshake");
+
+    let scrape = client_config_with(
+        fixture.root_store.clone(),
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024]),
+    );
+    let (status, body) = https_get(daemon.api_addr(), "/metrics", scrape).expect("/metrics");
+    assert_eq!(status, 200);
+    assert!(
+        metric_value(
+            &body,
+            r#"rsigma_tls_handshakes_total{kx_group="MLKEM1024"}"#
+        )
+        .unwrap_or(0.0)
+            >= 1.0,
+        "MLKEM1024 handshake not counted: {body}"
+    );
+}
+
+#[test]
+fn require_pq_pre_registers_its_series_on_the_first_scrape() {
+    let fixture = mint_ca_and_leaf();
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.path().to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+        "--tls-cert",
+        &fixture.cert_path,
+        "--tls-key",
+        &fixture.key_path,
+        "--tls-kx-policy",
+        "require-pq",
+    ]);
+
+    let hybrid = client_config_with(
+        fixture.root_store.clone(),
+        provider_with_groups(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]),
+    );
+    let (status, body) = https_get(daemon.api_addr(), "/metrics", hybrid).expect("/metrics");
+    assert_eq!(status, 200);
+    assert_eq!(
+        metric_value(
+            &body,
+            r#"rsigma_tls_handshakes_total{kx_group="SecP256r1MLKEM768"}"#
+        ),
+        Some(0.0),
+        "the SecP256r1MLKEM768 series should be present at 0: {body}"
+    );
+}
+
 // Avoid unused-write warning on rcgen's keypair pem helpers across cfg
 // permutations.
 #[allow(dead_code)]
