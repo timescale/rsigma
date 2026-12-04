@@ -811,6 +811,11 @@ pub(crate) struct NatsConnectArgs {
     #[arg(long = "nats-tls-key", requires = "nats_tls_cert")]
     pub nats_tls_key: Option<PathBuf>,
 
+    /// CA certificate (PEM) the NATS server's certificate must chain to,
+    /// trusted instead of the system's roots. Also requires TLS.
+    #[arg(long = "nats-tls-ca")]
+    pub nats_tls_ca: Option<PathBuf>,
+
     /// Require TLS for NATS connections.
     #[arg(long = "nats-require-tls")]
     pub nats_require_tls: bool,
@@ -828,6 +833,7 @@ impl NatsConnectArgs {
             nkey: self.nats_nkey,
             tls_client_cert: self.nats_tls_cert,
             tls_client_key: self.nats_tls_key,
+            tls_ca: self.nats_tls_ca,
             require_tls: self.nats_require_tls,
             ..Default::default()
         }

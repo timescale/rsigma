@@ -361,6 +361,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--nats-nkey` | string | none | NKey seed (env: `NATS_NKEY`) |
 | `--nats-tls-cert` | path | none | Client certificate for mutual TLS (requires `--nats-tls-key`); also requires TLS on NATS connections |
 | `--nats-tls-key` | path | none | Client private key for mutual TLS (requires `--nats-tls-cert`) |
+| `--nats-tls-ca` | path | none | CA certificate (PEM) the server's certificate must chain to, trusted instead of the system's roots; also requires TLS on NATS connections |
 | `--nats-require-tls` | flag | `false` | Require TLS on NATS connections |
 
 **TLS flags** (require `daemon-tls` feature):
