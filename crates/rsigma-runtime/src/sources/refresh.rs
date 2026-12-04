@@ -10,9 +10,104 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rsigma_eval::pipeline::sources::{DynamicSource, RefreshPolicy, SourceType};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 
 use super::{MAX_CONCURRENT_RESOLVES, SourceResolver, catch_resolver_panic};
+
+/// The difference between two sets of declared dynamic sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceDiff {
+    /// Source IDs that are only in the new set.
+    pub added: Vec<String>,
+    /// Source IDs that are only in the old set.
+    pub removed: Vec<String>,
+    /// Source IDs whose definition changed.
+    pub changed: Vec<String>,
+}
+
+impl SourceDiff {
+    /// Compare two sets of sources, keyed by ID.
+    ///
+    /// A source whose definition differs, including one whose refresh policy
+    /// alone changed, is reported as changed.
+    ///
+    /// ```
+    /// use rsigma_eval::pipeline::sources::{
+    ///     DataFormat, DynamicSource, ErrorPolicy, RefreshPolicy, SourceType,
+    /// };
+    /// use rsigma_runtime::SourceDiff;
+    ///
+    /// fn source(id: &str, path: &str) -> DynamicSource {
+    ///     DynamicSource {
+    ///         id: id.to_owned(),
+    ///         source_type: SourceType::File {
+    ///             path: path.into(),
+    ///             format: DataFormat::Json,
+    ///             extract: None,
+    ///             stix: None,
+    ///         },
+    ///         refresh: RefreshPolicy::OnDemand,
+    ///         timeout: None,
+    ///         on_error: ErrorPolicy::Fail,
+    ///         required: true,
+    ///         default: None,
+    ///         wildcards: false,
+    ///     }
+    /// }
+    ///
+    /// let diff = SourceDiff::between(
+    ///     &[source("a", "a.json")],
+    ///     &[source("b", "b.json"), source("a", "other.json")],
+    /// );
+    /// assert_eq!(diff.added, ["b"]);
+    /// assert_eq!(diff.removed, Vec::<String>::new());
+    /// assert_eq!(diff.changed, ["a"]);
+    /// ```
+    pub fn between(old: &[DynamicSource], new: &[DynamicSource]) -> Self {
+        let old_by_id: HashMap<&str, &DynamicSource> = old
+            .iter()
+            .map(|source| (source.id.as_str(), source))
+            .collect();
+        let new_by_id: HashMap<&str, &DynamicSource> = new
+            .iter()
+            .map(|source| (source.id.as_str(), source))
+            .collect();
+
+        let mut diff = Self::default();
+        for (id, new_source) in &new_by_id {
+            match old_by_id.get(id) {
+                None => diff.added.push((*id).to_owned()),
+                Some(old_source) if *old_source != *new_source => {
+                    diff.changed.push((*id).to_owned());
+                }
+                Some(_) => {}
+            }
+        }
+        for id in old_by_id.keys() {
+            if !new_by_id.contains_key(id) {
+                diff.removed.push((*id).to_owned());
+            }
+        }
+        diff.added.sort();
+        diff.removed.sort();
+        diff.changed.sort();
+        diff
+    }
+
+    /// Whether the sets are identical.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+
+    /// The IDs whose values must be fetched again: added then changed.
+    pub fn refetch(&self) -> impl Iterator<Item = &str> {
+        self.added
+            .iter()
+            .chain(self.changed.iter())
+            .map(String::as_str)
+    }
+}
 
 /// A message requesting source re-resolution.
 #[derive(Debug, Clone)]
@@ -61,6 +156,7 @@ impl RefreshRequests {
             .unwrap_or_else(PoisonError::into_inner)
             .sources
             .insert(source_id.to_string());
+
         self.inner.notify.notify_one();
     }
 
@@ -105,6 +201,46 @@ pub struct RefreshResult {
     pub resolved: HashMap<String, serde_json::Value>,
 }
 
+/// A private command for reconfiguring or stopping a running scheduler.
+enum Control {
+    Reconfigure {
+        sources: Vec<DynamicSource>,
+        done: oneshot::Sender<SourceDiff>,
+    },
+    Shutdown {
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// A handle for reconfiguring or stopping a running scheduler.
+#[derive(Clone)]
+pub struct RefreshControl {
+    tx: mpsc::Sender<Control>,
+}
+
+impl RefreshControl {
+    /// Replace the scheduler's sources with `sources`.
+    ///
+    /// Returns the applied [`SourceDiff`], or `None` when the scheduler has
+    /// stopped.
+    pub async fn reconfigure(&self, sources: Vec<DynamicSource>) -> Option<SourceDiff> {
+        let (done, reply) = oneshot::channel();
+        self.tx
+            .send(Control::Reconfigure { sources, done })
+            .await
+            .ok()?;
+        reply.await.ok()
+    }
+
+    /// Stop the scheduler and every task it started.
+    pub async fn shutdown(&self) {
+        let (done, reply) = oneshot::channel();
+        if self.tx.send(Control::Shutdown { done }).await.is_ok() {
+            let _ = reply.await;
+        }
+    }
+}
+
 /// Manages background refresh tasks for dynamic sources.
 ///
 /// The scheduler spawns per-source tasks based on their refresh policy and
@@ -114,6 +250,10 @@ pub struct RefreshScheduler {
     trigger_tx: mpsc::Sender<RefreshTrigger>,
     /// Receiver for on-demand triggers (consumed by the run loop).
     trigger_rx: Option<mpsc::Receiver<RefreshTrigger>>,
+    /// Channel for reconfiguration and shutdown commands.
+    control_tx: mpsc::Sender<Control>,
+    /// Receiver for control commands (consumed by the run loop).
+    control_rx: Option<mpsc::Receiver<Control>>,
     /// Watch channel sender for notifying consumers of updated source data.
     result_tx: watch::Sender<Option<RefreshResult>>,
     /// Watch channel receiver for consumers.
@@ -126,10 +266,13 @@ impl RefreshScheduler {
     /// Create a new scheduler.
     pub fn new() -> Self {
         let (trigger_tx, trigger_rx) = mpsc::channel(32);
+        let (control_tx, control_rx) = mpsc::channel(8);
         let (result_tx, result_rx) = watch::channel(None);
         Self {
             trigger_tx,
             trigger_rx: Some(trigger_rx),
+            control_tx,
+            control_rx: Some(control_rx),
             result_tx,
             result_rx,
             requests: RefreshRequests::default(),
@@ -146,6 +289,29 @@ impl RefreshScheduler {
     /// Get a sender for triggering on-demand resolution.
     pub fn trigger_sender(&self) -> mpsc::Sender<RefreshTrigger> {
         self.trigger_tx.clone()
+    }
+
+    /// Get a handle that replaces or stops the running scheduler's sources.
+    ///
+    /// ```no_run
+    /// # async fn example() {
+    /// use std::sync::Arc;
+    /// use rsigma_runtime::{DefaultSourceResolver, RefreshScheduler};
+    ///
+    /// let scheduler = RefreshScheduler::new();
+    /// let control = scheduler.control();
+    /// let handle = scheduler.run(
+    ///     Vec::new(),
+    ///     Arc::new(DefaultSourceResolver::new()),
+    /// );
+    /// control.shutdown().await;
+    /// handle.await.unwrap();
+    /// # }
+    /// ```
+    pub fn control(&self) -> RefreshControl {
+        RefreshControl {
+            tx: self.control_tx.clone(),
+        }
     }
 
     /// Get a receiver that is notified when sources are refreshed.
@@ -197,6 +363,10 @@ impl RefreshScheduler {
             .trigger_rx
             .take()
             .expect("run() can only be called once");
+        let control_rx = self
+            .control_rx
+            .take()
+            .expect("run() can only be called once");
 
         tokio::spawn(async move {
             Self::run_loop(
@@ -204,6 +374,8 @@ impl RefreshScheduler {
                 resolver,
                 trigger_rx,
                 self.trigger_tx,
+                control_rx,
+                self.control_tx,
                 self.result_tx,
                 self.requests,
             )
@@ -211,155 +383,307 @@ impl RefreshScheduler {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_loop(
         sources: Vec<DynamicSource>,
         resolver: Arc<dyn SourceResolver>,
         mut trigger_rx: mpsc::Receiver<RefreshTrigger>,
         trigger_tx: mpsc::Sender<RefreshTrigger>,
+        mut control_rx: mpsc::Receiver<Control>,
+        // Kept alive so the channel stays open when no external handle is held.
+        _control_tx: mpsc::Sender<Control>,
         result_tx: watch::Sender<Option<RefreshResult>>,
         requests: RefreshRequests,
     ) {
-        // Spawn interval timers
-        for source in &sources {
-            if let RefreshPolicy::Interval(duration) = &source.refresh {
-                let tx = trigger_tx.clone();
-                let id = source.id.clone();
-                let interval = if *duration < super::MIN_REFRESH_INTERVAL {
-                    tracing::warn!(
-                        source_id = %id,
-                        configured = ?duration,
-                        clamped_to = ?super::MIN_REFRESH_INTERVAL,
-                        "Refresh interval below minimum, clamping to floor"
-                    );
-                    super::MIN_REFRESH_INTERVAL
-                } else {
-                    *duration
-                };
-                tokio::spawn(async move {
-                    let mut timer = tokio::time::interval(interval);
-                    timer.tick().await; // skip immediate first tick
-                    loop {
-                        timer.tick().await;
-                        if tx.send(RefreshTrigger::Single(id.clone())).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        }
-
-        // Spawn NATS push subscriptions
-        #[cfg(feature = "nats")]
-        for source in &sources {
-            if source.refresh == RefreshPolicy::Push
-                && let SourceType::Nats {
-                    url,
-                    subject,
-                    format,
-                    extract: extract_expr,
-                } = &source.source_type
-            {
-                let tx = trigger_tx.clone();
-                let id = source.id.clone();
-                let connect = resolver.nats_connect_config();
-                let url = url.clone();
-                let subject = subject.clone();
-                let format = *format;
-                let extract_expr = extract_expr.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = nats_push_loop(
-                        &connect,
-                        &url,
-                        &subject,
-                        format,
-                        extract_expr.as_ref(),
-                        &id,
-                        &tx,
-                    )
-                    .await
-                    {
-                        tracing::error!(
-                            source_id = %id,
-                            error = %e,
-                            "NATS push subscription failed"
-                        );
-                    }
-                });
-            }
-        }
-
-        // Spawn file watchers for Watch policy sources
-        for source in &sources {
-            if source.refresh == RefreshPolicy::Watch
-                && let SourceType::File { path, .. } = &source.source_type
-            {
-                let tx = trigger_tx.clone();
-                let id = source.id.clone();
-                let path = path.clone();
-                tokio::spawn(async move {
-                    file_watch_loop(&path, &id, &tx).await;
-                });
-            }
-        }
-
-        // Main loop: wait for triggers and requests, and start a resolve task
-        // per source.
-        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        // A generation marks one definition of a source. Tasks and resolves
+        // only publish while their generation is the live one.
+        let live: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let in_flight: Arc<Mutex<HashMap<String, InFlight>>> = Arc::new(Mutex::new(HashMap::new()));
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_RESOLVES));
-        let start = |source: &DynamicSource| {
+        let (push_tx, mut push_rx) = mpsc::channel::<(String, u64, serde_json::Value)>(64);
+
+        let mut next_generation: u64 = 1;
+        let mut active: HashMap<String, ActiveSource> = HashMap::new();
+        for source in sources {
+            let generation = next_generation;
+            next_generation += 1;
+            let tasks = spawn_source_tasks(&source, generation, &trigger_tx, &push_tx, &resolver);
+            live.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(source.id.clone(), generation);
+            active.insert(
+                source.id.clone(),
+                ActiveSource {
+                    source,
+                    generation,
+                    tasks,
+                },
+            );
+        }
+
+        let start = |source: &DynamicSource, generation: u64| {
             SourceRefresh {
                 source: source.clone(),
+                generation,
                 resolver: resolver.clone(),
                 result_tx: result_tx.clone(),
                 in_flight: in_flight.clone(),
+                live: live.clone(),
                 permits: permits.clone(),
             }
             .spawn();
         };
+
         loop {
-            let trigger = tokio::select! {
+            tokio::select! {
                 trigger = trigger_rx.recv() => match trigger {
-                    Some(trigger) => trigger,
-                    None => break,
-                },
-                () = requests.inner.notify.notified() => {
-                    let pending = requests.take();
-                    for source in &sources {
-                        if pending.all || pending.sources.contains(&source.id) {
-                            start(source);
+                    Some(trigger) => {
+                        // Handle NATS push with pre-parsed data (no re-resolution needed)
+                        #[cfg(feature = "nats")]
+                        if let RefreshTrigger::NatsPush { source_id, data } = trigger {
+                            resolver.store_cached(&source_id, data.clone());
+                            publish(&result_tx, source_id, data);
+                            continue;
+                        }
+
+                        match &trigger {
+                            RefreshTrigger::All => active
+                                .values()
+                                .for_each(|source| start(&source.source, source.generation)),
+                            RefreshTrigger::Single(id) => {
+                                if let Some(source) = active.get(id) {
+                                    start(&source.source, source.generation);
+                                }
+                            }
+                            #[cfg(feature = "nats")]
+                            RefreshTrigger::NatsPush { .. } => unreachable!(),
                         }
                     }
-                    continue;
+                    None => break,
+                },
+                push = push_rx.recv() => {
+                    if let Some((source_id, generation, data)) = push
+                        && is_live(&live, &source_id, generation)
+                    {
+                        resolver.store_cached(&source_id, data.clone());
+                        publish(&result_tx, source_id, data);
+                    }
                 }
-            };
-            // Handle NATS push with pre-parsed data (no re-resolution needed)
-            #[cfg(feature = "nats")]
-            if let RefreshTrigger::NatsPush { source_id, data } = trigger {
-                resolver.store_cached(&source_id, data.clone());
-                publish(&result_tx, source_id, data);
-                continue;
-            }
+                () = requests.inner.notify.notified() => {
+                    let pending = requests.take();
 
-            match &trigger {
-                RefreshTrigger::All => sources.iter().for_each(start),
-                RefreshTrigger::Single(id) => {
-                    sources.iter().filter(|s| s.id == *id).for_each(start)
+                    for source in active.values() {
+                        if pending.all || pending.sources.contains(&source.source.id) {
+                            start(&source.source, source.generation);
+                        }
+                    }
                 }
-                #[cfg(feature = "nats")]
-                RefreshTrigger::NatsPush { .. } => unreachable!(),
+                control = control_rx.recv() => match control {
+                    Some(Control::Reconfigure { sources, done }) => {
+                        let current: Vec<DynamicSource> = active
+                            .values()
+                            .map(|source| source.source.clone())
+                            .collect();
+                        let diff = SourceDiff::between(&current, &sources);
+                        for id in diff.removed.iter().chain(diff.changed.iter()) {
+                            if let Some(source) = active.remove(id) {
+                                for task in source.tasks {
+                                    task.abort();
+                                }
+                            }
+                            if let Some(entry) = in_flight
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(id)
+                            {
+                                entry.task.abort();
+                            }
+                            live.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(id);
+                        }
+                        for source in sources {
+                            if !diff.added.contains(&source.id) && !diff.changed.contains(&source.id) {
+                                continue;
+                            }
+                            let generation = next_generation;
+                            next_generation += 1;
+                            let tasks = spawn_source_tasks(
+                                &source,
+                                generation,
+                                &trigger_tx,
+                                &push_tx,
+                                &resolver,
+                            );
+                            live.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(source.id.clone(), generation);
+                            active.insert(
+                                source.id.clone(),
+                                ActiveSource {
+                                    source,
+                                    generation,
+                                    tasks,
+                                },
+                            );
+                        }
+                        let _ = done.send(diff);
+                    }
+                    Some(Control::Shutdown { done }) => {
+                        for source in active.values() {
+                            for task in &source.tasks {
+                                task.abort();
+                            }
+                        }
+                        for entry in in_flight
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .values()
+                        {
+                            entry.task.abort();
+                        }
+                        live.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clear();
+                        let _ = done.send(());
+                        break;
+                    }
+                    None => break,
+                },
             }
         }
         drop(trigger_tx);
     }
 }
 
+/// One source's tasks and definition at a generation.
+struct ActiveSource {
+    source: DynamicSource,
+    generation: u64,
+    tasks: Vec<AbortHandle>,
+}
+
+/// One source resolve running now.
+struct InFlight {
+    generation: u64,
+    /// Whether another trigger arrived while this resolve runs.
+    again: bool,
+    task: AbortHandle,
+}
+
+/// Start a source's interval timer, NATS push subscription, and file watcher.
+fn spawn_source_tasks(
+    source: &DynamicSource,
+    generation: u64,
+    trigger_tx: &mpsc::Sender<RefreshTrigger>,
+    push_tx: &mpsc::Sender<(String, u64, serde_json::Value)>,
+    resolver: &Arc<dyn SourceResolver>,
+) -> Vec<AbortHandle> {
+    #[cfg(not(feature = "nats"))]
+    let _ = (generation, push_tx, resolver);
+
+    let mut tasks = Vec::new();
+
+    if let RefreshPolicy::Interval(duration) = &source.refresh {
+        let tx = trigger_tx.clone();
+        let id = source.id.clone();
+        let interval = if *duration < super::MIN_REFRESH_INTERVAL {
+            tracing::warn!(
+                source_id = %id,
+                configured = ?duration,
+                clamped_to = ?super::MIN_REFRESH_INTERVAL,
+                "Refresh interval below minimum, clamping to floor"
+            );
+            super::MIN_REFRESH_INTERVAL
+        } else {
+            *duration
+        };
+        let handle = tokio::spawn(async move {
+            let mut timer = tokio::time::interval(interval);
+            timer.tick().await; // skip immediate first tick
+            loop {
+                timer.tick().await;
+                if tx.send(RefreshTrigger::Single(id.clone())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tasks.push(handle.abort_handle());
+    }
+
+    #[cfg(feature = "nats")]
+    if source.refresh == RefreshPolicy::Push
+        && let SourceType::Nats {
+            url,
+            subject,
+            format,
+            extract: extract_expr,
+        } = &source.source_type
+    {
+        let tx = push_tx.clone();
+        let id = source.id.clone();
+        let connect = resolver.nats_connect_config();
+        let url = url.clone();
+        let subject = subject.clone();
+        let format = *format;
+        let extract_expr = extract_expr.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(e) = nats_push_loop(
+                &connect,
+                &url,
+                &subject,
+                format,
+                extract_expr.as_ref(),
+                &id,
+                generation,
+                &tx,
+            )
+            .await
+            {
+                tracing::error!(
+                    source_id = %id,
+                    error = %e,
+                    "NATS push subscription failed"
+                );
+            }
+        });
+        tasks.push(handle.abort_handle());
+    }
+
+    if source.refresh == RefreshPolicy::Watch
+        && let SourceType::File { path, .. } = &source.source_type
+    {
+        let tx = trigger_tx.clone();
+        let id = source.id.clone();
+        let path = path.clone();
+        let handle = tokio::spawn(async move {
+            file_watch_loop(&path, &id, &tx).await;
+        });
+        tasks.push(handle.abort_handle());
+    }
+
+    tasks
+}
+
+/// Whether `generation` is the live definition of `source_id`.
+fn is_live(live: &Mutex<HashMap<String, u64>>, source_id: &str, generation: u64) -> bool {
+    live.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(source_id)
+        .copied()
+        == Some(generation)
+}
+
 /// One source refresh, run in its own task.
 struct SourceRefresh {
     source: DynamicSource,
+    generation: u64,
     resolver: Arc<dyn SourceResolver>,
     result_tx: watch::Sender<Option<RefreshResult>>,
-    /// Sources resolving now, each with whether another trigger arrived meanwhile.
-    in_flight: Arc<Mutex<HashMap<String, bool>>>,
+    /// Sources resolving now, with the generation they belong to.
+    in_flight: Arc<Mutex<HashMap<String, InFlight>>>,
+    /// The live generation of every source.
+    live: Arc<Mutex<HashMap<String, u64>>>,
     /// Shared by the sources that fetch over the network or from a process.
     /// A watchlist reads memory and never waits for one, so sources that do
     /// not answer cannot hold up indicator pushes.
@@ -368,18 +692,28 @@ struct SourceRefresh {
 
 impl SourceRefresh {
     fn spawn(self) {
-        {
-            let mut in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(again) = in_flight.get_mut(&self.source.id) {
-                *again = true;
+        let in_flight = self.in_flight.clone();
+        let id = self.source.id.clone();
+        let mut in_flight = in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = in_flight.get_mut(&id) {
+            if entry.generation == self.generation {
+                entry.again = true;
                 return;
             }
-            in_flight.insert(self.source.id.clone(), false);
+            // A newer definition already replaced this one; drop the stale task.
+            entry.task.abort();
         }
-        tokio::spawn(self.run());
+        // Insert the entry before the task can finish and look for it.
+        let generation = self.generation;
+        let handle = tokio::spawn(self.run());
+        in_flight.insert(
+            id,
+            InFlight {
+                generation,
+                again: false,
+                task: handle.abort_handle(),
+            },
+        );
     }
 
     async fn run(self) {
@@ -390,11 +724,16 @@ impl SourceRefresh {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match in_flight.get_mut(&self.source.id) {
-                Some(again) if *again => *again = false,
-                _ => {
+                Some(entry) if entry.generation == self.generation => {
+                    if entry.again {
+                        entry.again = false;
+                        drop(in_flight);
+                        continue;
+                    }
                     in_flight.remove(&self.source.id);
                     return;
                 }
+                _ => return,
             }
         }
     }
@@ -413,7 +752,9 @@ impl SourceRefresh {
         match result {
             Ok(value) => {
                 tracing::debug!(source_id = %source.id, duration_ms, "Scheduled refresh completed");
-                publish(&self.result_tx, source.id.clone(), value.data);
+                if is_live(&self.live, &source.id, self.generation) {
+                    publish(&self.result_tx, source.id.clone(), value.data);
+                }
             }
             Err(e) if !source.required => {
                 tracing::warn!(
@@ -422,7 +763,9 @@ impl SourceRefresh {
                     duration_ms,
                     "Optional source refresh failed, using null"
                 );
-                publish(&self.result_tx, source.id.clone(), serde_json::Value::Null);
+                if is_live(&self.live, &source.id, self.generation) {
+                    publish(&self.result_tx, source.id.clone(), serde_json::Value::Null);
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -476,8 +819,9 @@ pub struct SourceSubscription {
 }
 
 /// Subscribe to a NATS subject at `url` with the authentication and TLS
-/// settings of `connect`, and forward parsed messages as triggers.
+/// settings of `connect`, and forward parsed messages as internal pushes.
 #[cfg(feature = "nats")]
+#[allow(clippy::too_many_arguments)]
 async fn nats_push_loop(
     connect: &crate::NatsConnectConfig,
     url: &str,
@@ -485,7 +829,8 @@ async fn nats_push_loop(
     format: rsigma_eval::pipeline::sources::DataFormat,
     extract_expr: Option<&rsigma_eval::pipeline::sources::ExtractExpr>,
     source_id: &str,
-    trigger_tx: &mpsc::Sender<RefreshTrigger>,
+    generation: u64,
+    push_tx: &mpsc::Sender<(String, u64, serde_json::Value)>,
 ) -> Result<(), String> {
     use futures::StreamExt;
 
@@ -509,11 +854,11 @@ async fn nats_push_loop(
         let parsed = super::nats::parse_pushed(msg.payload, format, extract_expr.cloned()).await;
         match parsed {
             Ok(data) => {
-                let trigger = RefreshTrigger::NatsPush {
-                    source_id: source_id.to_string(),
-                    data,
-                };
-                if trigger_tx.send(trigger).await.is_err() {
+                if push_tx
+                    .send((source_id.to_string(), generation, data))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -673,6 +1018,13 @@ mod tests {
         }
     }
 
+    fn watch_file_source(id: &str, path: std::path::PathBuf) -> DynamicSource {
+        DynamicSource {
+            refresh: RefreshPolicy::Watch,
+            ..file_source(id, path)
+        }
+    }
+
     // A detached consumer subscribes to a single file source and receives its
     // decoded payload on the watch channel after an on-demand trigger, reusing
     // the same fetch machinery as the pipeline binder.
@@ -793,7 +1145,7 @@ mod tests {
             }
         })
         .await
-        .expect("the watchlist was never re-resolved")
+        .expect("the source was never re-resolved")
     }
 
     fn push(registry: &WatchlistRegistry, value: &str) {
@@ -924,5 +1276,184 @@ mod tests {
             Some(serde_json::json!(["198.51.100.7"]))
         );
         handle.abort();
+    }
+
+    #[test]
+    fn source_diff_reports_added_removed_and_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = file_source("a", dir.path().join("a.json"));
+        let a_changed = file_source("a", dir.path().join("other.json"));
+        let mut a_refresh = a.clone();
+        a_refresh.refresh = RefreshPolicy::Interval(std::time::Duration::from_secs(5));
+        let b = file_source("b", dir.path().join("b.json"));
+
+        let diff = SourceDiff::between(std::slice::from_ref(&a), &[a_changed.clone(), b.clone()]);
+        assert_eq!(diff.added, ["b"]);
+        assert_eq!(diff.removed, Vec::<String>::new());
+        assert_eq!(diff.changed, ["a"]);
+        assert_eq!(diff.refetch().collect::<Vec<_>>(), ["b", "a"]);
+
+        let diff = SourceDiff::between(&[a.clone(), b.clone()], std::slice::from_ref(&b));
+        assert_eq!(diff.removed, ["a"]);
+        assert!(diff.added.is_empty());
+        assert!(diff.changed.is_empty());
+
+        let diff = SourceDiff::between(std::slice::from_ref(&a), std::slice::from_ref(&a_refresh));
+        assert_eq!(diff.changed, ["a"]);
+
+        assert!(SourceDiff::between(std::slice::from_ref(&a), std::slice::from_ref(&a)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconfigure_adds_a_source_that_resolves_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        std::fs::write(&path, r#"["198.51.100.7"]"#).unwrap();
+        let scheduler = RefreshScheduler::new();
+        let mut results = scheduler.result_receiver();
+        let control = scheduler.control();
+        let requests = scheduler.requests();
+        let handle = scheduler.run(Vec::new(), Arc::new(DefaultSourceResolver::new()));
+
+        let diff = control
+            .reconfigure(vec![file_source("feed", path)])
+            .await
+            .expect("the scheduler answers");
+        assert_eq!(diff.added, ["feed"]);
+
+        requests.request_source("feed");
+        assert_eq!(
+            next_value(&mut results, "feed").await,
+            serde_json::json!(["198.51.100.7"])
+        );
+        control.shutdown().await;
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_removed_watch_source_stops_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        std::fs::write(&path, r#"["198.51.100.7"]"#).unwrap();
+        let scheduler = RefreshScheduler::new();
+        let mut results = scheduler.result_receiver();
+        let control = scheduler.control();
+        let requests = scheduler.requests();
+        let handle = scheduler.run(
+            vec![watch_file_source("feed", path.clone())],
+            Arc::new(DefaultSourceResolver::new()),
+        );
+
+        requests.request_source("feed");
+        assert_eq!(
+            next_value(&mut results, "feed").await,
+            serde_json::json!(["198.51.100.7"])
+        );
+
+        let diff = control.reconfigure(Vec::new()).await.expect("reconfigure");
+        assert_eq!(diff.removed, ["feed"]);
+
+        std::fs::write(&path, r#"["203.0.113.9"]"#).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!results.has_changed().unwrap(), "the old watcher is gone");
+        control.shutdown().await;
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_changed_source_aborts_its_hung_resolve_and_publishes_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        std::fs::write(&path, r#"["203.0.113.9"]"#).unwrap();
+        let scheduler = RefreshScheduler::new();
+        let mut results = scheduler.result_receiver();
+        let control = scheduler.control();
+        let requests = scheduler.requests();
+        let handle = scheduler.run(
+            vec![http_source("feed")],
+            Arc::new(DefaultSourceResolver::new()),
+        );
+
+        requests.request_source("feed");
+        tokio::task::yield_now().await;
+
+        let diff = control
+            .reconfigure(vec![file_source("feed", path)])
+            .await
+            .expect("reconfigure");
+        assert_eq!(diff.changed, ["feed"]);
+
+        requests.request_source("feed");
+        assert_eq!(
+            next_value(&mut results, "feed").await,
+            serde_json::json!(["203.0.113.9"])
+        );
+        control.shutdown().await;
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn an_internal_push_for_a_stale_generation_is_dropped() {
+        let live = Mutex::new(HashMap::from([("feed".to_string(), 2u64)]));
+        assert!(!is_live(&live, "feed", 1));
+        assert!(is_live(&live, "feed", 2));
+        assert!(!is_live(&live, "gone", 2));
+    }
+
+    #[tokio::test]
+    async fn a_request_for_a_removed_source_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        std::fs::write(&path, r#"["198.51.100.7"]"#).unwrap();
+        let scheduler = RefreshScheduler::new();
+        let mut results = scheduler.result_receiver();
+        let control = scheduler.control();
+        let requests = scheduler.requests();
+        let handle = scheduler.run(
+            vec![file_source("feed", path)],
+            Arc::new(DefaultSourceResolver::new()),
+        );
+
+        requests.request_source("feed");
+        assert_eq!(
+            next_value(&mut results, "feed").await,
+            serde_json::json!(["198.51.100.7"])
+        );
+        control.reconfigure(Vec::new()).await.expect("reconfigure");
+
+        requests.request_source("feed");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!results.has_changed().unwrap());
+        control.shutdown().await;
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_interval_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.json");
+        std::fs::write(&path, r#"["198.51.100.7"]"#).unwrap();
+        let mut source = file_source("feed", path.clone());
+        source.refresh = RefreshPolicy::Interval(std::time::Duration::from_secs(1));
+        let scheduler = RefreshScheduler::new();
+        let mut results = scheduler.result_receiver();
+        let control = scheduler.control();
+        let handle = scheduler.run(vec![source], Arc::new(DefaultSourceResolver::new()));
+
+        assert_eq!(
+            next_value(&mut results, "feed").await,
+            serde_json::json!(["198.51.100.7"])
+        );
+        let before = results.borrow().clone().expect("the first value");
+        control.shutdown().await;
+        handle.await.unwrap();
+
+        std::fs::write(&path, r#"["203.0.113.9"]"#).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let after = results.borrow().clone().expect("the last value");
+        assert_eq!(
+            after.resolved["feed"], before.resolved["feed"],
+            "the timer is gone"
+        );
     }
 }

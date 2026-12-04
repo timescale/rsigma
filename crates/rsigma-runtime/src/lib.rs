@@ -164,7 +164,8 @@ pub use rsigma_eval::{
     SchemaObserver, SchemaPruning, TenantId, UnknownShapeEntry, load_schema_signatures,
 };
 pub use sources::refresh::{
-    RefreshRequests, RefreshResult, RefreshScheduler, RefreshTrigger, SourceSubscription,
+    RefreshControl, RefreshRequests, RefreshResult, RefreshScheduler, RefreshTrigger, SourceDiff,
+    SourceSubscription,
 };
 pub use sources::{
     AddSummary, DefaultSourceResolver, RemoveSummary, ReplaceSummary, ResolvedValue, SourceCache,
