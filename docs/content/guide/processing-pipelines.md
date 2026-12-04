@@ -92,9 +92,9 @@ Builtin pipelines are not file-watched (they are embedded at compile time). Upda
 
 See [Builtin Pipelines reference](../reference/builtin-pipelines.md) for the complete field maps and conditions inside each one.
 
-## Transformations: the 26 types
+## Transformations: the 27 types
 
-Pipelines compose 26 transformation types. The most common ones in practice are:
+Pipelines compose 27 transformation types. The most common ones in practice are:
 
 | Transformation | What it does |
 |----------------|--------------|
@@ -107,6 +107,7 @@ Pipelines compose 26 transformation types. The most common ones in practice are:
 | `change_logsource` | Modify `category`, `product`, `service`. |
 | `replace_string` | Regex string replacement in values. `skip_special: true` leaves wildcards untouched and `interpret_special: true` parses wildcards in the replaced text. {{ added "0.24.0" }} |
 | `map_string` | Map specific values to replacements. |
+| `map_cidr` | Replace or expand networks in `cidr` items, matched as networks rather than text, one-to-many, without duplicating networks already listed. {{ added "unreleased" }} |
 | `set_value` | Replace detection item values. `force_type: str` or `force_type: num` converts the value first. {{ added "0.24.0" }} |
 | `set_state` | Store backend-relevant key/value pairs (`table`, `schema`, `index`) using `key` and `val` (`value` remains an alias). {{ added "0.24.0" }} |
 | `set_custom_attribute` | Set per-rule attributes that engines and backends read (`rsigma.*`, `postgres.*`). |
@@ -114,9 +115,39 @@ Pipelines compose 26 transformation types. The most common ones in practice are:
 | `query_expression_placeholders` | Backend query template envelope (used by `rsigma-convert`). Its `mapping`, `include`, and `exclude` parameters are rejected because no backend renders placeholders as query expressions. {{ added "0.24.0" }} |
 | `nest` | Apply a group of transformations conditionally. |
 
-`replace_string`, `map_string`, and `case` rewrite string values only: like pySigma, they leave `re`, `cidr`, and `fieldref` values unchanged, since those are a regular expression, a network, and a field name rather than text.
+`replace_string`, `map_string`, and `case` rewrite string values only: like pySigma, they leave `re`, `cidr`, and `fieldref` values unchanged, since those are a regular expression, a network, and a field name rather than text. `map_cidr` is the network counterpart for `cidr` values. {{ added "unreleased" }}
 
-The full list with every field is in the [`rsigma-eval` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#transformations-26-types). All transformations support the same three-tier condition system below.
+The full list with every field is in the [`rsigma-eval` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#transformations-27-types). All transformations support the same three-tier condition system below.
+
+### Extending private network ranges
+
+`map_cidr` rewrites the networks in every `cidr` list that contains a mapped network, so one pipeline entry can widen the private ranges in every rule at once, without listing rule IDs. It widens negated filters and positive selections alike, so there is no need to choose between an inclusion and an exclusion per rule. {{ added "unreleased" }}
+
+```yaml
+name: client private ranges
+priority: 10
+transformations:
+  - id: client_private_ranges
+    type: map_cidr
+    mapping:
+      '192.168.0.0/16':
+        - '192.168.0.0/16'      # keep the original network
+        - '208.118.0.0/16'
+        - '208.120.0.0/16'
+        - '208.140.0.0/14'
+        - '208.145.0.0/16'
+        - '209.0.0.0/16'
+      'fc00::/7': ['fc00::/7', '2001:db8::/32']
+  - id: narrow_dest_range
+    type: map_cidr
+    mapping:
+      '10.0.0.0/8': '10.20.0.0/16'   # one-to-one: replace the network
+    field_name_conditions:
+      - type: include_fields
+        fields: [DestinationIp]
+```
+
+A matched value is replaced by the first replacement, and the other replacements are inserted right after it, in order. A network the item already lists is not duplicated. Matching is network equality, not containment: `10.0.0.0/8` matches `10.0.0.0/8` and nothing else, and spellings of the same network, such as `fe80::/10` and `fe80:0::/10`, are interchangeable. There is no rewriting of `'CLIENT: 192.168.'`-style string prefixes; rules that match private ranges as strings are not `cidr` items and are not changed. A one-to-many entry on a `cidr|all` item is an error, because appending networks would require the address to be in every network. Mapping entries are checked when the pipeline loads. A pipeline that uses `map_cidr` does not load in pySigma or sigma-cli. `rsigma pipeline diff` shows exactly which rules it changed.
 
 ## Conditions: when does a transformation run?
 

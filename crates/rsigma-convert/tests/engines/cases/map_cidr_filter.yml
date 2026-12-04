@@ -1,0 +1,30 @@
+description: A map_cidr entry expands a network in a negated cidr filter, so the added ranges are excluded too.
+rule:
+  title: map cidr filter
+  logsource: {category: network_connection, product: windows}
+  detection:
+    selection:
+      Protocol: 'tcp'
+    filter_main_local_ranges:
+      DestinationIp|cidr:
+        - '10.0.0.0/8'
+        - '192.168.0.0/16'
+    condition: selection and not filter_main_local_ranges
+pipeline:
+  name: client private ranges
+  priority: 10
+  transformations:
+    - id: client_private_ranges
+      type: map_cidr
+      mapping:
+        '192.168.0.0/16': ['192.168.0.0/16', '209.0.0.0/16', '208.140.0.0/14']
+unrepresentable:
+  test-pysigma: "pySigma has no map_cidr transformation, so it cannot load the pipeline"
+events:
+  - {Protocol: 'tcp', DestinationIp: '192.168.1.5'}
+  - {Protocol: 'tcp', DestinationIp: '209.0.12.1'}
+  - {Protocol: 'tcp', DestinationIp: '208.143.255.254'}
+  - {Protocol: 'tcp', DestinationIp: '208.144.0.1'}
+  - {Protocol: 'tcp', DestinationIp: '8.8.8.8'}
+  - {Protocol: 'tcp', DestinationIp: '10.1.2.3'}
+matches: [3, 4]

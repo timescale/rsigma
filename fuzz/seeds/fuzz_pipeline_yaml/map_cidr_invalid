@@ -1,0 +1,11 @@
+name: map_cidr_invalid
+transformations:
+  - id: host_bits
+    type: map_cidr
+    mapping:
+      '10.0.0.1/8': '10.0.0.0/8'
+  - id: duplicate_keys
+    type: map_cidr
+    mapping:
+      'fe80::/10': 'fe80::/10'
+      'fe80:0::/10': ['2001:db8::/32', 42, []]

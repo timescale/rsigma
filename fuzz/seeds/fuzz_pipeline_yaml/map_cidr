@@ -1,0 +1,15 @@
+name: map_cidr
+priority: 10
+transformations:
+  - id: widen
+    type: map_cidr
+    mapping:
+      '192.168.0.0/16':
+        - '192.168.0.0/16'
+        - '208.118.0.0/16'
+        - '208.120.0.0/16'
+      '10.0.0.0/8': '10.1.0.0/16'
+      'fc00::/7': ['fc00::/7', '2001:db8::/32']
+    field_name_conditions:
+      - type: include_fields
+        fields: [DestinationIp, SourceIp]
