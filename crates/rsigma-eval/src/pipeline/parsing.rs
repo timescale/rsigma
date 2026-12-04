@@ -3,8 +3,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use regex::Regex;
-use rsigma_parser::{Modifier, SigmaString, SigmaValue};
+use rsigma_parser::{Modifier, SigmaString, SigmaValue, validate::check_cidr};
 
 use crate::error::{EvalError, Result};
 
@@ -282,7 +283,9 @@ fn validate_transformation_item_keys(obj: &yaml_serde::Mapping) -> Result<()> {
         &["include"]
     } else {
         match transformation_type {
-            Some("field_name_mapping" | "field_name_prefix_mapping" | "map_string") => &["mapping"],
+            Some(
+                "field_name_mapping" | "field_name_prefix_mapping" | "map_string" | "map_cidr",
+            ) => &["mapping"],
             Some("field_name_prefix") => &["prefix"],
             Some("field_name_suffix") => &["suffix"],
             Some("drop_detection_item") => &[],
@@ -589,6 +592,11 @@ fn parse_transformation(obj: &yaml_serde::Mapping) -> Result<Transformation> {
         "map_string" => {
             let mapping = parse_string_or_list_mapping(obj.get(ykey("mapping")))?;
             Ok(Transformation::MapString { mapping })
+        }
+
+        "map_cidr" => {
+            let mapping = parse_cidr_mapping(obj.get(ykey("mapping")))?;
+            Ok(Transformation::MapCidr { mapping })
         }
 
         "set_value" => {
@@ -1149,6 +1157,87 @@ fn parse_string_mapping(value: Option<&yaml_serde::Value>) -> Result<HashMap<Str
         }
     }
     Ok(map)
+}
+
+/// Parse a `map_cidr` mapping from a network to a network or a non-empty list
+/// of networks. Unlike [`parse_string_or_list_mapping`], every malformed entry
+/// is an error, and so are two keys that parse to the same network.
+fn parse_cidr_mapping(value: Option<&yaml_serde::Value>) -> Result<HashMap<IpNet, Vec<IpNet>>> {
+    let network = |text: &str| -> std::result::Result<IpNet, String> {
+        check_cidr(text)?;
+        text.parse::<IpNet>()
+            .map_err(|e| format!("invalid CIDR expression '{text}': {e}"))
+    };
+
+    let Some(value) = value else {
+        return Err(EvalError::Pipeline(
+            "map_cidr requires 'mapping'".to_string(),
+        ));
+    };
+    let yaml_serde::Value::Mapping(map) = value else {
+        return Err(EvalError::Pipeline(
+            "map_cidr 'mapping' must be a non-empty map of networks".to_string(),
+        ));
+    };
+    if map.is_empty() {
+        return Err(EvalError::Pipeline(
+            "map_cidr 'mapping' must be a non-empty map of networks".to_string(),
+        ));
+    }
+
+    let mut parsed: HashMap<IpNet, Vec<IpNet>> = HashMap::with_capacity(map.len());
+    let mut key_texts: HashMap<IpNet, &str> = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let Some(key) = k.as_str() else {
+            return Err(EvalError::Pipeline(
+                "map_cidr mapping keys must be strings".to_string(),
+            ));
+        };
+        let net =
+            network(key).map_err(|msg| EvalError::Pipeline(format!("map_cidr mapping: {msg}")))?;
+        if let Some(first) = key_texts.get(&net) {
+            let mut pair = [*first, key];
+            pair.sort();
+            return Err(EvalError::Pipeline(format!(
+                "map_cidr mapping lists {net} twice ('{}' and '{}')",
+                pair[0], pair[1]
+            )));
+        }
+        let replacements: Vec<IpNet> = match v {
+            yaml_serde::Value::String(s) => {
+                vec![network(s).map_err(|msg| {
+                    EvalError::Pipeline(format!("map_cidr mapping '{key}': {msg}"))
+                })?]
+            }
+            yaml_serde::Value::Sequence(seq) => {
+                if seq.is_empty() {
+                    return Err(EvalError::Pipeline(format!(
+                        "map_cidr mapping '{key}' must be a network or a non-empty list of networks"
+                    )));
+                }
+                let mut list = Vec::with_capacity(seq.len());
+                for item in seq {
+                    let Some(text) = item.as_str() else {
+                        return Err(EvalError::Pipeline(format!(
+                            "map_cidr mapping '{key}' must be a network or a non-empty list of networks"
+                        )));
+                    };
+                    list.push(network(text).map_err(|msg| {
+                        EvalError::Pipeline(format!("map_cidr mapping '{key}': {msg}"))
+                    })?);
+                }
+                list
+            }
+            _ => {
+                return Err(EvalError::Pipeline(format!(
+                    "map_cidr mapping '{key}' must be a network or a non-empty list of networks"
+                )));
+            }
+        };
+        key_texts.insert(net, key);
+        parsed.insert(net, replacements);
+    }
+    Ok(parsed)
 }
 
 /// Parse a mapping where values can be either a single string or a list of strings.

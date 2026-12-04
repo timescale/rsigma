@@ -2651,6 +2651,119 @@ transformations:
 }
 
 #[test]
+fn parse_map_cidr_accepts_networks() {
+    use crate::pipeline::parse_pipeline;
+
+    let yaml = r#"
+name: t
+priority: 1
+transformations:
+  - id: widen
+    type: map_cidr
+    mapping:
+      '10.0.0.0/8': '10.1.0.0/16'
+      '192.168.0.0/16':
+        - '192.168.0.0/16'
+        - '208.118.0.0/16'
+      'fc00::/7': ['fc00::/7', '2001:db8::/32']
+      'fe80::/10': 'fe80::/10'
+"#;
+    let pipeline = parse_pipeline(yaml).unwrap();
+    let Transformation::MapCidr { mapping } = &pipeline.transformations[0].transformation else {
+        panic!("expected MapCidr");
+    };
+    let expected: HashMap<ipnet::IpNet, Vec<ipnet::IpNet>> = [
+        (
+            "10.0.0.0/8".parse().unwrap(),
+            vec!["10.1.0.0/16".parse().unwrap()],
+        ),
+        (
+            "192.168.0.0/16".parse().unwrap(),
+            vec![
+                "192.168.0.0/16".parse().unwrap(),
+                "208.118.0.0/16".parse().unwrap(),
+            ],
+        ),
+        (
+            "fc00::/7".parse().unwrap(),
+            vec![
+                "fc00::/7".parse().unwrap(),
+                "2001:db8::/32".parse().unwrap(),
+            ],
+        ),
+        (
+            "fe80::/10".parse().unwrap(),
+            vec!["fe80::/10".parse().unwrap()],
+        ),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(mapping, &expected);
+}
+
+#[test]
+fn parse_map_cidr_rejects_invalid_input() {
+    use crate::pipeline::parse_pipeline;
+
+    let cases = [
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n",
+            "map_cidr requires 'mapping'",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping: {}\n",
+            "map_cidr 'mapping' must be a non-empty map of networks",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping: [a]\n",
+            "map_cidr 'mapping' must be a non-empty map of networks",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      42: '10.0.0.0/8'\n",
+            "map_cidr mapping keys must be strings",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.1/8': '10.0.0.0/8'\n",
+            "map_cidr mapping: invalid CIDR expression '10.0.0.1/8': host bits set",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.0/8': 'nope/8'\n",
+            "map_cidr mapping '10.0.0.0/8': invalid CIDR expression 'nope/8'",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.0/8': '10.0.0.0/33'\n",
+            "map_cidr mapping '10.0.0.0/8': invalid CIDR expression '10.0.0.0/33'",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.0/8': []\n",
+            "map_cidr mapping '10.0.0.0/8' must be a network or a non-empty list of networks",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.0/8': 42\n",
+            "map_cidr mapping '10.0.0.0/8' must be a network or a non-empty list of networks",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.0/8':\n        - '10.0.0.0/8'\n        - 42\n",
+            "map_cidr mapping '10.0.0.0/8' must be a network or a non-empty list of networks",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      'fe80::/10': 'fe80::/10'\n      'fe80:0::/10': '2001:db8::/32'\n",
+            "map_cidr mapping lists fe80::/10 twice",
+        ),
+        (
+            "transformations:\n  - id: widen\n    type: map_cidr\n    mappings:\n      '10.0.0.0/8': '10.0.0.0/8'\n",
+            "unknown key 'mappings' in transformation item",
+        ),
+    ];
+    for (body, expected) in cases {
+        let yaml = format!("name: t\npriority: 1\n{body}");
+        let err = parse_pipeline(&yaml).expect_err("should be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains(expected), "expected '{expected}' in '{msg}'");
+    }
+}
+
+#[test]
 fn parse_add_condition_rejects_invalid_modifier() {
     use crate::pipeline::parse_pipeline;
 
