@@ -114,6 +114,139 @@ fn request_count(rt: &tokio::runtime::Runtime, server: &MockServer) -> usize {
         .unwrap_or(0)
 }
 
+/// A local HTTPS server that records each request head it receives.
+struct TestTlsServer {
+    port: u16,
+    received: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TestTlsServer {
+    fn requests(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+}
+
+/// Serve every request over TLS, restricted to `kx_groups`.
+fn spawn_webhook_tls_server(
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> TestTlsServer {
+    use std::sync::{Arc, Mutex};
+
+    use rustls::ServerConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = kx_groups;
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let received_task = received.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let received = received_task.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    received
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&head).into_owned());
+                    let body = "{}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    let _ = tls.write_all(response.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+    });
+    TestTlsServer {
+        port: port_rx.recv().unwrap(),
+        received,
+    }
+}
+
+/// Mint a CA and a `127.0.0.1` leaf with `alg` for both keys, returning the CA
+/// PEM, the served chain, and the leaf key.
+fn mint_chain(
+    alg: &'static rcgen::SignatureAlgorithm,
+) -> (
+    String,
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let ca_key = KeyPair::generate_for(alg).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "webhook-test-ca");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let leaf_key = KeyPair::generate_for(alg).unwrap();
+    let leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    (
+        ca_pem,
+        vec![leaf.der().clone()],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+}
+
+/// The webhook config from [`TLS_CFG`] pointed at `url` and trusting `ca`.
+fn webhook_cfg(url: &str, ca: &std::path::Path) -> String {
+    TLS_CFG
+        .replace("__CA__", &ca.display().to_string())
+        .replace("https://127.0.0.1:1/hook", url)
+}
+
+fn post_matching_event(daemon: &DaemonProcess) {
+    let (status, _) = http_post(&daemon.url("/api/v1/events"), MATCHING_EVENT);
+    assert_eq!(status, 200);
+}
+
+fn wait_for_dlq(path: &std::path::Path) {
+    let dlqd = poll_until(Duration::from_secs(10), || {
+        (!std::fs::read_to_string(path).unwrap_or_default().is_empty()).then_some(())
+    });
+    assert!(dlqd.is_some(), "the failed delivery never reached the DLQ");
+}
+
 #[test]
 fn webhook_delivers_rendered_body_and_headers() {
     let rt = rt();
@@ -551,6 +684,368 @@ fn webhook_tls_with_ca_routes_unreachable_to_dlq() {
         dlqd.is_some(),
         "an https webhook with a custom CA should build TLS and route the unreachable delivery to the DLQ",
     );
+}
+
+#[test]
+fn webhook_tls_reaches_a_hybrid_ml_kem_only_server() {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+    );
+    let ca = temp_file(".pem", &ca_pem);
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &["--webhook", webhook.path().to_str().unwrap()],
+    );
+
+    post_matching_event(&daemon);
+
+    let delivered = poll_until(Duration::from_secs(10), || {
+        (server.requests() > 0).then_some(())
+    });
+    assert!(
+        delivered.is_some(),
+        "the webhook should reach a server that only negotiates X25519MLKEM768"
+    );
+    let head = server.received.lock().unwrap()[0].clone();
+    assert!(head.starts_with("POST /hook "), "{head}");
+}
+
+#[test]
+fn client_policy_require_pq_rejects_a_classical_only_server() {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+    );
+    let ca = temp_file(".pem", &ca_pem);
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--tls-client-kx-policy",
+            "require-pq",
+            "--dlq",
+            &dlq_spec,
+        ],
+    );
+
+    post_matching_event(&daemon);
+    wait_for_dlq(dlq.path());
+    assert_eq!(server.requests(), 0);
+}
+
+#[test]
+fn client_policy_require_pq_reaches_a_hybrid_only_server() {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+    );
+    let ca = temp_file(".pem", &ca_pem);
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--tls-client-kx-policy",
+            "require-pq",
+        ],
+    );
+
+    post_matching_event(&daemon);
+    let delivered = poll_until(Duration::from_secs(10), || {
+        (server.requests() > 0).then_some(())
+    });
+    assert!(delivered.is_some(), "the hybrid handshake should succeed");
+}
+
+fn x25519_only_server() -> (TestTlsServer, tempfile::NamedTempFile) {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+    );
+    (server, temp_file(".pem", &ca_pem))
+}
+
+#[test]
+fn client_policy_from_the_environment_applies() {
+    let (server, ca) = x25519_only_server();
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args_env(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--dlq",
+            &dlq_spec,
+        ],
+        &[("RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY", "require-pq")],
+    );
+
+    post_matching_event(&daemon);
+    wait_for_dlq(dlq.path());
+}
+
+#[test]
+fn client_policy_from_the_config_file_applies() {
+    let (server, ca) = x25519_only_server();
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let config = temp_file(".yml", "global:\n  tls_client_kx_policy: require-pq\n");
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--config",
+            config.path().to_str().unwrap(),
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--dlq",
+            &dlq_spec,
+        ],
+    );
+
+    post_matching_event(&daemon);
+    wait_for_dlq(dlq.path());
+}
+
+#[test]
+fn client_policy_flag_beats_the_environment() {
+    let (server, ca) = x25519_only_server();
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args_env(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--tls-client-kx-policy",
+            "require-pq",
+            "--dlq",
+            &dlq_spec,
+        ],
+        &[("RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY", "prefer-pq")],
+    );
+
+    post_matching_event(&daemon);
+    wait_for_dlq(dlq.path());
+}
+
+#[test]
+fn client_policy_flag_can_relax_the_environment() {
+    let (server, ca) = x25519_only_server();
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args_env(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--tls-client-kx-policy",
+            "prefer-pq",
+        ],
+        &[("RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY", "require-pq")],
+    );
+
+    post_matching_event(&daemon);
+    let delivered = poll_until(Duration::from_secs(10), || {
+        (server.requests() > 0).then_some(())
+    });
+    assert!(
+        delivered.is_some(),
+        "prefer-pq should reach a classical server"
+    );
+}
+
+#[test]
+fn client_policy_cnsa2_accepts_a_p384_chain() {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+    );
+    let ca = temp_file(".pem", &ca_pem);
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--tls-client-kx-policy",
+            "cnsa2",
+        ],
+    );
+
+    post_matching_event(&daemon);
+    let delivered = poll_until(Duration::from_secs(10), || {
+        (server.requests() > 0).then_some(())
+    });
+    assert!(delivered.is_some(), "a P-384 chain should pass cnsa2");
+}
+
+#[test]
+fn client_policy_cnsa2_rejects_a_p256_chain() {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+    );
+    let ca = temp_file(".pem", &ca_pem);
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--tls-client-kx-policy",
+            "cnsa2",
+            "--dlq",
+            &dlq_spec,
+        ],
+    );
+
+    post_matching_event(&daemon);
+    wait_for_dlq(dlq.path());
+    assert_eq!(server.requests(), 0);
+}
+
+#[test]
+fn default_client_policy_reaches_an_mlkem1024_only_server() {
+    let (ca_pem, chain, key) = mint_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+    let server = spawn_webhook_tls_server(
+        chain,
+        key,
+        vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+    );
+    let ca = temp_file(".pem", &ca_pem);
+    let cfg = webhook_cfg(
+        &format!("https://127.0.0.1:{}/hook", server.port),
+        ca.path(),
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &["--webhook", webhook.path().to_str().unwrap()],
+    );
+
+    post_matching_event(&daemon);
+    let delivered = poll_until(Duration::from_secs(10), || {
+        (server.requests() > 0).then_some(())
+    });
+    assert!(
+        delivered.is_some(),
+        "the default policy should reach MLKEM1024 through a HelloRetryRequest"
+    );
+}
+
+#[test]
+fn invalid_client_policy_is_a_config_error() {
+    common::rsigma_isolated()
+        .args(["--tls-client-kx-policy", "bogus", "engine", "status"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains(
+            "invalid --tls-client-kx-policy 'bogus', expected 'prefer-pq', 'require-pq', or 'cnsa2'",
+        ));
+}
+
+#[test]
+fn client_policy_from_the_environment_applies_when_the_config_file_is_broken() {
+    let config = temp_file(".yml", "global: [not, a, mapping\n");
+    common::rsigma_isolated()
+        .args([
+            "engine",
+            "status",
+            "--config",
+            config.path().to_str().unwrap(),
+        ])
+        .env("RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY", "bogus")
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains(
+            "invalid --tls-client-kx-policy 'bogus'",
+        ));
+}
+
+#[test]
+fn an_unreadable_config_file_warns_that_its_client_policy_is_not_applied() {
+    let config = temp_file(".yml", "global: [not, a, mapping\n");
+    common::rsigma_isolated()
+        .args([
+            "engine",
+            "status",
+            "--config",
+            config.path().to_str().unwrap(),
+        ])
+        .assert()
+        .stderr(predicates::str::contains(
+            "global.tls_client_kx_policy from it is not applied",
+        ));
 }
 
 #[test]

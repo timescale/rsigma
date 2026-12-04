@@ -1,12 +1,12 @@
 //! `NatsConnectConfig::connect` to a NATS server that requires TLS returns an
-//! error instead of panicking (#772). With the `otlp` feature, aws-lc-rs and
-//! ring are both compiled in, so async-nats finds no process-default rustls
-//! provider unless one is pinned first.
+//! error instead of panicking. async-nats builds its TLS client from the
+//! process-default rustls provider; the runtime installs aws-lc-rs before every
+//! connection.
 //!
 //! One test per file: the default provider is process-wide, so a test that
 //! pins it would hide a regression from any other test in the same binary.
 
-#![cfg(all(feature = "nats", feature = "otlp"))]
+#![cfg(feature = "nats")]
 
 mod common;
 

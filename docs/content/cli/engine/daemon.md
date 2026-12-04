@@ -215,11 +215,12 @@ When TLS is configured, the daemon terminates TLS in-process for every protocol 
 | `--tls-key-password <PASS>` | `RSIGMA_TLS_KEY_PASSWORD` | unset | Password for an encrypted `--tls-key`. Currently rejected at startup with a clear error; decrypt with `openssl rsa -in key.pem -out key-decrypted.pem` first. |
 | `--tls-client-ca <PATH>` | unset | unset | PEM bundle of trusted CA certificates used to verify inbound client certificates. Enables mutual TLS: clients without a cert signed by one of the listed CAs are rejected during the handshake. Mutual TLS counts as authentication, so a public bind with it needs no bearer tokens. |
 | `--tls-min-version <1.2\|1.3>` | unset | `1.3` | Minimum TLS protocol version. Drop to `1.2` only for legacy agents that cannot negotiate TLS 1.3. |
+| `--tls-kx-policy <prefer-pq\|require-pq\|cnsa2>` | unset | `prefer-pq` | Key exchange policy for the API listener. `prefer-pq` advertises hybrid ML-KEM first and still reaches classical agents. `require-pq` accepts only post-quantum groups, so a classical client fails the handshake. `cnsa2` accepts only ML-KEM-1024, AES-256-GCM, and a served chain whose certificates are ECDSA P-384 or ML-DSA-87; the listener refuses to start otherwise. `require-pq` and `cnsa2` require `--tls-min-version 1.3`, because TLS 1.2 cannot negotiate ML-KEM. Config key: `daemon.api.tls.kx_policy`. The policy is fixed for the process lifetime and survives every TLS reload, like `--tls-min-version`. See [Post-quantum cryptography](../../reference/security.md#post-quantum-cryptography). {{ added "unreleased" }} |
 | `--tls-handshake-timeout <DURATION>` | unset | `10s` | How long a client may take to complete the TLS handshake before the connection is closed. Handshakes run off the accept path, at most 256 at once, so a client that connects and never sends a `ClientHello` cannot delay others. Config-file equivalent: `daemon.api.tls.handshake_timeout`. {{ added "0.29.0" }} |
 
 Hot-reload: every reload trigger funnels through the daemon's central debounced reload task, so a single `POST /api/v1/reload` (cross-platform, including Windows), `kill -HUP <pid>` (Unix), or a YAML file change picked up by the file watcher rotates rules, pipelines, enrichers, and the TLS certificate in one pass. The active `rustls::ServerConfig` is swapped atomically via `Arc<ArcSwap<…>>`, so new handshakes pick up the rotated material without dropping inflight TLS connections. Failed reloads keep the previous certificate active, bump `rsigma_reloads_failed_total`, and log an error so a typo in the cert path cannot black-hole the listener.
 
-Observability: the `/metrics` endpoint exposes `rsigma_tls_certificate_expiry_seconds` (signed; negative once the cert has expired), `rsigma_tls_active_connections`, and `rsigma_tls_handshake_failures_total{reason="timeout"|"error"}`. {{ added "0.29.0" }} A single WARN is logged at startup (and after every reload) if the active certificate expires within 30 days.
+Observability: the `/metrics` endpoint exposes `rsigma_tls_certificate_expiry_seconds` (signed; negative once the cert has expired), `rsigma_tls_active_connections`, `rsigma_tls_handshake_failures_total{reason="timeout"|"error"}`, and `rsigma_tls_handshakes_total{kx_group}` for completed handshakes. {{ added "0.29.0" }} {{ added "unreleased" }} A single WARN is logged at startup (and after every reload) if the active certificate expires within 30 days.
 
 See [TLS deployment](../../reference/security.md#tls-termination-for-the-api-listener) for more detail, including the ACME and sidecar reverse proxy alternatives that this feature replaces.
 
@@ -544,7 +545,7 @@ rsigma engine daemon -r rules/ --input http \
     --dlq "file:///var/log/rsigma/dlq.ndjson"
 ```
 
-TLS uses the bundled public (webpki) roots by default; pass `?ca=` to verify against a private CA instead. Supplying both `?client_cert=` and `?client_key=` enables mutual TLS. Use `?tls_domain=` to override the verified server name when dialing by IP.
+TLS verifies the collector against the operating system's certificate store by default. {{ added "unreleased" }} Pass `?ca=` for a private CA: over OTLP/gRPC it replaces the system roots, and over OTLP/HTTP it is trusted in addition to them. Supplying both `?client_cert=` and `?client_key=` enables mutual TLS. Use `?tls_domain=` to override the verified server name when dialing by IP.
 
 {{ added "0.25.0" }}
 

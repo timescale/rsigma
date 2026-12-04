@@ -116,6 +116,11 @@ pub(crate) const RUNTIME_PLACEHOLDERS: &str = "warn";
 /// feature to avoid a dead-code warning in builds without it.
 #[cfg(feature = "daemon-tls")]
 pub(crate) const TLS_MIN_VERSION: &str = "1.3";
+/// Default TLS key exchange policy for the daemon and MCP listeners. Only
+/// consumed by the `--tls-kx-policy` flags, so it is gated on the same
+/// `daemon-tls` feature to avoid a dead-code warning in builds without it.
+#[cfg(feature = "daemon-tls")]
+pub(crate) const TLS_KX_POLICY: &str = "prefer-pq";
 /// Default TLS handshake deadline for the daemon API listener.
 #[cfg(feature = "daemon-tls")]
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: &str = "10s";
@@ -155,6 +160,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             log_format: Some(LOG_FORMAT.to_string()),
             color: None,
             output_format: None,
+            tls_client_kx_policy: None,
             allow_project_overwrite: None,
         }),
         daemon: Some(DaemonPartial {

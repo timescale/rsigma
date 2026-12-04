@@ -842,7 +842,11 @@ fn cmd_reload(args: ReloadArgs, ctx: OutputCtx) {
     let addr = super::resolve_daemon_addr(args.addr, args.config.as_deref());
     let url = super::api_url(&addr, "/api/v1/reload");
 
-    match ureq::post(&url).send_empty() {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::tls_policy::ureq_tls_config())
+        .build()
+        .into();
+    match agent.post(&url).send_empty() {
         Ok(resp) if resp.status().is_success() => {
             eprintln!("reload requested: {url}");
         }

@@ -305,15 +305,72 @@ rsigma engine daemon -r rules/ \
     --tls-client-ca /etc/rsigma/tls/clients-ca.crt
 ```
 
-Use `--tls-min-version 1.2` only when a legacy agent cannot negotiate TLS 1.3. The provider is `aws-lc-rs`, matching the NATS client TLS path and inheriting upstream FIPS-mode work.
+Use `--tls-min-version 1.2` only when a legacy agent cannot negotiate TLS 1.3. The provider is `aws-lc-rs`, which offers hybrid ML-KEM first on TLS 1.3. `--tls-kx-policy` sets the listener policy; see [Post-quantum cryptography](#post-quantum-cryptography).
 
 Hot-reload: cert rotation funnels through the daemon's central debounced reload task, which is triggered by `POST /api/v1/reload` (works on every platform, including Windows), `SIGHUP` (Unix), or a YAML change picked up by the file watcher. All three paths re-read the certificate and key from disk and atomically swap the rustls `ServerConfig` via `Arc<ArcSwap<…>>`. Inflight TLS connections are not dropped. Failed reloads keep the previous certificate active, bump `rsigma_reloads_failed_total`, and log an error so a typo in the cert path cannot black-hole the listener. The same trigger also reloads rules, pipelines, and enrichers, so cert rotation typically piggy-backs on a routine reload.
 
-Observability: `/metrics` exposes `rsigma_tls_certificate_expiry_seconds` (signed; negative once expired), `rsigma_tls_active_connections`, and `rsigma_tls_handshake_failures_total{reason="timeout"|"error"}`. {{ added "0.29.0" }} A single WARN is logged at startup (and on every successful reload) when the active cert expires within 30 days; wire that line into the existing log-based alerting.
+Observability: `/metrics` exposes `rsigma_tls_certificate_expiry_seconds` (signed; negative once expired), `rsigma_tls_active_connections`, `rsigma_tls_handshake_failures_total{reason="timeout"|"error"}`, and `rsigma_tls_handshakes_total{kx_group}`. {{ added "0.29.0" }} {{ added "unreleased" }} A single WARN is logged at startup (and on every successful reload) when the active cert expires within 30 days; wire that line into the existing log-based alerting.
 
 Out of scope for this feature today: ACME/Let's Encrypt automation. Operators point `--tls-cert` and `--tls-key` at renewed files (cert-manager, certbot, Vault PKI, ...) and send SIGHUP. Encrypted private keys are not supported; `--tls-key-password`/`RSIGMA_TLS_KEY_PASSWORD` is rejected at startup with a clear `openssl rsa` hint. Decrypt the key before loading it.
 
 OTLP receiver authentication has two options: mTLS (`--tls-client-ca`) so every OpenTelemetry agent pins to a known CA, or a bearer token with the `events:ingest` permission (see [Daemon API authentication](#daemon-api-authentication)); the OTLP/gRPC service reads the same `authorization` metadata OpenTelemetry Collector exporters send via the `headers` setting. Both OTLP transports check the token, and with tenancy its tenant binding, before they read the request body, so an unauthenticated request is never decompressed or decoded. {{ added "0.29.0" }}
+
+## Post-quantum cryptography
+
+{{ added "unreleased" }}
+
+Every TLS connection rsigma opens or accepts uses rustls on aws-lc-rs. Under the default policy, TLS 1.3 offers hybrid ML-KEM first: `X25519MLKEM768`, then classical `X25519`, `secp256r1`, and `secp384r1`, then `SecP256r1MLKEM768` and `MLKEM1024`. The last two are advertised without a key share, so a peer that requires them is reached through a HelloRetryRequest. This covers the daemon API listener, the MCP HTTP listener, and every outbound client: HTTP enrichers and sources, webhooks, OTLP/HTTP and OTLP/gRPC export, NATS, TAXII, the MCP daemon client, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL. A host that only speaks classical TLS still connects under the default policy.
+
+Three policies are available:
+
+| Policy | Effect |
+|--------|--------|
+| `prefer-pq` (default) | Offers hybrid ML-KEM first and still reaches classical peers. |
+| `require-pq` | Accepts only `X25519MLKEM768`, `SecP256r1MLKEM768`, or `MLKEM1024`; a peer that supports none fails the handshake. |
+| `cnsa2` | Accepts only `MLKEM1024`, only the `TLS13_AES_256_GCM_SHA384` cipher suite, and only ECDSA P-384 or ML-DSA-87 certificate and handshake signature algorithms. |
+
+Where each policy applies:
+
+- The daemon API listener uses `engine daemon --tls-kx-policy <POLICY>` or `daemon.api.tls.kx_policy`.
+- The MCP HTTP listener uses `mcp serve --tls-kx-policy <POLICY>`, flag only, like the MCP server's other TLS flags.
+- Every outbound client in the process uses the global `--tls-client-kx-policy <POLICY>`, the config key `global.tls_client_kx_policy`, or `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY`. The flag beats the environment, which beats the config file, which beats the default. An invalid value exits with a configuration error.
+
+Client and listener policies are independent. A daemon can require ML-KEM from its agents while still delivering webhooks to services that only speak classical TLS.
+
+All three policies are fixed for the process lifetime. The listener policy is carried on the TLS configuration next to the minimum version, so it survives every TLS reload.
+
+TLS 1.2 interaction: a listener with `require-pq` or `cnsa2` and `--tls-min-version 1.2` refuses to start, because TLS 1.2 cannot negotiate ML-KEM. Outbound clients keep offering TLS 1.2; under `require-pq` and `cnsa2` a TLS 1.2-only server simply fails the handshake because there is no ECDHE group in common.
+
+Under `cnsa2`, a listener refuses to start, and a TLS reload fails and keeps the previous certificate, unless every certificate in the PEM chain it serves has an ECDSA P-384 subject public key (`id-ecPublicKey` 1.2.840.10045.2.1 with `secp384r1` 1.3.132.0.34) or an ML-DSA-87 subject public key (2.16.840.1.101.3.4.3.19), and a signature algorithm that is `ecdsa-with-SHA384` (1.2.840.10045.4.3.3) or ML-DSA-87. Peer chains are held to the same algorithms in both directions: outbound server certificates, mTLS client certificates on the listeners, and the peer's CertificateVerify.
+
+RSA is excluded from `cnsa2`. TLS 1.3 requires RSA-PSS handshake signatures, and webpki's only RSA-PSS algorithms accept 2048-bit keys, so a 3072-bit minimum cannot be enforced through the provider. ML-DSA-44, ML-DSA-65, and ML-DSA-87 certificates are accepted under the other policies.
+
+What stays classical, and why:
+
+- Release signing uses cosign keyless and GitHub attestations, which are ECDSA through Sigstore and GitHub.
+- NATS NKeys are Ed25519.
+- DNSSEC algorithms are unchanged.
+- Symmetric primitives, including webhook HMAC-SHA256/512, SHA-256 identifiers, and DANE TLSA hashing, are quantum-safe at these sizes.
+
+To check what a listener negotiates, use OpenSSL 3.5 or later (`brew install openssl@3` on macOS; the system LibreSSL lacks ML-KEM):
+
+```bash
+openssl s_client -connect 127.0.0.1:9443 -tls1_3 -groups X25519MLKEM768
+```
+
+The output names the negotiated group. `rsigma_tls_handshakes_total{kx_group}` counts completed handshakes by group on the API listener; see [Metrics](../reference/metrics.md).
+
+## Trusted root certificates
+
+{{ added "unreleased" }}
+
+Every outbound TLS client trusts the operating system's certificate store, loaded with rustls-native-certs into a webpki root store and verified with the active key exchange policy's algorithms. This makes trust consistent across webhooks, HTTP enrichers and sources, OTLP export, TAXII, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL, and it lets operators control trust with standard mechanisms: `update-ca-certificates` on Linux, the macOS keychain, the Windows certificate store, or the `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables.
+
+Per-connection CA options keep their meaning. A webhook `tls.ca`, an OTLP/HTTP `ca`, and `--daemon-ca` add their CA to the trusted roots. An OTLP/gRPC `ca`, `--nats-tls-ca`, and `hunt run --tls-ca` replace the roots, as before.
+
+Loading happens once per process. Partial load errors are logged as warnings when some certificates loaded. When none load, rsigma logs one warning (`no trusted root certificates found in the system store; install CA certificates or set SSL_CERT_FILE`) and continues, so plaintext connections still work and HTTPS fails with an unknown-issuer error after that warning.
+
+Revocation checking (OCSP or CRLs) is not performed, the same as before this change.
 
 ## Daemon API authentication
 

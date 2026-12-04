@@ -167,6 +167,7 @@ global:
   log_format: text         # text | json (maps to --log-format)
   output_format: json      # json | ndjson | table | csv | tsv (maps to --output-format)
   color: auto              # auto | always | never (maps to --color)
+  # tls_client_kx_policy: prefer-pq   # prefer-pq | require-pq | cnsa2; every outbound TLS connection
   # allow_project_overwrite: false   # let project-file outputs replace files rsigma did not write
 
 rulesets:
@@ -218,6 +219,7 @@ daemon:
     read_timeout: 30s      # first bytes, each request head, and each request body chunk
     # tls:
     #   handshake_timeout: 10s
+    #   kx_policy: prefer-pq   # prefer-pq | require-pq | cnsa2; the API listener
   input:
     source: stdin          # stdin | http | nats://... | unix:///run/rsigma/ingest.sock (Unix)
     format: auto

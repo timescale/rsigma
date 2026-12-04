@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 /// Default per-request timeout for daemon calls.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Install a process-default rustls crypto provider.
+/// Install aws-lc-rs as the process-default rustls crypto provider.
 ///
-/// Under `--all-features` both aws-lc-rs and ring sit in the graph, so rustls
-/// has no unambiguous default and the first HTTPS (or extra-CA) client build
-/// would otherwise fail with "no process-level CryptoProvider available".
+/// reqwest builds its TLS config from the process default. An application that
+/// installed its own default keeps it; this only fills the gap before the first
+/// HTTPS client build.
 fn ensure_crypto_provider() {
     use std::sync::Once;
     static INIT: Once = Once::new();
@@ -134,11 +134,17 @@ impl DaemonClient {
         }
 
         ensure_crypto_provider();
-        let mut builder = Client::builder().timeout(DEFAULT_TIMEOUT).use_rustls_tls();
+        let system_roots = rsigma_runtime::tls::system_roots()
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok());
+        let mut builder = Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .tls_backend_rustls()
+            .tls_certs_only(system_roots);
         if let Some(pem) = connect.ca_pem.as_deref() {
             let cert = reqwest::Certificate::from_pem(pem)
                 .map_err(|e| DaemonError::Certificate(e.to_string()))?;
-            builder = builder.add_root_certificate(cert);
+            builder = builder.tls_certs_merge([cert]);
         }
         let client = builder
             .build()
@@ -345,6 +351,14 @@ mod tests {
     use axum::extract::Request;
     use axum::http::header::AUTHORIZATION;
     use axum::routing::{get, post};
+
+    #[test]
+    fn aws_lc_rs_default_kx_groups_prefer_hybrid_ml_kem() {
+        assert_eq!(
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     async fn canned_incidents() -> Json<Value> {
         Json(json!({

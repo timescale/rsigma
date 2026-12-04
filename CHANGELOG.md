@@ -4,6 +4,25 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### TLS prefers post-quantum key exchange everywhere, with policies to require it (#878)
+
+Every TLS connection rsigma opens or accepts now uses rustls on aws-lc-rs, which offers hybrid ML-KEM (`X25519MLKEM768`) first on TLS 1.3. That covers the daemon API listener, the MCP HTTP listener, HTTP enrichers and sources, webhooks, OTLP/HTTP and OTLP/gRPC export, NATS, TAXII, the MCP daemon client, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL. The default policy still reaches classical peers.
+
+Three key exchange policies are available. `prefer-pq` is the default and advertises hybrid ML-KEM first while still reaching classical peers. `require-pq` accepts only `X25519MLKEM768`, `SecP256r1MLKEM768`, or `MLKEM1024`. `cnsa2` accepts only `MLKEM1024`, only AES-256-GCM, and only ECDSA P-384 or ML-DSA-87 certificates and handshake signatures. The daemon API listener takes `--tls-kx-policy` or `daemon.api.tls.kx_policy`; the MCP HTTP listener takes `mcp serve --tls-kx-policy`; every outbound client takes `--tls-client-kx-policy`, `global.tls_client_kx_policy`, or `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY`. Client and listener policies are independent and fixed for the process lifetime. `require-pq` and `cnsa2` refuse to start on a listener with `--tls-min-version 1.2`, because TLS 1.2 cannot negotiate ML-KEM.
+
+Under `cnsa2`, the daemon and MCP listeners refuse to start, and a TLS reload keeps the previous certificate, unless every certificate in the served chain has an ECDSA P-384 or ML-DSA-87 subject public key and an `ecdsa-with-SHA384` or ML-DSA-87 signature algorithm. Peer chains are held to the same algorithms in both directions. RSA is excluded because TLS 1.3 requires RSA-PSS and webpki's only RSA-PSS algorithms accept 2048-bit keys, so a 3072-bit minimum cannot be enforced through the provider.
+
+The daemon exposes `rsigma_tls_handshakes_total{kx_group}` for completed handshakes on the API listener by negotiated group. Failed handshakes stay in `rsigma_tls_handshake_failures_total`.
+
+**Breaking changes:**
+
+- Outbound clients that used the bundled Mozilla roots (webhooks, HTTP enrichers and sources, OTLP export, TAXII, and the CLI's own HTTPS clients) now trust the operating system's certificate store. A host without CA certificates must install them or set `SSL_CERT_FILE` to a bundle. Per-connection CA options keep their meaning: a webhook `tls.ca`, an OTLP/HTTP `ca`, and `--daemon-ca` add their CA, and an OTLP/gRPC `ca` replaces the roots.
+- `rstix` (`taxii`), `rsigma-runtime`, and `rsigma-mcp` no longer depend on ring. `rsigma-runtime` and `rsigma-mcp` use reqwest 0.13.
+- `rsigma-runtime` installs aws-lc-rs as the process-default rustls provider before it builds HTTP, OTLP, or NATS clients, unless the application installed one first. `rstix::taxii` builds its client config from the process default and falls back to aws-lc-rs.
+- `rstix`'s `ServerTrustPolicy::SystemRoots` now uses the operating system's certificate store instead of the bundled Mozilla roots.
+
+See [Post-quantum cryptography](https://rsigma.io/reference/security/#post-quantum-cryptography) and [Trusted root certificates](https://rsigma.io/reference/security/#trusted-root-certificates) for migration notes.
+
 ### Each tenant's NATS stream keeps its own position, and replay and restore are decided per tenant (#876)
 
 With `daemon.input.nats_tenants`, each entry reads its own JetStream stream, numbered on its own, but the daemon kept one position for all of them: the highest sequence acked on any stream. One `--replay-from-sequence` started every tenant at unrelated events, and the restore decision compared it with a number from another stream, so a tenant could lose its correlation state with nothing of its own to replay, or wait for its stream to reach a number it had never used.

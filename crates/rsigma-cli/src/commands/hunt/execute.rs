@@ -473,9 +473,9 @@ fn rustls_connector(
     let roots = match tls_ca {
         Some(path) => ca_roots(path)?,
         None => {
-            let native = rustls_native_certs::load_native_certs();
             let mut roots = rustls::RootCertStore::empty();
-            let (added, ignored) = roots.add_parsable_certificates(native.certs);
+            let (added, ignored) =
+                roots.add_parsable_certificates(crate::tls_policy::system_roots().iter().cloned());
             if added == 0 {
                 eprintln!(
                     "warning: no usable system root certificates ({ignored} ignored); \
@@ -486,7 +486,9 @@ fn rustls_connector(
             roots
         }
     };
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to configure TLS: {e}"))?

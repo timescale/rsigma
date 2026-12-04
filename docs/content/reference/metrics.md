@@ -195,15 +195,23 @@ Exposed when the daemon is built with `daemon-otlp` and an OTLP receiver is acti
 | `rsigma_otlp_rejected_log_records_total` | counter | `transport` (`http`, `grpc`), `reason` (`too_large`, `over_budget`) | Log records rejected by the [OTLP request limits](../guide/otlp-integration.md#request-limits) and reported to the agent as a partial success: a record whose flattened event passes 1 MiB (`too_large`), or a record past the 64 MiB of events one request may produce (`over_budget`). Registered with the receiver. {{ added "0.29.0" }} |
 | `rsigma_otlp_errors_total` | counter | `transport`, `reason` (`unsupported_content_type`, `decompression`, `body_too_large`, `body_read`, `receive_timeout`, `too_many_records`, `too_many_elements`, `decode`, `channel_closed`, `busy`) | OTLP request errors. `too_many_records` is a request with more log records than `--otlp-max-records`, refused before it is decoded or from the decoded request. {{ added "0.29.0" }} `busy` is a request refused with HTTP `503` or gRPC `UNAVAILABLE` because the receive budget, its peer's share of it, a decode slot, the decoded-bytes budget, or one of the 16 request slots stayed taken for 2 seconds. {{ added "0.29.0" }} `receive_timeout` is a body that took longer than 30 seconds to arrive (HTTP `408`, gRPC `DEADLINE_EXCEEDED`), and `too_many_elements` a request with more than 200,000 repeated elements, refused before it is decoded or from the decoded request. See [OTLP request limits](../guide/otlp-integration.md#request-limits). {{ added "0.29.0" }} |
 
-## TLS (2 metrics)
+## TLS (4 metrics)
 
-Exposed when the daemon is built with `daemon-tls`. Both metrics render with their `# HELP` and `# TYPE` lines as soon as TLS is configured, even before the first handshake.
+Exposed when the daemon is built with `daemon-tls`. All four metrics render with their `# HELP` and `# TYPE` lines as soon as TLS is configured, even before the first handshake.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `rsigma_tls_certificate_expiry_seconds` | gauge | none | Seconds until the active TLS server certificate's `not_after`. Signed: negative once expired. Updated at startup and after every successful SIGHUP-triggered reload. |
 | `rsigma_tls_active_connections` | gauge | none | Currently active TLS-terminated connections on the API listener. Counts connections whose handshake completed; decrements on connection close. |
 | `rsigma_tls_handshake_failures_total` | counter | `reason` (`timeout`, `error`) | TLS handshakes on the API listener that did not complete within `--tls-handshake-timeout` or failed. A burst of `timeout` means clients are connecting without speaking TLS. {{ added "0.29.0" }} |
+| `rsigma_tls_handshakes_total` | counter | `kx_group` (`x25519`, `secp256r1`, `secp384r1`, `X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM768`, `MLKEM1024`, `other`, `none`) | Completed TLS handshakes on the API listener by negotiated key exchange group. The series for every group the active listener policy advertises is present at `0` from the first scrape. Failed handshakes stay in `rsigma_tls_handshake_failures_total`. {{ added "unreleased" }} |
+
+The share of post-quantum handshakes:
+
+```promql
+sum(rate(rsigma_tls_handshakes_total{kx_group=~".*MLKEM.*"}[5m])) / sum(rate(rsigma_tls_handshakes_total[5m]))
+```
+
 
 ## Field observability (5 metrics)
 

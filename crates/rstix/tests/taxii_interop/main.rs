@@ -12,7 +12,7 @@ use harness::manifest::load_manifest;
 fn main() {
     // Install before any rustls ServerConfig/ClientConfig that relies on the
     // process default (mTLS mock TXS). Safe if already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

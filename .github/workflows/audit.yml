@@ -48,6 +48,29 @@ jobs:
           tool: cargo-audit@0.23.0
       - run: cargo audit
 
+  ring-free:
+    name: ring stays out of the shipped crates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+      - name: Check ring is absent from the normal dependency graph
+        run: |
+          failed=0
+          for p in rsigma rsigma-runtime rsigma-mcp rstix; do
+            tree="$(cargo tree -p "$p" --all-features -e normal -i ring --locked 2>&1)"
+            if printf '%s\n' "$tree" | grep -q '^ring v'; then
+              echo "::error::ring is in the normal dependency graph of $p"
+              printf '%s\n' "$tree"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest

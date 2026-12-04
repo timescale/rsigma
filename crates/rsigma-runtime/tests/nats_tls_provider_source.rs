@@ -7,7 +7,7 @@
 //! One test per file: the default provider is process-wide, so a test that
 //! pins it would hide a regression from any other test in the same binary.
 
-#![cfg(all(feature = "nats", feature = "otlp"))]
+#![cfg(feature = "nats")]
 
 mod common;
 

@@ -516,10 +516,12 @@ impl EgressClient {
         routes: &ProxyRoutes,
         configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> reqwest::Result<Self> {
+        crate::tls::ensure_crypto_provider();
         let direct = configure(
             reqwest::Client::builder()
                 .no_proxy()
-                .dns_resolver(EgressFilteredResolver::new(policy).into_dns_resolver())
+                .tls_certs_only(crate::tls::reqwest_roots().iter().cloned())
+                .dns_resolver(Arc::new(EgressFilteredResolver::new(policy)))
                 .redirect(reqwest::redirect::Policy::none()),
         )
         .build()?;
@@ -529,6 +531,7 @@ impl EgressClient {
             let proxies = routes.clone();
             let builder = reqwest::Client::builder()
                 .no_proxy()
+                .tls_certs_only(crate::tls::reqwest_roots().iter().cloned())
                 .proxy(reqwest::Proxy::custom(move |url| {
                     proxies.proxy_for(url.as_str())
                 }))
@@ -896,14 +899,6 @@ pub struct EgressFilteredResolver {
 impl EgressFilteredResolver {
     pub fn new(policy: EgressPolicy) -> Self {
         Self { policy }
-    }
-
-    /// Wrap the resolver in the shared `Arc<EgressFilteredResolver>` shape
-    /// [`reqwest::ClientBuilder::dns_resolver`] expects. Reqwest's
-    /// `dns_resolver` is generic over `R: Resolve + 'static + Sized`, so
-    /// the resolver type must be concrete (not `dyn Resolve`).
-    pub fn into_dns_resolver(self) -> Arc<Self> {
-        Arc::new(self)
     }
 }
 

@@ -90,17 +90,16 @@ fn spki_pin(cert: &CertificateDer<'_>) -> SpkiPin {
     SpkiPin::from_hex(&hex).expect("spki pin")
 }
 
-fn install_ring_provider() {
-    // reqwest's rustls feature may also enable aws-lc-rs; with both linked,
-    // rustls refuses to auto-select a process default. Pin ring (same as
-    // `build_rustls_config` in the TAXII client).
-    let provider = rustls::crypto::ring::default_provider();
+fn install_crypto_provider() {
+    // The mock TXS and the client build rustls configs from the process
+    // default, so install one when nothing else has.
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let _ = provider.install_default();
 }
 
 /// Serve one HTTPS discovery response that requires a client certificate (CSD01 §3.1.3).
 pub async fn certificate_auth() {
-    install_ring_provider();
+    install_crypto_provider();
 
     let material = mint_mtls_material();
     let ca_pem = material.ca_pem.into_bytes();
@@ -109,7 +108,7 @@ pub async fn certificate_auth() {
     let client_pem = material.client_pem.into_bytes();
     let client_key = material.client_key_pem.into_bytes();
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&ca_pem) {

@@ -47,6 +47,24 @@ Detections go to stdout and logs go to stderr, so a log collector that keeps the
 
 To serve TLS from the daemon, mount a certificate Secret (for example one issued by cert-manager) and set `tls.cert` and `tls.key` instead of `allow_plaintext`. See [TLS termination](../reference/security.md#tls-termination-for-the-api-listener).
 
+Every outbound TLS client trusts the operating system's store, which in a container is the CA bundle baked into the image. To trust a private CA for webhooks, HTTP enrichers and sources, OTLP export, or TAXII, mount a bundle containing the system roots plus the private CA and set `SSL_CERT_FILE` to it:
+
+```yaml
+        env:
+          - name: SSL_CERT_FILE
+            value: /etc/rsigma/ca-bundle.crt
+        volumeMounts:
+          - name: ca-bundle
+            mountPath: /etc/rsigma
+            readOnly: true
+      volumes:
+        - name: ca-bundle
+          configMap:
+            name: rsigma-ca-bundle
+```
+
+`SSL_CERT_FILE` replaces the store rustls-native-certs reads, so the bundle must include the public roots too. A webhook `tls.ca` or `--daemon-ca` adds one CA for a single destination without changing the process store. See [Trusted root certificates](../reference/security.md#trusted-root-certificates). {{ added "unreleased" }}
+
 ## Rules
 
 Small rule sets fit in a ConfigMap:

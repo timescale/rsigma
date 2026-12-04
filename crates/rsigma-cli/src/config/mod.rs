@@ -157,6 +157,28 @@ pub(crate) fn discovered_log_format(explicit: Option<&Path>) -> Option<String> {
     merged.global.and_then(|g| g.log_format)
 }
 
+/// Lookup of `global.tls_client_kx_policy` from the `RSIGMA_*` environment
+/// layer, then the config file. The environment value applies even when the
+/// config file cannot be loaded; a load failure is reported because a policy
+/// set in that file would otherwise be dropped without notice.
+pub(crate) fn discovered_tls_client_kx_policy(explicit: Option<&Path>) -> Option<String> {
+    if let Some(policy) = resolve::env_partial()
+        .global
+        .and_then(|g| g.tls_client_kx_policy)
+    {
+        return Some(policy);
+    }
+    match load_layered(explicit) {
+        Ok(loaded) => loaded.config.global.and_then(|g| g.tls_client_kx_policy),
+        Err(e) => {
+            warn_once(format!(
+                "warning: {e}; global.tls_client_kx_policy from it is not applied, so outbound TLS uses prefer-pq"
+            ));
+            None
+        }
+    }
+}
+
 /// Best-effort lookup of `global.output_format` and `global.color` from the
 /// config file and `RSIGMA_*` environment layers. Returns each layer
 /// separately so invalid environment values can be rejected before precedence

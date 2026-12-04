@@ -47,6 +47,7 @@ The command is gated behind the opt-in `mcp` Cargo feature: build from source wi
 | `--max-connections <N>` | `1024` | Open HTTP connections served at once. Further clients wait in the listen backlog until a connection closes. Flag only. {{ added "0.29.0" }} |
 | `--read-timeout <DURATION>` | `30s` | How long the HTTP transport waits for a client's first bytes, each request head (including the next request on an idle keep-alive connection), and each chunk of a request body before closing the connection. Flag only. {{ added "0.29.0" }} |
 | `--tls-handshake-timeout <DURATION>` | `10s` | How long a client may take to complete the TLS handshake. Handshakes run off the accept path, at most 256 at once, so a client that never sends a `ClientHello` cannot delay others. Flag only. {{ added "0.29.0" }} |
+| `--tls-kx-policy <POLICY>` | `prefer-pq` | Key exchange policy for the MCP HTTP TLS listener: `prefer-pq`, `require-pq`, or `cnsa2`. `require-pq` and `cnsa2` need TLS 1.3 and accept only post-quantum groups; `cnsa2` also restricts cipher suites to AES-256-GCM and the served chain to ECDSA P-384 or ML-DSA-87. Flag only. {{ added "unreleased" }} |
 | `--allow-plaintext` | off | Allow binding plaintext HTTP on a non-loopback address without TLS. Loopback binds never need it. |
 | `--tls-cert <PATH>` | none | TLS certificate (PEM) for the HTTP transport. Requires `--tls-key` and a build with the `daemon-tls` feature. |
 | `--tls-key <PATH>` | none | TLS private key (PEM) for the HTTP transport. Requires `--tls-cert`. |

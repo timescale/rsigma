@@ -345,7 +345,7 @@ fn render_risks(manifest: &Manifest) -> String {
         "- `added_after` is preserved when HTTP `Date` clock skew has not been observed yet (`with_clock_skew_*`).\n",
     );
     out.push_str(
-        "- §3.1.3 mTLS mock TXS and client rustls configs pin the `ring` crypto provider so dual `ring`/`aws-lc-rs` linkage does not panic.\n",
+        "- §3.1.3 mTLS mock TXS and client rustls configs install the aws-lc-rs crypto provider before building a config.\n",
     );
     out.push_str(
         "- Suite execution follows registry/section order (not lexicographic `test_id`).\n",

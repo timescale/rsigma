@@ -35,12 +35,13 @@ pub enum OtlpProtocol {
 }
 
 /// Client TLS material for an OTLP sink. `Some(OtlpClientTls::default())`
-/// enables TLS and verifies the collector against the bundled webpki roots;
-/// fields add a custom CA, a client identity (mutual TLS), or an SNI override.
+/// enables TLS and verifies the collector against the operating system's root
+/// store; fields add a custom CA, a client identity (mutual TLS), or an SNI
+/// override.
 #[derive(Debug, Clone, Default)]
 pub struct OtlpClientTls {
     /// Custom CA bundle (PEM) to verify the collector against, instead of the
-    /// bundled public roots.
+    /// operating system's roots.
     pub ca_pem: Option<Vec<u8>>,
     /// Client certificate (PEM) for mutual TLS.
     pub client_cert_pem: Option<Vec<u8>>,
@@ -119,7 +120,7 @@ impl OtlpSink {
         tls: Option<OtlpClientTls>,
     ) -> Result<Self, RuntimeError> {
         if tls.is_some() {
-            install_crypto_provider();
+            crate::tls::ensure_crypto_provider();
         }
         let scheme = if tls.is_some() { "https" } else { "http" };
         let transport = match protocol {
@@ -461,16 +462,6 @@ async fn http_partial_success(mut response: reqwest::Response) -> Option<ExportL
         .partial_success
 }
 
-/// Pin the process-default rustls `CryptoProvider` to aws-lc-rs.
-///
-/// Both aws-lc-rs (via tonic) and ring (via reqwest) rustls providers are in
-/// the dependency tree, so rustls cannot auto-select a default and any TLS
-/// config build would panic. We pin aws-lc-rs to match the daemon's
-/// server-side TLS. First call wins; later calls are a no-op.
-fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 /// Connects OTLP/gRPC channels only to addresses the egress policy permits.
 #[derive(Clone)]
 struct EgressConnector {
@@ -540,7 +531,7 @@ fn build_http_client(
         |mut builder| {
             builder = builder.connect_timeout(CONNECT_TIMEOUT);
             if let Some(ca) = &ca {
-                builder = builder.add_root_certificate(ca.clone());
+                builder = builder.tls_certs_merge([ca.clone()]);
             }
             if let Some(identity) = &identity {
                 builder = builder.identity(identity.clone());
@@ -552,13 +543,13 @@ fn build_http_client(
     .map_err(io_error)
 }
 
-/// Build the OTLP/gRPC client TLS config: custom CA (or bundled webpki roots),
-/// optional client identity, optional SNI override.
+/// Build the OTLP/gRPC client TLS config: custom CA (or the operating
+/// system's root store), optional client identity, optional SNI override.
 fn grpc_tls_config(tls: &OtlpClientTls) -> tonic::transport::ClientTlsConfig {
     use tonic::transport::{Certificate, ClientTlsConfig, Identity};
     let mut config = match &tls.ca_pem {
         Some(ca) => ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)),
-        None => ClientTlsConfig::new().with_webpki_roots(),
+        None => ClientTlsConfig::new().with_native_roots(),
     };
     if let (Some(cert), Some(key)) = (&tls.client_cert_pem, &tls.client_key_pem) {
         config = config.identity(Identity::from_pem(cert, key));
@@ -1160,7 +1151,7 @@ mod tests {
     async fn grpc_export_over_tls_server_auth() {
         use tonic::transport::{Identity, ServerTlsConfig};
 
-        install_crypto_provider();
+        crate::tls::ensure_crypto_provider();
         let certs = mint_certs();
         let addr = free_port();
         let received = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -1195,7 +1186,7 @@ mod tests {
     async fn grpc_export_over_mutual_tls() {
         use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 
-        install_crypto_provider();
+        crate::tls::ensure_crypto_provider();
         let certs = mint_certs();
         let addr = free_port();
         let received = Arc::new(tokio::sync::Mutex::new(Vec::new()));

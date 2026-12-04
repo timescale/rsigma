@@ -197,6 +197,10 @@ pub(crate) struct GlobalPartial {
     /// `tsv` (maps to `--output-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
+    /// Key exchange policy for every outbound TLS connection: `prefer-pq`,
+    /// `require-pq`, or `cnsa2` (maps to `--tls-client-kx-policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_kx_policy: Option<String>,
     /// Let outputs a project file names replace existing files rsigma did
     /// not write. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +213,7 @@ impl Merge for GlobalPartial {
             log_format: over.log_format.or(self.log_format),
             color: over.color.or(self.color),
             output_format: over.output_format.or(self.output_format),
+            tls_client_kx_policy: over.tls_client_kx_policy.or(self.tls_client_kx_policy),
             allow_project_overwrite: over
                 .allow_project_overwrite
                 .or(self.allow_project_overwrite),
@@ -565,6 +570,10 @@ pub(crate) struct TlsPartial {
     pub client_ca: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
+    /// Key exchange policy for the listener: `prefer-pq`, `require-pq`, or
+    /// `cnsa2`. Default: prefer-pq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx_policy: Option<String>,
     /// Serve plaintext on a non-loopback TCP address. Applies to every build,
     /// with or without `daemon-tls`. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -582,6 +591,7 @@ impl Merge for TlsPartial {
             key: over.key.or(self.key),
             client_ca: over.client_ca.or(self.client_ca),
             min_version: over.min_version.or(self.min_version),
+            kx_policy: over.kx_policy.or(self.kx_policy),
             allow_plaintext: over.allow_plaintext.or(self.allow_plaintext),
             handshake_timeout: over.handshake_timeout.or(self.handshake_timeout),
         }

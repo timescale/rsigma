@@ -67,6 +67,7 @@ pub mod scope;
 pub mod selector;
 pub mod sources;
 pub mod tap;
+pub mod tls;
 
 pub use alert_pipeline::{
     AlertPipeline, AlertPipelineConfigError, AlertPipelineFile, AlertPipelineSnapshot,
