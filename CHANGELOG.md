@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### TLS prefers post-quantum key exchange everywhere, with policies to require it
+### TLS prefers post-quantum key exchange everywhere, with policies to require it (#878)
 
 Every TLS connection rsigma opens or accepts now uses rustls on aws-lc-rs, which offers hybrid ML-KEM (`X25519MLKEM768`) first on TLS 1.3. That covers the daemon API listener, the MCP HTTP listener, HTTP enrichers and sources, webhooks, OTLP/HTTP and OTLP/gRPC export, NATS, TAXII, the MCP daemon client, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL. The default policy still reaches classical peers.
 
