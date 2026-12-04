@@ -239,6 +239,133 @@ detection:
 }
 
 #[test]
+fn pipeline_map_cidr_widens_filters_and_selections() {
+    // The mapping widens every `|cidr` list that carries `192.168.0.0/16`,
+    // whether the list is a negated filter or a positive selection.
+    let pipeline_yaml = r#"
+name: client private ranges
+priority: 10
+transformations:
+  - id: client_private_ranges
+    type: map_cidr
+    mapping:
+      '192.168.0.0/16':
+        - '192.168.0.0/16'
+        - '208.118.0.0/16'
+        - '208.120.0.0/16'
+        - '208.140.0.0/14'
+        - '208.145.0.0/16'
+        - '209.0.0.0/16'
+      'fc00::/7': ['fc00::/7', '2001:db8::/32']
+"#;
+    let pipeline = parse_pipeline(pipeline_yaml).unwrap();
+
+    let rule_a_yaml = r#"
+title: External Remote SMB Logon from Public IP
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4624
+        LogonType: 3
+    filter_main_local_ranges:
+        IpAddress|cidr:
+            - '10.0.0.0/8'
+            - '172.16.0.0/12'
+            - '192.168.0.0/16'
+            - 'fc00::/7'
+    condition: selection and not 1 of filter_main_*
+level: high
+"#;
+    let rule_b_yaml = r#"
+title: Connection to an Internal Address
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        DestinationIp|cidr:
+            - '10.0.0.0/8'
+            - '172.16.0.0/12'
+            - '192.168.0.0/16'
+    condition: selection
+level: high
+"#;
+    let mut engine = Engine::new_with_pipeline(pipeline);
+    engine
+        .add_collection(&parse_sigma_yaml(rule_a_yaml).unwrap())
+        .unwrap();
+    engine
+        .add_collection(&parse_sigma_yaml(rule_b_yaml).unwrap())
+        .unwrap();
+
+    let fires = |title: &str, ev: serde_json::Value| {
+        engine
+            .evaluate(&JsonEvent::borrow(&ev))
+            .into_iter()
+            .any(|m| m.header.rule_title == title)
+    };
+    let rule_a = "External Remote SMB Logon from Public IP";
+    let rule_b = "Connection to an Internal Address";
+    let smb_event = |ip: &str| json!({"EventID": 4624, "LogonType": 3, "IpAddress": ip});
+    let connection_event = |ip: &str| json!({"DestinationIp": ip});
+
+    for ip in [
+        "192.168.1.5",
+        "209.0.12.1",
+        "208.141.0.1",
+        "10.1.2.3",
+        "fd00::1",
+        "2001:db8::5",
+    ] {
+        assert!(!fires(rule_a, smb_event(ip)), "{ip} should be filtered out");
+    }
+    for ip in ["8.8.8.8", "208.144.0.1", "2a00:1450::1"] {
+        assert!(fires(rule_a, smb_event(ip)), "{ip} should fire");
+    }
+
+    assert!(fires(rule_b, connection_event("209.0.12.1")));
+    assert!(!fires(rule_b, connection_event("8.8.8.8")));
+}
+
+#[test]
+fn pipeline_map_cidr_rejects_expanding_an_all_item() {
+    let pipeline_yaml = r#"
+name: client private ranges
+priority: 10
+transformations:
+  - id: client_private_ranges
+    type: map_cidr
+    mapping:
+      '192.168.0.0/16':
+        - '192.168.0.0/16'
+        - '209.0.0.0/16'
+"#;
+    let pipeline = parse_pipeline(pipeline_yaml).unwrap();
+
+    let rule_yaml = r#"
+title: Allow Listed Destination
+logsource:
+    product: windows
+    category: network_connection
+detection:
+    selection:
+        DestinationIp|cidr|all:
+            - '192.168.0.0/16'
+    condition: selection
+level: high
+"#;
+    let mut engine = Engine::new_with_pipeline(pipeline);
+    let error = engine
+        .add_collection(&parse_sigma_yaml(rule_yaml).unwrap())
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("Allow Listed Destination"), "{message}");
+    assert!(message.contains("cidr|all"), "{message}");
+}
+
+#[test]
 fn pipeline_add_condition_modifier_key_matches_then_maps() {
     // A negated `IpAddress|cidr` exclusion must apply the modifier to the
     // `IpAddress` field, and a later field mapping must rename that field.
