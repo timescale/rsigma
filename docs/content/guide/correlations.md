@@ -62,9 +62,9 @@ Each type computes one number per group and window, the `aggregated_value` in th
 | `temporal` | Number of distinct referenced rules that matched. Fires when all of them did, unless `condition` says otherwise. | no | Several techniques from one host in a short span |
 | `temporal_ordered` | Same as `temporal`, but the rules must match in the order listed in `rules`. | no | Attack chains: access, then escalation, then exfiltration |
 
-The four numeric types read `field` as a number. Integers, floats, and numeric strings such as `"4096"` count; any other value is skipped. They take a single field; a list of fields is rejected when the rules load. NaN and infinity are skipped too, including text such as `"NaN"`, `"inf"`, or `"1e999"` and a chained child's group-key value, so one such value cannot decide a window's sum or average. {{ added "unreleased" }}
+The four numeric types read `field` as a number. Integers, floats, and numeric strings such as `"4096"` count; any other value is skipped. They take a single field; a list of fields is rejected when the rules load. NaN and infinity are skipped too, including text such as `"NaN"`, `"inf"`, or `"1e999"` and a chained child's group-key value, so one such value cannot decide a window's sum or average. {{ added "0.29.0" }}
 
-A window that no event has added a value to never fires, whatever the condition. An event that matches a referenced rule but lacks `field`, or carries a non-numeric value for a numeric type, adds nothing, so a correlation with only an upper bound such as `lt: 3` fires once at least one event in the window carried the field, not on events that never had it. {{ added "unreleased" }}
+A window that no event has added a value to never fires, whatever the condition. An event that matches a referenced rule but lacks `field`, or carries a non-numeric value for a numeric type, adds nothing, so a correlation with only an upper bound such as `lt: 3` fires once at least one event in the window carried the field, not on events that never had it. {{ added "0.29.0" }}
 
 ### Counting distinct values
 
@@ -136,7 +136,7 @@ correlation:
     condition: recon_whoami and (exfil_http or exfil_dns)
 ```
 
-A string condition may use `not`. Negating a rule reference means the correlation fires when that rule did *not* match in the window; the engine evaluates it at a deadline instead of the moment the positive rule matches. `correlation.rules` may be omitted for a string condition, in which case the references are taken from the condition in order of first appearance. Every name in the condition must appear in `rules:`; a missing name is a parse error, and a listed rule the condition never uses is a lint warning. {{ added "unreleased" }}
+A string condition may use `not`. Negating a rule reference means the correlation fires when that rule did *not* match in the window; the engine evaluates it at a deadline instead of the moment the positive rule matches. `correlation.rules` may be omitted for a string condition, in which case the references are taken from the condition in order of first appearance. Every name in the condition must appear in `rules:`; a missing name is a parse error, and a listed rule the condition never uses is a lint warning. {{ added "0.29.0" }}
 
 ### Missing events and silent entities
 
@@ -188,9 +188,9 @@ An absence result carries an `absence` object with the missing rule references, 
 }
 ```
 
-Pending obligations and armed deadmen keep their deadlines across a state restore and a rule reload, however long the `timespan`; only one opened by a hit further ahead of the wall clock than `max_future_skew` is dropped. {{ added "unreleased" }}
+Pending obligations and armed deadmen keep their deadlines across a state restore and a rule reload, however long the `timespan`; only one opened by a hit further ahead of the wall clock than `max_future_skew` is dropped. {{ added "0.29.0" }}
 
-A negated hit that arrives after the obligation fired cannot retract the alert. The daemon counts such late hits in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. {{ added "unreleased" }}
+A negated hit that arrives after the obligation fired cannot retract the alert. The daemon counts such late hits in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. {{ added "0.29.0" }}
 
 ## Aliases
 
@@ -218,7 +218,7 @@ correlation:
 
 Correlation windows use the time recorded in each event, so a delayed or replayed event lands where it happened. The engine reads the timestamp from the first of `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, and `eventTime` that is present. Put your own field first with `--timestamp-field` or the `rsigma.timestamp_field` custom attribute. When an event has no parseable timestamp, the daemon uses the wall clock by default; pass `--timestamp-fallback skip` when replaying historical data so those events stay out of correlation state. [Input Formats](input-formats.md) lists the timestamp formats the engine recognizes.
 
-An event cannot have happened in the future, so a timestamp ahead of the wall clock is clock skew or bad data. A timestamp more than `--max-future-skew` ahead (default `5m`) keeps the event out of correlation state, while detections still fire; the daemon counts it in `rsigma_correlation_future_events_skipped_total`. A smaller lead is clamped to the wall clock. This keeps one bad timestamp from holding a window, session, or suppression open. {{ added "unreleased" }}
+An event cannot have happened in the future, so a timestamp ahead of the wall clock is clock skew or bad data. A timestamp more than `--max-future-skew` ahead (default `5m`) keeps the event out of correlation state, while detections still fire; the daemon counts it in `rsigma_correlation_future_events_skipped_total`. A smaller lead is clamped to the wall clock. This keeps one bad timestamp from holding a window, session, or suppression open. {{ added "0.29.0" }}
 
 By default the window slides: each match is compared against the matches within `timespan` before it, so two events correlate whenever they are close enough together, regardless of clock boundaries. RSigma also offers `tumbling` windows (fixed, boundary-aligned buckets) and `session` windows (open while matches keep arriving within a `gap`, capped at `timespan`), set with `rsigma.window` and `rsigma.gap`:
 
@@ -237,7 +237,7 @@ rsigma.window: session
 rsigma.gap: 10m
 ```
 
-The two attributes can sit at the top level, as here, or inside the `custom_attributes:` block, which wins when both appear. {{ added "unreleased" }} `correlation.window` and `correlation.gap` are accepted as aliases. Because the window is a custom attribute, a pipeline's `set_custom_attribute` or a [ruleset overlay](rulesets.md#overlays) can change it without editing the rule file. When such an override switches a session window to `sliding` or `tumbling`, the rule's gap is dropped. Switching to `session` needs a gap, so set `rsigma.gap` alongside `rsigma.window` unless the rule already has one.
+The two attributes can sit at the top level, as here, or inside the `custom_attributes:` block, which wins when both appear. {{ added "0.29.0" }} `correlation.window` and `correlation.gap` are accepted as aliases. Because the window is a custom attribute, a pipeline's `set_custom_attribute` or a [ruleset overlay](rulesets.md#overlays) can change it without editing the rule file. When such an override switches a session window to `sliding` or `tumbling`, the rule's gap is dropped. Switching to `session` needs a gap, so set `rsigma.gap` alongside `rsigma.window` unless the rule already has one.
 
 Window modes are an RSigma extension. A [proposal to add them to the Sigma specification](https://github.com/SigmaHQ/sigma-specification/issues/214) was declined because the specification deliberately leaves the windowing strategy to each backend, so rules that use them are not portable to other Sigma tools. [Streaming Detection](streaming-detection.md#window-modes) describes each mode's semantics and out-of-order handling. For conversion, the PostgreSQL backend renders each mode and also lets you pick the strategy per conversion with `-O correlation_method=`, following pySigma's model (see [Rule Conversion](rule-conversion.md#correlation-window-modes)).
 
@@ -281,9 +281,9 @@ correlation:
 
 Here `brute_burst` is the `name` of the first correlation. Only the top of a chain produces output; the correlations below it update its state silently unless a referencing correlation has `generate: true` or `--emit-detections` is on. Chains can be up to ten levels deep, and cycles are rejected when the rules load. A parent in `full` or `refs` event mode carries the events its children kept when they fired.
 
-A child passes on only its own group key, so a parent can read only the child's `group-by` fields. Each of the parent's `group-by` fields, read through the parent's [aliases](#aliases) for that child, must be in the child's `group-by`. {{ added "unreleased" }}
+A child passes on only its own group key, so a parent can read only the child's `group-by` fields. Each of the parent's `group-by` fields, read through the parent's [aliases](#aliases) for that child, must be in the child's `group-by`. {{ added "0.29.0" }}
 
-A value-aggregating parent (`value_count`, `value_sum`, `value_avg`, `value_percentile`, or `value_median`) takes the value of its `field` from each firing of the child, so `field` must be in the child's `group-by` too. `value_count` counts the distinct values the child's firings carry, and the numeric types aggregate one number per firing. This one fires when bursts of failed logins against one user come from three different source addresses within an hour: {{ added "unreleased" }}
+A value-aggregating parent (`value_count`, `value_sum`, `value_avg`, `value_percentile`, or `value_median`) takes the value of its `field` from each firing of the child, so `field` must be in the child's `group-by` too. `value_count` counts the distinct values the child's firings carry, and the numeric types aggregate one number per firing. This one fires when bursts of failed logins against one user come from three different source addresses within an hour: {{ added "0.29.0" }}
 
 ```yaml
 title: Brute force burst per source
@@ -312,13 +312,13 @@ correlation:
         gte: 3
 ```
 
-A parent that needs a field its child does not group by is rejected when the rules load, and [`rule lint`](../reference/lint-rules.md) reports it as `chained_correlation_field_missing`, so the mismatch shows up before the rules are deployed. {{ added "unreleased" }}
+A parent that needs a field its child does not group by is rejected when the rules load, and [`rule lint`](../reference/lint-rules.md) reports it as `chained_correlation_field_missing`, so the mismatch shows up before the rules are deployed. {{ added "0.29.0" }}
 
 ## After a correlation fires
 
 By default a correlation keeps its window after firing, so the next qualifying match fires again. Two settings change that:
 
-- Suppression drops repeat alerts for the same correlation and group key for the given duration. Set it with `--suppress 5m`, or with `rsigma.suppress: 5m` on the rule. The duration is measured on the group's newest event time, so a late event cannot shorten it. {{ added "unreleased" }} For an absence result, suppression is measured on the deadline.
+- Suppression drops repeat alerts for the same correlation and group key for the given duration. Set it with `--suppress 5m`, or with `rsigma.suppress: 5m` on the rule. The duration is measured on the group's newest event time, so a late event cannot shorten it. {{ added "0.29.0" }} For an absence result, suppression is measured on the deadline.
 - Reset clears the group's window when the correlation fires, so the count starts again from zero. Set it with `--action reset`, or with `rsigma.action: reset` on the rule. The default action is `alert`. For an absence correlation, `alert` keeps the group's other pending obligations and `reset` clears the group's positive hits, latest negated hits, and every pending obligation after emitting.
 
 The flags apply to every correlation, and a value on the rule overrides the flag for that rule.
@@ -343,13 +343,13 @@ custom_attributes:
 
 Correlation state is a window per correlation and group key. In `engine eval` it lives in memory for the length of the run. The daemon keeps it across restarts when you pass `--state-db`, which snapshots state to SQLite periodically and on shutdown (see [State persistence](streaming-detection.md#state-persistence)).
 
-Memory grows with the number of distinct group keys and with window length. `--max-state-entries` (default 100,000) caps the total number of groups across all correlations and evicts the stalest when reached; absence groups with a pending deadline do not count toward it. {{ added "unreleased" }} `--max-group-entries` or `rsigma.max_group_entries` caps how much a single group retains (default 10,000, raised for an `event_count` or `value_count` condition with a larger threshold). Absence correlations have their own caps: `--max-absence-entries` (default 100,000) bounds the number of absence groups with a pending obligation or an armed deadman, and a hit that would make a group pending at the cap is refused instead of evicting a pending deadline that fires sooner. It must not be larger than `--max-state-entries`; left at its default, it follows a lower `--max-state-entries`. {{ added "unreleased" }} Pending obligations per group default to 1,000 when neither `--max-group-entries` nor `rsigma.max_group_entries` is set. {{ added "unreleased" }} [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) covers sizing.
+Memory grows with the number of distinct group keys and with window length. `--max-state-entries` (default 100,000) caps the total number of groups across all correlations and evicts the stalest when reached; absence groups with a pending deadline do not count toward it. {{ added "0.29.0" }} `--max-group-entries` or `rsigma.max_group_entries` caps how much a single group retains (default 10,000, raised for an `event_count` or `value_count` condition with a larger threshold). Absence correlations have their own caps: `--max-absence-entries` (default 100,000) bounds the number of absence groups with a pending obligation or an armed deadman, and a hit that would make a group pending at the cap is refused instead of evicting a pending deadline that fires sooner. It must not be larger than `--max-state-entries`; left at its default, it follows a lower `--max-state-entries`. {{ added "0.29.0" }} Pending obligations per group default to 1,000 when neither `--max-group-entries` nor `rsigma.max_group_entries` is set. {{ added "0.29.0" }} [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) covers sizing.
 
 When several daemons share a NATS consumer group, each replica keeps its own state, so the events of one group key must reach the same replica to correlate. See [consumer groups](nats-streaming.md#consumer-groups).
 
 ## Testing and debugging correlations
 
-- Pipe a file of events through `rsigma engine eval -r rules/` to check that a correlation fires. If it does not, add `--dump-correlation-state` to print each group's current value, threshold, and window entries at the end of the run. An absence correlation fires at the end of the input when its deadline is reached, and the dump prints after that finalization. {{ added "unreleased" }}
+- Pipe a file of events through `rsigma engine eval -r rules/` to check that a correlation fires. If it does not, add `--dump-correlation-state` to print each group's current value, threshold, and window entries at the end of the run. An absence correlation fires at the end of the input when its deadline is reached, and the dump prints after that finalization. {{ added "0.29.0" }}
 - Attach timestamped example events to the rule with `rsigma.exemplars` and run [`rule test`](../cli/rule/test.md). Correlation exemplars use an `events` list with relative `offset`s; see [Custom Attributes](../reference/custom-attributes.md). An absence exemplar fires at the end of the listed events when the missing rule never arrived.
 - [`rule backtest`](../cli/rule/backtest.md) resets correlation state for each corpus file, so keep the events of one incident in one file.
 - [`rule lint`](linting-rules.md) checks correlation structure, such as a value type without `field`, a non-numeric threshold, a session window without `gap`, or a chained correlation that needs a field its child does not group by. The [lint rule reference](../reference/lint-rules.md#correlation-rules-25) lists every check.

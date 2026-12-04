@@ -62,19 +62,19 @@ Keys that are unknown, or that do not apply to the entry's `type:`, are rejected
 
 ## Concurrency and slow upstreams
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
-The daemon enriches detections in their own tasks, so a slow or dead upstream holds up neither the alert pipeline's timers nor the detections behind it. The enricher chain of one detection still runs in order. Each batch of detections reaches the sinks, and its source events are acknowledged, as soon as its own enrichment finishes, so a detection that needs only a fast enricher is not delivered after detections that wait on a slow one; the detections of one event keep their order. Set `ordered_delivery: true` when a sink needs batches in arrival order; each batch then waits for the batches before it, and a slow enricher delays the batches behind it. {{ added "unreleased" }}
+The daemon enriches detections in their own tasks, so a slow or dead upstream holds up neither the alert pipeline's timers nor the detections behind it. The enricher chain of one detection still runs in order. Each batch of detections reaches the sinks, and its source events are acknowledged, as soon as its own enrichment finishes, so a detection that needs only a fast enricher is not delivered after detections that wait on a slow one; the detections of one event keep their order. Set `ordered_delivery: true` when a sink needs batches in arrival order; each batch then waits for the batches before it, and a slow enricher delays the batches behind it. {{ added "0.29.0" }}
 
-At most `max_concurrent_enrichments` calls to enrichers that wait on something outside the daemon (`http`, `dns`, `command`, and bespoke types) run at once, and one such enricher may hold at most `max_concurrent_per_enricher` of them, by default `max_concurrent_enrichments` divided among those enrichers. A call waits at most `queue_timeout` for a free slot (by default the enricher's `timeout`); once it has a slot, the call itself gets the full `timeout`. `template`, `lookup`, `stix`, and `mmdb` read memory and run without waiting. {{ added "unreleased" }}
+At most `max_concurrent_enrichments` calls to enrichers that wait on something outside the daemon (`http`, `dns`, `command`, and bespoke types) run at once, and one such enricher may hold at most `max_concurrent_per_enricher` of them, by default `max_concurrent_enrichments` divided among those enrichers. A call waits at most `queue_timeout` for a free slot (by default the enricher's `timeout`); once it has a slot, the call itself gets the full `timeout`. `template`, `lookup`, `stix`, and `mmdb` read memory and run without waiting. {{ added "0.29.0" }}
 
-Each `http`, `dns`, `command`, and bespoke enricher has a circuit breaker that does not depend on the request. So an upstream that stops answering costs a few timeouts, even when every detection asks for a different name, as with random subdomains passed to a `dns` enricher, and the detections behind it are delivered without waiting. `failures: 0` turns the breakers off. `rsigma_enrichment_circuit_open` shows which breakers are open. {{ added "unreleased" }}
+Each `http`, `dns`, `command`, and bespoke enricher has a circuit breaker that does not depend on the request. So an upstream that stops answering costs a few timeouts, even when every detection asks for a different name, as with random subdomains passed to a `dns` enricher, and the detections behind it are delivered without waiting. `failures: 0` turns the breakers off. `rsigma_enrichment_circuit_open` shows which breakers are open. {{ added "0.29.0" }}
 
 ### Call health and the breaker window
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
-The breaker judges the upstream, not the requests, so it sorts each finished call into one of four health classes and counts only the first two, upstream failures and slow calls, against the upstream. The other two are request failures and healthy calls (any other success). An event chooses what an enricher asks for, so outcomes that follow from the request do not count, and which outcomes those are depends on the enricher type: {{ added "unreleased" }}
+The breaker judges the upstream, not the requests, so it sorts each finished call into one of four health classes and counts only the first two, upstream failures and slow calls, against the upstream. The other two are request failures and healthy calls (any other success). An event chooses what an enricher asks for, so outcomes that follow from the request do not count, and which outcomes those are depends on the enricher type: {{ added "0.29.0" }}
 
 | Enricher | Upstream failure | Slow | Request failure |
 |---|---|---|---|
@@ -83,24 +83,24 @@ The breaker judges the upstream, not the requests, so it sorts each finished cal
 | `command` | A program that is missing or may not be run, a command that cannot be started for another reason, a command killed by a signal | Never | A non-zero exit, a timeout, a slow run, a rendered argument or environment value with a NUL byte or more than 128 KiB of rendered argv and environment in all (not started), an argv the system refuses as invalid or too long |
 | Bespoke | A timeout or an `EnrichErrorKind::Fetch` failure | A success that took more than half the `timeout` | Any other failure |
 
-For every type, a key or header that renders empty or invalid, a parse or extract error, and a miss are request failures. A recursive resolver's answer, and how long it takes, depend on whoever runs the queried zone, which an event can pick; so a resolver that drops queries rather than refusing them shows up as timeouts and does not open a `dns` breaker. {{ added "unreleased" }}
+For every type, a key or header that renders empty or invalid, a parse or extract error, and a miss are request failures. A recursive resolver's answer, and how long it takes, depend on whoever runs the queried zone, which an event can pick; so a resolver that drops queries rather than refusing them shows up as timeouts and does not open a `dns` breaker. {{ added "0.29.0" }}
 
 The breaker remembers the last 100 calls made within `circuit_breaker.window`. It opens when that window holds at least 20 calls, at least `circuit_breaker.failures` of them (10 by default) are upstream failures or slow, and at least half of them are. A burst of detections built to fail on their own (unknown hashes that answer 404, names that do not exist, arguments a command rejects) therefore never opens it, and neither does a minority of slow or failing calls. Calls that wait out `queue_timeout` without a slot, rather than reaching the upstream, do not count. Give each enricher a `timeout` of at least twice its upstream's normal latency, so an ordinary answer is not counted as slow.
 
-Once open, the breaker skips every call of that enricher for `circuit_breaker.cooldown` (30 seconds by default). An `http` or `dns` enricher still answers a detection whose request it holds a fresh success for in its response cache (`cache_ttl`): the cached value, with `extract` and `default` applied, is injected as a success without a call. Then one call goes through as a probe: an upstream failure or a slow success keeps the breaker open for another cooldown, and any other outcome closes it and clears the window. A `dns` enricher does not use a detection's query as the probe. It asks the resolver for the root zone's `NS` records instead: an answer closes the breaker and the detection's query goes ahead, and anything else keeps the breaker open for another cooldown and skips the detection. {{ added "unreleased" }}
+Once open, the breaker skips every call of that enricher for `circuit_breaker.cooldown` (30 seconds by default). An `http` or `dns` enricher still answers a detection whose request it holds a fresh success for in its response cache (`cache_ttl`): the cached value, with `extract` and `default` applied, is injected as a success without a call. Then one call goes through as a probe: an upstream failure or a slow success keeps the breaker open for another cooldown, and any other outcome closes it and clears the window. A `dns` enricher does not use a detection's query as the probe. It asks the resolver for the root zone's `NS` records instead: an answer closes the breaker and the detection's query goes ahead, and anything else keeps the breaker open for another cooldown and skips the detection. {{ added "0.29.0" }}
 
 ### Skipped and shed detections
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
-An enricher that was not called says so in the detection instead of applying its `on_error` policy, so a detection that is not enriched because of the upstream's state, or the daemon's load, is never mistaken for one whose lookup failed, and is not dropped by `on_error: drop`. Its `inject_field` stays absent, and the detection's top-level `enrichment_status` object maps the enricher's `id` to: {{ added "unreleased" }}
+An enricher that was not called says so in the detection instead of applying its `on_error` policy, so a detection that is not enriched because of the upstream's state, or the daemon's load, is never mistaken for one whose lookup failed, and is not dropped by `on_error: drop`. Its `inject_field` stays absent, and the detection's top-level `enrichment_status` object maps the enricher's `id` to: {{ added "0.29.0" }}
 
 - `"skipped"` when the enricher's circuit breaker was open and its response cache held no fresh success for the request. With `circuit_breaker.on_breaker_open: drop`, such a detection is dropped instead; the default, `deliver`, delivers it.
 - `"shed"` when the call got no free slot within `queue_timeout`, or when the daemon could not start enriching the detection in time (below). A shed detection is always delivered.
 
-For example, a detection whose `owner` enricher was skipped carries `"enrichment_status": {"owner": "skipped"}` and no `enrichments.owner`, so a selector on `enrichment.owner` resolves to nothing, as it does when the enricher does not apply, and the status is never read as an enriched value. `enrichment_status` is left out when every enricher that applies was called. {{ added "unreleased" }}
+For example, a detection whose `owner` enricher was skipped carries `"enrichment_status": {"owner": "skipped"}` and no `enrichments.owner`, so a selector on `enrichment.owner` resolves to nothing, as it does when the enricher does not apply, and the status is never read as an enriched value. `enrichment_status` is left out when every enricher that applies was called. {{ added "0.29.0" }}
 
-A dedup, `group_by`, or risk-object selector that reads the field of a skipped or shed enricher never folds that detection into another one; see [Alert and incident identity](alert-pipeline.md#alert-and-incident-identity). {{ added "unreleased" }}
+A dedup, `group_by`, or risk-object selector that reads the field of a skipped or shed enricher never folds that detection into another one; see [Alert and incident identity](alert-pipeline.md#alert-and-incident-identity). {{ added "0.29.0" }}
 
 The rest of the enricher chain still runs on a skipped or shed detection. Both outcomes count in `rsigma_enrichment_total` with `status="skipped"` or `status="shed"`, and shed calls also in `rsigma_enrichment_shed_total`.
 
@@ -112,7 +112,7 @@ For `http`, `dns`, and `command` entries, each distinct request (the rendered UR
 
 {{ added "0.28.0" }}
 
-A miss is a lookup that ran and found no data for its key: a `lookup` source cache miss or an extract that matched nothing, a `stix` query with no objects or an extract that returned `null`, an `mmdb` address with no record or an empty projection, a `dns` NXDOMAIN or NODATA answer, and an `http` response whose status is listed in `miss_status`. An `http` result that is `null` after the optional `extract` is not a miss: it injects `default` when one is configured, and `null` otherwise. Everything else that stops an enricher (a timeout, a non-2xx status that is not listed, an invalid key, a store or resolver error, an extract evaluation error) is a failure. `template` and `command` have no misses. An enricher skipped by its open circuit breaker, or shed for want of a free slot, is neither a miss nor a failure; see [Skipped and shed detections](#skipped-and-shed-detections). {{ added "unreleased" }}
+A miss is a lookup that ran and found no data for its key: a `lookup` source cache miss or an extract that matched nothing, a `stix` query with no objects or an extract that returned `null`, an `mmdb` address with no record or an empty projection, a `dns` NXDOMAIN or NODATA answer, and an `http` response whose status is listed in `miss_status`. An `http` result that is `null` after the optional `extract` is not a miss: it injects `default` when one is configured, and `null` otherwise. Everything else that stops an enricher (a timeout, a non-2xx status that is not listed, an invalid key, a store or resolver error, an extract evaluation error) is a failure. `template` and `command` have no misses. An enricher skipped by its open circuit breaker, or shed for want of a free slot, is neither a miss nor a failure; see [Skipped and shed detections](#skipped-and-shed-detections). {{ added "0.29.0" }}
 
 Three keys decide what a miss does:
 
@@ -188,9 +188,9 @@ Detection variables (`${detection.*}`):
 | `${detection.rule.title}`/`.id`/`.level` | Rule metadata from `RuleHeader` |
 | `${detection.tags}` | Comma-joined `tags` |
 | `${detection.fields.<name>}` | The matched value of `<name>` from `matched_fields`; when the rule did not match on `<name>`, the value of `<name>` in the event {{ added "0.28.0" }} |
-| `${detection.event.<path>}` | A field of the original event, looked up the way rules look it up: a literal dotted key first, then the nested path, following arrays and `name[N]` indices {{ added "unreleased" }} |
+| `${detection.event.<path>}` | A field of the original event, looked up the way rules look it up: a literal dotted key first, then the nested path, following arrays and `name[N]` indices {{ added "0.29.0" }} |
 
-`${detection.fields.<name>}` reads a matched field first, even when its value is null or empty. When no matched field has that name, it reads `<name>` from the event the way a rule reads it: the whole name as a top-level key first, then as a nested path (`process.parent.name`, `addresses[0]`). When that finds nothing, a numeric segment indexes an array (`addresses.0`), the form templates accepted before. If neither exists, it renders empty. A path that crosses an array of objects (`hosts.name`) renders the JSON array of every element's value, as the rule sees it. {{ added "unreleased" }} A rule therefore does not have to select on `SourceIp` for an enricher keyed on `${detection.fields.SourceIp}` to see it. {{ added "0.28.0" }}
+`${detection.fields.<name>}` reads a matched field first, even when its value is null or empty. When no matched field has that name, it reads `<name>` from the event the way a rule reads it: the whole name as a top-level key first, then as a nested path (`process.parent.name`, `addresses[0]`). When that finds nothing, a numeric segment indexes an array (`addresses.0`), the form templates accepted before. If neither exists, it renders empty. A path that crosses an array of objects (`hosts.name`) renders the JSON array of every element's value, as the rule sees it. {{ added "0.29.0" }} A rule therefore does not have to select on `SourceIp` for an enricher keyed on `${detection.fields.SourceIp}` to see it. {{ added "0.28.0" }}
 
 The daemon retains each detection's event automatically whenever a loaded enricher reads `${detection.fields.*}` or `${detection.event.*}`, so these templates resolve without `--include-event`. Without `--include-event` or capture, the event is stripped right after enrichment, before the risk layer, the alert pipeline, and the sinks; with capture on, it is stripped after capture admission as before. A rule that sets `rsigma.include_event: "true"` keeps its event either way, and `--include-event` delivers every event. Retention follows enricher reloads: it turns on when a reloaded file starts reading the event and off when it stops. Only the fields each type renders count: the `template` text, `lookup` and `stix` `extract`, `stix_id`, `text_search`, the `http` `url`, `body`, and header values, `command` arguments and `env` values, and the `mmdb` and `dns` `key`. The `http` and `dns` `extract`, which are not templates, do not turn it on. The MCP server's `evaluate_events` tool retains and strips events the same way for the enrichers passed to it. {{ added "0.28.0" }}
 
@@ -212,7 +212,7 @@ For enrichers that conceptually apply to both kinds (identity lookups, runbook U
 
 ## Event values in extract expressions
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 A `lookup` or `stix` `extract` can reference `${detection.*}` and `${correlation.*}` values. A value is never pasted into the expression text. It reaches the program as a string, so a value with quotes, backslashes, operators, newlines, or another language's syntax matches only itself and cannot change what the expression does.
 
@@ -224,7 +224,7 @@ Every value is a string, numbers and `true` included. A reference right after a 
 
 An expression that quoted its references, like every example on this page, behaves as before. One that relied on a value being pasted in as code now sees a string. An array index or a numeric comparison needs a conversion, for example `.[${detection.fields.Index} | tonumber]` or `select(.port == (${detection.fields.Port} | tonumber))` in jq and `int(${detection.fields.Port})` in CEL. A value that should select a field by name uses brackets: `.[${detection.fields.Name}]` in jq, `data[${detection.fields.Name}]` in CEL, and `$['${detection.fields.Name}']` in JSONPath.
 
-The expression is compiled once, when the enricher is built, and one that does not compile fails at load instead of on every detection. Each evaluation runs off the async runtime and stops at the enricher `timeout`, after 10,000 results, after 1 MiB of result, or after 1,000,000 jq generator steps (`range`, `repeat`, `recurse`, `while`, `until`, and the filters built on them). Each of these is an extract error and applies `on_error`. jq's `env`, `$ENV`, `halt`, `halt_error`, and `stderr` are not available, and a jq definition that calls itself fails at load. A JSONPath expression nested more than 8 levels deep in brackets and parentheses, outside string literals, fails at load; event values are written into string literals, so they never add levels. {{ added "unreleased" }} The same evaluation rules apply to the `http` and `dns` `extract`, which do not read references.
+The expression is compiled once, when the enricher is built, and one that does not compile fails at load instead of on every detection. Each evaluation runs off the async runtime and stops at the enricher `timeout`, after 10,000 results, after 1 MiB of result, or after 1,000,000 jq generator steps (`range`, `repeat`, `recurse`, `while`, `until`, and the filters built on them). Each of these is an extract error and applies `on_error`. jq's `env`, `$ENV`, `halt`, `halt_error`, and `stderr` are not available, and a jq definition that calls itself fails at load. A JSONPath expression nested more than 8 levels deep in brackets and parentheses, outside string literals, fails at load; event values are written into string literals, so they never add levels. {{ added "0.29.0" }} The same evaluation rules apply to the `http` and `dns` `extract`, which do not read references.
 
 ## Scope filtering
 
@@ -276,7 +276,7 @@ The decision matrix:
 - **Cache hit + extract matches** → inject the extracted value
 - **Cache hit + no extract match** → if `default` is configured, inject it; otherwise apply `on_miss`, or `on_error` when `on_miss` is absent {{ added "0.28.0" }}
 - **Cache miss** → if `default` is configured, inject it; otherwise apply `on_miss`, or `on_error` when `on_miss` is absent {{ added "0.28.0" }}
-- **Extract evaluation error** (a type mismatch, or an evaluation limit; see [Event values in extract expressions](#event-values-in-extract-expressions)) → always applies `on_error`, even with `default` set. An expression that does not compile fails at load. {{ added "unreleased" }}
+- **Extract evaluation error** (a type mismatch, or an evaluation limit; see [Event values in extract expressions](#event-values-in-extract-expressions)) → always applies `on_error`, even with `default` set. An expression that does not compile fails at load. {{ added "0.29.0" }}
 
 Writing `default: null` injects `null` on a miss; omitting `default` leaves the miss to `on_miss` or `on_error`. See [Misses and errors](#misses-and-errors). {{ added "0.28.0" }}
 
@@ -286,7 +286,7 @@ Writing `default: null` injects `null` on a miss; omitting `default` leaves the 
 
 {{ added "0.23.0" }}
 
-Query a local [`FsStore`](../library/rstix.md#rstix-graph-marking-store) opened by the daemon via `--stix-store <dir>` (same on-disk layout as [`taxii sync`](../cli/taxii/sync.md) and [`taxii store`](../cli/taxii/store.md)). Requires the `stix-enrich` feature (included in prebuilt `--all-features` binaries). Zero-network-cost for anything already imported into the store. Each matched object is injected as it was imported, with its custom (`x_*`) and extension properties. {{ added "unreleased" }}
+Query a local [`FsStore`](../library/rstix.md#rstix-graph-marking-store) opened by the daemon via `--stix-store <dir>` (same on-disk layout as [`taxii sync`](../cli/taxii/sync.md) and [`taxii store`](../cli/taxii/store.md)). Requires the `stix-enrich` feature (included in prebuilt `--all-features` binaries). Zero-network-cost for anything already imported into the store. Each matched object is injected as it was imported, with its custom (`x_*`) and extension properties. {{ added "0.29.0" }}
 
 ```yaml
 - id: hash_intel
@@ -312,11 +312,11 @@ Query modes (at least one required):
 
 Optional `type_filter` restricts to known STIX 2.1 type names (`indicator`, `attack-pattern`, …). Custom `x_*` MITRE types are matched via `text_search` without a filter. `max_results` defaults to `1`. On a miss (no objects, or an extract that returns `null`), `default` is injected when configured; otherwise `on_miss` applies, or `on_error` when `on_miss` is absent (same contract as `lookup`). {{ added "0.28.0" }}
 
-A `text_search` term that renders shorter than three characters, not counting leading and trailing whitespace, fails the lookup as an error (and `on_error` applies) instead of matching most of the store. {{ added "unreleased" }}
+A `text_search` term that renders shorter than three characters, not counting leading and trailing whitespace, fails the lookup as an error (and `on_error` applies) instead of matching most of the store. {{ added "0.29.0" }}
 
-A `text_search` term, or a term derived from an `attack.t*` tag, longer than 1,024 bytes fails the lookup the same way before the store is queried. A store query that compares more than about 640 MB of indexed text (`MAX_QUERY_STEPS` in [rstix](../library/rstix.md#rstix-graph-marking-store)) fails as an error too, and frees its query slot and the store when it does. {{ added "unreleased" }}
+A `text_search` term, or a term derived from an `attack.t*` tag, longer than 1,024 bytes fails the lookup the same way before the store is queried. A store query that compares more than about 640 MB of indexed text (`MAX_QUERY_STEPS` in [rstix](../library/rstix.md#rstix-graph-marking-store)) fails as an error too, and frees its query slot and the store when it does. {{ added "0.29.0" }}
 
-`text_match` sets how the `text_search` or `attack_technique` term is compared with the store's indexed text (each object's type, id, names, labels, descriptions, patterns, SCO values, and external references, lowercased). It applies only with `text_search` or `attack_technique`. {{ added "unreleased" }}
+`text_match` sets how the `text_search` or `attack_technique` term is compared with the store's indexed text (each object's type, id, names, labels, descriptions, patterns, SCO values, and external references, lowercased). It applies only with `text_search` or `attack_technique`. {{ added "0.29.0" }}
 
 | `text_match` | Matches when the term |
 |--------------|-----------------------|
@@ -334,7 +334,7 @@ A `text_search` term, or a term derived from an `attack.t*` tag, longer than 1,0
   type_filter: [indicator]
 ```
 
-Store queries run on the blocking thread pool under the enricher `timeout`, so a slow query times out without stalling the daemon, and only the returned page of objects is copied out of the store. {{ added "unreleased" }}
+Store queries run on the blocking thread pool under the enricher `timeout`, so a slow query times out without stalling the daemon, and only the returned page of objects is copied out of the store. {{ added "0.29.0" }}
 
 Operational loop:
 
@@ -509,7 +509,7 @@ Operational metrics for this primitive:
 
 Per-result `reqwest` request with template-expanded URL, headers, and optional body. Parses the response as JSON, optionally sliced by an `extract` expression. The optional response cache is keyed on the method, the rendered URL, the body, and the rendered headers, with a configurable TTL; mandatory in practice for any rate-limited API. Because the rendered headers are part of the key, a header that carries `${detection.tenant}` or an event field never shares a cached response with another value.
 
-The cache holds at most `cache_max_entries` responses (default 10,000) and `cache_max_bytes` bytes of response bodies (default 64 MiB), and drops the least recently used entry past either bound. A response larger than a sixteenth of `cache_max_bytes` is not cached. Expired entries go as new ones arrive, whether or not anything asks for them again, so a stream of requests built from distinct event values never holds more than the bounds. The same bounds apply to the `miss_status` cache. {{ added "unreleased" }}
+The cache holds at most `cache_max_entries` responses (default 10,000) and `cache_max_bytes` bytes of response bodies (default 64 MiB), and drops the least recently used entry past either bound. A response larger than a sixteenth of `cache_max_bytes` is not cached. Expired entries go as new ones arrive, whether or not anything asks for them again, so a stream of requests built from distinct event values never holds more than the bounds. The same bounds apply to the `miss_status` cache. {{ added "0.29.0" }}
 
 ```yaml
 - id: hash_virustotal
@@ -546,21 +546,21 @@ Miss and error handling: {{ added "0.28.0" }}
 
 Both 2xx bodies and `miss_status` responses are cached for `cache_ttl`, and `extract` and `default` are applied again on each cache hit. {{ added "0.28.0" }}
 
-Event and correlation values are escaped for where they land. In `url`, each `${detection.*}` or `${correlation.*}` value is percent-encoded as one URL component (everything except letters, digits, `-`, `_`, `.`, and `~`), so a field value cannot add path segments, start a query, or reach another path on the host; a value that is exactly `.` or `..` has its dots encoded twice so it cannot act as a dot segment. In `body`, values are JSON-string-escaped, so a value inside a JSON string literal cannot add keys. `${ENV_VAR}` values in `url` are inserted verbatim, and header values are not escaped. {{ added "0.25.0" }} A rendered header value has CR, LF, every other ASCII control character except horizontal tab, and DEL replaced with a space, so an event value cannot add a header or make the request fail. Header names that are not valid HTTP header names, or that repeat another one regardless of case, and a `method` that is not an HTTP method token are rejected at load. {{ added "unreleased" }}
+Event and correlation values are escaped for where they land. In `url`, each `${detection.*}` or `${correlation.*}` value is percent-encoded as one URL component (everything except letters, digits, `-`, `_`, `.`, and `~`), so a field value cannot add path segments, start a query, or reach another path on the host; a value that is exactly `.` or `..` has its dots encoded twice so it cannot act as a dot segment. In `body`, values are JSON-string-escaped, so a value inside a JSON string literal cannot add keys. `${ENV_VAR}` values in `url` are inserted verbatim, and header values are not escaped. {{ added "0.25.0" }} A rendered header value has CR, LF, every other ASCII control character except horizontal tab, and DEL replaced with a space, so an event value cannot add a header or make the request fail. Header names that are not valid HTTP header names, or that repeat another one regardless of case, and a `method` that is not an HTTP method token are rejected at load. {{ added "0.29.0" }}
 
-When the `body` is a JSON object or array, a placeholder outside a string literal receives one JSON value: the value itself when it is a JSON number, `true`, `false`, or `null`, and a quoted JSON string otherwise, so it cannot add keys or elements either. A placeholder right after a backslash inside a string literal keeps that backslash as a literal character. {{ added "unreleased" }}
+When the `body` is a JSON object or array, a placeholder outside a string literal receives one JSON value: the value itself when it is a JSON number, `true`, `false`, or `null`, and a quoted JSON string otherwise, so it cannot add keys or elements either. A placeholder right after a backslash inside a string literal keeps that backslash as a literal character. {{ added "0.29.0" }}
 
-Each enricher instance owns its own response cache: two enrichers hitting the same URL with different `Authorization` headers do not share entries. Response bodies are capped at 10 MiB (same default as HTTP dynamic sources). A request whose rendered URL or any rendered header value is over 8 KiB, or whose rendered body is over 1 MiB, is not sent, and `on_error` applies. {{ added "unreleased" }} Outbound URLs follow the daemon [`--egress-policy`](../reference/security.md#http-egress-policy-ssrf-defense) (SSRF / cloud-metadata defense at DNS resolution time, on IP-literal URLs, and on every redirect hop). {{ added "0.27.0" }}
+Each enricher instance owns its own response cache: two enrichers hitting the same URL with different `Authorization` headers do not share entries. Response bodies are capped at 10 MiB (same default as HTTP dynamic sources). A request whose rendered URL or any rendered header value is over 8 KiB, or whose rendered body is over 1 MiB, is not sent, and `on_error` applies. {{ added "0.29.0" }} Outbound URLs follow the daemon [`--egress-policy`](../reference/security.md#http-egress-policy-ssrf-defense) (SSRF / cloud-metadata defense at DNS resolution time, on IP-literal URLs, and on every redirect hop). {{ added "0.27.0" }}
 
 ### `command`: per-result local-process execution
 
-Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB; a command that writes more is stopped and the call fails) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached. A command whose rendered arguments or environment values contain a NUL byte, or add up to more than 128 KiB, is not started, and `on_error` applies. {{ added "unreleased" }}
+Per-result `tokio::process::Command` invocation with template-expanded argv and environment. Stdout is captured (capped at 10 MB; a command that writes more is stopped and the call fails) and parsed as JSON or as a raw string. Non-zero exit codes map to a fetch error with a snippet of stderr attached. A command whose rendered arguments or environment values contain a NUL byte, or add up to more than 128 KiB, is not started, and `on_error` applies. {{ added "0.29.0" }}
 
-No `${detection.*}` or `${correlation.*}` reference may appear anywhere in `command`, whatever the program: such a config fails at load with `command[N] uses an event value; pass it through env instead`. `${ENV_VAR}` references in the argv stay allowed, since the daemon's environment is the operator's. Event values reach the command only through `env` values, which the program reads as data. {{ added "unreleased" }}
+No `${detection.*}` or `${correlation.*}` reference may appear anywhere in `command`, whatever the program: such a config fails at load with `command[N] uses an event value; pass it through env instead`. `${ENV_VAR}` references in the argv stay allowed, since the daemon's environment is the operator's. Event values reach the command only through `env` values, which the program reads as data. {{ added "0.29.0" }}
 
 #### Passing event values safely
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 - Event values go in `env`, never in argv.
 - In shell wrappers, always quote: `"$VAR"`. Never use unquoted `$VAR`, `eval`, `sh -c "$VAR"`, or backticks.
@@ -606,7 +606,7 @@ rsigma cannot see how your script passes the value on. Quoting and `--` inside t
   env: { VALUE: "${detection.fields.CommandLine}" }
 ```
 
-The `env` map has rules of its own, and a config that breaks one fails at load: {{ added "unreleased" }}
+The `env` map has rules of its own, and a config that breaks one fails at load: {{ added "0.29.0" }}
 
 - Keys are literal. A key containing `${` fails with `env key must be literal`.
 - A variable that can make a program load code cannot take an event value: `PATH`, `LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `BASH_FUNC_*`, `SHELLOPTS`, `PS4`, `IFS`, `PYTHON*`, `NODE_*`, `PERL*`, `RUBY*`, `LUA_*`, `PHP*`, `GIT_*`, `JAVA_TOOL_OPTIONS`, `CLASSPATH`, `EDITOR`, `PAGER`, `LESS*`, `COMSPEC`, `PATHEXT`, and similar, compared without regard to case. Such a config fails with `env NAME loads code; it cannot take an event value`; pass the value in another variable.
@@ -884,19 +884,19 @@ The pipeline writes into `RuleHeader::enrichments` lazily, so detections and cor
 
 {{ added "0.28.0" }}
 
-A miss without `default` logs at debug level (`Enricher found no data`), so routine misses do not flood the log. A miss covered by `default` is a success and is not logged. Every other failure logs a warning (`Enricher failed, skipping`, `... injecting null`, or `... dropping result`) at most once per 10 seconds per enricher id. Every warning carries a `suppressed` field: the number of failures of that enricher since the previous warning that were not logged. When the enrichers are reloaded, failures not yet reported are logged once per enricher id as `Enricher failures suppressed since the last warning`, with the same field. {{ added "unreleased" }} A shed call logs `Enricher call shed` under the same limit, and a circuit breaker logs a warning when it opens and an info line when it closes.
+A miss without `default` logs at debug level (`Enricher found no data`), so routine misses do not flood the log. A miss covered by `default` is a success and is not logged. Every other failure logs a warning (`Enricher failed, skipping`, `... injecting null`, or `... dropping result`) at most once per 10 seconds per enricher id. Every warning carries a `suppressed` field: the number of failures of that enricher since the previous warning that were not logged. When the enrichers are reloaded, failures not yet reported are logged once per enricher id as `Enricher failures suppressed since the last warning`, with the same field. {{ added "0.29.0" }} A shed call logs `Enricher call shed` under the same limit, and a circuit breaker logs a warning when it opens and an info line when it closes.
 
 ## Metrics
 
 | Metric | Labels | Description |
 |---|---|---|
-| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`/`skipped`/`shed`. A miss that is skipped or injected as `null` reports `miss` {{ added "0.28.0" }} `skipped` is a call an open circuit breaker did not make, and `shed` one that got no slot in time; a skipped detection that `on_breaker_open: drop` drops reports `drop` {{ added "unreleased" }} |
+| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`/`skipped`/`shed`. A miss that is skipped or injected as `null` reports `miss` {{ added "0.28.0" }} `skipped` is a call an open circuit breaker did not make, and `shed` one that got no slot in time; a skipped detection that `on_breaker_open: drop` drops reports `drop` {{ added "0.29.0" }} |
 | `rsigma_enrichment_duration_seconds` | `enricher_id`, `kind` | Per-enricher latency histogram |
 | `rsigma_enrichment_queue_depth` | none | Pending enrichment calls (sum across both kinds) |
-| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Calls skipped because the same request was in flight, timed out or failed within `failure_cache_ttl`, or the enricher's circuit breaker was open {{ added "unreleased" }} |
-| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and skipping its calls, `0` when closed {{ added "unreleased" }} |
-| `rsigma_enrichment_circuit_opens_total` | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe {{ added "unreleased" }} |
-| `rsigma_enrichment_shed_total` | `enricher_id` | Detections delivered without the enricher because its call got no free slot within `queue_timeout`, or the sink could not start enriching them in time {{ added "unreleased" }} |
+| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Calls skipped because the same request was in flight, timed out or failed within `failure_cache_ttl`, or the enricher's circuit breaker was open {{ added "0.29.0" }} |
+| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and skipping its calls, `0` when closed {{ added "0.29.0" }} |
+| `rsigma_enrichment_circuit_opens_total` | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe {{ added "0.29.0" }} |
+| `rsigma_enrichment_shed_total` | `enricher_id` | Detections delivered without the enricher because its call got no free slot within `queue_timeout`, or the sink could not start enriching them in time {{ added "0.29.0" }} |
 | `rsigma_enrichment_http_cache_hits_total` | `enricher_id` | HTTP enricher response-cache hits |
 | `rsigma_enrichment_http_cache_misses_total` | `enricher_id` | HTTP enricher response-cache misses |
 | `rsigma_enrichment_http_cache_expirations_total` | `enricher_id` | HTTP enricher response-cache entries evicted on expiry |

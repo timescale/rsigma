@@ -530,7 +530,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rsigma-eval"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-ir"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "base64",
  "ciborium",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-parser"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "fancy-regex",
  "globset",

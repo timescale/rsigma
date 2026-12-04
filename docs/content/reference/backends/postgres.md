@@ -6,7 +6,7 @@ description: "RSigma PostgreSQL and TimescaleDB backend reference: convert Sigma
 
 The `postgres` backend (aliases: `postgresql`, `pg`) converts Sigma rules into PostgreSQL SQL, with optional TimescaleDB-specific extensions. It is the most fully featured of the conversion backends and the default choice for SOCs running PostgreSQL or TimescaleDB as their log store.
 
-A float matches a string value by the text the evaluator prints for it on PostgreSQL 12 or later, which prints a `float8` in its shortest round-trip digits. See [Numbers](#numbers). {{ added "unreleased" }}
+A float matches a string value by the text the evaluator prints for it on PostgreSQL 12 or later, which prints a `float8` in its shortest round-trip digits. See [Numbers](#numbers). {{ added "0.29.0" }}
 
 For the narrative version with workflow recipes (PostgreSQL view per rule, Grafana wiring, sliding-window correlations) see [Rule Conversion](../../guide/rule-conversion.md). For the CLI surface see [`backend convert`](../../cli/backend/convert.md), [`backend targets`](../../cli/backend/targets.md), [`backend formats`](../../cli/backend/formats.md).
 
@@ -19,11 +19,11 @@ Pass options via `-O key=value` on the command line. Unknown keys are silently i
 | `table` | `security_events` | Default table name. Overridden by pipeline `set_state` and per-rule `postgres.table` custom attribute. |
 | `schema` | unset | PostgreSQL schema. Final reference becomes `schema.table`. |
 | `database` | unset | Connection-level metadata used by some output formats. |
-| `timestamp_field` | `time` | Column used for time-windowed queries (correlation `timespan`, `time_bucket` in TimescaleDB mode). It must be a plain SQL identifier and is quoted like a field column, so `EventTime` renders as `"EventTime"` and `user` as `"user"`. {{ added "unreleased" }} |
-| `json_field` | unset | When set, fields are accessed via JSONB extraction. See [JSONB mode](#jsonb-mode). It must be a plain SQL identifier and is quoted like `timestamp_field`. {{ added "unreleased" }} |
+| `timestamp_field` | `time` | Column used for time-windowed queries (correlation `timespan`, `time_bucket` in TimescaleDB mode). It must be a plain SQL identifier and is quoted like a field column, so `EventTime` renders as `"EventTime"` and `user` as `"user"`. {{ added "0.29.0" }} |
+| `json_field` | unset | When set, fields are accessed via JSONB extraction. See [JSONB mode](#jsonb-mode). It must be a plain SQL identifier and is quoted like `timestamp_field`. {{ added "0.29.0" }} |
 | `correlation_method` | unset | Windowing strategy for correlation rules (`sliding`/`tumbling`/`session`), overriding each rule's own `window`. See [Window modes](#window-modes). |
 | `gap` | unset | Default session gap (e.g. `5m`) used when a session window is requested and the rule declares no `gap`. A rule's own `gap` wins. |
-| `array_fields` | unset | Comma-separated columns that hold JSON values, such as `-O array_fields=Tags,Hosts` for `jsonb` or `text[]` columns. In column mode the backend matches them the way the evaluator matches event values. See [Array columns](#array-columns). Pipeline state `array_fields` (a comma-separated string or a list) adds more columns. {{ added "unreleased" }} |
+| `array_fields` | unset | Comma-separated columns that hold JSON values, such as `-O array_fields=Tags,Hosts` for `jsonb` or `text[]` columns. In column mode the backend matches them the way the evaluator matches event values. See [Array columns](#array-columns). Pipeline state `array_fields` (a comma-separated string or a list) adds more columns. {{ added "0.29.0" }} |
 
 Pipeline `set_state` with keys `table`, `schema`, `database` overrides the corresponding `-O` option for the duration of one rule's conversion. Per-rule `custom_attributes` of `postgres.table`, `postgres.schema`, `postgres.database` override pipeline state. The full precedence chain is documented in [Custom Attributes](../custom-attributes.md#postgres-attributes).
 
@@ -38,23 +38,23 @@ Every Sigma modifier is translated to a native PostgreSQL construct. The mapping
 | `startswith` | `"field" ILIKE 'value%'` |
 | `endswith` | `"field" ILIKE '%value'` |
 | `cased` (any of the above) | switches `ILIKE` to `LIKE` (case-sensitive); a plain `cased` equality renders as `"field" = 'value'` |
-| `re` | `"field" ~ 'pattern'` (case-sensitive, as the Sigma specification requires); `~*` with `\|i`. `\|m` adds the `(?w)` embedded option so `^` and `$` match at line breaks, merged into a leading options group such as `(?i)` because PostgreSQL reads only one. PostgreSQL's `.` matches a line break even without `\|s`, so a regex can over-match a multi-line value but never misses one. {{ added "0.24.0" }} PostgreSQL refuses a repetition bound above 255 (`RE_DUP_MAX`), so a longer count is rewritten into nested repetitions that match the same strings: `.{1000,}` becomes `(?:(?:.){255}){3}(?:.){235}(?:.)*` and `[^\\]{1,256}` becomes `(?:[^\\]){1}(?:[^\\]){0,255}`. {{ added "unreleased" }} The rewritten repetitions of one pattern may total at most 64 KiB, and nested counts may multiply to at most 65536, past which PostgreSQL refuses the pattern as too complex anyway; a rule past either limit fails conversion with a regex error naming the repetition, instead of expanding a count near 2^32 into gigabytes. {{ added "unreleased" }} |
+| `re` | `"field" ~ 'pattern'` (case-sensitive, as the Sigma specification requires); `~*` with `\|i`. `\|m` adds the `(?w)` embedded option so `^` and `$` match at line breaks, merged into a leading options group such as `(?i)` because PostgreSQL reads only one. PostgreSQL's `.` matches a line break even without `\|s`, so a regex can over-match a multi-line value but never misses one. {{ added "0.24.0" }} PostgreSQL refuses a repetition bound above 255 (`RE_DUP_MAX`), so a longer count is rewritten into nested repetitions that match the same strings: `.{1000,}` becomes `(?:(?:.){255}){3}(?:.){235}(?:.)*` and `[^\\]{1,256}` becomes `(?:[^\\]){1}(?:[^\\]){0,255}`. {{ added "0.29.0" }} The rewritten repetitions of one pattern may total at most 64 KiB, and nested counts may multiply to at most 65536, past which PostgreSQL refuses the pattern as too complex anyway; a rule past either limit fails conversion with a regex error naming the repetition, instead of expanding a count near 2^32 into gigabytes. {{ added "0.29.0" }} |
 | `cidr` | `(CASE WHEN ("field")::text ~ '^address$' THEN ("field")::inet END) <<= 'value'::cidr`, where `address` is a pattern for an IPv4 or IPv6 address of the network's family. The value is cast only when it is such an address, so a value such as `-`, which Windows logs for a missing address, does not match instead of failing the whole query, as in the rsigma engine. In columns mode the address may carry a mask, as an `inet` column's text does. |
-| `exists: true` | `"field" IS NOT NULL`; `data->'field' IS NOT NULL` in [JSONB mode](#jsonb-mode), where a dotted path tests whether the [path walk](#dotted-paths) reaches a value {{ added "unreleased" }} |
-| `exists: false` | `"field" IS NULL`; `data->'field' IS NULL` in [JSONB mode](#jsonb-mode), with the same path walk for a dotted path {{ added "unreleased" }} |
-| number, `lt`, `lte`, `gt`, `gte` | `"field" > 1000`; in JSONB mode every value of the field compares the way the evaluator compares it (see [Numbers](#numbers)) {{ added "unreleased" }} |
-| boolean | `"field" = true`; in JSONB mode a JSON boolean, the strings `true`, `1`, and `yes` (or `false`, `0`, and `no`) in any case, and the numbers 1 and 0 match, as in the evaluator {{ added "unreleased" }} |
+| `exists: true` | `"field" IS NOT NULL`; `data->'field' IS NOT NULL` in [JSONB mode](#jsonb-mode), where a dotted path tests whether the [path walk](#dotted-paths) reaches a value {{ added "0.29.0" }} |
+| `exists: false` | `"field" IS NULL`; `data->'field' IS NULL` in [JSONB mode](#jsonb-mode), with the same path walk for a dotted path {{ added "0.29.0" }} |
+| number, `lt`, `lte`, `gt`, `gte` | `"field" > 1000`; in JSONB mode every value of the field compares the way the evaluator compares it (see [Numbers](#numbers)) {{ added "0.29.0" }} |
+| boolean | `"field" = true`; in JSONB mode a JSON boolean, the strings `true`, `1`, and `yes` (or `false`, `0`, and `no`) in any case, and the numbers 1 and 0 match, as in the evaluator {{ added "0.29.0" }} |
 | `all` | values combined with `AND` instead of the default `OR` |
-| `fieldref` | Every value of the field against every value of the other field, as the evaluator compares them: the scalars of an array at any depth, numbers and booleans as text, nulls and objects skipped. Two single strings compare directly, as `lower((data->>'field')) = lower((data->>'other'))` (without `lower()` under `cased`); anything else takes an `EXISTS` over the values of both fields. Columns are read through `to_jsonb`, so columns of different types compare as text. See [Field references](#field-references). {{ added "unreleased" }} |
-| `fieldref` with `contains` | The same shape with `strpos(a, b) > 0`; `startswith` uses `strpos(a, b) = 1` and `endswith` uses `right(a, char_length(b)) = b`. `\|cased` drops the `lower()` calls. `%` and `_` in the referenced value stay literal. {{ added "0.23.0" }} A row where either field has more than 1024 scalar values is returned for the whole rule, regardless of its other conditions; see [Field references](#field-references). {{ added "unreleased" }} |
+| `fieldref` | Every value of the field against every value of the other field, as the evaluator compares them: the scalars of an array at any depth, numbers and booleans as text, nulls and objects skipped. Two single strings compare directly, as `lower((data->>'field')) = lower((data->>'other'))` (without `lower()` under `cased`); anything else takes an `EXISTS` over the values of both fields. Columns are read through `to_jsonb`, so columns of different types compare as text. See [Field references](#field-references). {{ added "0.29.0" }} |
+| `fieldref` with `contains` | The same shape with `strpos(a, b) > 0`; `startswith` uses `strpos(a, b) = 1` and `endswith` uses `right(a, char_length(b)) = b`. `\|cased` drops the `lower()` calls. `%` and `_` in the referenced value stay literal. {{ added "0.23.0" }} A row where either field has more than 1024 scalar values is returned for the whole rule, regardless of its other conditions; see [Field references](#field-references). {{ added "0.29.0" }} |
 | `neq` | `("field" ILIKE 'value') IS NOT TRUE`, which also matches when the field is missing or null. A list negates the whole item: `("field" ILIKE 'a' OR "field" ILIKE 'b') IS NOT TRUE`. {{ added "0.24.0" }} |
-| `fieldref` with `neq` | `(<fieldref>) IS NOT TRUE`, which matches when no value of the field equals a value of the other field, or when either field is missing or has no values. {{ added "unreleased" }} |
+| `fieldref` with `neq` | `(<fieldref>) IS NOT TRUE`, which matches when no value of the field equals a value of the other field, or when either field is missing or has no values. {{ added "0.29.0" }} |
 | `null` value | `"field" IS NULL` |
 | keywords | `to_tsvector('simple', security_events::text) @@ plainto_tsquery('simple', 'value')` |
 
-Keyword matching uses the `'simple'` text-search configuration (no language stemming) over the whole event: the JSONB column as text with `-O json_field=...`, or the table row as text otherwise, referenced by the unqualified table name. A `query_expression_placeholders` template that gives the table an alias hides that name, so keyword rules need the JSONB column or an unaliased table. The query matches the token against every column concatenated. This is intentionally broader than per-field FTS: keyword detections in Sigma are unbound, "search this string anywhere in the event". Full-text search matches whole tokens, not substrings, and the parser keeps file paths and host names such as `/dev/tcp/10.0.0.1/4444` and `mimikatz.exe` as single tokens, so a keyword that is only part of such a token does not match. Full-text search also ignores case, so a `cased` keyword fails conversion. {{ added "unreleased" }}
+Keyword matching uses the `'simple'` text-search configuration (no language stemming) over the whole event: the JSONB column as text with `-O json_field=...`, or the table row as text otherwise, referenced by the unqualified table name. A `query_expression_placeholders` template that gives the table an alias hides that name, so keyword rules need the JSONB column or an unaliased table. The query matches the token against every column concatenated. This is intentionally broader than per-field FTS: keyword detections in Sigma are unbound, "search this string anywhere in the event". Full-text search matches whole tokens, not substrings, and the parser keeps file paths and host names such as `/dev/tcp/10.0.0.1/4444` and `mimikatz.exe` as single tokens, so a keyword that is only part of such a token does not match. Full-text search also ignores case, so a `cased` keyword fails conversion. {{ added "0.29.0" }}
 
-A keyword with `base64` or `base64offset` encodes to fragments of a longer base64 string, which full-text search can't find, so each fragment is a substring match over the same event text: `security_events::text ILIKE '%SUVY%'`, or `LIKE` with `cased`. {{ added "unreleased" }}
+A keyword with `base64` or `base64offset` encodes to fragments of a longer base64 string, which full-text search can't find, so each fragment is a substring match over the same event text: `security_events::text ILIKE '%SUVY%'`, or `LIKE` with `cased`. {{ added "0.29.0" }}
 
 Nested conditions are parenthesized by SQL precedence (`NOT` > `AND` > `OR`): an `OR` under an `AND`, such as a value list in a selection that also tests another field, becomes `("Image" ILIKE E'%\\\\a.exe' OR "Image" ILIKE E'%\\\\b.exe') AND "CommandLine" ILIKE '%x%'`, and every negation, such as `not 1 of filter_*`, becomes `(... OR ...) IS NOT TRUE`. {{ added "0.24.0" }}
 
@@ -66,15 +66,15 @@ A `"` inside a quoted field name is doubled (`"a""b"`), so it cannot end the ide
 
 ### String constants and `standard_conforming_strings`
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 With `standard_conforming_strings` off, a backslash in a plain `'...'` constant starts an escape, so `'C:\Temp\'` would read as `C:Temp'` and run on into the rest of the query. A string literal that holds a backslash therefore renders as an escape string constant with each backslash doubled, which reads the same whatever the setting is: `"Image" ILIKE E'%\\\\System32\\\\'` for `Image|endswith: '\System32\'` (each backslash in the value is doubled once as the `LIKE` escape and again for the constant), `"CommandLine" ~ E'\\x27'` for a regex, and `rule_name IN (E'a\\b')` for a correlation over a rule named `a\b`. Literals without a backslash stay plain constants. The fixed patterns the backend adds for numeric casts and CIDR matching use `[.]` instead of `\.`, so they hold no backslash. `rsigma_convert::backends::postgres::string_literal` renders a constant this way for code that builds its own SQL.
 
-A lowercase field name that is a reserved PostgreSQL keyword, such as `user`, `group`, `order`, or `current_user`, is double-quoted too, in predicates, `fields`, `GROUP BY`, `PARTITION BY`, and aggregates. Unquoted, `user` and `current_user` read as the session user and `group` and `order` fail to parse. A table or schema name that is a reserved keyword is quoted in its lowercase form (`-O table=User` renders as `"user"`), so it names the same table an unquoted name would. {{ added "unreleased" }}
+A lowercase field name that is a reserved PostgreSQL keyword, such as `user`, `group`, `order`, or `current_user`, is double-quoted too, in predicates, `fields`, `GROUP BY`, `PARTITION BY`, and aggregates. Unquoted, `user` and `current_user` read as the session user and `group` and `order` fail to parse. A table or schema name that is a reserved keyword is quoted in its lowercase form (`-O table=User` renders as `"user"`), so it names the same table an unquoted name would. {{ added "0.29.0" }}
 
 A `query_expression_placeholders` template can use `{query}`, `{table}`, `{rule.title}`, and `{rule.id}`. Each placeholder is substituted once, so placeholder text inside a rule's values stays literal. The rule title and ID render with single quotes doubled, so place them inside a string literal such as `'{rule.title}'`. {{ added "0.28.0" }}
 
-The rule title and ID render for where the template places them, always on one line: {{ added "unreleased" }}
+The rule title and ID render for where the template places them, always on one line: {{ added "0.29.0" }}
 
 - In an escape string constant (`E'{rule.title}'`), with backslashes and single quotes doubled. Use this form for metadata that can hold a backslash.
 - In a plain constant (`'{rule.title}'`) or a `U&'...'` constant, with single quotes doubled. A value with a backslash fails conversion, since no plain constant reads a backslash the same with `standard_conforming_strings` on and off.
@@ -83,9 +83,9 @@ The rule title and ID render for where the template places them, always on one l
 - In a dollar-quoted constant (`$$...$$`), as is. A value holding `$` fails conversion.
 - Anywhere else the text would read as SQL, so conversion fails with `InvalidQueryTemplate`.
 
-`{query}` and `{table}` must be in SQL code: in a string constant, a quoted identifier, or a comment, the generated SQL's own constants would end the template's and a rule value could read as SQL, so conversion fails with `InvalidQueryTemplate`. The template is read past each substituted value the way PostgreSQL reads the value, and the rendered query is read again from the start: a value whose first or last character joins the template text next to it into one token fails conversion, such as `*` after a `/` in a block comment, which opens a nested comment, `/` after a `*`, which ends it, or a title that completes a `$tag$` delimiter with the template's `$` characters. {{ added "unreleased" }}
+`{query}` and `{table}` must be in SQL code: in a string constant, a quoted identifier, or a comment, the generated SQL's own constants would end the template's and a rule value could read as SQL, so conversion fails with `InvalidQueryTemplate`. The template is read past each substituted value the way PostgreSQL reads the value, and the rendered query is read again from the start: a value whose first or last character joins the template text next to it into one token fails conversion, such as `*` after a `/` in a block comment, which opens a nested comment, `/` after a `*`, which ends it, or a title that completes a `$tag$` delimiter with the template's `$` characters. {{ added "0.29.0" }}
 
-[`hunt run`](../../cli/hunt/run.md) refuses rules whose pipeline sets a template. {{ added "unreleased" }}
+[`hunt run`](../../cli/hunt/run.md) refuses rules whose pipeline sets a template. {{ added "0.29.0" }}
 
 ## Output formats
 
@@ -110,7 +110,7 @@ CREATE OR REPLACE VIEW sigma_8b1d8c97_5b3a_4d77_9b48_7c5f7c8b1a2a AS
     SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'
 ```
 
-The view of a rule's second and later conditions (a `condition` list) ends in `_1`, `_2`, and so on, so each condition keeps its own view. Within one conversion run (`backend convert`, `backend build`, the MCP `convert_rules` tool, or `convert_collection`), a rule whose views would take names an earlier rule's views already have, such as two rules without IDs whose titles sanitize to the same text (`Same Name` and `same-name`), takes the next free suffix on its base name instead: `sigma_same_name_2`, then `sigma_same_name_3`. Names that are already unique are unchanged, and a rule converted on its own through `Backend::convert_rule` keeps its plain name. {{ added "unreleased" }} A name longer than the 63 bytes PostgreSQL keeps would be truncated into the name of another rule's view, so it keeps its first 46 bytes and ends in 16 hex digits of a SHA-256 of the whole name. The same names apply to `continuous_aggregate`. {{ added "unreleased" }}
+The view of a rule's second and later conditions (a `condition` list) ends in `_1`, `_2`, and so on, so each condition keeps its own view. Within one conversion run (`backend convert`, `backend build`, the MCP `convert_rules` tool, or `convert_collection`), a rule whose views would take names an earlier rule's views already have, such as two rules without IDs whose titles sanitize to the same text (`Same Name` and `same-name`), takes the next free suffix on its base name instead: `sigma_same_name_2`, then `sigma_same_name_3`. Names that are already unique are unchanged, and a rule converted on its own through `Backend::convert_rule` keeps its plain name. {{ added "0.29.0" }} A name longer than the 63 bytes PostgreSQL keeps would be truncated into the name of another rule's view, so it keeps its first 46 bytes and ends in 16 hex digits of a SHA-256 of the whole name. The same names apply to `continuous_aggregate`. {{ added "0.29.0" }}
 
 Useful for dashboards: each rule becomes a named view that Grafana, Superset, or any SQL client can query without parsing rsigma's SQL. Combine with a CI pipeline that runs `backend convert -f view ... > views.sql` and `psql -f views.sql` to keep the database in sync with the rule repo.
 
@@ -123,11 +123,11 @@ SELECT time_bucket('1 hour', time) AS bucket, *
     FROM security_events WHERE "EventID" = 4625
 ```
 
-When the rule's `fields` include an aggregate call, the query groups by the bucket and the other listed fields. {{ added "unreleased" }}
+When the rule's `fields` include an aggregate call, the query groups by the bucket and the other listed fields. {{ added "0.29.0" }}
 
 ### `continuous_aggregate`
 
-Wraps each detection rule in `CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous) AS ... WITH NO DATA`. TimescaleDB requires a continuous aggregate to group by a time bucket, so the query groups by the hourly bucket and the rule's listed fields, and counts the matching events as `event_count` unless `fields` has an aggregate call of its own. A rule without `fields` becomes an hourly event count, and `*` in `fields` fails conversion. {{ added "unreleased" }}
+Wraps each detection rule in `CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous) AS ... WITH NO DATA`. TimescaleDB requires a continuous aggregate to group by a time bucket, so the query groups by the hourly bucket and the rule's listed fields, and counts the matching events as `event_count` unless `fields` has an aggregate call of its own. A rule without `fields` becomes an hourly event count, and `*` in `fields` fails conversion. {{ added "0.29.0" }}
 
 ```sql
 CREATE MATERIALIZED VIEW sigma_9d2e7c48_4a3b_4f99_93c9_1c5f7c8b1a2a
@@ -140,9 +140,9 @@ CREATE MATERIALIZED VIEW sigma_9d2e7c48_4a3b_4f99_93c9_1c5f7c8b1a2a
 
 TimescaleDB refreshes the aggregate in the background; your dashboards query the materialized result instead of the raw hypertable.
 
-TimescaleDB refuses CTEs and subqueries in a continuous aggregate, which the array-aware predicates of [JSONB mode](#jsonb-mode), [dotted paths](#dotted-paths), [field references](#field-references), array blocks, and [array columns](#array-columns) need. In this format each such predicate moves into an `IMMUTABLE` SQL function emitted before the view. The view calls it with the JSONB column, or with `to_jsonb` of each column the predicate reads, and the string arm of a top-level field stays in the view. The function body is dollar-quoted with a tag that does not occur in it. {{ added "unreleased" }}
+TimescaleDB refuses CTEs and subqueries in a continuous aggregate, which the array-aware predicates of [JSONB mode](#jsonb-mode), [dotted paths](#dotted-paths), [field references](#field-references), array blocks, and [array columns](#array-columns) need. In this format each such predicate moves into an `IMMUTABLE` SQL function emitted before the view. The view calls it with the JSONB column, or with `to_jsonb` of each column the predicate reads, and the string arm of a top-level field stays in the view. The function body is dollar-quoted with a tag that does not occur in it. {{ added "0.29.0" }}
 
-A function's name is the first 40 bytes of the view name and 16 hex digits of a SHA-256 over the rule's ID (or title), the condition's index, the function's parameters, and its body. Two functions share a name only when they have the same definition, so `CREATE OR REPLACE FUNCTION` never changes the function of another view, even when two rules' view names sanitize or truncate to the same text. A predicate repeated in one query becomes one function. Within one conversion run, a function name already recorded with a different definition, in the same query or for an earlier rule, fails conversion with an error naming both rules. {{ added "unreleased" }}
+A function's name is the first 40 bytes of the view name and 16 hex digits of a SHA-256 over the rule's ID (or title), the condition's index, the function's parameters, and its body. Two functions share a name only when they have the same definition, so `CREATE OR REPLACE FUNCTION` never changes the function of another view, even when two rules' view names sanitize or truncate to the same text. A predicate repeated in one query becomes one function. Within one conversion run, a function name already recorded with a different definition, in the same query or for an earlier rule, fails conversion with an error naming both rules. {{ added "0.29.0" }}
 
 ```sql
 CREATE OR REPLACE FUNCTION sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b_<16 hex digits>(data jsonb) RETURNS boolean
@@ -160,7 +160,7 @@ CREATE MATERIALIZED VIEW sigma_2c9a7c55_0e3d_4c6b_8d9e_5a1f7c3e2b40
     WITH NO DATA
 ```
 
-Run each rule's statements in order, since the view calls its functions. `CREATE OR REPLACE FUNCTION` lets the output be applied again. {{ added "unreleased" }}
+Run each rule's statements in order, since the view calls its functions. `CREATE OR REPLACE FUNCTION` lets the output be applied again. {{ added "0.29.0" }}
 
 The format applies to base detection rules. Correlation rules are not the right shape for continuous aggregates; convert them separately with `default` or `sliding_window`.
 
@@ -207,9 +207,9 @@ data->'securityContext'->>'isProxy'
 data->'actor'->'detail'->>'alternateId'
 ```
 
-Field values are matched the way the evaluator matches event values: a field holding an array matches when any scalar in it matches, at any depth, and nulls and objects never match. A string matches as itself, and a number or boolean matches string values as the evaluator prints it. {{ added "unreleased" }}
+Field values are matched the way the evaluator matches event values: a field holding an array matches when any scalar in it matches, at any depth, and nulls and objects never match. A string matches as itself, and a number or boolean matches string values as the evaluator prints it. {{ added "0.29.0" }}
 
-A top-level field keeps the text predicate for string values and tests any other value with an SQL/JSON path predicate, which follows arrays the way the evaluator does. JSONB mode therefore needs PostgreSQL 12 or later. {{ added "unreleased" }}
+A top-level field keeps the text predicate for string values and tests any other value with an SQL/JSON path predicate, which follows arrays the way the evaluator does. JSONB mode therefore needs PostgreSQL 12 or later. {{ added "0.29.0" }}
 
 ```sql
 -- Sigma: CommandLine|contains: whoami
@@ -221,9 +221,9 @@ A top-level field keeps the text predicate for string values and tests any other
 -- <filter>: (@.type() == "string" && @ like_regex "(?:[Ww][Hh][Oo][Aa][Mm][Iiİ])" flag "s")
 ```
 
-Strict `.**` reaches every array level of a value that holds no object. Lax mode never enters an object, and its path repeats `[*]` 126 times, which with the two levels its filter unwraps reaches 128 levels, as deep as rsigma reads JSON. A pattern becomes a `like_regex` anchored as its modifier requires, with the `s` flag so that `*` and `?` match a newline as `%` and `_` do. A case-insensitive pattern writes each letter as the class of the characters that lowercase to the same character, which is how `ILIKE` compares under a libc collation. A boolean matches when its text, `true` or `false`, matches the pattern. A boolean matcher such as `Elevated: true` reads booleans, the words `true`, `1`, and `yes` in any case, and the numbers that round to 1 as an `f64` (0 for `false`), through exact decimal bounds. An IPv4 `cidr` becomes a regex over the addresses of the network. {{ added "unreleased" }}
+Strict `.**` reaches every array level of a value that holds no object. Lax mode never enters an object, and its path repeats `[*]` 126 times, which with the two levels its filter unwraps reaches 128 levels, as deep as rsigma reads JSON. A pattern becomes a `like_regex` anchored as its modifier requires, with the `s` flag so that `*` and `?` match a newline as `%` and `_` do. A case-insensitive pattern writes each letter as the class of the characters that lowercase to the same character, which is how `ILIKE` compares under a libc collation. A boolean matches when its text, `true` or `false`, matches the pattern. A boolean matcher such as `Elevated: true` reads booleans, the words `true`, `1`, and `yes` in any case, and the numbers that round to 1 as an `f64` (0 for `false`), through exact decimal bounds. An IPv4 `cidr` becomes a regex over the addresses of the network. {{ added "0.29.0" }}
 
-These matchers keep the subquery, an `EXISTS` that walks the value's arrays and tests the text of each scalar, because no path predicate matches exactly what the evaluator matches: {{ added "unreleased" }}
+These matchers keep the subquery, an `EXISTS` that walks the value's arrays and tests the text of each scalar, because no path predicate matches exactly what the evaluator matches: {{ added "0.29.0" }}
 
 - A string pattern that can match a number's text, such as `5` or `1.5`, and `re`: a path cannot print a number as the evaluator does. `.string()`, from PostgreSQL 17, prints `1.0` as `1.0` where the evaluator prints `1`.
 - Numeric comparisons: a path cannot read a numeric string as the evaluator does. `.double()` fails on `"1e400"`, which the evaluator reads as an infinity, and on PostgreSQL 12 to 15 it rounds `"4688.000000000001"` to 4688 and accepts `" 4688"`; `.number()` arrives only in PostgreSQL 17.
@@ -248,22 +248,22 @@ The subquery form for such a matcher keeps the text predicate for string values 
     WHERE COALESCE(jsonb_typeof(__sigma_r.v) IN ('string','number','boolean') AND (__sigma_s.t ILIKE '%1%'), false))))
 ```
 
-The values of a value list on one field are joined with `OR` inside each arm, and into one `like_regex` alternation in a path predicate, so the list is tested in one pass. {{ added "unreleased" }}
+The values of a value list on one field are joined with `OR` inside each arm, and into one `like_regex` alternation in a path predicate, so the list is tested in one pass. {{ added "0.29.0" }}
 
-Two expression indexes keep this form fast. An index on `(data->>'CommandLine')` serves the string arm, and an index on `(jsonb_typeof(data->'CommandLine'))` finds the rows that take the second arm, so the planner can combine both in a bitmap scan: {{ added "unreleased" }}
+Two expression indexes keep this form fast. An index on `(data->>'CommandLine')` serves the string arm, and an index on `(jsonb_typeof(data->'CommandLine'))` finds the rows that take the second arm, so the planner can combine both in a bitmap scan: {{ added "0.29.0" }}
 
 ```sql
 CREATE INDEX ON security_events ((data->>'CommandLine'));
 CREATE INDEX ON security_events ((jsonb_typeof(data->'CommandLine')));
 ```
 
-PostgreSQL does not run a query in parallel workers while its filter holds a correlated subquery, so a rule whose matchers all take the path predicate scans in parallel, and a rule with one subquery scans in one process. The planner also adds a subquery's cost to every row, so on a large table the estimate of such a rule passes `jit_above_cost` and its inlining and optimization thresholds, and compiling a long rule can take seconds. Turn JIT off for the role that runs detection queries (`ALTER ROLE detections SET jit = off`) or raise `jit_above_cost` when queries spend their time in JIT, as `EXPLAIN (ANALYZE)` reports. The path predicates cost little to plan and do not reach the JIT thresholds. {{ added "unreleased" }}
+PostgreSQL does not run a query in parallel workers while its filter holds a correlated subquery, so a rule whose matchers all take the path predicate scans in parallel, and a rule with one subquery scans in one process. The planner also adds a subquery's cost to every row, so on a large table the estimate of such a rule passes `jit_above_cost` and its inlining and optimization thresholds, and compiling a long rule can take seconds. Turn JIT off for the role that runs detection queries (`ALTER ROLE detections SET jit = off`) or raise `jit_above_cost` when queries spend their time in JIT, as `EXPLAIN (ANALYZE)` reports. The path predicates cost little to plan and do not reach the JIT thresholds. {{ added "0.29.0" }}
 
 `exists` tests the `->` (jsonb) form, which is SQL NULL only when the key is absent. A key whose value is JSON `null` exists, as Sigma requires. Flat columns cannot make this distinction, because a typed column stores an absent field and a null value as the same SQL NULL.
 
 ### Dotted paths
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 A dotted or indexed field follows the evaluator's path rules: a key equal to the whole path (`"a.b"`) wins when present; otherwise a key step on an array visits every element, at any depth, and an index step selects one element of an array. When the path reaches one value without crossing an array, the direct chain decides; otherwise a recursive walk collects every value the path reaches:
 
@@ -281,11 +281,11 @@ PostgreSQL returns a scalar itself for `scalar -> 0`, where the evaluator finds 
 
 ### Numbers
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
-Numeric comparisons read each value the way the evaluator reads it. A JSON integer in the `i64` range, and a string of decimal digits in that range, compare exactly. Any other JSON number, and a string in Rust's `f64` grammar (`1.5`, `.5`, `12.`, `1e3`, and `inf` or `infinity` in any case), compares as a `float8`. Magnitudes past the `float8` range saturate to an infinity or to zero as Rust does, where a plain cast would fail the query, and so does an exponent of five or more digits. The test for an infinity runs before any arithmetic, so JSONB numbers up to the `numeric` limits of about 10^131072 and 10^-16383 read without the overflow error that would fail the whole query. {{ added "unreleased" }} `NaN` never matches, and a string longer than 1001 characters is not read as a number, so the casts cannot overflow. An integer literal compares against a float exactly, through the float's floor, since a `float8` to `numeric` cast keeps only 15 digits. A float literal compares against the value as an `f64`, with equality within `f64::EPSILON`, as the evaluator does.
+Numeric comparisons read each value the way the evaluator reads it. A JSON integer in the `i64` range, and a string of decimal digits in that range, compare exactly. Any other JSON number, and a string in Rust's `f64` grammar (`1.5`, `.5`, `12.`, `1e3`, and `inf` or `infinity` in any case), compares as a `float8`. Magnitudes past the `float8` range saturate to an infinity or to zero as Rust does, where a plain cast would fail the query, and so does an exponent of five or more digits. The test for an infinity runs before any arithmetic, so JSONB numbers up to the `numeric` limits of about 10^131072 and 10^-16383 read without the overflow error that would fail the whole query. {{ added "0.29.0" }} `NaN` never matches, and a string longer than 1001 characters is not read as a number, so the casts cannot overflow. An integer literal compares against a float exactly, through the float's floor, since a `float8` to `numeric` cast keeps only 15 digits. A float literal compares against the value as an `f64`, with equality within `f64::EPSILON`, as the evaluator does.
 
-A JSON integer in the `i64` range compared with integer literals does not need the subquery: it compares as `numeric` (`(data->'ProcessId')::numeric > 1000`), a list of equalities as one `IN` list, and other values take the candidates below. {{ added "unreleased" }}
+A JSON integer in the `i64` range compared with integer literals does not need the subquery: it compares as `numeric` (`(data->'ProcessId')::numeric > 1000`), a list of equalities as one `IN` list, and other values take the candidates below. {{ added "0.29.0" }}
 
 ```sql
 -- Sigma: ProcessId|gt: 1000, inside the EXISTS over the candidates
@@ -293,15 +293,15 @@ A JSON integer in the `i64` range compared with integer literals does not need t
   ELSE COALESCE((CASE WHEN __sigma_s.f IS NULL THEN NULL ... WHEN floor(__sigma_s.f)::bigint > 1000 THEN 1 ... END) > 0, false) END)
 ```
 
-A number matches string values as the evaluator prints it: an `i64` integer in decimal, and any other number as its `f64` value in the shortest round-trip digits without an exponent, so `1.0` reads as `1`, `1e300` as `1` followed by 300 zeros, and `1.5e-7` as `0.00000015`. The text reads the `float8` output, those shortest round-trip digits from PostgreSQL 12 on while `extra_float_digits` is positive (the default), as `numeric`, which drops the exponent. JSONB stores numbers as `numeric`, so it keeps an exponent-form integer such as `9.007199254740993e15` exact and reads `-0.0` as 0, and the evaluator reads JSON numbers the same way. A number past the `float8` range reads as `Infinity` or `-Infinity`, spelled out rather than cast through `numeric`, which has no infinity before PostgreSQL 14. {{ added "unreleased" }}
+A number matches string values as the evaluator prints it: an `i64` integer in decimal, and any other number as its `f64` value in the shortest round-trip digits without an exponent, so `1.0` reads as `1`, `1e300` as `1` followed by 300 zeros, and `1.5e-7` as `0.00000015`. The text reads the `float8` output, those shortest round-trip digits from PostgreSQL 12 on while `extra_float_digits` is positive (the default), as `numeric`, which drops the exponent. JSONB stores numbers as `numeric`, so it keeps an exponent-form integer such as `9.007199254740993e15` exact and reads `-0.0` as 0, and the evaluator reads JSON numbers the same way. A number past the `float8` range reads as `Infinity` or `-Infinity`, spelled out rather than cast through `numeric`, which has no infinity before PostgreSQL 14. {{ added "0.29.0" }}
 
-Each path segment is validated against `^@?[A-Za-z_][A-Za-z0-9_$]*(-[A-Za-z0-9_$]+)*$` before insertion, which admits identifiers, hyphenated names such as `cs-method` and `c-uri`, and `@timestamp`; malformed and empty segments fail conversion. {{ added "unreleased" }} See [Security Hardening](../security.md#sql-injection-prevention).
+Each path segment is validated against `^@?[A-Za-z_][A-Za-z0-9_$]*(-[A-Za-z0-9_$]+)*$` before insertion, which admits identifiers, hyphenated names such as `cs-method` and `c-uri`, and `@timestamp`; malformed and empty segments fail conversion. {{ added "0.29.0" }} See [Security Hardening](../security.md#sql-injection-prevention).
 
 ### Array matching
 
 In JSONB mode the backend lowers the experimental [array matching](../../guide/array-matching.md) constructs:
 
-- **Positional index** `field[N]` follows the [dotted path](#dotted-paths) rules. Negative indices count from the end through PostgreSQL's native negative subscripts (`->-1`, PG 11+). The direct chain applies only when the indexed value is an array: {{ added "unreleased" }}
+- **Positional index** `field[N]` follows the [dotted path](#dotted-paths) rules. Negative indices count from the end through PostgreSQL's native negative subscripts (`->-1`, PG 11+). The direct chain applies only when the indexed value is an array: {{ added "0.29.0" }}
 
 ```sql
 -- Sigma field: args[0]
@@ -309,7 +309,7 @@ In JSONB mode the backend lowers the experimental [array matching](../../guide/a
   THEN data->'args'->>0 ILIKE 'cmd.exe' ELSE EXISTS (...) END)
 ```
 
-- **Object-scope blocks** `field[any]:`, `[all]`, `[all_or_empty]`, and `[none]` iterate the members of the field's value with `jsonb_array_elements`, as the evaluator does: an array's elements are its members, any other value is one member, and a missing or null value has none. `[all]` also requires a member, and `[all_or_empty]` and `[none]` match an empty or missing array. {{ added "unreleased" }}
+- **Object-scope blocks** `field[any]:`, `[all]`, `[all_or_empty]`, and `[none]` iterate the members of the field's value with `jsonb_array_elements`, as the evaluator does: an array's elements are its members, any other value is one member, and a missing or null value has none. `[all]` also requires a member, and `[all_or_empty]` and `[none]` match an empty or missing array. {{ added "0.29.0" }}
 
 ```sql
 -- connections[any]: { protocol: TCP, ip|cidr: 123.1.0.0/16 }
@@ -325,15 +325,15 @@ NOT EXISTS (SELECT 1 FROM jsonb_array_elements(<members>) AS __sigma_e0 WHERE <b
 NOT EXISTS (SELECT 1 FROM jsonb_array_elements(<members>) AS __sigma_e0 WHERE (<body>) IS NOT TRUE)
 ```
 
-Inside a block, a field resolves within the member and takes the first value it reaches, as the evaluator does, and its values match the way a top-level field's values do. A field-less item, a `.` element reference, and keywords match the member itself, so a block over scalars, nested arrays, or numbers matches as in the evaluator. A `fieldref` inside a block compares the member's field with the referenced field of the whole event. {{ added "unreleased" }}
+Inside a block, a field resolves within the member and takes the first value it reaches, as the evaluator does, and its values match the way a top-level field's values do. A field-less item, a `.` element reference, and keywords match the member itself, so a block over scalars, nested arrays, or numbers matches as in the evaluator. A `fieldref` inside a block compares the member's field with the referenced field of the whole event. {{ added "0.29.0" }}
 
 An **extended** block body (a `condition:` plus named element-scoped sub-selections) lowers to the same primitive, with the condition compiled into the inner predicate as a boolean expression over the member (`AND`, `OR`, and `NOT`, grouped by SQL precedence).
 
-In column mode, array matching works on the columns declared in [`array_fields`](#array-columns) and on dotted paths into them, and reports `UnsupportedArrayMatching` for any other column. {{ added "unreleased" }}
+In column mode, array matching works on the columns declared in [`array_fields`](#array-columns) and on dotted paths into them, and reports `UnsupportedArrayMatching` for any other column. {{ added "0.29.0" }}
 
 ### Field references
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 A `fieldref` collects the values of both fields the way the value matchers do and compares every pair as text. When both fields hold a single string, they compare directly; any other combination takes the `EXISTS`:
 
@@ -349,13 +349,13 @@ A `fieldref` collects the values of both fields the way the value matchers do an
       WHERE <__sigma_b_r.v is a scalar>) END)
 ```
 
-Equality intersects the two sets of texts, which PostgreSQL does by hashing or sorting, so its work grows with the number of values rather than the number of pairs. A substring operator (`contains`, `startswith`, `endswith`) has to test pairs, so it compares the first 1024 scalar values of each field, which bounds the work at about a million comparisons per row. Rows where either side of a substring `fieldref` has more than 1024 scalar values are not compared in full, so such rows are returned for the whole rule, regardless of its other conditions. This can produce false positives, never false negatives. {{ added "unreleased" }}
+Equality intersects the two sets of texts, which PostgreSQL does by hashing or sorting, so its work grows with the number of values rather than the number of pairs. A substring operator (`contains`, `startswith`, `endswith`) has to test pairs, so it compares the first 1024 scalar values of each field, which bounds the work at about a million comparisons per row. Rows where either side of a substring `fieldref` has more than 1024 scalar values are not compared in full, so such rows are returned for the whole rule, regardless of its other conditions. This can produce false positives, never false negatives. {{ added "0.29.0" }}
 
 Two arrays match when they share a value, and a scalar matches an array that holds it, on either side. Two empty arrays, two nulls, and two equal objects do not match, and `cased` compares text, so `5` equals `"5"`. In column mode each column is read through `to_jsonb("column")`, so `text`, numeric, `jsonb`, and array columns compare by the same rules. A field-to-field comparison cannot use an index, so its cost is per row and grows with the number of values on each side.
 
 ### Array columns
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 In column mode a column holds one value unless its type is `jsonb` or an array type, which the backend cannot see. Name such columns in `array_fields`, and the backend matches them through `to_jsonb("column")` by the rules of JSONB mode: any scalar of an array matches, numbers and booleans match as the evaluator prints them, positional indexes and array blocks apply, and a dotted field whose first segment is a declared column walks into it, unless a declared column is named like the whole path. Other columns keep the direct comparison, so their indexes still apply, and an undeclared array column fails with a type error instead of mismatching.
 
@@ -372,7 +372,7 @@ A declared `double precision` or `boolean` column also matches string values by 
 
 ## Selecting columns
 
-A rule's `fields` list replaces `SELECT *` with the listed columns. Each entry must be one of: {{ added "unreleased" }}
+A rule's `fields` list replaces `SELECT *` with the listed columns. Each entry must be one of: {{ added "0.29.0" }}
 
 - `*`.
 - A field name: identifier segments joined by `.`, each optionally hyphenated or led by `@` (`CommandLine`, `userIdentity.arn`, `c-uri`, `@timestamp`), plus positional `[N]` indices in [JSONB mode](#jsonb-mode). It is quoted like any other field.
@@ -409,7 +409,7 @@ The backend handles every aggregation type:
 | `temporal` | CTE: the referenced rules' hits selected from the source table in `WITH matched AS (SELECT * FROM <table> WHERE rule_name IN (...))`, then a `SELECT <group-by>, COUNT(DISTINCT rule_name) AS distinct_rules FROM matched HAVING ... >= N`. |
 | `temporal_ordered` | The `temporal` query plus one CTE per referenced rule that takes the earliest hit of that rule at or after the previous rule's step, per group (`MIN(CASE WHEN rule_name = '<rule>' AND <ts> >= __step_<n-1> THEN <ts> END) OVER (PARTITION BY <group-by>)`). `HAVING ... AND MAX(__step_<last>) IS NOT NULL` keeps a group only when the rules hit in `rules` order; equal timestamps count as in order. {{ added "0.24.0" }} |
 
-Non-temporal correlations that reference detection rules in the same collection auto-wrap the detection logic in `WITH combined_events AS (q1 UNION ALL q2 ...)`. Each embedded query is the rule's `default` query with every column, whatever the output format and the rule's `fields`, so the correlation can read its group-by and value fields, and `-f view`, `-f continuous_aggregate`, and `-f sliding_window` produce valid correlation SQL. {{ added "unreleased" }} A non-temporal correlation that references another correlation, or a detection rule whose `default` query fails to convert, fails to convert, because there is no detection query to embed. {{ added "0.24.0" }} Multi-table temporal correlations (where referenced detection rules target different tables via pipeline routing) generate `UNION ALL` CTEs with a `rule_name` discriminator column.
+Non-temporal correlations that reference detection rules in the same collection auto-wrap the detection logic in `WITH combined_events AS (q1 UNION ALL q2 ...)`. Each embedded query is the rule's `default` query with every column, whatever the output format and the rule's `fields`, so the correlation can read its group-by and value fields, and `-f view`, `-f continuous_aggregate`, and `-f sliding_window` produce valid correlation SQL. {{ added "0.29.0" }} A non-temporal correlation that references another correlation, or a detection rule whose `default` query fails to convert, fails to convert, because there is no detection query to embed. {{ added "0.24.0" }} Multi-table temporal correlations (where referenced detection rules target different tables via pipeline routing) generate `UNION ALL` CTEs with a `rule_name` discriminator column.
 
 ### Window modes
 
@@ -421,13 +421,13 @@ A correlation rule's `window` attribute selects the windowing strategy, independ
 | `tumbling` | Boundary-aligned buckets sized to the rule's `timespan`: `time_bucket('<timespan> seconds', <ts>)` on TimescaleDB, `date_bin('<timespan> seconds', <ts>, TIMESTAMPTZ 'epoch')` on plain PostgreSQL, added to the `GROUP BY`. |
 | `session` | Gaps-and-islands: `LAG` marks the first event of each session (gap larger than `gap`), a running `SUM` assigns a per-group `session_id`, and the aggregate is grouped per session. |
 
-In JSONB mode the group-by columns are named after their Sigma fields (`data->>'User' AS "User"`), and `value_sum`, `value_avg`, `value_percentile`, and `value_median` aggregate the value cast to `numeric`, as numeric comparisons do, since PostgreSQL has no `SUM` or `PERCENTILE_CONT` over text. {{ added "unreleased" }}
+In JSONB mode the group-by columns are named after their Sigma fields (`data->>'User' AS "User"`), and `value_sum`, `value_avg`, `value_percentile`, and `value_median` aggregate the value cast to `numeric`, as numeric comparisons do, since PostgreSQL has no `SUM` or `PERCENTILE_CONT` over text. {{ added "0.29.0" }}
 
 Tumbling and session apply to every correlation type. For the aggregate types (`event_count`, `value_count`, `value_sum`, `value_avg`, `value_percentile`, `value_median`) the per-window aggregate is computed over the events; for `temporal`/`temporal_ordered` the combined detections are bucketed (tumbling) or sessionized (session) and each window counts the distinct referenced rules. `temporal_ordered` enforces the order within each bucket or session. {{ added "0.24.0" }}
 
 For session windows the `gap` is honored exactly, but the `timespan` cap is enforced as a `HAVING (MAX(<ts>) - MIN(<ts>)) <= INTERVAL '<timespan> seconds'` filter, which drops sessions longer than the cap rather than splitting them mid-session as the runtime engine does. `rsigma backend convert` emits a stderr warning noting this approximation.
 
-A `temporal` or `temporal_ordered` string condition with negated rule references is an absence correlation, which this backend cannot express as a query because "no B in the window" has no aggregate form. The rule fails with `UnsupportedCorrelation` and a message explaining the deadline semantics. {{ added "unreleased" }}
+A `temporal` or `temporal_ordered` string condition with negated rule references is an absence correlation, which this backend cannot express as a query because "no B in the window" has no aggregate form. The rule fails with `UnsupportedCorrelation` and a message explaining the deadline semantics. {{ added "0.29.0" }}
 
 The strategy can also be chosen at conversion time with `-O correlation_method=NAME`, following pySigma's `correlation_methods` model. The backend advertises `sliding` (default), `tumbling`, and `session` (run `rsigma backend formats postgres` to list them); the option overrides a rule's own `window` for that conversion and is rejected if it is not one of the advertised methods. With no option, the rule's own `window` is used. For `correlation_method=session` over rules that declare no `gap`, pass `-O gap=5m` as the conversion default; a rule's own `gap` always wins over the option.
 

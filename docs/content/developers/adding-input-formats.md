@@ -16,7 +16,7 @@ EVTX is not an `InputFormat` line parser: `EvtxFileReader` reads binary `.evtx` 
 |---------|--------------|-------------|
 | `Json` | `rsigma_eval::JsonEvent` | The format maps cleanly onto a JSON object (CEF extensions, key/value with nested structure, GELF). |
 | `Kv` | `rsigma_eval::KvEvent` | The format is a flat `Vec<(String, String)>` of string fields (logfmt, classic key=value lines). |
-| `Syslog` | `input::SyslogEvent` | Used only by the syslog adapter for a plain-text body: a `KvEvent` that also answers the `syslog.*` header names. {{ added "unreleased" }} |
+| `Syslog` | `input::SyslogEvent` | Used only by the syslog adapter for a plain-text body: a `KvEvent` that also answers the `syslog.*` header names. {{ added "0.29.0" }} |
 | `Plain` | `rsigma_eval::PlainEvent` | No structure available; only keyword matching makes sense (raw `/var/log/messages`). |
 
 Pick the shape that minimizes copies. If your format already produces a `serde_json::Value`, use `Json` and bypass the conversion cost. If it produces a flat keyed string list, use `Kv` and the engine consumes it directly.

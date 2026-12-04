@@ -45,7 +45,7 @@ The `hint` severity is defined but not used by any of the shipped rules.
 | `duplicate_fields` | `warning` | Remove the duplicate entry from the top-level `fields:` list. |
 | `single_value_all_modifier` | `warning` | Remove the redundant `all` modifier on a single-value item. |
 | `all_with_re` | `warning` | Remove the redundant `all` modifier when used alongside `re`. |
-| `expand_without_placeholder` | `warning` | Remove the `expand` modifier from a key whose values have no placeholder, unless a value holds an escaped `\%`. {{ added "unreleased" }} |
+| `expand_without_placeholder` | `warning` | Remove the `expand` modifier from a key whose values have no placeholder, unless a value holds an escaped `\%`. {{ added "0.29.0" }} |
 | `wildcard_only_value` | `warning` | Replace the lone `*` value with `exists: true`. |
 | `filter_has_level` | `warning` | Remove the inapplicable `level:` from the filter rule. |
 | `filter_has_status` | `warning` | Remove the inapplicable `status:` from the filter rule. |
@@ -62,7 +62,7 @@ Fired by the linter's loader and runner before per-rule checks even start. Canno
 | `not_a_mapping` | `error` | none | The top-level YAML document is a sequence or scalar instead of a mapping. |
 | `file_read_error` | `error` | none | The lint path could not be opened (IO error, permission denied). |
 | `schema_violation` | `error` | none | When `--schema` is set, the rule fails the JSON schema. Schema violations attach the JSON schema error message verbatim. |
-| `skipped_path` | `warning` | none | A directory lint passed over an entry: a symlink or junction that resolves outside the linted directory, or one whose target cannot be resolved. The file is not read, and the finding names the entry but not its target. Pass `--follow-external-links` to lint through such links. {{ added "unreleased" }} |
+| `skipped_path` | `warning` | none | A directory lint passed over an entry: a symlink or junction that resolves outside the linted directory, or one whose target cannot be resolved. The file is not read, and the finding names the entry but not its target. Pass `--follow-external-links` to lint through such links. {{ added "0.29.0" }} |
 
 ## Shared metadata rules (17)
 
@@ -124,7 +124,7 @@ Apply to correlation rules (`correlation:` block).
 | `missing_correlation` | `error` | none | A `kind: correlation` rule has no `correlation:` block. |
 | `missing_correlation_type` | `error` | none | `correlation:` has no `type:`. |
 | `invalid_correlation_type` | `error` | none | `correlation.type:` is not one of `event_count`, `value_count`, `temporal`, `temporal_ordered`, `value_sum`, `value_avg`, `value_percentile`, `value_median`. |
-| `missing_correlation_rules` | `error` | none | `correlation:` has no `rules:` list. Not reported when `condition:` is a string, because the references are then derived from the condition. {{ added "unreleased" }} |
+| `missing_correlation_rules` | `error` | none | `correlation:` has no `rules:` list. Not reported when `condition:` is a string, because the references are then derived from the condition. {{ added "0.29.0" }} |
 | `empty_correlation_rules` | `warning` | none | `correlation.rules:` is present but empty. |
 | `missing_correlation_timespan` | `error` | none | `correlation:` has no `timespan:`. |
 | `invalid_timespan_format` | `error` | none | `timespan:` is not a valid duration (`5m`, `1h`, `30s`). |
@@ -139,13 +139,13 @@ Apply to correlation rules (`correlation:` block).
 | `generate_not_boolean` | `error` | none | The `generate:` field is not a boolean. |
 | `correlation_only_references` | `info` | none | The correlation omits `generate: true`, so referenced rules, detections or correlations, produce no standalone output. {{ added "0.24.0" }} |
 | `invalid_condition_operator` | `error` | none | A key in `correlation.condition` is not one of `gt`, `gte`, `lt`, `lte`, `eq`, `neq` (the `field` and `percentile` keys are exempt). |
-| `extended_condition_undefined_rule` | `error` | none | A string `correlation.condition` references a name that is not in `correlation.rules`. The parser rejects the same rule at load. {{ added "unreleased" }} |
-| `extended_condition_unreferenced_rule` | `warning` | none | `correlation.rules` lists a rule that the string condition never references. The rule still loads; the unused reference feeds no condition. {{ added "unreleased" }} |
-| `absence_condition_unsupported` | `error` | none | The condition uses negated rules in a shape the engine cannot evaluate at a deadline, such as a negation under `or`, a selector, a rule used both ways, a `session` window, an ordered disjunction, or an invalid deadman form. {{ added "unreleased" }} |
-| `absence_semantics` | `info` | none | The rule is an absence correlation, evaluated at a deadline by the RSigma engine. That evaluation is an RSigma extension; the PostgreSQL and Fibratus backends reject it. {{ added "unreleased" }} |
-| `invalid_absence_grace` | `error` | none | `rsigma.absence_grace` does not parse as a duration such as `30s` (`0s` is allowed). {{ added "unreleased" }} |
-| `absence_grace_without_absence` | `warning` | none | `rsigma.absence_grace` is set on a correlation that is not an absence correlation, so it has no effect. {{ added "unreleased" }} |
-| `chained_correlation_field_missing` | `error` | none | A correlation that references another correlation needs a field the child's results do not carry: one of its `group-by` fields (read through its `aliases` for that child) or, for `value_count`, `value_sum`, `value_avg`, `value_percentile`, and `value_median`, its `condition.field`. A child result carries only the child's `group-by` fields, and the engine rejects the pair at load. Resolved within a file and across a linted directory. {{ added "unreleased" }} |
+| `extended_condition_undefined_rule` | `error` | none | A string `correlation.condition` references a name that is not in `correlation.rules`. The parser rejects the same rule at load. {{ added "0.29.0" }} |
+| `extended_condition_unreferenced_rule` | `warning` | none | `correlation.rules` lists a rule that the string condition never references. The rule still loads; the unused reference feeds no condition. {{ added "0.29.0" }} |
+| `absence_condition_unsupported` | `error` | none | The condition uses negated rules in a shape the engine cannot evaluate at a deadline, such as a negation under `or`, a selector, a rule used both ways, a `session` window, an ordered disjunction, or an invalid deadman form. {{ added "0.29.0" }} |
+| `absence_semantics` | `info` | none | The rule is an absence correlation, evaluated at a deadline by the RSigma engine. That evaluation is an RSigma extension; the PostgreSQL and Fibratus backends reject it. {{ added "0.29.0" }} |
+| `invalid_absence_grace` | `error` | none | `rsigma.absence_grace` does not parse as a duration such as `30s` (`0s` is allowed). {{ added "0.29.0" }} |
+| `absence_grace_without_absence` | `warning` | none | `rsigma.absence_grace` is set on a correlation that is not an absence correlation, so it has no effect. {{ added "0.29.0" }} |
+| `chained_correlation_field_missing` | `error` | none | A correlation that references another correlation needs a field the child's results do not carry: one of its `group-by` fields (read through its `aliases` for that child) or, for `value_count`, `value_sum`, `value_avg`, `value_percentile`, and `value_median`, its `condition.field`. A child result carries only the child's `group-by` fields, and the engine rejects the pair at load. Resolved within a file and across a linted directory. {{ added "0.29.0" }} |
 
 ## Filter rules (9 IDs, 8 emitted)
 
@@ -172,9 +172,9 @@ These also apply to detection rules but sit apart from the core detection-block 
 | `single_value_all_modifier` | `warning` | yes | A single-value detection item carries the `\|all` modifier, which is a no-op. The fix removes the redundant modifier. |
 | `all_with_re` | `warning` | yes | The `\|all` modifier is combined with `\|re`, which is not meaningful (regex matching is inherently set-style). The fix removes `\|all`. |
 | `incompatible_modifiers` | `error` | none | The modifier chain on a field is one the parser rejects, with the parser's reason: more than one operator (e.g. `\|contains\|startswith` or `\|re\|contains`), two UTF-16 encodings, `base64` with `base64offset`, a value transformation with a non-string operator, a regex flag without or before `re`, or a string modifier before `fieldref`. `fieldref` may be followed by one of `contains`, `startswith`, or `endswith`, and by `neq`. Chains with an unknown or repeated modifier are left to the parser's error. Reported as an `error` rather than a `warning`. {{ added "0.25.0" }} |
-| `windash_expansion_too_large` | `error` | none | The `\|windash` variants of one detection item exceed 4,096, or those of one rule or filter exceed 16,384. A value with k dash characters stands for 5^k variants, three times as many with `\|base64offset`. The parser, evaluation, and conversion reject the same rules with an error that names the rule, so this finding predicts what `rule validate`, `engine eval`, and `backend convert` will do. See [Encodings](modifiers.md#encodings). {{ added "unreleased" }} |
-| `expand_without_placeholder` | `warning` | yes | A key has `\|expand`, but none of its values contains a `%placeholder%`, so the modifier does nothing. The fix removes `\|expand`. It is not offered when a value contains `\%`, because without `\|expand` that is no longer an escaped percent sign. Array-block bodies are checked too. {{ added "unreleased" }} |
-| `unresolved_placeholder` | `warning` | none | An `\|expand` item uses a placeholder that the supplied processing pipelines leave unresolved, so the engine fills it from the event at match time and an event without that field does not match the item. Runs only when pipelines are given, with `rule lint -p` or the lint config's `pipelines:` list; see [Linting Rules](../guide/linting-rules.md). {{ added "unreleased" }} |
+| `windash_expansion_too_large` | `error` | none | The `\|windash` variants of one detection item exceed 4,096, or those of one rule or filter exceed 16,384. A value with k dash characters stands for 5^k variants, three times as many with `\|base64offset`. The parser, evaluation, and conversion reject the same rules with an error that names the rule, so this finding predicts what `rule validate`, `engine eval`, and `backend convert` will do. See [Encodings](modifiers.md#encodings). {{ added "0.29.0" }} |
+| `expand_without_placeholder` | `warning` | yes | A key has `\|expand`, but none of its values contains a `%placeholder%`, so the modifier does nothing. The fix removes `\|expand`. It is not offered when a value contains `\%`, because without `\|expand` that is no longer an escaped percent sign. Array-block bodies are checked too. {{ added "0.29.0" }} |
+| `unresolved_placeholder` | `warning` | none | An `\|expand` item uses a placeholder that the supplied processing pipelines leave unresolved, so the engine fills it from the event at match time and an event without that field does not match the item. Runs only when pipelines are given, with `rule lint -p` or the lint config's `pipelines:` list; see [Linting Rules](../guide/linting-rules.md). {{ added "0.29.0" }} |
 | `invalid_related_id` | `warning` | none | `related[].id` is not a valid UUID. |
 | `invalid_related_type` | `error` | none | `related[].type` is not one of `derived`, `obsolete`, `merged`, `renamed`, `similar`. |
 | `related_missing_required` | `error` | none | `related[]` entry is missing the required `id:` or `type:` field. |
@@ -299,7 +299,7 @@ detection:
 
 ### `expand_without_placeholder` {#expand_without_placeholder}
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 Trigger:
 
@@ -323,7 +323,7 @@ A value such as `'100\%'` also triggers the rule, but gets no fix: with `|expand
 
 ### `unresolved_placeholder` {#unresolved_placeholder}
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 Given this rule and a pipeline that defines only `known_cdcs`:
 
@@ -426,7 +426,7 @@ Sigma v1.x paired `timeframe:` with the aggregation pipe syntax to bound a count
 
 ### `absence_condition_unsupported`
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 Trigger:
 

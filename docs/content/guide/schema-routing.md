@@ -137,9 +137,9 @@ routing:
       pipelines: [my_vendor_map.yml]
 ```
 
-An alias keeps its own classification label and implied logsource (so `ecs_windows` still contributes `product: windows`), but binds where its canonical binds. A direct binding for the alias itself always takes precedence over the alias. Aliases chain: with `my_win: ecs_windows` and the built-in `ecs_windows: ecs`, a `my_win` event routes to the first schema on that chain with a binding. `config validate` reports an alias that leads back to itself. {{ added "unreleased" }}
+An alias keeps its own classification label and implied logsource (so `ecs_windows` still contributes `product: windows`), but binds where its canonical binds. A direct binding for the alias itself always takes precedence over the alias. Aliases chain: with `my_win: ecs_windows` and the built-in `ecs_windows: ecs`, a `my_win` event routes to the first schema on that chain with a binding. `config validate` reports an alias that leads back to itself. {{ added "0.29.0" }}
 
-The same aliases apply to [ruleset `when` bindings](rulesets.md#several-rulesets-side-by-side): a ruleset bound to `ecs` receives `ecs_windows` and `ecs_linux` events, and `routing.aliases` from `--schema-config` count there too. {{ added "unreleased" }}
+The same aliases apply to [ruleset `when` bindings](rulesets.md#several-rulesets-side-by-side): a ruleset bound to `ecs` receives `ecs_windows` and `ecs_linux` events, and `routing.aliases` from `--schema-config` count there too. {{ added "0.29.0" }}
 
 Attach or override a schema's implied logsource per binding:
 
@@ -162,7 +162,7 @@ Resolution per event is explicit event field, then the static `--event-logsource
 
 ### Ambiguous classifications
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 When an event's winning signature ties at the same specificity with a different-name signature, the name tie-break picks the winner. If the two schemas imply different logsources, the tie-break cannot say which platform the event came from, so the router evaluates that event without the schema-derived logsource: only the event's own fields and the static `--event-logsource` prune rules. The daemon counts these events in `rsigma_events_ambiguous_logsource_total`. Ties between schemas that imply the same logsource prune as usual. Resolve a recurring tie by giving one signature a distinguishing predicate or a higher `specificity`.
 
@@ -176,7 +176,7 @@ It applies conservatively and only where it is safe:
 - A set is partitioned only when every schema that routes to it (direct bindings plus aliases) implies a product; a set reachable by a cross-platform schema such as `ecs` keeps the full ruleset. A set bound only to `sysmon`, `windows_eventlog`, or `ecs_windows`, for example, keeps only Windows and product-less rules.
 - A set whose pipelines rewrite product via `change_logsource` keeps the full ruleset (the pre-pipeline product is not authoritative there).
 
-With [logsource routing](logsource-routing.md) on, partitioning does not change any result. An event whose resolved product falls outside its set's partition, because its own `product` field contradicts the schema or because an [ambiguous classification](#ambiguous-classifications) left it without one, is also evaluated against the rules the partition removed. The router keeps one shared copy of the parsed rules for this and compiles a set's removed rules the first time an event needs them, so the memory saving holds until such an event arrives. {{ added "unreleased" }}
+With [logsource routing](logsource-routing.md) on, partitioning does not change any result. An event whose resolved product falls outside its set's partition, because its own `product` field contradicts the schema or because an [ambiguous classification](#ambiguous-classifications) left it without one, is also evaluated against the rules the partition removed. The router keeps one shared copy of the parsed rules for this and compiles a set's removed rules the first time an event needs them, so the memory saving holds until such an event arrives. {{ added "0.29.0" }}
 
 Without logsource routing, partitioning acts as pruning by the schema's implied product: an event classified as `sysmon` is not evaluated against Linux rules, while the full ruleset would evaluate every rule. An ambiguous classification is the exception and is evaluated against the removed rules too. Here the router keeps the parsed rules only for sets whose schemas can win a tie against a schema that implies a different logsource.
 

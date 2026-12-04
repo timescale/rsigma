@@ -88,7 +88,7 @@ The full Rust type lives at [`rsigma_eval::pipeline::sources::DynamicSource`](ht
 
 A declaration fails to load, with an error naming the source and the key, when it sets a key that is unknown or that does not apply to its `type:` (for example `path` on an `http` source, or `refresh` on a `watchlist`), when a `stix:`, `auth:`, or `extract:` mapping has an unknown key, or when `format`, `on_error`, `refresh`, `timeout`, or `required` has a value outside its supported set. A sources file whose top level has any key other than `sources` fails the same way. {{ added "0.28.0" }}
 
-`wildcards` applies to every source type. With the default `false`, each value a pipeline splices in from the source has `\`, `*`, and `?` escaped, so it matches only identical text. With `true` the values are spliced in unchanged, so `*` and `?` act as Sigma wildcards; set it only for a source you trust to supply patterns. A value other than `true` or `false` fails to load. TAXII and `format: stix` sources escape `\`, `*`, and `?` in their observable arrays themselves, so their values are spliced in as built and `wildcards: true` on them fails to load. A backslash at the end of the pipeline text before a value, or at the end of a value, stays a literal backslash and does not escape what follows it. See [Dynamic Pipelines](dynamic-pipelines.md#source-values-match-literally). {{ added "unreleased" }}
+`wildcards` applies to every source type. With the default `false`, each value a pipeline splices in from the source has `\`, `*`, and `?` escaped, so it matches only identical text. With `true` the values are spliced in unchanged, so `*` and `?` act as Sigma wildcards; set it only for a source you trust to supply patterns. A value other than `true` or `false` fails to load. TAXII and `format: stix` sources escape `\`, `*`, and `?` in their observable arrays themselves, so their values are spliced in as built and `wildcards: true` on them fails to load. A backslash at the end of the pipeline text before a value, or at the end of a value, stays a literal backslash and does not escape what follows it. See [Dynamic Pipelines](dynamic-pipelines.md#source-values-match-literally). {{ added "0.29.0" }}
 
 A source ID is one or more ASCII letters, digits, `_`, or `-` (for example `ip_blocklist`, `threat-intel`, or `1st_feed`). Pipelines reference it as `${source.<id>}` and `lookup` enrichers use it in their `source:` field. A declaration with any other character, such as a dot or a space, fails to load with an error naming the ID. {{ added "0.25.0" }}
 
@@ -122,7 +122,7 @@ Reads a local file, parses it according to `format`, applies `extract` if set, a
 | `format` | enum | yes | `json`, `yaml`, `lines`, `csv`, or `stix`. |
 | `extract` | string or object | no | Filter applied after parsing. Rejected when `format` is `stix`. |
 | `stix` | object | no | Options for `format: stix`. See [format: stix](#format-stix). |
-| `timeout` | duration | no | How long parsing the file may take. Default `30s`. See [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
+| `timeout` | duration | no | How long parsing the file may take. Default `30s`. See [Parse timeout](#parse-timeout). {{ added "0.29.0" }} |
 
 `refresh: watch` is only valid for file sources (uses `notify`). For other refresh policies, file behaves like the others.
 
@@ -169,7 +169,7 @@ A POST query with a request body:
 | `format` | enum | yes | `json`, `yaml`, `lines`, `csv`, or `stix`. |
 | `extract` | string or object | no | Filter applied after parsing. Rejected when `format` is `stix`. |
 | `stix` | object | no | Options for `format: stix`. See [format: stix](#format-stix). |
-| `timeout` | duration | no | Request timeout. Default `30s`. The response's parse gets the same time again; see [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
+| `timeout` | duration | no | Request timeout. Default `30s`. The response's parse gets the same time again; see [Parse timeout](#parse-timeout). {{ added "0.29.0" }} |
 | `max_body_size` | bytes | no | Per-source override for the 10 MiB response body cap. A positive integer. {{ added "0.28.0" }} |
 
 ### `command`
@@ -190,7 +190,7 @@ Runs a local executable, captures stdout, parses it according to `format`. Usefu
 | `command` | array of strings | yes | argv array. First element is the executable. |
 | `format` | enum | yes | `json`, `yaml`, `lines`, or `csv`. |
 | `extract` | string or object | no | Filter applied after parsing. |
-| `timeout` | duration | no | Execution wall-clock cap. Default `30s`. Parsing stdout gets the same time again; see [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
+| `timeout` | duration | no | Execution wall-clock cap. Default `30s`. Parsing stdout gets the same time again; see [Parse timeout](#parse-timeout). {{ added "0.29.0" }} |
 | `max_stdout` | bytes | no | Per-source override for the 10 MiB stdout cap. A positive integer. {{ added "0.28.0" }} |
 
 The runtime additionally caps stderr at 64 KiB regardless of `max_stdout`. Stderr is logged on failure but not parsed.
@@ -211,14 +211,14 @@ Subscribes to a NATS subject and updates the source value with each message. Req
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `url` | string | yes | `nats://host:port`. The connection uses the `--nats-*` authentication and TLS flags of `engine daemon`, `pipeline resolve`, or `rule validate`. {{ added "unreleased" }} |
+| `url` | string | yes | `nats://host:port`. The connection uses the `--nats-*` authentication and TLS flags of `engine daemon`, `pipeline resolve`, or `rule validate`. {{ added "0.29.0" }} |
 | `subject` | string | yes | NATS subject (no wildcards for dynamic-source use). |
 | `format` | enum | yes | `json`, `yaml`, `lines`, or `csv`. |
 | `extract` | string or object | no | Filter applied after parsing. |
 
 `refresh: push` is only valid for NATS sources. Each subject message replaces the source value and is stored in the source cache, so a later cache-first rebuild and a lookup enricher see it.
 
-The initial fetch and the push subscription both present the configured credentials (`--nats-creds`, `--nats-token`, `--nats-user` and `--nats-password`, or `--nats-nkey`) and client certificate. With `--nats-require-tls`, a server that does not offer TLS fails the source before any credential or subscription is sent; there is no cleartext fallback. {{ added "unreleased" }}
+The initial fetch and the push subscription both present the configured credentials (`--nats-creds`, `--nats-token`, `--nats-user` and `--nats-password`, or `--nats-nkey`) and client certificate. With `--nats-require-tls`, a server that does not offer TLS fails the source before any credential or subscription is sent; there is no cleartext fallback. {{ added "0.29.0" }}
 
 ### `watchlist`
 
@@ -244,7 +244,7 @@ Indicators pushed over the HTTP API. The source has nothing to fetch. Resolution
 
 Push, replace, delete, and list go through `/api/v1/sources/{source_id}/indicators`. See [HTTP API](http-api.md#watchlist-indicators) and [Threat intel watchlists](../guide/threat-intel-watchlists.md).
 
-A pipeline that expands `%c2_ips%` rebuilds when the set changes. Each indicator matches only its own text: `*`, `?`, and `\` in a pushed value are literal characters unless the source sets `wildcards: true`. {{ added "unreleased" }} An empty watchlist expands to a condition that matches nothing. A watchlist that a pipeline references is capped at 4096 indicators, and a push past that cap returns 422 and changes nothing. A watchlist that no pipeline references keeps `max_indicators`, which is how a lookup enricher holds a larger set. A successful reload computes the cap again: a pipeline edit that starts referencing the watchlist lowers it, and one that stops referencing it restores `max_indicators`.
+A pipeline that expands `%c2_ips%` rebuilds when the set changes. Each indicator matches only its own text: `*`, `?`, and `\` in a pushed value are literal characters unless the source sets `wildcards: true`. {{ added "0.29.0" }} An empty watchlist expands to a condition that matches nothing. A watchlist that a pipeline references is capped at 4096 indicators, and a push past that cap returns 422 and changes nothing. A watchlist that no pipeline references keeps `max_indicators`, which is how a lookup enricher holds a larger set. A successful reload computes the cap again: a pipeline edit that starts referencing the watchlist lowers it, and one that stops referencing it restores `max_indicators`.
 
 ### `taxii`
 
@@ -277,16 +277,16 @@ Polls a TAXII 2.1 collection and turns its indicators into the value described u
 | `auth.api_key_env` | string | no | Variable holding an API key. |
 | `auth.api_key_header` | string | no | Header for `api_key_env`. Default `X-API-Key`. |
 | `stix` | object | no | Same block as [`format: stix`](#format-stix). Omitted means every observable kind, no confidence floor, and a cap of 100000 active indicators. |
-| `timeout` | duration | no | Per-request timeout. Default 30s. Each objects page must also parse within it, and so must the value built after the poll; see [Parse timeout](#parse-timeout). {{ added "unreleased" }} |
-| `poll_timeout` | duration | no | Wall-clock cap on one poll, across its pages, preflight requests, and retries. Default `5m`. Must be greater than zero. {{ added "unreleased" }} |
+| `timeout` | duration | no | Per-request timeout. Default 30s. Each objects page must also parse within it, and so must the value built after the poll; see [Parse timeout](#parse-timeout). {{ added "0.29.0" }} |
+| `poll_timeout` | duration | no | Wall-clock cap on one poll, across its pages, preflight requests, and retries. Default `5m`. Must be greater than zero. {{ added "0.29.0" }} |
 
 The first resolve reads the collection. Later resolves send `added_after` set to the previous poll's last `X-TAXII-Date-Added-Last` and merge what comes back. One poll reads at most `max_indicators` plus one page of objects, and at most the page budget that comes from that. When the server still has more, the poll keeps the pages it applied, logs a warning, and sets the cursor one microsecond before the last page's `X-TAXII-Date-Added-Last`. `added_after` is exclusive and objects on the next page can share that date, so the next refresh reads them again instead of skipping them. A collection larger than one poll therefore loads across refreshes. A poll fails when a budget stop cannot move the cursor (the last page has no added-date, or one added-date covers more objects than the budget), when a page repeats the cursor, or when HTTP 416 recovery would send the same filter again. A failed poll returns the error, keeps the pages it applied, and leaves the cached value and the cursor unchanged, so `on_error: use_cached` keeps serving the last good value and the next poll reads those pages again. The cursor lives in the process. After a restart the next poll is a full read.
 
-A poll that reaches `poll_timeout` after pages that moved the cursor ends like a budget stop: it keeps those pages, logs a warning, and the next refresh continues from the cursor. A poll that reaches it without moving the cursor fails with a timeout, and `on_error` applies. Retries honor the server's `Retry-After` up to the client's 60-second retry cap; a longer `Retry-After` fails the request instead of waiting. The cursor is server time from `X-TAXII-Date-Added-Last`, so it is sent as received and is not shifted by the server's `Date` header. {{ added "unreleased" }}
+A poll that reaches `poll_timeout` after pages that moved the cursor ends like a budget stop: it keeps those pages, logs a warning, and the next refresh continues from the cursor. A poll that reaches it without moving the cursor fails with a timeout, and `on_error` applies. Retries honor the server's `Retry-After` up to the client's 60-second retry cap; a longer `Retry-After` fails the request instead of waiting. The cursor is server time from `X-TAXII-Date-Added-Last`, so it is sent as received and is not shifted by the server's `Date` header. {{ added "0.29.0" }}
 
 The process keeps the indicators that are in the value. Indicators that lose the cap stay while the retained set is under twice `max_indicators`, so a freed slot can be filled from them without re-reading the collection. Past that bound they are dropped until a restart. Revoked and expired ids are kept only as a `modified` time, and that list is capped at `max_indicators`, so an older version cannot replace them and memory does not grow with every id the feed has ever sent. Not-yet-valid indicators use the room left under that bound. `rsigma_stix_source_skipped_total` counts an indicator when that resolve leaves it out. An id that stays out is not counted on later polls.
 
-The client follows the daemon egress policy, including for absolute URLs the server returns. {{ added "unreleased" }} It goes through the proxy `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` name and checks each destination before the proxy sees it, and it follows redirects one hop at a time with the policy applied to each target. See [HTTP egress policy](security.md#http-egress-policy-ssrf-defense). Each objects page is capped at 64 MiB. The page is parsed with a depth limit, a string limit, and an object-count limit of twice `page_size`. Objects that are not indicators, including custom objects, are accepted by the parser and then ignored.
+The client follows the daemon egress policy, including for absolute URLs the server returns. {{ added "0.29.0" }} It goes through the proxy `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` name and checks each destination before the proxy sees it, and it follows redirects one hop at a time with the policy applied to each target. See [HTTP egress policy](security.md#http-egress-policy-ssrf-defense). Each objects page is capped at 64 MiB. The page is parsed with a depth limit, a string limit, and an object-count limit of twice `page_size`. Objects that are not indicators, including custom objects, are accepted by the parser and then ignored.
 
 ## Data formats
 
@@ -298,11 +298,11 @@ The client follows the daemon egress policy, including for absolute URLs the ser
 | `csv` | `csv` crate | Header row required; each subsequent row becomes an object keyed by the header. At most 100,000 rows and 256 columns, each named in at most 256 bytes; see [Parsed size limits](#parsed-size-limits). |
 | `stix` | `rstix` | A STIX 2.1 bundle. File and HTTP only. Requires `stix-source`. `extract` is rejected. See [format: stix](#format-stix). {{ added "0.28.0" }} |
 
-Every format is parsed on the blocking thread pool, so a large payload or STIX bundle does not stall the daemon's other work; a TAXII poll builds its value there as well. {{ added "unreleased" }}
+Every format is parsed on the blocking thread pool, so a large payload or STIX bundle does not stall the daemon's other work; a TAXII poll builds its value there as well. {{ added "0.29.0" }}
 
 ### Parsed size limits
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 A CSV row repeats every column name, and a YAML alias repeats the value it names, so a small payload can parse into a far larger value. The parse fails with `SourceErrorKind::ResourceLimit`, and `on_error` applies, when:
 
@@ -314,7 +314,7 @@ The size cap is `max_body_size` for an `http` source, `max_stdout` for a `comman
 
 ### Parse timeout
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 A source's `timeout` (default `30s`) also bounds parsing what it fetched, counted from when the parse starts: the file a `file` source read, the response an `http` source received, a `command` source's stdout, and, for a TAXII source, building the value after the poll. A `nats` source's messages parse under the 30-second default. A parse past it fails that source with a timeout, `on_error` applies, and the other sources are not held up. Every format's parser checks the time itself, so a JSON, YAML, CSV, lines, or STIX parse and the value built from it stop at that point rather than finishing in the background, and a TAXII poll whose value build runs out of time keeps the pages it applied and its cursor, as a failed poll does. A parse that does not stop within five seconds after its timeout is abandoned with a timeout. Each TAXII objects page must also parse within `timeout`.
 
@@ -343,7 +343,7 @@ A source's `timeout` (default `30s`) also bounds parsing what it fetched, counte
 
 An indicator is kept when all of these hold: `pattern_type` is `stix`, `revoked` is not true, `valid_from` is at or before the resolve time, `valid_until` is unset or after that time, confidence is unset or at least `min_confidence`, the pattern is a simple comparison, and at least one comparison is a configured kind. A simple pattern is one observation, or several joined only by `OR`, with no qualifier (`WITHIN`, `REPEATS`, `START`, `STOP`), no `AND`, no `FOLLOWEDBY`, and no negated comparison. Each comparison is `=` or `IN` against a string or integer. Anything else is `unsupported_pattern` and the indicator is dropped. A comparison whose path is not one of the kinds below increments `unmapped_observable` and is left out of the arrays. When every comparison is unmapped, the indicator is left out and does not count as active.
 
-Each array value escapes `\`, `*`, and `?`. A Sigma `|expand` comparison then stays exact: a URL query string does not become a single-character wildcard, and a value of `*` does not match every event. The `indicators` object uses the raw value as its key, so a lookup still compares the event text. A pipeline splices the values of a STIX or TAXII source in as built, without escaping them again. {{ added "unreleased" }}
+Each array value escapes `\`, `*`, and `?`. A Sigma `|expand` comparison then stays exact: a URL query string does not become a single-character wildcard, and a value of `*` does not match every event. The `indicators` object uses the raw value as its key, so a lookup still compares the event text. A pipeline splices the values of a STIX or TAXII source in as built, without escaping them again. {{ added "0.29.0" }}
 
 Objects that are not indicators are ignored. Two versions of the same id keep the one with the greater `modified`. A newer version with `revoked: true` removes it. Expiry is applied at resolve time, so an indicator stays in the value until the next refresh after `valid_until`.
 
@@ -428,9 +428,9 @@ extract:
   expr: "data.indicators.filter(i, i.severity > 7).map(i, i.ip)"
 ```
 
-jq's `env`, `$ENV`, `halt`, `halt_error`, and `stderr` are not available in an extract, and a jq definition that calls itself is rejected. An extract fails, and the source's `on_error` applies, when it produces more than 10,000,000 results or more than 256 MiB of result, takes more than 10,000,000 jq generator steps (`range`, `repeat`, `recurse`, `while`, `until`, and the filters built on them), or runs for more than 60 seconds. {{ added "unreleased" }}
+jq's `env`, `$ENV`, `halt`, `halt_error`, and `stderr` are not available in an extract, and a jq definition that calls itself is rejected. An extract fails, and the source's `on_error` applies, when it produces more than 10,000,000 results or more than 256 MiB of result, takes more than 10,000,000 jq generator steps (`range`, `repeat`, `recurse`, `while`, `until`, and the filters built on them), or runs for more than 60 seconds. {{ added "0.29.0" }}
 
-A JSONPath expression may nest brackets and parentheses at most 8 levels deep, not counting those inside string literals; `$.a[?(@.b[?(@.c[?(@.d == 1)])])]` uses 6. A deeper one fails to compile, because the JSONPath parser's time grows about threefold with each level of nested filters and function calls. {{ added "unreleased" }}
+A JSONPath expression may nest brackets and parentheses at most 8 levels deep, not counting those inside string literals; `$.a[?(@.b[?(@.c[?(@.d == 1)])])]` uses 6. A deeper one fails to compile, because the JSONPath parser's time grows about threefold with each level of nested filters and function calls. {{ added "0.29.0" }}
 
 ## Refresh policies
 
@@ -446,7 +446,7 @@ A JSONPath expression may nest brackets and parentheses at most 8 levels deep, n
 
 A `<duration>` refresh below `MIN_REFRESH_INTERVAL` (1 second) clamps silently with a runtime warning. Operators wishing to refresh more aggressively than that should use NATS push, on-demand triggers, or rethink the architecture.
 
-Sources resolve concurrently, at most eight at a time (`MAX_CONCURRENT_RESOLVES`), at startup and on every trigger. Each refresh runs on its own, so a slow or hung source delays only itself: the others publish their values as they finish, and startup waits for the slowest source's own timeout. A trigger for a source that is still resolving runs it once more when the current resolve ends. {{ added "unreleased" }}
+Sources resolve concurrently, at most eight at a time (`MAX_CONCURRENT_RESOLVES`), at startup and on every trigger. Each refresh runs on its own, so a slow or hung source delays only itself: the others publish their values as they finish, and startup waits for the slowest source's own timeout. A trigger for a source that is still resolving runs it once more when the current resolve ends. {{ added "0.29.0" }}
 
 ## Error policies
 
@@ -464,7 +464,7 @@ The `required` flag interacts with `on_error`:
 - `required: true` + `on_error: use_cached` -> startup succeeds if a cached value exists from a prior run (with `--state-db`); fails otherwise.
 - `required: false` + `on_error: fail` -> source resolves to null; pipeline continues.
 
-A resolver that panics fails only its own source, with error kind `Panic`, and the policy above applies to it like any other failure. Other sources and later refreshes keep running. {{ added "unreleased" }}
+A resolver that panics fails only its own source, with error kind `Panic`, and the policy above applies to it like any other failure. Other sources and later refreshes keep running. {{ added "0.29.0" }}
 
 ## Consumers
 
@@ -495,18 +495,18 @@ The source is declared once in a standalone `--source` file. It does not need to
 | Trigger | What runs |
 |---------|-----------|
 | A referenced source value changes (file watch, interval, NATS message, watchlist push, or a resolve that returns a new value) | Rules are rebuilt from cached source values. Sources that are already cached are not fetched again. A failed rebuild keeps the previous rules. |
-| Filesystem change to a `.yml`/`.yaml` rules or pipeline file | Full reload: rules and pipelines are re-read and built from cached source values, then every dynamic source is re-fetched in the background; a value that changed rebuilds the rules again. A source that is slow or never answers cannot hold the reload, unless it has no cached value and the running rules hold none either; then the reload waits for it up to its `timeout`. {{ added "unreleased" }} |
+| Filesystem change to a `.yml`/`.yaml` rules or pipeline file | Full reload: rules and pipelines are re-read and built from cached source values, then every dynamic source is re-fetched in the background; a value that changed rebuilds the rules again. A source that is slow or never answers cannot hold the reload, unless it has no cached value and the running rules hold none either; then the reload waits for it up to its `timeout`. {{ added "0.29.0" }} |
 | `SIGHUP` | Same as a full reload. |
 | `POST /api/v1/reload` | Same as a full reload. |
 | `POST /api/v1/sources/resolve` | Re-resolves every dynamic source. The request body is ignored. Rules reload only if a referenced value changes. |
-| `POST /api/v1/sources/resolve/{source_id}` | Re-resolves that source. No request body. An unknown id returns `404`. {{ added "unreleased" }} |
-| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates the cache and re-resolves that source, so the cache is filled again without another request. A watchlist reports `pending` until it is. The running rules keep the value they were built with. Always returns `200 OK`, even for nonexistent IDs. {{ added "unreleased" }} |
-| NATS message on `rsigma.control.resolve` | Re-resolves every dynamic source, or the one whose id is the message payload. The daemon subscribes on the server of a `nats://` input, with its `--nats-*` settings. {{ added "unreleased" }} |
+| `POST /api/v1/sources/resolve/{source_id}` | Re-resolves that source. No request body. An unknown id returns `404`. {{ added "0.29.0" }} |
+| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates the cache and re-resolves that source, so the cache is filled again without another request. A watchlist reports `pending` until it is. The running rules keep the value they were built with. Always returns `200 OK`, even for nonexistent IDs. {{ added "0.29.0" }} |
+| NATS message on `rsigma.control.resolve` | Re-resolves every dynamic source, or the one whose id is the message payload. The daemon subscribes on the server of a `nats://` input, with its `--nats-*` settings. {{ added "0.29.0" }} |
 | Interval timer | Re-resolves the one source whose `refresh:` interval elapsed. |
 
-A full reload and a pending rebuild collapse into the full reload. The rebuild itself does not fetch sources that already have a cached value, and it does not schedule another rebuild. A watchlist with no cached value is read from its indicator set. An optional source with no cached value keeps the value the running rules were built with, without a fetch: its last refresh failed or its cache was invalidated, and the scheduler fetches it again on its `refresh:` policy or after the invalidation. Only a source the running rules hold no value for, or a required source, is fetched during the rebuild, and an optional one that still fails expands to null. {{ added "unreleased" }}
+A full reload and a pending rebuild collapse into the full reload. The rebuild itself does not fetch sources that already have a cached value, and it does not schedule another rebuild. A watchlist with no cached value is read from its indicator set. An optional source with no cached value keeps the value the running rules were built with, without a fetch: its last refresh failed or its cache was invalidated, and the scheduler fetches it again on its `refresh:` policy or after the invalidation. Only a source the running rules hold no value for, or a required source, is fetched during the rebuild, and an optional one that still fails expands to null. {{ added "0.29.0" }}
 
-Resolve requests from the API, `SIGHUP`, watchlist changes, and watchlist expiry are never dropped. Requests for one source coalesce, and a request that arrives while the source resolves runs it once more afterwards. Network, command, and TAXII sources share the `MAX_CONCURRENT_RESOLVES` slots; a watchlist resolves from memory without one, so sources that never answer cannot delay indicator pushes. {{ added "unreleased" }}
+Resolve requests from the API, `SIGHUP`, watchlist changes, and watchlist expiry are never dropped. Requests for one source coalesce, and a request that arrives while the source resolves runs it once more afterwards. Network, command, and TAXII sources share the `MAX_CONCURRENT_RESOLVES` slots; a watchlist resolves from memory without one, so sources that never answer cannot delay indicator pushes. {{ added "0.29.0" }}
 
 ## Resource limits
 
@@ -519,14 +519,14 @@ Every dynamic source path enforces hard limits to bound resource consumption. Pe
 | Command stderr size | (hard-coded) | 64 KiB | not configurable |
 | Command execution timeout | `DEFAULT_COMMAND_TIMEOUT` | 30 s | `timeout` |
 | HTTP request timeout | (hard-coded default) | 30 s | `timeout` |
-| TAXII poll duration | `DEFAULT_TAXII_POLL_TIMEOUT` | 5 min | `poll_timeout` {{ added "unreleased" }} |
-| Payload parse duration | (hard-coded default) | 30 s | `timeout` ([Parse timeout](#parse-timeout)) {{ added "unreleased" }} |
-| CSV rows | `MAX_CSV_ROWS` | 100,000 | not configurable {{ added "unreleased" }} |
-| CSV columns | `MAX_CSV_COLUMNS` | 256 | not configurable {{ added "unreleased" }} |
-| CSV column name length | `MAX_CSV_HEADER_BYTES` | 256 bytes | not configurable {{ added "unreleased" }} |
-| YAML values after alias expansion | `MAX_YAML_NODES` | 1,000,000 | not configurable {{ added "unreleased" }} |
-| Parsed CSV or YAML text | `PARSE_OUTPUT_FACTOR` | 4 times the payload size cap | through `max_body_size` or `max_stdout` ([Parsed size limits](#parsed-size-limits)) {{ added "unreleased" }} |
-| Concurrent source resolves | `MAX_CONCURRENT_RESOLVES` | 8 (watchlists take no slot) | not configurable {{ added "unreleased" }} |
+| TAXII poll duration | `DEFAULT_TAXII_POLL_TIMEOUT` | 5 min | `poll_timeout` {{ added "0.29.0" }} |
+| Payload parse duration | (hard-coded default) | 30 s | `timeout` ([Parse timeout](#parse-timeout)) {{ added "0.29.0" }} |
+| CSV rows | `MAX_CSV_ROWS` | 100,000 | not configurable {{ added "0.29.0" }} |
+| CSV columns | `MAX_CSV_COLUMNS` | 256 | not configurable {{ added "0.29.0" }} |
+| CSV column name length | `MAX_CSV_HEADER_BYTES` | 256 bytes | not configurable {{ added "0.29.0" }} |
+| YAML values after alias expansion | `MAX_YAML_NODES` | 1,000,000 | not configurable {{ added "0.29.0" }} |
+| Parsed CSV or YAML text | `PARSE_OUTPUT_FACTOR` | 4 times the payload size cap | through `max_body_size` or `max_stdout` ([Parsed size limits](#parsed-size-limits)) {{ added "0.29.0" }} |
+| Concurrent source resolves | `MAX_CONCURRENT_RESOLVES` | 8 (watchlists take no slot) | not configurable {{ added "0.29.0" }} |
 | Refresh interval minimum | `MIN_REFRESH_INTERVAL` | 1 s | not configurable (lower values clamp with a warning) |
 | NATS message size cap | `MAX_SOURCE_RESPONSE_BYTES` | 10 MiB | not configurable |
 | Include nesting depth | `MAX_INCLUDE_DEPTH` | 1 | not configurable |
