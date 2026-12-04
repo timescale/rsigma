@@ -327,6 +327,18 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "replay-from-sequence", conflicts_with_all = ["replay_from_time", "replay_from_latest"])]
     pub replay_from_sequence: Option<u64>,
 
+    /// Replay one tenant's stream from a JetStream sequence number of that
+    /// stream, as `<TENANT>=<SEQ>`; repeat it for each tenant to replay. Only
+    /// with `daemon.input.nats_tenants`, whose tenants each read their own
+    /// stream; the other tenants resume.
+    #[cfg(feature = "daemon-nats")]
+    #[arg(
+        long = "tenant-replay-from-sequence",
+        value_name = "TENANT=SEQ",
+        conflicts_with_all = ["replay_from_sequence", "replay_from_time", "replay_from_latest"]
+    )]
+    pub tenant_replay_from_sequence: Vec<String>,
+
     /// Replay from a specific timestamp (ISO 8601, e.g. 2024-01-15T10:00:00Z).
     #[cfg(feature = "daemon-nats")]
     #[arg(long = "replay-from-time", conflicts_with_all = ["replay_from_sequence", "replay_from_latest"])]
@@ -973,6 +985,8 @@ pub(crate) fn cmd_daemon(
         #[cfg(feature = "daemon-nats")]
         replay_from_sequence,
         #[cfg(feature = "daemon-nats")]
+        tenant_replay_from_sequence,
+        #[cfg(feature = "daemon-nats")]
         replay_from_time,
         #[cfg(feature = "daemon-nats")]
         replay_from_latest,
@@ -1066,6 +1080,19 @@ pub(crate) fn cmd_daemon(
         rsigma_runtime::ReplayPolicy::Latest
     } else {
         rsigma_runtime::ReplayPolicy::Resume
+    };
+    #[cfg(feature = "daemon-nats")]
+    let nats_tenants = {
+        let mut nats_tenants = nats_tenants;
+        if let Err(message) = daemon::tenancy::apply_replay_sequences(
+            replay_from_sequence,
+            &tenant_replay_from_sequence,
+            &mut nats_tenants,
+        ) {
+            eprintln!("error: {message}");
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+        nats_tenants
     };
 
     let stdin_mode = match stdin_mode.as_str() {

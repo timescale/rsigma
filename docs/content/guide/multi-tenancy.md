@@ -127,7 +127,7 @@ The daemon's `nats_tenants` entries then name those exact subjects. The entries 
 
 ## What is isolated
 
-Every stateful key includes the tenant: correlation windows, dedup fingerprints, incident ids and entity join keys, inhibition sources, silences, risk entities, disposition buckets, and capture bundles. Rulesets can be bound to tenants, so a tenant's ruleset sees only that tenant's events. API reads are scoped to the token's tenant.
+Every stateful key includes the tenant: correlation windows, dedup fingerprints, incident ids and entity join keys, inhibition sources, silences, risk entities, disposition buckets, and capture bundles. Rulesets can be bound to tenants, so a tenant's ruleset sees only that tenant's events. API reads are scoped to the token's tenant. Each `nats_tenants` stream keeps its own saved position, and a restart restores or clears each tenant's correlation state against its own stream (see [Replay with one stream per tenant](nats-streaming.md#replay-with-one-stream-per-tenant)).
 
 ## What is not isolated
 
@@ -150,6 +150,7 @@ With tenancy enabled, the daemon refuses to start when:
 - `daemon.dispositions.source` (or `--disposition-source`) is set. A disposition source has no tenant binding, and a record's own `tenant` field is not identity; post dispositions to `/api/v1/dispositions` with a tenant token instead.
 - `daemon.input.nats_tenants` is set on a source that is not a subject-less NATS URL, or alongside `daemon.input.tenant`.
 - Two `nats_tenants` subjects overlap, or two entries name the same tenant.
+- `--replay-from-sequence` is passed with more than one `nats_tenants` entry. Each entry reads its own stream, numbered on its own, so one sequence number names unrelated events in each. Give one per tenant with `--tenant-replay-from-sequence <TENANT>=<SEQ>`, which in turn is refused for a tenant no entry binds.
 - A project config layer (`./rsigma.yaml`, `./rsigma.yml`, `.rsigmarc`) was loaded.
 - A ruleset `tenants` binding names a tenant that no token, `input.tenant`, or `nats_tenants` entry can produce.
 

@@ -31,7 +31,7 @@ pub use nats_config::NatsConnectConfig;
 #[cfg(feature = "nats")]
 pub use nats_sink::NatsSink;
 #[cfg(feature = "nats")]
-pub use nats_source::{NatsSource, ReplayPolicy};
+pub use nats_source::{NatsSource, ReplayPolicy, nats_stream_name};
 pub use stdin::{StdinReadStatus, StdinSource};
 pub use stdout::StdoutSink;
 #[cfg(all(unix, feature = "uds"))]
@@ -219,6 +219,26 @@ impl AckToken {
                     tracing::warn!(error = %e, "Failed to ack NATS message");
                 }
             }
+        }
+    }
+
+    /// Extract the NATS JetStream stream name, stream sequence, and published
+    /// timestamp, as `(stream, stream_sequence, published_unix_timestamp_secs)`.
+    /// A stream's sequence is numbered on its own, so a position read from
+    /// several streams is kept per stream.
+    ///
+    /// Returns `None` for non-NATS tokens or if message info parsing fails.
+    #[cfg(feature = "nats")]
+    pub fn nats_stream_source(&self) -> Option<(&str, u64, i64)> {
+        match self {
+            AckToken::Noop => None,
+            AckToken::Nats(msg) => msg.info().ok().map(|info| {
+                (
+                    info.stream,
+                    info.stream_sequence,
+                    info.published.unix_timestamp(),
+                )
+            }),
         }
     }
 
