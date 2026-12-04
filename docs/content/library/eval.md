@@ -82,6 +82,8 @@ The full enum of modifiers, the matcher-optimizer constants, the `rsigma.*` cust
 
 `Transformation::SetState.value` is a `serde_json::Value`, preserving numeric and boolean pipeline state for typed `processing_state` comparisons. Code that previously constructed it with a `String` should use `serde_json::Value::String`. {{ added "0.24.0" }}
 
+`Transformation::MapCidr { mapping: HashMap<IpNet, Vec<IpNet>> }` maps networks in `cidr` items, and code that matches `Transformation` exhaustively needs an arm for it. {{ added "unreleased" }}
+
 ## Minimum example: detection only
 
 ```rust

@@ -456,7 +456,7 @@ Condition semantics follow pySigma:
 - `processing_item_applied` at field-name scope is true for a `fields` entry or field reference target that the transformation with that `id` renamed, and the mark follows later renames. At detection-item scope it is true for a detection item that the transformation changed, and an item keeps the marks of the item it replaced.
 - `processing_state` `eq` and `ne` compare numbers by value, so `1` equals `1.0`.
 
-### Transformations (26 types)
+### Transformations (27 types)
 
 | Type | Fields | Description |
 |------|--------|-------------|
@@ -470,6 +470,7 @@ Condition semantics follow pySigma:
 | `change_logsource` | `category`, `product`, `service` | Modify logsource fields |
 | `replace_string` | `regex`, `replacement`, `skip_special` (default: `false`), `interpret_special` (default: `false`) | Regex-based string replacement (`skip_special` preserves wildcards; `interpret_special` parses wildcards in the replaced text) |
 | `map_string` | `mapping: {k: v \| [v1, v2]}` | Map string values to replacements (supports one-to-many) |
+| `map_cidr` | `mapping: {network: network \| [networks]}` | Replace or expand networks in `cidr` items, matched as networks; one-to-many, without duplicating listed networks; a one-to-many entry on a `cidr\|all` item is an error |
 | `set_value` | `value`, `force_type` (`str`/`num`) | Replace detection item values |
 | `convert_type` | `target_type` (`str`/`num`/`int`/`float`/`bool`, default: `str`) | Convert values between types; `num` parses an integer or float as pySigma does. A value that can't be converted is an error, and `re`, `cidr`, `fieldref`, and `exists` values are left as they are |
 | `value_placeholders` | `allow_unresolved` (default: `false`), `include`/`exclude` | Expand `%placeholder%` in `\|expand` values; multi-value variables produce a Cartesian product and unresolved variables fail unless runtime substitution is explicitly allowed |
@@ -489,7 +490,7 @@ Condition semantics follow pySigma:
 
 **Aliases**: `case` is accepted as an alias for `case_transformation`.
 
-`replace_string`, `map_string`, and `case_transformation` leave the values of `re`, `cidr`, and `fieldref` items unchanged, as pySigma does.
+`replace_string`, `map_string`, and `case_transformation` leave the values of `re`, `cidr`, and `fieldref` items unchanged, as pySigma does. Use `map_cidr` to rewrite the networks in `cidr` items.
 
 #### `field_name_transform` Functions
 
