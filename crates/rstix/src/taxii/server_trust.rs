@@ -18,18 +18,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rustls::ClientConfig;
 use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{ServerName, UnixTime};
 use rustls::version::{TLS12, TLS13};
 use rustls::{DigitallySignedStruct, Error, SignatureScheme};
 use rustls_pki_types::CertificateDer as CertDer;
-use webpki_roots::TLS_SERVER_ROOTS;
 
 use rustls_pki_types::TrustAnchor;
 use rustls_webpki::{EndEntityCert, VerifiedPath};
@@ -66,7 +66,7 @@ impl SpkiPin {
 /// Server certificate trust policy (TAXII 2.1 section 8.5.2; RFC 7671 for DANE).
 #[derive(Clone, Default)]
 pub enum ServerTrustPolicy {
-    /// System/Web PKI roots (default).
+    /// The operating system's certificate store (default).
     #[default]
     SystemRoots,
     /// Require SPKI SHA-256 pins (checked in addition to PKIX).
@@ -105,9 +105,30 @@ pub fn build_rustls_config(
     build_rustls_config_for(policy, tlsa_cache, client_certificate, None, system_roots())
 }
 
+/// Trust roots from the operating system's certificate store, loaded once per
+/// process. `SSL_CERT_FILE` and `SSL_CERT_DIR` select the files to read.
 pub(crate) fn system_roots() -> RootCertStore {
+    static ROOTS: OnceLock<RootCertStore> = OnceLock::new();
+    ROOTS.get_or_init(load_system_roots).clone()
+}
+
+fn load_system_roots() -> RootCertStore {
+    let result = rustls_native_certs::load_native_certs();
     let mut roots = RootCertStore::empty();
-    roots.extend(TLS_SERVER_ROOTS.iter().cloned());
+    for cert in result.certs {
+        if let Err(err) = roots.add(cert) {
+            tracing::warn!("ignoring an unparsable system root certificate: {err}");
+        }
+    }
+    if roots.is_empty() {
+        tracing::warn!(
+            "no trusted root certificates found in the system store; install CA certificates or set SSL_CERT_FILE"
+        );
+    } else {
+        for err in result.errors {
+            tracing::warn!("failed to load some certificates from the system store: {err}");
+        }
+    }
     roots
 }
 
@@ -120,7 +141,9 @@ pub(crate) fn build_rustls_config_for(
     identity: Option<ServerName<'static>>,
     roots: RootCertStore,
 ) -> Result<ClientConfig, TaxiiError> {
-    let provider = Arc::new(default_provider());
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
     let verifier = build_verifier(policy, tlsa_cache, identity, roots, provider.clone())?;
 
     let builder = ClientConfig::builder_with_provider(provider)
@@ -361,9 +384,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aws_lc_rs_default_kx_groups_prefer_hybrid_ml_kem() {
+        assert_eq!(
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
     fn builds_rustls_config_with_system_roots() {
-        build_rustls_config(&ServerTrustPolicy::SystemRoots, &TlsaCache::default(), None)
-            .expect("config");
+        let config =
+            build_rustls_config(&ServerTrustPolicy::SystemRoots, &TlsaCache::default(), None)
+                .expect("config");
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 
     #[test]
@@ -447,7 +483,7 @@ mod tests {
         PolicyVerifier {
             inner: WebPkiServerVerifier::builder_with_provider(
                 Arc::new(roots.clone()),
-                Arc::new(default_provider()),
+                Arc::new(aws_lc_rs::default_provider()),
             )
             .build()
             .unwrap(),
@@ -456,7 +492,7 @@ mod tests {
             pin_only: false,
             tlsa_cache: cache,
             use_dane: true,
-            provider: Arc::new(default_provider()),
+            provider: Arc::new(aws_lc_rs::default_provider()),
             identity: None,
         }
     }
@@ -572,7 +608,7 @@ mod tests {
         let target = leaf("taxii.target.test", &root);
         let source = leaf("example.test", &root);
         let identity = ServerName::try_from("example.test".to_owned()).unwrap();
-        let provider = Arc::new(default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let verifier = build_verifier(
             &ServerTrustPolicy::SystemRoots,
             &TlsaCache::default(),

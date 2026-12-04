@@ -249,7 +249,7 @@ mod tests {
             matching: 0,
             cert_data: cert.as_ref().to_vec(),
         }];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let decision = evaluate_dane(
             &records,
             &cert,
@@ -271,7 +271,7 @@ mod tests {
             matching: 0,
             cert_data: vec![0xde, 0xad],
         }];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let err = evaluate_dane(
             &records,
             &cert,
@@ -293,7 +293,7 @@ mod tests {
             matching: 0,
             cert_data: cert.as_ref().to_vec(),
         }];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let decision = evaluate_dane(
             &records,
             &cert,

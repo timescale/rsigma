@@ -2007,6 +2007,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bitflags 2.13.2",
  "cfg-if",
  "data-encoding",
@@ -2020,7 +2021,6 @@ dependencies = [
  "lru-cache",
  "parking_lot 0.12.5",
  "rand 0.10.4",
- "ring",
  "rustls-pki-types",
  "thiserror 2.0.21",
  "time",
@@ -2036,6 +2036,7 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
+ "aws-lc-rs",
  "bitflags 2.13.2",
  "data-encoding",
  "idna",
@@ -4955,6 +4956,7 @@ dependencies = [
  "regex-automata",
  "reqwest 0.13.5",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
  "secrecy",
@@ -4971,7 +4973,6 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
- "webpki-roots",
  "wiremock",
 ]
 

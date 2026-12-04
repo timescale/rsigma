@@ -482,7 +482,7 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 
 | Method | HTTP / behavior |
 | ------ | ---------------- |
-| `new(config)` | Build client with rustls (TLS 1.2 **and** 1.3). |
+| `new(config)` | Build client with rustls (TLS 1.2 **and** 1.3; TLS 1.3 prefers hybrid ML-KEM key exchange). |
 | `discover()` | `GET /taxii2/` |
 | `discover_via_srv(domain, config)` | DNS SRV `_taxii2._tcp.{domain}` then discovery. Unless the SRV record is DNSSEC-validated, the server certificate must be valid for `domain`, not the SRV target, and credentials are sent only after that check. |
 | `api_root(url)` | `GET {api_root}/` |
@@ -508,7 +508,7 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 | `preflight(p)` | `Enabled` | [`PreflightPolicy`](taxii::PreflightPolicy): client-side `can_read`/`can_write` guards. |
 | `post_submit(p)` | `PollUntilComplete` | [`PostSubmitPolicy`](taxii::PostSubmitPolicy): poll status after POST 202. |
 | `capability(p)` | `Enforce` | [`CapabilityPolicy`](taxii::CapabilityPolicy): verify API Root `versions` + collection `media_types`. |
-| `server_trust(p)` | `SystemRoots` | [`ServerTrustPolicy`](taxii::ServerTrustPolicy): PKIX, SPKI pin, or DANE. |
+| `server_trust(p)` | `SystemRoots` | [`ServerTrustPolicy`](taxii::ServerTrustPolicy): PKIX against the operating system's certificate store, SPKI pin, or DANE. |
 | `tlsa_cache(c)` | empty | [`TlsaCache`](taxii::TlsaCache): shared TLSA store for DANE. |
 | `dns_nameserver(addr)` | system resolver | Override DNS for SRV/TLSA lookups (local CoreDNS). |
 | `dane_require_dnssec(b)` | `true` | When `server_trust` is `Dane`: DNSSEC-validate TLSA prefetch and SRV and use only records proven Secure; set `false` for unsigned lab DNS only. |
@@ -527,11 +527,11 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 
 | Type / function | Purpose |
 | --------------- | ------- |
-| [`ServerTrustPolicy`](taxii::ServerTrustPolicy) | `SystemRoots` (default), `PinnedSpki`, `PinnedSpkiOnly`, `Dane`. |
+| [`ServerTrustPolicy`](taxii::ServerTrustPolicy) | `SystemRoots` (default; the operating system's certificate store), `PinnedSpki`, `PinnedSpkiOnly`, `Dane`. |
 | [`SpkiPin`](taxii::SpkiPin) | SHA-256 SPKI pin (`from_hex`). |
 | [`TlsaCache`](taxii::TlsaCache) | Thread-safe TLSA record cache for DANE verification. |
 | [`TlsaRecord`](taxii::TlsaRecord) | Parsed TLSA association data (RFC 6698). |
-| [`build_rustls_config`](taxii::build_rustls_config) | Build rustls `ClientConfig` (TLS 1.2+1.3 only; optional `ClientCertificate` for mTLS on the rustls path). |
+| [`build_rustls_config`](taxii::build_rustls_config) | Build rustls `ClientConfig` with the process-default provider, falling back to aws-lc-rs (TLS 1.2+1.3 only; optional `ClientCertificate` for mTLS on the rustls path). |
 | [`resolve_tlsa(host, port)`](taxii::resolve_tlsa) | DNS TLSA lookup via system resolver (`_{port}._tcp.{host}`). |
 | [`resolve_tlsa_with(host, port, nameserver)`](taxii::resolve_tlsa_with) | TLSA lookup via optional custom nameserver. |
 | [`resolve_tlsa_with_options(...)`](taxii::resolve_tlsa_with_options) | TLSA lookup with [`DnsLookupOptions`](taxii::DnsLookupOptions). |
@@ -554,7 +554,7 @@ flowchart LR
     end
 ```
 
-TLS version policy: `build_rustls_config` passes `[&TLS12, &TLS13]` to rustls. Negotiation prefers the highest mutually supported version (typically TLS 1.3). TLS 1.0/1.1 are not enabled.
+TLS version policy: `build_rustls_config` passes `[&TLS12, &TLS13]` to rustls. Negotiation prefers the highest mutually supported version (typically TLS 1.3), where the aws-lc-rs provider offers hybrid ML-KEM (`X25519MLKEM768`) first. TLS 1.0/1.1 are not enabled.
 
 #### Discovery and DNS
 
@@ -710,7 +710,7 @@ Authority: **TAXII 2.1 Interoperability Test Document Version 1.0** Committee Sp
 | Suite | `tests/taxii_interop/` | Custom runner (`harness = false`); 39 Mandatory scenarios |
 | Manifest | `tests/fixtures/taxii-interop/manifest.toml` | Table 51 `req_id` → `test_id` → disposition |
 | Gate expectations | `tests/fixtures/taxii-interop/gate-expectations.json` | Manifest-derived golden rows for Table 51 and traceability CSV (regenerate with `scripts/generate-taxii-interop-gate-expectations.py` when the manifest changes) |
-| Mock TXS | wiremock + local rustls mTLS acceptor (§3.1.3) | OASIS-shaped responses; no network; §3.1.3 mints ephemeral PEMs with `rcgen` (no `taxii-live` fixtures); rustls `ring` provider pinned (avoids dual `ring`/`aws-lc-rs` panic) |
+| Mock TXS | wiremock + local rustls mTLS acceptor (§3.1.3) | OASIS-shaped responses; no network; §3.1.3 mints ephemeral PEMs with `rcgen` (no `taxii-live` fixtures); aws-lc-rs provider pinned |
 | Report | `target/taxii-interop-report/` | `txc-table-51.md`, `traceability.csv`, `summary.json`, `risks.md` |
 | CI gate | `scripts/taxii-interop-report-gate.py` | Content + freshness (`TAXII_INTEROP_RUN_START`) |
 
@@ -750,7 +750,7 @@ Request invariants (all calls): `Accept: application/taxii+json;version=2.1`, `U
 | Envelope parse limits | `parse_envelope` rejects nesting, string length, and `objects` length using the caller's `ParseOptions`, with the same `ParseError` variants as bundle parse | HTTP decoding passes the client's `ParseOptions` |
 | Envelope custom props | Flattened `x_*` on `TaxiiEnvelope` / `TaxiiStatus` | `with_custom`; CSD01 §3.15.1 |
 | Response media type | Success responses must include TAXII JSON `Content-Type` | `MissingContentType` / `InvalidContentType` |
-| TLS | rustls with **TLS 1.2 and TLS 1.3** (no 1.0/1.1); optional SPKI pinning and DANE | `ServerTrustPolicy`, `build_rustls_config`, `SpkiPin`, `TlsaCache`, `resolve_tlsa` |
+| TLS | rustls with **TLS 1.2 and TLS 1.3** (no 1.0/1.1), aws-lc-rs, and hybrid ML-KEM on TLS 1.3; optional SPKI pinning and DANE | `ServerTrustPolicy`, `build_rustls_config`, `SpkiPin`, `TlsaCache`, `resolve_tlsa` |
 | DANE (`ServerTrustPolicy::Dane`) | Fail-closed TLSA association (RFC 7671 usages 0-3); default `dane_require_dnssec(true)` DNSSEC-validates TLSA prefetch and SRV and uses only Secure records. PKIX-TA matches only CAs on the validated path | `evaluate_dane`, `dane_require_dnssec`, TLSA prefetch in `TaxiiHttp` |
 | SPKI pin-only | `PinnedSpkiOnly` accepts matching pin without hostname or expiry checks (spec section 8.5.2 pinning) | Documented on `ServerTrustPolicy::PinnedSpkiOnly` |
 | Response size cap | Rejects when `Content-Length` exceeds `max_response_bytes` before read; streaming bodies capped chunk-by-chunk | `read_response_body` |
@@ -777,7 +777,7 @@ Request invariants (all calls): `Accept: application/taxii+json;version=2.1`, `U
 | DNS SRV discovery | `resolve_taxii_srv` + `TaxiiClient::discover_via_srv` | `_taxii2._tcp` records |
 | Collection ingest | `ingest_collection` streams pages → `StixStore::import_objects`; optional per-object `Validator` via `IngestOptions` (`validate` feature; prefer `producer_strict`) | `taxii-store`; validate-on-ingest when `validate` enabled |
 | ATT&CK-scale ingest | Paginated wiremock ingest; synthetic 5 000-object CI test; optional `RSTIX_ATTCK_BUNDLE` corpus (`allow_custom` parse options) | `tests/taxii/ingest_attck_tests.rs`; page size 64 |
-| mTLS / rustls crypto | PEM or PKCS#12 via [`ClientCertificate`](taxii::ClientCertificate); `build_rustls_config` and interop mTLS mock use **`ring` explicitly** | Avoids process-default panic when `ring` and `aws-lc-rs` are both linked (e.g. via reqwest) |
+| mTLS / rustls crypto | PEM or PKCS#12 via [`ClientCertificate`](taxii::ClientCertificate); `build_rustls_config` takes the process-default provider and falls back to aws-lc-rs | Hybrid ML-KEM on TLS 1.3, and a caller-installed provider is honored |
 | Channels | **Not implemented** | Spec §6 RESERVED |
 | Filter validation | `limit > 0`; `all` version rules enforced | Invalid filters rejected before HTTP |
 

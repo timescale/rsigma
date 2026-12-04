@@ -73,7 +73,7 @@ pub fn evaluate_tlsa(records: &[TlsaRecord], end_entity: &[u8], intermediates: &
         .iter()
         .map(|der| CertificateDer::from(der.to_vec()))
         .collect();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let Ok(name) = ServerName::try_from("taxii.fuzz.test") else {
         return false;
     };
