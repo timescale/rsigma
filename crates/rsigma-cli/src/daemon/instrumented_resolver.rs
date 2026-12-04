@@ -36,12 +36,18 @@ impl InstrumentedResolver {
         self.inner.set_nats_config(config);
     }
 
-    /// Read TAXII credentials for `sources` before the first poll.
+    /// Read TAXII credentials for `sources`; preparation adds to the set.
     pub fn prepare_taxii(
-        &mut self,
+        &self,
         sources: &[rsigma_eval::pipeline::sources::DynamicSource],
     ) -> Result<(), rsigma_runtime::sources::SourceError> {
         self.inner.prepare_taxii(sources)
+    }
+
+    /// Drop prepared TAXII definitions that are no longer declared.
+    #[allow(dead_code)]
+    pub fn retain_taxii(&self, sources: &[rsigma_eval::pipeline::sources::DynamicSource]) {
+        self.inner.retain_taxii(sources);
     }
 
     /// Drop the cached value of `source_id` (see

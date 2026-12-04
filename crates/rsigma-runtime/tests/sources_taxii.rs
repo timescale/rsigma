@@ -67,7 +67,7 @@ async fn resolver(
     page_size: usize,
 ) -> DefaultSourceResolver {
     let declared = source(&server.url, on_error, page_size, TaxiiAuthConfig::default());
-    let mut resolver = DefaultSourceResolver::new().with_stix_clock(clock());
+    let resolver = DefaultSourceResolver::new().with_stix_clock(clock());
     resolver
         .prepare_taxii_with(std::slice::from_ref(&declared), policy, true)
         .expect("prepare");
@@ -142,6 +142,57 @@ async fn full_poll_then_incremental_poll() {
             .last()
             .is_some_and(|url| url.contains("added_after=")),
         "incremental poll uses the cursor: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn preparing_an_added_source_keeps_the_existing_cursor() {
+    let server = Server::start(COLLECTION).await;
+    server.push(
+        &stamp(1),
+        taxii::indicator(
+            1,
+            "2024-01-01T00:00:00.000Z",
+            "[ipv4-addr:value = '198.51.100.7']",
+            "",
+        ),
+    );
+    let declared = source(
+        &server.url,
+        ErrorPolicy::Fail,
+        50,
+        TaxiiAuthConfig::default(),
+    );
+    let resolver = DefaultSourceResolver::new().with_stix_clock(clock());
+    resolver
+        .prepare_taxii_with(
+            std::slice::from_ref(&declared),
+            EgressPolicy::permissive(),
+            true,
+        )
+        .expect("prepare");
+    let first = resolver.resolve(&declared).await.expect("first poll");
+    assert_eq!(ipv4(&first.data), ["198.51.100.7"]);
+
+    let mut added = source(
+        &server.url,
+        ErrorPolicy::Fail,
+        50,
+        TaxiiAuthConfig::default(),
+    );
+    added.id = "ti2".to_owned();
+    resolver
+        .prepare_taxii_with(&[declared.clone(), added], EgressPolicy::permissive(), true)
+        .expect("prepare an added source");
+
+    resolver.resolve(&declared).await.expect("second poll");
+    assert!(
+        server
+            .object_requests()
+            .last()
+            .is_some_and(|url| url.contains("added_after=")),
+        "the first source keeps its cursor: {:?}",
+        server.object_requests()
     );
 }
 
@@ -317,7 +368,7 @@ async fn egress_policy_filters_the_collection_address() {
         TaxiiAuthConfig::default(),
     );
 
-    let mut blocked = DefaultSourceResolver::new();
+    let blocked = DefaultSourceResolver::new();
     let err = blocked
         .prepare_taxii_with(
             std::slice::from_ref(&declared),
@@ -328,7 +379,7 @@ async fn egress_policy_filters_the_collection_address() {
     assert!(err.to_string().contains("loopback"), "{err}");
     assert_eq!(server.hits(), 0);
 
-    let mut link_local = DefaultSourceResolver::new();
+    let link_local = DefaultSourceResolver::new();
     let link = source(
         "http://169.254.169.254/api1/",
         ErrorPolicy::Fail,
@@ -357,7 +408,7 @@ async fn missing_auth_env_names_the_variable() {
             ..TaxiiAuthConfig::default()
         },
     );
-    let mut resolver = DefaultSourceResolver::new();
+    let resolver = DefaultSourceResolver::new();
     let err = resolver
         .prepare_taxii_with(
             std::slice::from_ref(&source),
@@ -439,7 +490,7 @@ fn capped(
         default: None,
         wildcards: false,
     };
-    let mut resolver = DefaultSourceResolver::new().with_stix_clock(clock());
+    let resolver = DefaultSourceResolver::new().with_stix_clock(clock());
     resolver
         .prepare_taxii_with(
             std::slice::from_ref(&declared),
@@ -581,7 +632,7 @@ fn with_poll_timeout(mut declared: DynamicSource, limit: Duration) -> DynamicSou
 }
 
 fn prepared(declared: &DynamicSource) -> DefaultSourceResolver {
-    let mut resolver = DefaultSourceResolver::new().with_stix_clock(clock());
+    let resolver = DefaultSourceResolver::new().with_stix_clock(clock());
     resolver
         .prepare_taxii_with(
             std::slice::from_ref(declared),
@@ -622,7 +673,14 @@ async fn poll_timeout_without_progress_applies_the_error_policy() {
         ),
         Duration::from_millis(300),
     );
-    let resolver = prepared(&cached);
+    let resolver = DefaultSourceResolver::new().with_stix_clock(clock());
+    resolver
+        .prepare_taxii_with(
+            &[cached.clone(), failing.clone()],
+            EgressPolicy::permissive(),
+            true,
+        )
+        .expect("prepare");
     let first = resolver.resolve(&cached).await.expect("first poll");
     assert_eq!(ipv4(&first.data), ["198.51.100.7"]);
 

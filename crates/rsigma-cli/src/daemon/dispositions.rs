@@ -380,7 +380,7 @@ impl DispositionState {
     pub fn spawn_source(
         &self,
         sources: Vec<rsigma_eval::pipeline::sources::DynamicSource>,
-        mut resolver: rsigma_runtime::DefaultSourceResolver,
+        resolver: rsigma_runtime::DefaultSourceResolver,
     ) {
         use rsigma_eval::pipeline::sources::SourceType;
         use rsigma_runtime::{RefreshScheduler, RefreshTrigger};

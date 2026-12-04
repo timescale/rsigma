@@ -37,27 +37,49 @@ pub(crate) struct Prepared {
     options: StixOptions,
 }
 
-#[derive(Clone)]
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("source_id", &self.source_id)
+            .field("url", &self.url)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct PollState {
     set: IndicatorSet,
     added_after: Option<TaxiiTimestamp>,
 }
 
+/// One prepared TAXII definition and its poll cursor.
+pub(crate) struct TaxiiEntry {
+    definition: DynamicSource,
+    prepared: Prepared,
+    poll: Option<PollState>,
+}
+
 /// Clients and cursors for the TAXII sources this resolver was prepared with.
+///
+/// Entries are keyed by source ID and by the exact definition, so a changed
+/// definition can be prepared alongside the old one until it is retained.
 #[derive(Default)]
 pub(crate) struct TaxiiSources {
-    prepared: HashMap<String, Prepared>,
-    polls: HashMap<String, PollState>,
+    entries: HashMap<String, Vec<TaxiiEntry>>,
 }
 
 impl TaxiiSources {
+    /// Build clients for definitions that are not prepared yet.
+    ///
+    /// Every client is built before any entry is inserted, so an error leaves
+    /// the prepared set unchanged. Existing entries and their cursors stay.
     pub(crate) fn prepare(
         &mut self,
         sources: &[DynamicSource],
         policy: EgressPolicy,
         allow_insecure_http: bool,
     ) -> Result<(), SourceError> {
-        let mut prepared = HashMap::new();
+        let mut built = Vec::new();
         for source in sources {
             let SourceType::Taxii {
                 url,
@@ -70,6 +92,13 @@ impl TaxiiSources {
             else {
                 continue;
             };
+            if self
+                .entries
+                .get(&source.id)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.definition == *source))
+            {
+                continue;
+            }
             policy.check_url(url).map_err(|err| SourceError {
                 source_id: source.id.clone(),
                 kind: SourceErrorKind::Fetch(err.to_string()),
@@ -83,45 +112,65 @@ impl TaxiiSources {
                 policy,
                 allow_insecure_http,
             )?;
-            prepared.insert(
+            built.push((
                 source.id.clone(),
-                Prepared {
-                    source_id: source.id.clone(),
-                    client,
-                    url: url.clone(),
-                    collection: collection.clone(),
-                    page_size: *page_size,
-                    poll_timeout: *poll_timeout,
-                    parse_timeout: source.timeout.unwrap_or(super::DEFAULT_SOURCE_TIMEOUT),
-                    options: stix.clone(),
+                TaxiiEntry {
+                    definition: source.clone(),
+                    prepared: Prepared {
+                        source_id: source.id.clone(),
+                        client,
+                        url: url.clone(),
+                        collection: collection.clone(),
+                        page_size: *page_size,
+                        poll_timeout: *poll_timeout,
+                        parse_timeout: source.timeout.unwrap_or(super::DEFAULT_SOURCE_TIMEOUT),
+                        options: stix.clone(),
+                    },
+                    poll: None,
                 },
-            );
+            ));
         }
-        self.prepared = prepared;
-        self.polls.clear();
+        for (source_id, entry) in built {
+            self.entries.entry(source_id).or_default().push(entry);
+        }
         Ok(())
+    }
+
+    /// Drop entries whose exact definition is no longer declared.
+    pub(crate) fn retain(&mut self, sources: &[DynamicSource]) {
+        for entries in self.entries.values_mut() {
+            entries.retain(|entry| sources.contains(&entry.definition));
+        }
+        self.entries.retain(|_, entries| !entries.is_empty());
     }
 
     /// Remove the poll state so the caller can poll without cloning the set.
     ///
-    /// The client stays in `prepared`. On failure the caller puts the state back.
+    /// The client stays in the entry. On failure the caller puts the state back.
     pub(crate) fn take_poll(
         &mut self,
-        source_id: &str,
+        source: &DynamicSource,
     ) -> Result<(Prepared, Option<PollState>), SourceError> {
-        let prepared = self
-            .prepared
-            .get(source_id)
-            .cloned()
+        let entry = self
+            .entries
+            .get_mut(&source.id)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.definition == *source))
             .ok_or_else(|| SourceError {
-                source_id: source_id.to_owned(),
+                source_id: source.id.clone(),
                 kind: SourceErrorKind::Fetch("TAXII source is not prepared".into()),
             })?;
-        Ok((prepared, self.polls.remove(source_id)))
+        Ok((entry.prepared.clone(), entry.poll.take()))
     }
 
-    pub(crate) fn commit(&mut self, source_id: &str, state: PollState) {
-        self.polls.insert(source_id.to_owned(), state);
+    /// Store a poll cursor, unless its entry was dropped in the meantime.
+    pub(crate) fn commit(&mut self, source: &DynamicSource, state: PollState) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&source.id)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.definition == *source))
+        {
+            entry.poll = Some(state);
+        }
     }
 }
 
@@ -330,6 +379,119 @@ fn apply_auth(
 mod test_server;
 
 #[cfg(test)]
+mod tests {
+    use rsigma_eval::pipeline::sources::{DEFAULT_TAXII_POLL_TIMEOUT, ErrorPolicy, RefreshPolicy};
+
+    use super::*;
+    use crate::sources::SourceErrorKind;
+
+    fn source(url: &str, auth: TaxiiAuthConfig) -> DynamicSource {
+        DynamicSource {
+            id: "ti".to_owned(),
+            source_type: SourceType::Taxii {
+                url: url.to_owned(),
+                collection: "91a7b528-80eb-42ed-a74d-c6fbd5a26116".to_owned(),
+                auth,
+                page_size: 10,
+                poll_timeout: DEFAULT_TAXII_POLL_TIMEOUT,
+                stix: StixOptions::all(),
+            },
+            refresh: RefreshPolicy::OnDemand,
+            timeout: Some(Duration::from_secs(5)),
+            on_error: ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        }
+    }
+
+    fn cursor() -> PollState {
+        PollState {
+            set: IndicatorSet::default(),
+            added_after: Some(TaxiiTimestamp::parse("2024-01-01T00:00:00Z").unwrap()),
+        }
+    }
+
+    fn prepare(sources: &mut TaxiiSources, source: &DynamicSource) -> Result<(), SourceError> {
+        sources.prepare(
+            std::slice::from_ref(source),
+            EgressPolicy::permissive(),
+            true,
+        )
+    }
+
+    #[test]
+    fn re_preparing_the_same_set_keeps_the_poll_cursor() {
+        let declared = source("http://127.0.0.1:9/ti", TaxiiAuthConfig::default());
+        let mut sources = TaxiiSources::default();
+        prepare(&mut sources, &declared).expect("prepare");
+        sources.commit(&declared, cursor());
+
+        prepare(&mut sources, &declared).expect("prepare again");
+        let (_, poll) = sources.take_poll(&declared).expect("still prepared");
+        assert_eq!(
+            poll.and_then(|state| state.added_after),
+            Some(TaxiiTimestamp::parse("2024-01-01T00:00:00Z").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_changed_definition_is_added_beside_the_old_one_until_retain() {
+        let old = source("http://127.0.0.1:9/old", TaxiiAuthConfig::default());
+        let new = source("http://127.0.0.1:9/new", TaxiiAuthConfig::default());
+        let mut sources = TaxiiSources::default();
+        prepare(&mut sources, &old).expect("prepare old");
+        prepare(&mut sources, &new).expect("prepare new");
+        assert_eq!(sources.entries["ti"].len(), 2);
+        sources.take_poll(&old).expect("old is prepared");
+        sources.take_poll(&new).expect("new is prepared");
+
+        sources.retain(std::slice::from_ref(&new));
+        assert_eq!(sources.entries["ti"].len(), 1);
+        assert!(sources.take_poll(&old).is_err());
+        sources.take_poll(&new).expect("new survives");
+    }
+
+    #[test]
+    fn commit_after_retain_writes_nothing() {
+        let declared = source("http://127.0.0.1:9/ti", TaxiiAuthConfig::default());
+        let mut sources = TaxiiSources::default();
+        prepare(&mut sources, &declared).expect("prepare");
+        sources.retain(&[]);
+        sources.commit(&declared, cursor());
+        let err = sources.take_poll(&declared).expect_err("the entry is gone");
+        assert!(matches!(err.kind, SourceErrorKind::Fetch(_)));
+    }
+
+    #[test]
+    fn a_failing_prepare_leaves_the_previous_entries() {
+        let declared = source("http://127.0.0.1:9/ti", TaxiiAuthConfig::default());
+        let missing = source(
+            "http://127.0.0.1:9/other",
+            TaxiiAuthConfig {
+                bearer_token_env: Some("RSIGMA_TEST_MISSING_TOKEN_5F3F8DF0".to_owned()),
+                ..TaxiiAuthConfig::default()
+            },
+        );
+        let mut sources = TaxiiSources::default();
+        prepare(&mut sources, &declared).expect("prepare");
+        let err = sources
+            .prepare(
+                &[declared.clone(), missing],
+                EgressPolicy::permissive(),
+                true,
+            )
+            .expect_err("the credential variable is missing");
+        assert!(
+            err.to_string()
+                .contains("RSIGMA_TEST_MISSING_TOKEN_5F3F8DF0")
+        );
+        assert_eq!(sources.entries["ti"].len(), 1);
+        sources.take_poll(&declared).expect("the old entry stays");
+    }
+}
+
+#[cfg(test)]
 mod build_deadline {
     use rsigma_eval::pipeline::sources::{DEFAULT_TAXII_POLL_TIMEOUT, ErrorPolicy, RefreshPolicy};
 
@@ -376,7 +538,7 @@ mod build_deadline {
                 true,
             )
             .expect("prepare");
-        let (mut prepared, previous) = sources.take_poll("ti").expect("prepared");
+        let (mut prepared, previous) = sources.take_poll(&declared).expect("prepared");
         assert_eq!(prepared.parse_timeout, Duration::from_secs(30));
         prepared.parse_timeout = Duration::ZERO;
         let now = StixTimestamp::parse("2026-06-01T00:00:00.000Z").unwrap();
