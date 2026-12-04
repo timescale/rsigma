@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `--nats-tls-ca` names the NATS server's CA (#875)
+
+`--nats-tls-ca <FILE>` takes the CA certificate (PEM) the NATS server's certificate must chain to, on every command that takes the `--nats-*` flags: `engine daemon` (its input, sinks, dynamic NATS sources, and control subject), `pipeline resolve`, and `rule validate --resolve-sources`. It is trusted instead of the system's roots, so a NATS server whose certificate a private CA issued is reached without pointing the process's trust store (`SSL_CERT_FILE`) at that CA. Like a client certificate, it requires TLS: a server that does not negotiate TLS is refused. `NatsConnectConfig` gains `tls_ca`, passed to async-nats' `ConnectOptions::add_root_certificates`.
+
+Breaking for `rsigma-runtime`: `NatsConnectConfig` gains the public field `tls_ca`. A struct literal that names every field adds `tls_ca: None`, or ends with `..Default::default()`.
+
 ### `map_cidr` pipeline transformation (#877)
 
 Pipelines can use the new `map_cidr` transformation to replace or expand networks in `cidr` detection items, which extends the private network ranges in every rule without listing rule IDs. It has the shape of `map_string`, but it compares networks rather than text: a value matches a key when both parse to the same network, so `fe80::/10` and `fe80:0::/10` are the same network, and there is no containment matching, in either direction. A matched value is replaced by the first replacement, and the other replacements are inserted right after it, in order. A network the item already lists is not duplicated, and a matched value whose replacement is listed earlier disappears instead of becoming a duplicate. `map_string` still skips `cidr` values, as pySigma does.
