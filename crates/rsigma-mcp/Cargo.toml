@@ -34,7 +34,7 @@ tempfile = "3"
 # makes every `serde_json::Value` read an object whose first key is
 # `$serde_json::private::RawValue` as the JSON text in its value.
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing"], optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 humantime = "2"
 percent-encoding = "2"

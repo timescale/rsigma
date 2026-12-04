@@ -12,7 +12,7 @@ homepage.workspace = true
 [features]
 default = []
 nats = ["async-nats", "tokio-stream", "time", "futures"]
-otlp = ["opentelemetry-proto", "prost", "tonic", "flate2", "rustls"]
+otlp = ["opentelemetry-proto", "prost", "tonic", "flate2"]
 logfmt = []
 cef = []
 evtx = ["dep:evtx"]
@@ -72,7 +72,7 @@ jaq-json = "2.0"
 jaq-std = "3.0"
 jsonpath-rust = "1"
 cel = "0.16"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 notify = "8.2"
 hmac = { version = "0.13", features = ["zeroize"] }
@@ -94,9 +94,10 @@ maxminddb = { version = "0.33", optional = true }
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"], optional = true }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "with-serde"], optional = true }
 prost = { version = "0.14", optional = true }
-tonic = { version = "0.14", features = ["gzip", "tls-aws-lc", "tls-webpki-roots"], optional = true }
+tonic = { version = "0.14", features = ["gzip", "tls-aws-lc", "tls-native-roots"], optional = true }
 flate2 = { version = "1", optional = true }
-rustls = { version = "0.23", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 # Without axum's `json` feature, which turns on serde_json's `raw_value`: that
 # makes every `serde_json::Value` read an object whose first key is
 # `$serde_json::private::RawValue` as the JSON text in its value.
@@ -113,6 +114,7 @@ tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
 jsonschema = "0.61"
 rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 time = "0.3"
 criterion = "0.8"
 rand = "0.10"

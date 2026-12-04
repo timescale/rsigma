@@ -134,11 +134,17 @@ impl DaemonClient {
         }
 
         ensure_crypto_provider();
-        let mut builder = Client::builder().timeout(DEFAULT_TIMEOUT).use_rustls_tls();
+        let system_roots = rsigma_runtime::tls::system_roots()
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok());
+        let mut builder = Client::builder()
+            .timeout(DEFAULT_TIMEOUT)
+            .tls_backend_rustls()
+            .tls_certs_only(system_roots);
         if let Some(pem) = connect.ca_pem.as_deref() {
             let cert = reqwest::Certificate::from_pem(pem)
                 .map_err(|e| DaemonError::Certificate(e.to_string()))?;
-            builder = builder.add_root_certificate(cert);
+            builder = builder.tls_certs_merge([cert]);
         }
         let client = builder
             .build()

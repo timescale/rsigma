@@ -713,7 +713,7 @@ fn build_tls_client(
         &crate::egress::ProxyRoutes::from_env(),
         |mut builder| {
             if let Some(ca) = &ca {
-                builder = builder.add_root_certificate(ca.clone());
+                builder = builder.tls_certs_merge([ca.clone()]);
             }
             if let Some(identity) = &identity {
                 builder = builder.identity(identity.clone());
