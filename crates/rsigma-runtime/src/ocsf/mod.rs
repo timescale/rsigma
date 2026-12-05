@@ -260,8 +260,8 @@ fn detection_finding_with_inner(
 
     let mut finding = base_finding(
         src,
-        Activity::Create,
-        Status::New,
+        subject.activity(),
+        subject.status(),
         subject.severity_id(),
         // `EvaluationResult` carries no event timestamp, so the honest value
         // is the serialization clock. Consumers needing event time enable
@@ -301,6 +301,12 @@ trait FindingSubject {
     fn enrichments(&self) -> Option<&Map<String, Value>>;
     fn ruleset(&self) -> Option<&str>;
     fn write_body(&self, unmapped: &mut Map<String, Value>) -> Option<Value>;
+    fn activity(&self) -> Activity {
+        Activity::Create
+    }
+    fn status(&self) -> Status {
+        Status::New
+    }
 }
 
 impl FindingSubject for EvaluationResult {
@@ -331,6 +337,30 @@ impl FindingSubject for EvaluationResult {
 
     fn ruleset(&self) -> Option<&str> {
         self.header.ruleset.as_deref()
+    }
+
+    fn activity(&self) -> Activity {
+        match self
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .and_then(|absence| absence.status)
+        {
+            Some(rsigma_eval::AbsenceStatus::Retracted)
+            | Some(rsigma_eval::AbsenceStatus::Resumed) => Activity::Close,
+            _ => Activity::Create,
+        }
+    }
+
+    fn status(&self) -> Status {
+        match self
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .and_then(|absence| absence.status)
+        {
+            Some(rsigma_eval::AbsenceStatus::Retracted)
+            | Some(rsigma_eval::AbsenceStatus::Resumed) => Status::Resolved,
+            _ => Status::New,
+        }
     }
 
     fn write_body(&self, unmapped: &mut Map<String, Value>) -> Option<Value> {
@@ -1403,7 +1433,7 @@ fn wire_correlation_evidences(wire: &Value) -> Option<Value> {
 fn incident_activity(trigger: &str) -> Activity {
     match trigger {
         "group_wait" => Activity::Create,
-        "resolved" => Activity::Close,
+        "resolved" | "retracted" => Activity::Close,
         _ => Activity::Update,
     }
 }

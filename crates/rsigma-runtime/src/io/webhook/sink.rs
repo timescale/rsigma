@@ -88,11 +88,28 @@ impl TokenBucket {
 struct WebhookScope {
     kind: WebhookKind,
     scope: crate::enrichment::Scope,
+    absence_status: std::collections::HashSet<String>,
 }
 
 impl WebhookScope {
     fn admits(&self, eval: &EvaluationResult) -> bool {
-        self.kind.matches(&eval.body) && self.scope.matches(eval)
+        if !(self.kind.matches(&eval.body) && self.scope.matches(eval)) {
+            return false;
+        }
+        if self.absence_status.is_empty() {
+            return true;
+        }
+        let status = eval
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .and_then(|absence| absence.status);
+        let value = match status {
+            Some(rsigma_eval::AbsenceStatus::Retracted) => "retracted",
+            Some(rsigma_eval::AbsenceStatus::Stalled) => "stalled",
+            Some(rsigma_eval::AbsenceStatus::Resumed) => "resumed",
+            None => "fired",
+        };
+        self.absence_status.contains(value)
     }
 }
 
@@ -148,6 +165,7 @@ impl WebhookSink {
         body: Option<String>,
         timeout: Duration,
         scope: crate::enrichment::Scope,
+        absence_status: Vec<String>,
         limiter: Option<TokenBucket>,
         client: HttpEnricherClient,
         metrics: Arc<dyn MetricsHook>,
@@ -158,7 +176,11 @@ impl WebhookSink {
         WebhookSink {
             id,
             label,
-            scope: Arc::new(WebhookScope { kind, scope }),
+            scope: Arc::new(WebhookScope {
+                kind,
+                scope,
+                absence_status: absence_status.into_iter().collect(),
+            }),
             method,
             url,
             headers,
@@ -444,6 +466,8 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsigma_eval::{AbsenceDetail, AbsenceStatus, CorrelationBody};
+    use rsigma_parser::CorrelationType;
     use std::collections::HashMap;
 
     use base64::Engine as _;
@@ -493,6 +517,7 @@ mod tests {
             Some(r#"{"text":"${detection.rule.title}"}"#.to_string()),
             Duration::from_secs(5),
             crate::enrichment::Scope::default(),
+            Vec::new(),
             None,
             crate::enrichment::build_default_http_client().unwrap(),
             Arc::new(NoopMetrics),
@@ -523,6 +548,7 @@ mod tests {
             Some(r#"{"text":"${detection.rule.title}"}"#.to_string()),
             Duration::from_secs(5),
             crate::enrichment::Scope::default(),
+            Vec::new(),
             None,
             crate::enrichment::build_default_http_client().unwrap(),
             Arc::new(NoopMetrics),
@@ -566,6 +592,7 @@ mod tests {
             Some(r#"{"title": ${detection.rule.title}, "finding": {"rsigma": true}}"#.to_string()),
             Duration::from_secs(5),
             crate::enrichment::Scope::default(),
+            Vec::new(),
             None,
             crate::enrichment::build_default_http_client().unwrap(),
             Arc::new(NoopMetrics),
@@ -594,6 +621,7 @@ mod tests {
             ),
             Duration::from_secs(5),
             crate::enrichment::Scope::default(),
+            Vec::new(),
             None,
             crate::enrichment::build_default_http_client().unwrap(),
             Arc::new(NoopMetrics),
@@ -662,6 +690,7 @@ mod tests {
             Some(r#"{"text":"${detection.rule.title}"}"#.to_string()),
             Duration::from_secs(5),
             crate::enrichment::Scope::default(),
+            Vec::new(),
             None,
             crate::enrichment::build_default_http_client().unwrap(),
             Arc::new(NoopMetrics),
@@ -1079,6 +1108,7 @@ mod tests {
             Some(r#"{"text":"${detection.rule.title}"}"#.to_string()),
             Duration::from_secs(5),
             scope,
+            Vec::new(),
             None,
             crate::enrichment::build_default_http_client().unwrap(),
             Arc::new(NoopMetrics),
@@ -1334,5 +1364,57 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(tb.acquire().await, "third token must wait");
         assert!(start.elapsed() >= Duration::from_millis(40));
+    }
+
+    fn correlation(status: Option<AbsenceStatus>) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: "Login without MFA".to_string(),
+                rule_id: Some("corr-1".to_string()),
+                tenant_id: None,
+                level: Some(rsigma_parser::Level::High),
+                tags: Vec::new(),
+                custom_attributes: Arc::new(std::collections::HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: CorrelationType::TemporalOrdered,
+                group_key: Vec::new(),
+                aggregated_value: 0.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(AbsenceDetail {
+                    missing: Vec::new(),
+                    window_start: 100,
+                    deadline: 160,
+                    status,
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
+    #[test]
+    fn the_absence_status_scope_selects_status_results() {
+        let scope = WebhookScope {
+            kind: WebhookKind::Correlation,
+            scope: crate::enrichment::Scope::default(),
+            absence_status: ["retracted".to_string()].into_iter().collect(),
+        };
+        assert!(!scope.admits(&correlation(None)));
+        assert!(scope.admits(&correlation(Some(AbsenceStatus::Retracted))));
+        assert!(!scope.admits(&correlation(Some(AbsenceStatus::Stalled))));
+
+        let fired = WebhookScope {
+            kind: WebhookKind::Correlation,
+            scope: crate::enrichment::Scope::default(),
+            absence_status: ["fired".to_string()].into_iter().collect(),
+        };
+        assert!(fired.admits(&correlation(None)));
+        assert!(!fired.admits(&correlation(Some(AbsenceStatus::Resumed))));
     }
 }
