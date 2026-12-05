@@ -37,6 +37,7 @@ pub(crate) struct SourceReloader {
     requests: RefreshRequests,
     watchlists: Arc<WatchlistRegistry>,
     metrics: Arc<Metrics>,
+    store: Option<Arc<super::store::SqliteStateStore>>,
 }
 
 pub(crate) enum SourceReloadOutcome {
@@ -59,6 +60,7 @@ impl SourceReloader {
         requests: RefreshRequests,
         watchlists: Arc<WatchlistRegistry>,
         metrics: Arc<Metrics>,
+        store: Option<Arc<super::store::SqliteStateStore>>,
     ) -> Self {
         Self {
             paths,
@@ -69,6 +71,7 @@ impl SourceReloader {
             requests,
             watchlists,
             metrics,
+            store,
         }
     }
 
@@ -152,7 +155,19 @@ impl SourceReloader {
         let watchlist_diff = {
             let writes = self.watchlists.write_lock();
             let _guard = writes.lock().await;
-            self.watchlists.sync(&candidate_sources)
+            let diff = self.watchlists.sync(&candidate_sources);
+            if let Some(store) = &self.store
+                && !diff.removed.is_empty()
+                && let Err(error) = store
+                    .archive_watchlist_rows(&diff.removed, chrono::Utc::now())
+                    .await
+            {
+                tracing::warn!(
+                    error = %error,
+                    "Failed to archive removed watchlist indicators; they are archived at the next start"
+                );
+            }
+            diff
         };
         super::server::refresh_watchlist_caps(&self.watchlists, processor);
         if !watchlist_diff.added.is_empty() {

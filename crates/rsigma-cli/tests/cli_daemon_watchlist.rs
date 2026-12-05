@@ -302,6 +302,160 @@ fn a_watchlist_added_and_removed_at_runtime_expires_and_is_forgotten() {
     );
 }
 
+fn watchlist_sources() -> &'static str {
+    "sources:\n  - id: c2_ips\n    type: watchlist\n    max_indicators: 1000\n"
+}
+
+fn spawn_watchlist_state(
+    rule: &std::path::Path,
+    sources: &std::path::Path,
+    state_db: &std::path::Path,
+    extra: &[&str],
+) -> DaemonProcess {
+    let mut args = vec![
+        "engine",
+        "daemon",
+        "-r",
+        rule.to_str().unwrap(),
+        "--source",
+        sources.to_str().unwrap(),
+        "--state-db",
+        state_db.to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ];
+    args.extend_from_slice(extra);
+    DaemonProcess::spawn(&args)
+}
+
+fn indicators_total(daemon: &DaemonProcess) -> u64 {
+    let (_, body) = http_get(&daemon.url("/api/v1/sources/c2_ips/indicators"));
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    value["total"].as_u64().unwrap_or(0)
+}
+
+fn archived_value_rows(db: &std::path::Path, value: &str) -> u64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM rsigma_watchlist_removed_indicators
+             WHERE value = ?1 AND removed_at IS NOT NULL",
+            [value],
+            |row| row.get(0),
+        )
+        .unwrap();
+    count as u64
+}
+
+fn archived_rows(db: &std::path::Path) -> u64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM rsigma_watchlist_removed_indicators",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    count as u64
+}
+
+#[test]
+fn removing_and_re_adding_a_watchlist_starts_it_empty_and_archives_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let db = dir.path().join("state.db");
+    std::fs::write(&rule, STATIC_RULE).unwrap();
+    std::fs::write(&sources, watchlist_sources()).unwrap();
+
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &[]);
+    let (status, body) = push(
+        &daemon,
+        r#"{"indicators":[{"value":"198.51.100.7","ttl":"1h"}]}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    std::fs::write(&sources, "sources: []\n").unwrap();
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        let (status, _) = push(&daemon, r#"{"indicators":["203.0.113.9"]}"#);
+        (status == 404).then_some(())
+    })
+    .expect("the watchlist is removed");
+
+    std::fs::write(&sources, watchlist_sources()).unwrap();
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        indicators_total(&daemon).eq(&0).then_some(())
+    })
+    .expect("the re-added watchlist starts empty");
+    drop(daemon);
+
+    assert_eq!(archived_value_rows(&db, "198.51.100.7"), 1);
+}
+
+#[test]
+fn a_watchlist_undeclared_at_startup_is_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let db = dir.path().join("state.db");
+    std::fs::write(&rule, STATIC_RULE).unwrap();
+    std::fs::write(&sources, watchlist_sources()).unwrap();
+
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &[]);
+    let (status, _) = push(&daemon, r#"{"indicators":["198.51.100.7"]}"#);
+    assert_eq!(status, 200);
+    drop(daemon);
+
+    std::fs::write(&sources, "sources: []\n").unwrap();
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &[]);
+    drop(daemon);
+    assert_eq!(archived_rows(&db), 1);
+
+    std::fs::write(&sources, watchlist_sources()).unwrap();
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &[]);
+    poll_until(Duration::from_secs(10), || {
+        indicators_total(&daemon).eq(&0).then_some(())
+    })
+    .expect("the re-added watchlist starts empty");
+    drop(daemon);
+}
+
+#[test]
+fn the_watchlist_archive_is_pruned_after_its_max_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let db = dir.path().join("state.db");
+    let config = dir.path().join("config.yml");
+    std::fs::write(&rule, STATIC_RULE).unwrap();
+    std::fs::write(&sources, watchlist_sources()).unwrap();
+
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &[]);
+    let (status, _) = push(&daemon, r#"{"indicators":["198.51.100.7"]}"#);
+    assert_eq!(status, 200);
+    drop(daemon);
+
+    std::fs::write(&sources, "sources: []\n").unwrap();
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &[]);
+    drop(daemon);
+    assert_eq!(archived_rows(&db), 1);
+
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::write(
+        &config,
+        "daemon:\n  state:\n    watchlist_archive_max_age: 1s\n",
+    )
+    .unwrap();
+    let config_arg = config.to_str().unwrap();
+    let daemon = spawn_watchlist_state(&rule, &sources, &db, &["--config", config_arg]);
+    drop(daemon);
+    assert_eq!(archived_rows(&db), 0);
+}
+
 #[test]
 fn short_ttl_stops_matching() {
     let (daemon, _rule, _pipeline, _sources) = spawn_matching();

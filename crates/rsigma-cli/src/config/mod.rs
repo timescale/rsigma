@@ -1753,6 +1753,7 @@ daemon:
         let state = daemon.state.unwrap();
         assert!(state.db.is_none());
         assert_eq!(state.save_interval, Some(30));
+        assert!(state.watchlist_archive_max_age.is_none());
         let api = daemon.api.unwrap();
         assert!(api.addr.is_none());
         assert!(api.auth.is_none() && api.allow_unauthenticated.is_none() && api.audit.is_none());
@@ -2296,6 +2297,17 @@ daemon:
         let path = write_config(dir.path(), "rsigma.yaml", include_str!("template.yaml"));
         let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
         assert!(loaded.ignored_keys.is_empty(), "{:?}", loaded.ignored_keys);
+        assert_eq!(
+            loaded
+                .config
+                .daemon
+                .unwrap()
+                .state
+                .unwrap()
+                .watchlist_archive_max_age
+                .as_deref(),
+            Some("90d")
+        );
     }
 
     #[test]

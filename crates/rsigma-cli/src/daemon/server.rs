@@ -313,6 +313,8 @@ pub struct DaemonConfig {
     pub event_filter: Arc<EventFilter>,
     pub state_db: Option<PathBuf>,
     pub state_save_interval: u64,
+    /// How long saved indicators of a removed watchlist stay archived.
+    pub watchlist_archive_max_age: Duration,
     pub input: String,
     pub stdin_mode: StdinMode,
     /// Limits on how far one OTLP logs request may expand into events.
@@ -817,6 +819,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             &watchlist_ids,
             &metrics,
             config.state_restore_mode == StateRestoreMode::ForceClear,
+            config.watchlist_archive_max_age,
         )
         .await;
     }
@@ -901,6 +904,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 source_requests.clone(),
                 metrics.clone(),
                 state_store.clone(),
+                config.watchlist_archive_max_age,
             );
 
             // Spawn NATS control subject listener for remote re-resolution triggers
@@ -1710,6 +1714,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 source_requests.clone().unwrap_or_default(),
                 reload_watchlists.clone(),
                 metrics.clone(),
+                state_store.clone(),
             )))
         }
         _ => None,

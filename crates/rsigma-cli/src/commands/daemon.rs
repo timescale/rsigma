@@ -912,6 +912,7 @@ pub(crate) fn cmd_daemon(
         .and_then(|s| s.db.as_ref());
     let has_state_db = args.state_db.is_some() || state_db_from_config.is_some();
     let audit = resolve_audit_settings(&base, has_state_db);
+    let watchlist_archive_max_age = resolve_watchlist_archive_max_age(&base);
     let tenancy_base = base.clone();
     apply_daemon_config(&mut args, matches, base);
 
@@ -1198,6 +1199,7 @@ pub(crate) fn cmd_daemon(
         timestamp_fallback,
         state_db,
         state_save_interval,
+        watchlist_archive_max_age,
         input,
         stdin_mode,
         #[cfg(feature = "daemon-otlp")]
@@ -1547,6 +1549,21 @@ fn resolve_disposition_settings(
             ..Default::default()
         },
     }
+}
+
+/// Resolve `daemon.state.watchlist_archive_max_age`, exiting on a value that
+/// is not a humantime duration.
+fn resolve_watchlist_archive_max_age(base: &config::RsigmaConfigPartial) -> std::time::Duration {
+    let configured = base
+        .daemon
+        .as_ref()
+        .and_then(|d| d.state.as_ref())
+        .and_then(|s| s.watchlist_archive_max_age.clone())
+        .unwrap_or_else(|| config::defaults::WATCHLIST_ARCHIVE_MAX_AGE.to_string());
+    humantime::parse_duration(&configured).unwrap_or_else(|e| {
+        eprintln!("Invalid daemon.state.watchlist_archive_max_age '{configured}': {e}");
+        process::exit(exit_code::CONFIG_ERROR);
+    })
 }
 
 /// Resolve `daemon.capture.*` plus `--enable-capture`. Capture is startup-only
@@ -2344,6 +2361,7 @@ fn run_daemon(
     timestamp_fallback: String,
     state_db: Option<PathBuf>,
     state_save_interval: u64,
+    watchlist_archive_max_age: std::time::Duration,
     input: String,
     stdin_mode: daemon::server::StdinMode,
     #[cfg(feature = "daemon-otlp")] otlp_max_records: usize,
@@ -2581,6 +2599,7 @@ fn run_daemon(
         event_filter,
         state_db,
         state_save_interval,
+        watchlist_archive_max_age,
         input,
         stdin_mode,
         #[cfg(feature = "daemon-otlp")]
