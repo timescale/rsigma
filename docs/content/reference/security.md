@@ -72,6 +72,8 @@ These limits are sized so that the engine remains bounded under pathological inp
 
 Each limit produces a `SourceErrorKind::ResourceLimit` failure with a descriptive message. The full source-level catalogue lives at [Dynamic Sources: resource limits](dynamic-sources.md#resource-limits).
 
+`--source` files reload without a restart, so anyone who can write one can add or change a `command` source and have the daemon run it on the next reload. That is the trust the hot-reloaded enrichers file already carries, where a `command` enricher runs without a restart. {{ added "unreleased" }}
+
 ### Include directive security model
 
 The `include:` directive resolves to transformation YAML pulled from a source. By default, only local sources (`file`, `command`) are allowed to provide `include:` content. HTTP and NATS sources can serve other pipeline values but not `include:` content; this defends against a compromised CDN or NATS broker injecting transformation logic.
@@ -602,6 +604,6 @@ RSigma assumes a trusted operator providing rules, pipelines, and source declara
 - [Dynamic Sources: resource limits](dynamic-sources.md#resource-limits) for the per-source enforcement table.
 - [NATS Streaming: authentication](../guide/nats-streaming.md#authentication) for the five NATS auth methods and TLS.
 - [`engine daemon` TLS flags](../cli/engine/daemon.md#tls-requires-the-daemon-tls-build-feature) for the user-facing flag table.
-- [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-13-metrics) for observability of limit hits.
+- [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-14-metrics) for observability of limit hits.
 - [`rsigma_runtime::sources`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-runtime/src/sources) for the implementation of the resource limits.
 - [`rsigma-eval` README: constants and limits](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#constants-and-limits) for the engine-side enforcement.

@@ -343,7 +343,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--keep-state` | flag | `false` | Force restore correlation state on startup, even during replay (conflicts with `--clear-state`) |
 | `--timestamp-fallback` | string | `"wallclock"` | `wallclock` (substitute current time) or `skip` (omit from correlation) when events lack parseable timestamps |
 | `--max-future-skew` | duration | **5m** | How far an event timestamp may be ahead of the wall clock; events further ahead skip correlation, a smaller lead is clamped (`daemon.correlation.max_future_skew`) |
-| `--source` | repeatable | `[]` | External source file(s) or directory of source files. Loads dynamic source declarations independently of pipeline files. See [External source files](#external-source-files) |
+| `--source` | repeatable | `[]` | External source file(s) or directory of source files. Loads dynamic source declarations independently of pipeline files. Reloads without a restart on file change, `SIGHUP`, and `POST /api/v1/reload`; the paths are read at startup. See [External source files](#external-source-files) |
 | `--allow-remote-include` | flag | `false` | Allow `include` directives in dynamic pipelines to reference remote (HTTP/NATS) sources. Local sources (file/command) are always permitted |
 | `--strict-rules` | flag | `false` | Refuse to load a rule set in which any rule fails to parse. Without it, rules that fail to parse are skipped and only a load in which every rule fails is refused. A refused startup load exits with code 2; a refused reload keeps the current rules |
 

@@ -4,6 +4,22 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Dynamic sources reload without a restart
+
+The daemon now re-reads `--source` files on a file change, `SIGHUP`, `POST /api/v1/reload`, and `rsigma config reload`. Added, changed, and removed sources are applied together with the rule rebuild, or rejected as a whole: a file that cannot be read, a duplicate ID, a missing TAXII credential, a required source that fails to resolve, a pipeline that still uses a removed source, or a removed source a `lookup` enricher still reads keeps the previous sources, cached values, TAXII cursors, and rules running, logs the error, and increments `rsigma_source_reloads_total{result="error"}`. Rule edits in the same reload still apply. Write the sources file before the pipeline, or write both in one change. A changed source is re-fetched and its tasks restart. Removed sources are dropped from the cache and their metric series are removed. `rsigma_source_reloads_total{result="success"}` counts applied changes; unchanged declarations count nothing.
+
+A watchlist added at runtime starts empty and expires its indicators on the same sweeper as a declared one. A removed watchlist's saved rows move to the new `rsigma_watchlist_removed_indicators` table, also at startup for IDs the sources do not declare, and are pruned past their expiry or older than `daemon.state.watchlist_archive_max_age` (default `90d`). Re-adding a watchlist starts it empty.
+
+A `lookup` enricher naming an undeclared source warns at startup. A reload of the enrichers file that adds such a lookup is rejected, and a source change that removes a source a `lookup` enricher still names is rejected, unless the same change removes the enricher. TAXII preparation is additive, so unchanged and rejected-changed TAXII sources keep their poll cursors. The `daemon.dispositions.source` pull source is re-read on every full reload; changed declarations replace the running subscription, and a file that declares nothing stops it.
+
+`--source` files can declare `command` sources, so anyone who can write one can run a command without a restart, the same trust the hot-reloaded enrichers file already carries.
+
+**Breaking changes:**
+
+- `DefaultSourceResolver::prepare_taxii` now adds to the prepared set instead of replacing it, so callers that re-prepare call `retain_taxii` to drop sources.
+- Saved indicators of watchlists the sources do not declare are archived at startup instead of being left in place, so declaring the watchlist again starts it empty.
+- A state database used by this release has a new table, `rsigma_watchlist_removed_indicators`, and older releases refuse to open it.
+
 ### TLS prefers post-quantum key exchange everywhere, with policies to require it (#878)
 
 Every TLS connection rsigma opens or accepts now uses rustls on aws-lc-rs, which offers hybrid ML-KEM (`X25519MLKEM768`) first on TLS 1.3. That covers the daemon API listener, the MCP HTTP listener, HTTP enrichers and sources, webhooks, OTLP/HTTP and OTLP/gRPC export, NATS, TAXII, the MCP daemon client, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL. The default policy still reaches classical peers.

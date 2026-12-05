@@ -210,6 +210,8 @@ When no dynamic sources are configured:
 {"sources":[]}
 ```
 
+After a reload the list reflects the current declarations: an added source appears, and a removed ID disappears. A removed ID returns `404` from `POST /api/v1/sources/resolve/{source_id}` and from `/api/v1/sources/{source_id}/indicators`. {{ added "unreleased" }}
+
 ### `POST /api/v1/sources/resolve`
 
 Re-resolve every dynamic source. The request body is ignored. To re-resolve one source, use `POST /api/v1/sources/resolve/{source_id}`.
@@ -262,7 +264,7 @@ After invalidating, the daemon re-resolves the source the same way `POST /api/v1
 
 {{ added "0.28.0" }}
 
-`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "0.29.0" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs.
+`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "0.29.0" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs. A watchlist added by a source reload appears here, and one a reload removes returns `404 unknown source`. {{ added "unreleased" }}
 
 `POST` and `PUT` take:
 

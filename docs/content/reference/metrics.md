@@ -91,7 +91,7 @@ These counters carry labels that identify which rule fired. They surface on `/me
 
 These two families feed the silence and noisy signals of [`rule hygiene`](../cli/rule/hygiene.md) (and the production-volume column of [`rule scorecard`](../cli/rule/scorecard.md)): pass a saved scrape or a live endpoint as `--metrics` and they join per-rule by `rule_title`.
 
-## Dynamic sources (13 metrics)
+## Dynamic sources (14 metrics)
 
 Exposed when one or more dynamic sources are configured. The labelled counters surface after the first resolve attempt for the relevant source; `source_cache_hits_total` and `source_resolve_seconds` are global (no `source_id` label).
 
@@ -103,6 +103,7 @@ Exposed when one or more dynamic sources are configured. The labelled counters s
 | `rsigma_source_cache_hits_total` | counter | none | Times cached source data was served on resolution failure. Aggregated across all sources. |
 | `rsigma_source_last_resolved_timestamp` | gauge | `source_id` | Unix timestamp of the last successful resolution per source. Alert on staleness. |
 | `rsigma_source_rebuilds_total` | counter | `result` (`success`, `error`) | Rule rebuilds triggered by a changed pipeline source value. {{ added "0.28.0" }} |
+| `rsigma_source_reloads_total` | counter | `result` (`success`, `error`) | Reloads where the declared dynamic sources differed from the running set (`success`) or could not be read or applied (`error`). A reload with unchanged declarations counts nothing. {{ added "unreleased" }} |
 | `rsigma_watchlist_indicators` | gauge | `source_id` | Current unexpired indicators in a watchlist. One series per declared watchlist, starting at 0. {{ added "0.28.0" }} |
 | `rsigma_watchlist_changes_total` | counter | `source_id`, `op` (`add`, `update`, `remove`, `expire`) | Watchlist indicator changes. {{ added "0.28.0" }} |
 | `rsigma_watchlist_refresh_pending` | gauge | `source_id` | 1 while a watchlist change has not reached the source cache that rule rebuilds and `lookup` enrichers read, 0 otherwise. One series per declared watchlist, starting at 0. {{ added "0.29.0" }} |
