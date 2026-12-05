@@ -29,6 +29,143 @@ pub enum MaintenanceOrigin {
     Api,
 }
 
+/// A recurring maintenance schedule: a cron expression in a time zone, with a
+/// duration per occurrence.
+///
+/// ```
+/// use rsigma_eval::MaintenanceSchedule;
+///
+/// let schedule = MaintenanceSchedule {
+///     cron: "0 1 * * SUN".into(),
+///     duration_secs: 10_800,
+///     timezone: Some("Europe/Berlin".into()),
+/// };
+/// assert_eq!(schedule.duration_secs, 10_800);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceSchedule {
+    /// A five- or six-field cron expression.
+    pub cron: String,
+    /// How long each occurrence lasts.
+    pub duration_secs: u64,
+    /// IANA time zone for the expression. Defaults to UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+impl MaintenanceSchedule {
+    /// Validate the cron expression, duration, time zone, and density.
+    pub fn validate(&self) -> Result<(), MaintenanceError> {
+        check_len(&self.cron, "cron")?;
+        if let Some(timezone) = &self.timezone {
+            check_len(timezone, "timezone")?;
+        }
+        if self.duration_secs == 0 {
+            return Err(MaintenanceError::ZeroDuration);
+        }
+        #[cfg(not(feature = "maintenance-schedules"))]
+        {
+            return Err(MaintenanceError::SchedulesDisabled);
+        }
+        #[cfg(feature = "maintenance-schedules")]
+        {
+            use std::str::FromStr;
+
+            let cron = croner::Cron::from_str(&self.cron)
+                .map_err(|_| MaintenanceError::InvalidCron(self.cron.clone()))?;
+            let tz: chrono_tz::Tz =
+                self.timezone
+                    .as_deref()
+                    .unwrap_or("UTC")
+                    .parse()
+                    .map_err(|_| {
+                        MaintenanceError::InvalidTimezone(self.timezone.clone().unwrap_or_default())
+                    })?;
+            let mut cursor = chrono::Utc::now().with_timezone(&tz);
+            let mut previous: Option<i64> = None;
+            let mut minimum_gap = i64::MAX;
+            for _ in 0..10_000 {
+                let Ok(next) = cron.find_next_occurrence(&cursor, true) else {
+                    break;
+                };
+                if let Some(previous) = previous {
+                    minimum_gap = minimum_gap.min(next.timestamp() - previous);
+                }
+                previous = Some(next.timestamp());
+                cursor = next + chrono::Duration::seconds(1);
+            }
+            if minimum_gap > 0 && (self.duration_secs as i64) / minimum_gap > 10_000 {
+                return Err(MaintenanceError::TooDense);
+            }
+        }
+        Ok(())
+    }
+
+    /// The latest occurrence overlapping `[lo, hi]`, clamped to the series
+    /// bounds when they are set.
+    #[cfg(feature = "maintenance-schedules")]
+    pub fn overlap(
+        &self,
+        lo: i64,
+        hi: i64,
+        series_start: Option<i64>,
+        series_end: Option<i64>,
+    ) -> Option<(i64, i64)> {
+        use chrono::TimeZone;
+        use std::str::FromStr;
+
+        let cron = croner::Cron::from_str(&self.cron).ok()?;
+        let tz: chrono_tz::Tz = self.timezone.as_deref().unwrap_or("UTC").parse().ok()?;
+        let duration = self.duration_secs as i64;
+        let from = lo.saturating_sub(duration);
+        let mut cursor = tz.timestamp_opt(from, 0).single()?;
+        let mut latest: Option<(i64, i64)> = None;
+        for _ in 0..10_000 {
+            let next = cron.find_next_occurrence(&cursor, true).ok()?;
+            let start = next.timestamp();
+            if start > hi {
+                break;
+            }
+            let mut end = start.saturating_add(duration);
+            if let Some(bound) = series_start
+                && start < bound
+            {
+                if bound > hi {
+                    cursor = next + chrono::Duration::seconds(1);
+                    continue;
+                }
+            }
+            if let Some(bound) = series_end
+                && end > bound
+            {
+                end = bound;
+            }
+            let start = series_start.map_or(start, |bound| start.max(bound));
+            if start <= hi && end >= lo && start <= end {
+                latest = match latest {
+                    Some((_, previous_end)) if previous_end >= end => latest,
+                    _ => Some((start, end)),
+                };
+            }
+            cursor = next + chrono::Duration::seconds(1);
+        }
+        latest
+    }
+
+    /// Without the feature a schedule never reaches the firing path because
+    /// validation rejects it.
+    #[cfg(not(feature = "maintenance-schedules"))]
+    pub fn overlap(
+        &self,
+        _lo: i64,
+        _hi: i64,
+        _series_start: Option<i64>,
+        _series_end: Option<i64>,
+    ) -> Option<(i64, i64)> {
+        None
+    }
+}
+
 /// One maintenance window.
 ///
 /// ```
@@ -41,6 +178,7 @@ pub enum MaintenanceOrigin {
 ///     group: vec![("host.id".into(), "db-01".into())],
 ///     starts_at: Some(1_765_512_000),
 ///     ends_at: Some(1_765_519_200),
+///     schedule: None,
 ///     comment: Some("monthly patching".into()),
 ///     created_by: Some("ops".into()),
 ///     origin: MaintenanceOrigin::Static,
@@ -66,6 +204,10 @@ pub struct MaintenanceWindow {
     /// End of the one-off window, in epoch seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_at: Option<i64>,
+    /// Recurring schedule. When present, `starts_at` and `ends_at` bound the
+    /// series instead of describing one window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<MaintenanceSchedule>,
     /// Free-form comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
@@ -114,7 +256,11 @@ impl MaintenanceWindow {
         match (self.starts_at, self.ends_at) {
             (Some(start), Some(end)) if start < end => {}
             (Some(_), Some(_)) => return Err(MaintenanceError::InvalidBounds),
+            (None, None) if self.schedule.is_some() => {}
             _ => return Err(MaintenanceError::MissingBounds),
+        }
+        if let Some(schedule) = &self.schedule {
+            schedule.validate()?;
         }
         Ok(())
     }
@@ -146,15 +292,21 @@ impl MaintenanceWindow {
 
     /// The window's inclusive occurrence, when it is a one-off window.
     pub fn occurrence(&self) -> Option<(i64, i64)> {
+        if self.schedule.is_some() {
+            return None;
+        }
         match (self.starts_at, self.ends_at) {
             (Some(start), Some(end)) => Some((start, end)),
             _ => None,
         }
     }
 
-    /// Whether the one-off occurrence overlaps the inclusive interval
-    /// `[lo, hi]`, returning its bounds when it does.
+    /// Whether a matching occurrence overlaps the inclusive interval
+    /// `[lo, hi]`, returning the latest overlapping occurrence's bounds.
     pub fn overlap(&self, lo: i64, hi: i64) -> Option<(i64, i64)> {
+        if let Some(schedule) = &self.schedule {
+            return schedule.overlap(lo, hi, self.starts_at, self.ends_at);
+        }
         let (start, end) = self.occurrence()?;
         (start <= hi && end >= lo).then_some((start, end))
     }
@@ -209,6 +361,21 @@ pub enum MaintenanceError {
     /// A window with this id already exists.
     #[error("a maintenance window with id '{0}' already exists")]
     DuplicateId(String),
+    /// A schedule was given but the `maintenance-schedules` feature is off.
+    #[error("maintenance schedules need the 'maintenance-schedules' feature")]
+    SchedulesDisabled,
+    /// The cron expression is invalid.
+    #[error("invalid cron expression '{0}'")]
+    InvalidCron(String),
+    /// The time zone is not an IANA zone name.
+    #[error("invalid time zone '{0}'")]
+    InvalidTimezone(String),
+    /// The schedule's duration is zero.
+    #[error("a maintenance schedule needs a positive duration")]
+    ZeroDuration,
+    /// The schedule has too many occurrences for its duration.
+    #[error("a maintenance schedule is too dense for its duration")]
+    TooDense,
 }
 
 /// Parse an RFC 3339 timestamp into epoch seconds.
@@ -230,6 +397,7 @@ mod tests {
             group: Vec::new(),
             starts_at: Some(100),
             ends_at: Some(200),
+            schedule: None,
             comment: None,
             created_by: None,
             origin: MaintenanceOrigin::Static,
@@ -258,5 +426,99 @@ mod tests {
         w.group = vec![("host.id".into(), "db-01".into())];
         assert!(w.matches(None, &["other"], &[("host.id".into(), "db-01".into())]));
         assert!(!w.matches(None, &["other"], &[("host.id".into(), "db-02".into())]));
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    fn schedule(cron: &str, duration_secs: u64, timezone: Option<&str>) -> MaintenanceSchedule {
+        MaintenanceSchedule {
+            cron: cron.into(),
+            duration_secs,
+            timezone: timezone.map(str::to_string),
+        }
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn a_weekly_schedule_follows_a_dst_change() {
+        use chrono::TimeZone;
+
+        let tz = chrono_tz::Europe::Berlin;
+        let before = tz
+            .with_ymd_and_hms(2026, 10, 18, 4, 0, 0)
+            .unwrap()
+            .timestamp();
+        let after = tz
+            .with_ymd_and_hms(2026, 10, 25, 4, 0, 0)
+            .unwrap()
+            .timestamp();
+        let weekly = schedule("0 4 * * SUN", 3_600, Some("Europe/Berlin"));
+
+        assert_eq!(
+            weekly.overlap(before, before, None, None),
+            Some((before, before + 3_600))
+        );
+        assert_eq!(
+            weekly.overlap(after, after, None, None),
+            Some((after, after + 3_600))
+        );
+        assert_eq!(
+            after - before,
+            7 * 86_400 + 3_600,
+            "the local 04:00 occurrence moves one hour on the DST change"
+        );
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn a_six_field_schedule_is_accepted() {
+        let six = schedule("0 0 1 * * SUN", 3_600, Some("UTC"));
+        assert!(six.validate().is_ok());
+        assert!(
+            six.overlap(1_765_000_000, 1_765_100_000, None, None)
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn series_bounds_limit_the_occurrences() {
+        let bounded = schedule("0 1 * * *", 3_600, Some("UTC"));
+        // A series that starts after the first candidate occurrence.
+        assert_eq!(
+            bounded.overlap(1_765_000_000, 1_765_000_000, Some(1_765_000_001), None),
+            None
+        );
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn an_overlapping_series_returns_the_latest_end() {
+        let daily = schedule("0 1 * * *", 30 * 3_600, Some("UTC"));
+        let (start, end) = daily
+            .overlap(1_765_000_000, 1_765_200_000, None, None)
+            .expect("an occurrence overlaps");
+        assert!(end - start <= 30 * 3_600);
+        assert!(end > start);
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn a_too_dense_schedule_is_rejected() {
+        let dense = schedule("* * * * * *", 20_000, Some("UTC"));
+        assert_eq!(dense.validate(), Err(MaintenanceError::TooDense));
+    }
+
+    #[cfg(not(feature = "maintenance-schedules"))]
+    #[test]
+    fn a_schedule_needs_the_feature() {
+        let schedule = MaintenanceSchedule {
+            cron: "0 1 * * SUN".into(),
+            duration_secs: 3_600,
+            timezone: None,
+        };
+        assert_eq!(
+            schedule.validate(),
+            Err(MaintenanceError::SchedulesDisabled)
+        );
     }
 }

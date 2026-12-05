@@ -8790,6 +8790,7 @@ fn maintenance_window(
         group: Vec::new(),
         starts_at: Some(starts_at),
         ends_at: Some(ends_at),
+        schedule: None,
         comment: None,
         created_by: None,
         origin,
