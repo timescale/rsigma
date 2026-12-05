@@ -48,6 +48,13 @@ impl std::fmt::Display for IngestError {
     }
 }
 
+/// A pull source running for the disposition loop.
+pub struct RunningSource {
+    sources: Vec<rsigma_eval::pipeline::sources::DynamicSource>,
+    control: rsigma_runtime::RefreshControl,
+    consumer: tokio::task::AbortHandle,
+}
+
 /// Shared triage-feedback state. Cloneable; all clones share one store.
 #[derive(Clone)]
 pub struct DispositionState {
@@ -56,6 +63,7 @@ pub struct DispositionState {
     alert_state: Arc<RwLock<AlertPipelineState>>,
     capture: Option<CaptureSpool>,
     rules: Option<RuleCatalog>,
+    source: Arc<std::sync::Mutex<Option<RunningSource>>>,
 }
 
 /// The result of ingesting a batch of dispositions, returned by the endpoint
@@ -97,6 +105,7 @@ impl DispositionState {
             alert_state,
             capture,
             rules: None,
+            source: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -408,13 +417,14 @@ impl DispositionState {
             tracing::error!(error = %err, "Failed to prepare TAXII sources");
             return;
         }
-        let sub = scheduler.subscribe(sources, Arc::new(resolver));
+        let control = scheduler.control();
+        let sub = scheduler.subscribe(sources.clone(), Arc::new(resolver));
         let handle = sub.handle;
         let trigger = sub.trigger.clone();
         let mut results = sub.results;
         let this = self.clone();
 
-        tokio::spawn(async move {
+        let consumer = tokio::spawn(async move {
             // Hold the scheduler coordination task for our lifetime; it is never
             // awaited (the refresh loop runs in its own spawned tasks).
             let _scheduler_task = handle;
@@ -459,6 +469,52 @@ impl DispositionState {
                 let _ = tokio::task::spawn_blocking(move || state.refresh_all_gauges()).await;
             }
         });
+        *self
+            .source
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(RunningSource {
+            sources,
+            control,
+            consumer: consumer.abort_handle(),
+        });
+    }
+
+    /// Reload the pull source from `sources`.
+    ///
+    /// Returns `Ok(false)` when the declarations equal the running set. A
+    /// changed set is prepared on `resolver` first, then the old scheduler and
+    /// consumer are stopped and the new set is started. A prepare error leaves
+    /// the running source untouched.
+    pub async fn reload_source(
+        &self,
+        sources: Vec<rsigma_eval::pipeline::sources::DynamicSource>,
+        resolver: rsigma_runtime::DefaultSourceResolver,
+    ) -> Result<bool, String> {
+        let running = self
+            .source
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|source| source.sources.clone())
+            .unwrap_or_default();
+        if running == sources {
+            return Ok(false);
+        }
+        resolver
+            .prepare_taxii(&sources)
+            .map_err(|err| err.to_string())?;
+
+        let previous = self
+            .source
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(previous) = previous {
+            previous.control.shutdown().await;
+            previous.consumer.abort();
+        }
+        self.spawn_source(sources, resolver);
+        Ok(true)
     }
 
     /// Spawn the background pruner that rolls the rolling window forward on a
@@ -1046,5 +1102,73 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("disposition source ingestion did not appear in the view");
+    }
+
+    #[tokio::test]
+    async fn reloading_the_pull_source_replaces_a_changed_set() {
+        use rsigma_eval::pipeline::sources::{
+            DataFormat, DynamicSource, ErrorPolicy, RefreshPolicy, SourceType,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a.json");
+        let b_path = dir.path().join("b.json");
+        std::fs::write(
+            &a_path,
+            r#"[{"rule_id":"r1","verdict":"false_positive","fingerprint":"a"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            r#"[{"rule_id":"r2","verdict":"true_positive","fingerprint":"b"}]"#,
+        )
+        .unwrap();
+        let source = |id: &str, path: std::path::PathBuf| DynamicSource {
+            id: id.to_string(),
+            source_type: SourceType::File {
+                path,
+                format: DataFormat::Json,
+                extract: None,
+                stix: None,
+            },
+            refresh: RefreshPolicy::OnDemand,
+            timeout: None,
+            on_error: ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        };
+        let a = source("disp", a_path);
+        let b = source("disp", b_path);
+        let state = state(1);
+        state.spawn_source(
+            vec![a.clone()],
+            rsigma_runtime::DefaultSourceResolver::new(),
+        );
+
+        assert!(
+            !state
+                .reload_source(
+                    vec![a.clone()],
+                    rsigma_runtime::DefaultSourceResolver::new()
+                )
+                .await
+                .unwrap(),
+            "an equal set does nothing"
+        );
+        assert!(
+            state
+                .reload_source(vec![b], rsigma_runtime::DefaultSourceResolver::new())
+                .await
+                .unwrap(),
+            "a changed set replaces the running source"
+        );
+        assert!(
+            state
+                .reload_source(Vec::new(), rsigma_runtime::DefaultSourceResolver::new())
+                .await
+                .unwrap(),
+            "an empty set stops the pull"
+        );
     }
 }

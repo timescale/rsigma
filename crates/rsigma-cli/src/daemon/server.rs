@@ -1490,6 +1490,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             watched.push((watch_dir_for_file(path), false));
         }
     }
+    if let Some(path) = &config.dispositions.source {
+        watched.push((watch_dir_for_file(path), false));
+    }
     watched.sort();
     watched.dedup();
     let _watcher = reload::spawn_file_watcher(&watched, reload_tx.clone());
@@ -1998,6 +2001,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let reload_applied = applied_sources.clone();
     let reload_source_requests = source_requests.clone();
     let reload_source_reloader = source_reloader.clone();
+    let reload_dispositions = disposition_state_for_save.clone();
+    let reload_dispositions_source = config.dispositions.source.clone();
+    #[cfg(feature = "daemon-nats")]
+    let reload_nats_config = config.nats_config.clone();
     #[cfg(feature = "stix-enrich")]
     let reload_stix_fs_store = stix_fs_store.clone();
     let reload_alert_pipeline_swap = alert_pipeline_swap.clone();
@@ -2218,6 +2225,47 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to reload rules");
                     reload_metrics.reloads_failed.inc();
+                }
+            }
+
+            // Re-read the dispositions pull source. A load or prepare error
+            // keeps the running subscription, so a broken file does not stop
+            // disposition ingestion.
+            if let Some(state) = &reload_dispositions
+                && let Some(path) = reload_dispositions_source.as_deref()
+            {
+                match rsigma_runtime::sources::registry::load_external_sources_with(
+                    std::slice::from_ref(&path.to_path_buf()),
+                    crate::follow_external_links(),
+                ) {
+                    Ok(loaded) => {
+                        let sources: Vec<_> =
+                            loaded.into_iter().map(|(source, _)| source).collect();
+                        #[cfg_attr(not(feature = "daemon-nats"), allow(unused_mut))]
+                        let mut resolver = rsigma_runtime::DefaultSourceResolver::new();
+                        #[cfg(feature = "daemon-nats")]
+                        resolver.set_nats_config(reload_nats_config.clone());
+                        match state.reload_source(sources, resolver).await {
+                            Ok(true) => tracing::info!("Disposition pull source reloaded"),
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::error!(
+                                    error = %e,
+                                    path = %path.display(),
+                                    "Failed to reload disposition pull source; keeping the running one"
+                                );
+                                reload_metrics.reloads_failed.inc();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            path = %path.display(),
+                            "Failed to load disposition pull source; keeping the running one"
+                        );
+                        reload_metrics.reloads_failed.inc();
+                    }
                 }
             }
 
