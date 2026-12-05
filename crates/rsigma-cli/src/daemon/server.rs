@@ -1169,8 +1169,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             }
         });
+    let mut startup_enricher_lookups = std::collections::BTreeMap::new();
     if let Some(path) = config.enrichers_path.as_ref() {
         match super::enrichment::load_enrichers_file(path).and_then(|file| {
+            let lookups = file.lookup_sources();
             super::enrichment::build_enrichers_full(
                 file,
                 super::enrichment::EnricherResources {
@@ -1182,8 +1184,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 },
                 enrichment_metrics.clone(),
             )
+            .map(|pipeline| (lookups, pipeline))
         }) {
-            Ok(p) => {
+            Ok((lookups, p)) => {
+                for (source_id, enrichers) in &lookups {
+                    if config.source_registry.get(source_id).is_none() {
+                        tracing::warn!(
+                            source_id,
+                            enrichers = ?enrichers,
+                            "lookup enricher names a source that is not declared; it misses until the source is declared"
+                        );
+                    }
+                }
+                startup_enricher_lookups = lookups;
                 tracing::info!(
                     enrichers = p.len(),
                     path = %path.display(),
@@ -1751,7 +1764,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         otlp_limits: config.otlp_limits,
         #[cfg(feature = "daemon-otlp")]
         otlp_budgets: otlp_budgets.clone(),
-        source_registry,
+        source_registry: source_registry.clone(),
         field_observer: field_observer.clone(),
         schema_observer: schema_observer.clone(),
         tap: tap.clone(),
@@ -1977,6 +1990,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let reload_health = health.clone();
     let reload_enrichment_swap = enrichment_swap.clone();
     let reload_enrichers_path = config.enrichers_path.clone();
+    let mut reload_enricher_lookups = startup_enricher_lookups;
+    let reload_source_registry = source_registry.clone();
     let reload_base_include_event = config.include_event;
     let reload_enrichment_metrics = enrichment_metrics.clone();
     let reload_source_cache = initial_source_cache.clone();
@@ -2065,11 +2080,79 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             tracing::info!("Reloading rules and pipelines...");
             let captured = seed_applied(&reload_processor, reload_source_cache.as_deref());
 
+            // Load and build the candidate enrichers pipeline before the
+            // source change, so its lookup enrichers can decide whether a
+            // source may be removed. The swap happens after the rules step.
+            let mut candidate_enrichers: Option<EnrichmentPipeline> = None;
+            let mut candidate_lookups = reload_enricher_lookups.clone();
+            if let Some(path) = reload_enrichers_path.as_deref() {
+                #[cfg(feature = "stix-enrich")]
+                if let Some(store) = reload_stix_fs_store.clone() {
+                    let reloaded =
+                        match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
+                            Ok(reloaded) => reloaded,
+                            Err(err) if err.is_panic() => {
+                                std::panic::resume_unwind(err.into_panic())
+                            }
+                            Err(_) => continue,
+                        };
+                    match reloaded {
+                        Ok(report) => warn_skipped_stix_files(&report),
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                "Failed to reload STIX store from disk; keeping previous enrichment index"
+                            );
+                            reload_metrics.reloads_failed.inc();
+                        }
+                    }
+                }
+                match super::enrichment::load_enrichers_file(path) {
+                    Ok(file) => {
+                        let lookups = file.lookup_sources();
+                        match super::enrichment::build_enrichers_full(
+                            file,
+                            super::enrichment::EnricherResources {
+                                source_cache: reload_source_cache.clone(),
+                                #[cfg(feature = "stix-enrich")]
+                                stix_store: reload_stix_fs_store.clone().map(|store| {
+                                    store as std::sync::Arc<dyn rstix::store::StixStore>
+                                }),
+                            },
+                            reload_enrichment_metrics.clone(),
+                        ) {
+                            Ok(pipeline) => {
+                                candidate_lookups = lookups;
+                                candidate_enrichers = Some(pipeline);
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    error = %e,
+                                    path = %path.display(),
+                                    "Failed to reload enrichers config; keeping previous pipeline"
+                                );
+                                reload_metrics.reloads_failed.inc();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            path = %path.display(),
+                            "Failed to reload enrichers config; keeping previous pipeline"
+                        );
+                        reload_metrics.reloads_failed.inc();
+                    }
+                }
+            }
+
             // Apply a changed source declaration first. A rejected change
             // keeps the running sources, and the rules-only path below still
             // applies rule edits against them.
             let source_outcome = match &reload_source_reloader {
-                Some(reloader) => Some(reloader.reload(&reload_processor).await),
+                Some(reloader) => {
+                    Some(reloader.reload(&reload_processor, &candidate_lookups).await)
+                }
                 None => None,
             };
             // With a refresh scheduler, sources are re-fetched in the
@@ -2138,77 +2221,60 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
             }
 
-            // Reload enrichers. Failures here log + bump
-            // `reloads_failed` and leave the previous pipeline in place
-            // so a typo in the enrichers config doesn't take down
-            // detection enrichment in production.
-            if let Some(path) = reload_enrichers_path.as_deref() {
-                #[cfg(feature = "stix-enrich")]
-                if let Some(store) = reload_stix_fs_store.clone() {
-                    let reloaded =
-                        match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
-                            Ok(reloaded) => reloaded,
-                            Err(err) if err.is_panic() => {
-                                std::panic::resume_unwind(err.into_panic())
-                            }
-                            Err(_) => continue,
-                        };
-                    match reloaded {
-                        Ok(report) => warn_skipped_stix_files(&report),
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                "Failed to reload STIX store from disk; keeping previous enrichment index"
-                            );
-                            reload_metrics.reloads_failed.inc();
-                        }
+            // Swap the candidate enrichers only when every lookup names a
+            // declared source. An undeclared ID the running pipeline already
+            // named (warned at startup) only warns again, so a config that
+            // was allowed to start does not fail every later reload.
+            if let Some(new_pipeline) = candidate_enrichers {
+                let registry = reload_source_registry.load();
+                let mut undeclared = Vec::new();
+                for (source_id, enrichers) in &candidate_lookups {
+                    if registry.get(source_id).is_some() {
+                        continue;
+                    }
+                    if reload_enricher_lookups.contains_key(source_id) {
+                        tracing::warn!(
+                            source_id,
+                            enrichers = ?enrichers,
+                            "lookup enricher names a source that is not declared; it misses until the source is declared"
+                        );
+                    } else {
+                        undeclared.push((source_id.clone(), enrichers.clone()));
                     }
                 }
-                match super::enrichment::load_enrichers_file(path).and_then(|file| {
-                    super::enrichment::build_enrichers_full(
-                        file,
-                        super::enrichment::EnricherResources {
-                            source_cache: reload_source_cache.clone(),
-                            #[cfg(feature = "stix-enrich")]
-                            stix_store: reload_stix_fs_store
-                                .clone()
-                                .map(|store| store as std::sync::Arc<dyn rstix::store::StixStore>),
-                        },
-                        reload_enrichment_metrics.clone(),
-                    )
-                }) {
-                    Ok(new_pipeline) => {
-                        let prev_count = reload_enrichment_swap
-                            .load()
-                            .as_ref()
-                            .as_ref()
-                            .map(|p| p.len())
-                            .unwrap_or(0);
-                        let new_count = new_pipeline.len();
-                        // Retain before the new enrichers can read the event,
-                        // and stop only once the old ones are gone.
-                        let retain = reload_base_include_event || new_pipeline.needs_event();
-                        if retain {
-                            apply_event_retention(&reload_processor, true);
-                        }
-                        reload_enrichment_swap.store(Arc::new(Some(Arc::new(new_pipeline))));
-                        if !retain {
-                            apply_event_retention(&reload_processor, false);
-                        }
+                if let Some((source_id, enrichers)) = undeclared.first() {
+                    tracing::error!(
+                        source_id,
+                        enrichers = ?enrichers,
+                        "Failed to reload enrichers config: lookup enricher names an undeclared source; keeping previous pipeline"
+                    );
+                    reload_metrics.reloads_failed.inc();
+                } else {
+                    let prev_count = reload_enrichment_swap
+                        .load()
+                        .as_ref()
+                        .as_ref()
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    let new_count = new_pipeline.len();
+                    // Retain before the new enrichers can read the event,
+                    // and stop only once the old ones are gone.
+                    let retain = reload_base_include_event || new_pipeline.needs_event();
+                    if retain {
+                        apply_event_retention(&reload_processor, true);
+                    }
+                    reload_enrichment_swap.store(Arc::new(Some(Arc::new(new_pipeline))));
+                    if !retain {
+                        apply_event_retention(&reload_processor, false);
+                    }
+                    reload_enricher_lookups = candidate_lookups.clone();
+                    if let Some(path) = reload_enrichers_path.as_deref() {
                         tracing::info!(
                             previous = prev_count,
                             current = new_count,
                             path = %path.display(),
                             "Enrichment pipeline reloaded"
                         );
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            path = %path.display(),
-                            "Failed to reload enrichers config; keeping previous pipeline"
-                        );
-                        reload_metrics.reloads_failed.inc();
                     }
                 }
             }

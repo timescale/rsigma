@@ -390,6 +390,200 @@ enrichers:
     default: "unknown"
 "#;
 
+fn lookup_enrichers(source_id: &str) -> String {
+    format!(
+        r#"
+enrichers:
+  - id: employee
+    kind: detection
+    type: lookup
+    inject_field: employee
+    source: {source_id}
+    extract: '."${{detection.fields.SourceIp}}"'
+    extract_type: jq
+    default: "unknown"
+"#
+    )
+}
+
+fn spawn_with_enrichers(
+    rule: &Path,
+    sources: &Path,
+    enrichers: &Path,
+    output: &Path,
+) -> DaemonProcess {
+    DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.to_str().unwrap(),
+        "--source",
+        sources.to_str().unwrap(),
+        "--enrichers",
+        enrichers.to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+        "--output",
+        &format!("file://{}", output.display()),
+    ])
+}
+
+fn enriched_lines(output: &Path, user: &str) -> usize {
+    std::fs::read_to_string(output)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value["enrichments"]["employee"]["user"] == user)
+        .count()
+}
+
+fn wait_for_enrichment(daemon: &DaemonProcess, output: &Path, user: &str, target: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        http_post(&daemon.url("/api/v1/events"), r#"{"SourceIp":"10.0.0.5"}"#);
+        std::thread::sleep(Duration::from_millis(100));
+        if enriched_lines(output, user) >= target {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "enrichment {user} did not reach {target}"
+        );
+    }
+}
+
+#[test]
+fn removing_a_source_a_lookup_enricher_uses_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let enrichers = dir.path().join("enrichers.yml");
+    let employees = dir.path().join("employees.json");
+    let output = dir.path().join("detections.ndjson");
+    write_source_file(&rule, LOOKUP_RULE);
+    write_source_file(&sources, &sources_yaml(&[("feed", &employees)]));
+    write_source_file(&enrichers, &lookup_enrichers("feed"));
+    write_source_file(
+        &employees,
+        r#"{"10.0.0.5": {"user": "alice", "team": "Platform"}}"#,
+    );
+
+    let daemon = spawn_with_enrichers(&rule, &sources, &enrichers, &output);
+    wait_for_enrichment(&daemon, &output, "alice", 1);
+
+    write_source_file(
+        &sources,
+        "sources: []
+",
+    );
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        metric_line(&daemon, r#"rsigma_source_reloads_total{result="error"}"#)
+            .filter(|line| line.ends_with(" 1"))
+    })
+    .expect("the removal is rejected");
+    wait_for_enrichment(&daemon, &output, "alice", 2);
+
+    let log = daemon.stderr_lines().join(
+        "
+",
+    );
+    assert!(
+        log.contains("still used by lookup enricher"),
+        "the rejection names the enricher: {log}"
+    );
+}
+
+#[test]
+fn removing_a_source_and_its_lookup_enricher_in_one_write_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let enrichers = dir.path().join("enrichers.yml");
+    let employees = dir.path().join("employees.json");
+    let output = dir.path().join("detections.ndjson");
+    write_source_file(&rule, LOOKUP_RULE);
+    write_source_file(&sources, &sources_yaml(&[("feed", &employees)]));
+    write_source_file(&enrichers, &lookup_enrichers("feed"));
+    write_source_file(
+        &employees,
+        r#"{"10.0.0.5": {"user": "alice", "team": "Platform"}}"#,
+    );
+
+    let daemon = spawn_with_enrichers(&rule, &sources, &enrichers, &output);
+    wait_for_enrichment(&daemon, &output, "alice", 1);
+
+    write_source_file(
+        &sources,
+        "sources: []
+",
+    );
+    write_source_file(
+        &enrichers,
+        "enrichers: []
+",
+    );
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        (!list_sources(&daemon).contains(&"feed".to_string())).then_some(())
+    })
+    .expect("the source and its enricher are removed together");
+    assert_eq!(
+        metric_line(&daemon, r#"rsigma_source_reloads_total{result="error"}"#).and_then(|line| {
+            line.rsplit(' ')
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+        }),
+        Some(0),
+        "the removal is not rejected"
+    );
+}
+
+#[test]
+fn an_enrichers_reload_naming_an_undeclared_source_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let enrichers = dir.path().join("enrichers.yml");
+    let employees = dir.path().join("employees.json");
+    let output = dir.path().join("detections.ndjson");
+    write_source_file(&rule, LOOKUP_RULE);
+    write_source_file(&sources, &sources_yaml(&[("feed", &employees)]));
+    write_source_file(&enrichers, &lookup_enrichers("feed"));
+    write_source_file(
+        &employees,
+        r#"{"10.0.0.5": {"user": "alice", "team": "Platform"}}"#,
+    );
+
+    let daemon = spawn_with_enrichers(&rule, &sources, &enrichers, &output);
+    wait_for_enrichment(&daemon, &output, "alice", 1);
+
+    write_source_file(&enrichers, &lookup_enrichers("missing"));
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        metric_line(&daemon, "rsigma_reloads_failed_total")
+            .and_then(|line| {
+                line.rsplit(' ')
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .filter(|value| *value >= 1)
+    })
+    .expect("the enrichers reload is rejected");
+    wait_for_enrichment(&daemon, &output, "alice", 2);
+
+    let log = daemon.stderr_lines().join(
+        "
+",
+    );
+    assert!(
+        log.contains("lookup enricher names an undeclared source"),
+        "the rejection is logged: {log}"
+    );
+}
+
 #[test]
 fn adding_a_source_used_by_a_lookup_enricher_makes_it_appear() {
     let dir = tempfile::tempdir().unwrap();
@@ -406,22 +600,12 @@ fn adding_a_source_used_by_a_lookup_enricher_makes_it_appear() {
         r#"{"10.0.0.5": {"user": "alice", "team": "Platform"}}"#,
     );
 
-    let daemon = DaemonProcess::spawn(&[
-        "engine",
-        "daemon",
-        "-r",
-        rule.to_str().unwrap(),
-        "--source",
-        sources.to_str().unwrap(),
-        "--enrichers",
-        enrichers.to_str().unwrap(),
-        "--input",
-        "http",
-        "--api-addr",
-        "127.0.0.1:0",
-        "--output",
-        &format!("file://{}", output.display()),
-    ]);
+    let daemon = spawn_with_enrichers(&rule, &sources, &enrichers, &output);
+    let log = daemon.stderr_lines().join("\n");
+    assert!(
+        log.contains("lookup enricher names a source that is not declared"),
+        "startup warns about the undeclared lookup source: {log}"
+    );
 
     write_source_file(&sources, &sources_yaml(&[("feed", &employees)]));
     retry_reload(&daemon);

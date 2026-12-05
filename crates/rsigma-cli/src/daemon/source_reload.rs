@@ -1,7 +1,7 @@
 //! Re-read the `--source` files and apply the declared sources to a running
 //! daemon.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -75,7 +75,11 @@ impl SourceReloader {
         }
     }
 
-    pub(crate) async fn reload(&self, processor: &LogProcessor) -> SourceReloadOutcome {
+    pub(crate) async fn reload(
+        &self,
+        processor: &LogProcessor,
+        lookups: &BTreeMap<String, Vec<String>>,
+    ) -> SourceReloadOutcome {
         let candidate = match load_external_sources_with(&self.paths, self.follow_external_links)
             .map_err(|err| err.to_string())
             .and_then(|external| {
@@ -92,6 +96,15 @@ impl SourceReloader {
         let diff = SourceDiff::between(&running_sources, &candidate_sources);
         if diff.is_empty() {
             return SourceReloadOutcome::Unchanged;
+        }
+
+        for id in &diff.removed {
+            if let Some(enrichers) = lookups.get(id) {
+                return self.reject(format!(
+                    "source '{id}' is still used by lookup enricher(s) {}",
+                    enrichers.join(", ")
+                ));
+            }
         }
 
         if let Err(error) = self.resolver.prepare_taxii(&candidate_sources) {
