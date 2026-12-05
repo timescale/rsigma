@@ -132,6 +132,7 @@ async fn tools_list_gains_operate_reads_when_daemon_url_is_set() {
         "list_risk_entities",
         "get_rule_quality",
         "list_silences",
+        "list_maintenance_windows",
     ] {
         assert!(
             names.contains(&expected.to_string()),
@@ -140,8 +141,8 @@ async fn tools_list_gains_operate_reads_when_daemon_url_is_set() {
     }
     assert_eq!(
         tools.len(),
-        22,
-        "expected 16 engineer tools plus 6 operate reads, got {names:?}"
+        23,
+        "expected 16 engineer tools plus 7 operate reads, got {names:?}"
     );
     assert!(
         !names
@@ -160,11 +161,12 @@ async fn tools_list_gains_write_tools_only_when_gated_on() {
     let tools = client.list_all_tools().await.expect("list tools");
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     assert!(names.contains(&"create_silence".to_string()));
+    assert!(names.contains(&"create_maintenance_window".to_string()));
     assert!(names.contains(&"post_disposition".to_string()));
     assert_eq!(
         tools.len(),
-        24,
-        "expected 16 engineer tools plus 6 reads plus 2 writes, got {names:?}"
+        26,
+        "expected 16 engineer tools plus 7 reads plus 3 writes, got {names:?}"
     );
 
     client.cancel().await.ok();

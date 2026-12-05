@@ -41,6 +41,7 @@ mod author_ads;
 #[cfg(test)]
 mod confinement_tests;
 mod convert_rules;
+mod create_maintenance_window;
 mod create_silence;
 #[cfg(all(test, unix))]
 mod directory_walk_tests;
@@ -55,6 +56,7 @@ mod list_backends;
 mod list_builtin_pipelines;
 mod list_fields;
 mod list_incidents;
+mod list_maintenance_windows;
 mod list_risk_entities;
 mod list_silences;
 mod parse_condition;
@@ -285,9 +287,13 @@ impl RsigmaMcp {
                 + Self::get_incident_bundle_router()
                 + Self::list_risk_entities_router()
                 + Self::get_rule_quality_router()
-                + Self::list_silences_router();
+                + Self::list_silences_router()
+                + Self::list_maintenance_windows_router();
             if allow_writes {
-                router = router + Self::create_silence_router() + Self::post_disposition_router();
+                router = router
+                    + Self::create_silence_router()
+                    + Self::create_maintenance_window_router()
+                    + Self::post_disposition_router();
             }
         }
         router
@@ -326,11 +332,11 @@ impl ServerHandler for RsigmaMcp {
             instructions.push_str(
                 " A daemon URL is configured, so operate tools are available: list_incidents, \
                  get_incident, get_incident_bundle, list_risk_entities, get_rule_quality, and \
-                 list_silences.",
+                 list_silences, and list_maintenance_windows.",
             );
             if self.state.allow_operate_writes {
                 instructions.push_str(
-                    " Write tools are also enabled: create_silence and post_disposition.",
+                    " Write tools are also enabled: create_silence, create_maintenance_window, and post_disposition.",
                 );
             }
         }
