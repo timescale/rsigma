@@ -815,6 +815,10 @@ pub(crate) struct StatePartial {
     pub db: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_interval: Option<u64>,
+    /// How long saved indicators of a removed watchlist stay in the archive.
+    /// A humantime duration; default `90d`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchlist_archive_max_age: Option<String>,
 }
 
 impl Merge for StatePartial {
@@ -822,6 +826,9 @@ impl Merge for StatePartial {
         Self {
             db: over.db.or(self.db),
             save_interval: over.save_interval.or(self.save_interval),
+            watchlist_archive_max_age: over
+                .watchlist_archive_max_age
+                .or(self.watchlist_archive_max_age),
         }
     }
 }

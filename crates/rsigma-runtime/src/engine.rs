@@ -54,6 +54,9 @@ pub struct RuntimeEngine {
     /// cache-first rebuild keeps these for optional sources that have no
     /// cached value.
     resolved_sources: Arc<std::collections::HashMap<String, serde_json::Value>>,
+    /// Values pinned by a source rebuild. A cache-first load uses these in
+    /// place of the cache and the running rules' values.
+    pinned_sources: Arc<std::collections::HashMap<String, serde_json::Value>>,
     /// External dynamic source declarations (loaded via `--source`). Pipelines
     /// reference these with `${source.<id>}`; the declarations themselves no
     /// longer live inside pipeline files. Resolved and expanded into the
@@ -200,6 +203,7 @@ impl RuntimeEngine {
             source_resolver: None,
             source_fetch: SourceFetch::Fresh,
             resolved_sources: Arc::default(),
+            pinned_sources: Arc::default(),
             external_sources: Vec::new(),
             allow_remote_include: false,
             strict_rules: false,
@@ -638,6 +642,20 @@ impl RuntimeEngine {
         self.resolved_sources = values;
     }
 
+    /// Pin source values for the next cache-first load. A pinned value wins
+    /// over the cache and over the running rules' values for that source.
+    pub fn set_pinned_sources(
+        &mut self,
+        values: std::collections::HashMap<String, serde_json::Value>,
+    ) {
+        self.pinned_sources = Arc::new(values);
+    }
+
+    /// The source values pinned for the next load.
+    pub fn pinned_sources(&self) -> Arc<std::collections::HashMap<String, serde_json::Value>> {
+        self.pinned_sources.clone()
+    }
+
     /// Set the external dynamic source declarations (loaded via `--source`).
     /// The next `load_rules()` resolves them and expands `${source.*}`
     /// references in the pipelines; hot-reload carries them forward.
@@ -773,6 +791,7 @@ impl RuntimeEngine {
             self.allow_remote_include,
             fetch,
             &self.resolved_sources,
+            &self.pinned_sources,
             &mut used,
         )
         .await?;
@@ -990,6 +1009,7 @@ impl RuntimeEngine {
                 allow_remote,
                 fetch,
                 previous,
+                &self.pinned_sources,
                 used,
             )
             .await
@@ -1037,6 +1057,7 @@ impl RuntimeEngine {
                                 allow_remote,
                                 fetch,
                                 previous,
+                                &self.pinned_sources,
                                 &mut *used,
                             )
                             .await
@@ -1604,6 +1625,7 @@ async fn resolve_pipelines_async(
     allow_remote_include: bool,
     fetch: SourceFetch,
     previous: &SourceValues,
+    pinned: &SourceValues,
     used: &mut SourceValues,
 ) -> Result<Vec<Pipeline>, String> {
     if !pipelines.iter().any(|p| p.is_dynamic()) {
@@ -1613,7 +1635,7 @@ async fn resolve_pipelines_async(
     let resolved = match fetch {
         SourceFetch::Fresh => sources::resolve_all(resolver.as_ref(), external).await,
         SourceFetch::CacheFirst => {
-            sources::resolve_all_cache_first_with_previous(resolver.as_ref(), external, previous)
+            sources::resolve_all_cache_first_pinned(resolver.as_ref(), external, previous, pinned)
                 .await
         }
     };

@@ -42,6 +42,8 @@ pub(crate) const MAX_ABSENCE_ENTRIES: usize = 100_000;
 pub(crate) const MAX_FUTURE_SKEW: &str = "5m";
 pub(crate) const TIMESTAMP_FALLBACK: &str = "wallclock";
 pub(crate) const STATE_SAVE_INTERVAL: u64 = 30;
+/// How long saved indicators of a removed watchlist stay in the archive.
+pub(crate) const WATCHLIST_ARCHIVE_MAX_AGE: &str = "90d";
 pub(crate) const OBSERVE_FIELDS_MAX_KEYS: usize = 10_000;
 /// Live event-tap defaults (`daemon.tap.*`). The tap is opt-in: it exfiltrates
 /// raw event traffic, so it ships disabled and is enabled with
@@ -227,6 +229,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             state: Some(StatePartial {
                 db: None,
                 save_interval: Some(STATE_SAVE_INTERVAL),
+                watchlist_archive_max_age: Some(WATCHLIST_ARCHIVE_MAX_AGE.to_string()),
             }),
             engine: Some(EnginePartial {
                 bloom_prefilter: Some(false),

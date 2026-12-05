@@ -120,7 +120,7 @@ async fn resolve_async(
     pretty: bool,
     dry_run: bool,
     source_files: Vec<PathBuf>,
-    mut resolver: DefaultSourceResolver,
+    resolver: DefaultSourceResolver,
     ctx: OutputCtx,
 ) {
     use rsigma_runtime::sources::registry::load_external_sources_with;

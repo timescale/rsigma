@@ -47,6 +47,8 @@ pub async fn resolve_command_with_limit(
         .args(&command[1..])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        // An aborted resolve drops the future, so the child must not outlive it.
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| SourceError {
             source_id: String::new(),
@@ -198,6 +200,49 @@ mod tests {
             .await
             .expect_err("the aliases expand past the value limit");
         assert!(is_yaml_node_limit(&err), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborting_a_resolve_kills_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("pid");
+        let script = format!("echo $$ > {}; exec sleep 30", pid_path.display());
+        let command = vec!["sh".to_owned(), "-c".to_owned(), script];
+
+        let handle = tokio::spawn(async move {
+            resolve_command_with_limit(
+                &command,
+                DataFormat::Json,
+                None,
+                Some(Duration::from_secs(60)),
+                1024,
+            )
+            .await
+        });
+
+        let pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_path)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the wrapper wrote its pid");
+
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let status = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(!status.success(), "the child was killed with the future");
     }
 
     #[tokio::test]

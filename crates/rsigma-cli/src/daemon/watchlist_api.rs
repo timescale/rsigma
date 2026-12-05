@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, Query, State};
@@ -51,7 +52,7 @@ pub(crate) type PersistFn = Arc<
 #[derive(Clone)]
 pub(crate) struct WatchlistApi {
     registry: Arc<WatchlistRegistry>,
-    sources: Arc<DaemonSourceRegistry>,
+    sources: Arc<ArcSwap<DaemonSourceRegistry>>,
     trigger: Option<RefreshRequests>,
     metrics: Arc<Metrics>,
     persist: Option<PersistFn>,
@@ -60,7 +61,7 @@ pub(crate) struct WatchlistApi {
 impl WatchlistApi {
     pub(crate) fn new(
         registry: Arc<WatchlistRegistry>,
-        sources: Arc<DaemonSourceRegistry>,
+        sources: Arc<ArcSwap<DaemonSourceRegistry>>,
         trigger: Option<RefreshRequests>,
         metrics: Arc<Metrics>,
     ) -> Self {
@@ -239,7 +240,7 @@ impl WatchlistApi {
     }
 
     fn require_watchlist(&self, source_id: &str) -> Result<(), Box<Response>> {
-        match self.sources.get(source_id) {
+        match self.sources.load().get(source_id) {
             None => Err(api_error(StatusCode::NOT_FOUND, "unknown source")),
             Some(entry) => match entry.source.source_type {
                 SourceType::Watchlist { .. } => Ok(()),
@@ -406,7 +407,7 @@ pub(crate) fn preregister_metrics(metrics: &Metrics, ids: &[String]) {
             .watchlist_refresh_pending
             .with_label_values(&[id.as_str()])
             .set(0);
-        for op in ["add", "update", "remove", "expire"] {
+        for op in super::metrics::WATCHLIST_OPS {
             let _ = metrics
                 .watchlist_changes_total
                 .with_label_values(&[id.as_str(), op]);
@@ -421,21 +422,31 @@ pub(crate) fn spawn_sweeper(
     trigger: Option<RefreshRequests>,
     metrics: Arc<Metrics>,
     store: Option<Arc<super::store::SqliteStateStore>>,
+    max_age: Duration,
 ) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         let mut warned: HashMap<String, u64> = HashMap::new();
+        let mut last_prune = Instant::now();
         loop {
             tick.tick().await;
             warn_stale_changes(&registry, &mut warned);
             let now = Utc::now();
+            if let Some(store) = &store
+                && last_prune.elapsed() >= Duration::from_secs(3600)
+            {
+                if let Err(error) = store.prune_watchlist_archive(now, max_age).await {
+                    tracing::warn!(error = %error, "failed to prune the watchlist archive");
+                }
+                last_prune = Instant::now();
+            }
             let writes = registry.write_lock();
             let _guard = writes.lock().await;
             let api = WatchlistApi {
                 registry: registry.clone(),
-                sources: Arc::new(DaemonSourceRegistry::empty()),
+                sources: Arc::new(ArcSwap::from_pointee(DaemonSourceRegistry::empty())),
                 trigger: trigger.clone(),
                 metrics: metrics.clone(),
                 persist: None,
@@ -488,14 +499,14 @@ fn warn_stale_changes(registry: &WatchlistRegistry, warned: &mut HashMap<String,
 }
 
 /// Load indicators saved for the declared watchlists. Rows for any other
-/// source id stay in the database and are not loaded. `--clear-state`
-/// deletes the table instead.
+/// source id are archived and pruned. `--clear-state` deletes both tables.
 pub(crate) async fn restore_from_store(
     store: &super::store::SqliteStateStore,
     registry: &WatchlistRegistry,
     ids: &[String],
     metrics: &Metrics,
     clear: bool,
+    max_age: Duration,
 ) {
     if clear {
         match store.clear_watchlist_indicators().await {
@@ -518,13 +529,27 @@ pub(crate) async fn restore_from_store(
         .iter()
         .filter(|row| !known.contains(row.source_id.as_str()))
         .count();
-    if skipped > 0 {
-        tracing::warn!(
-            skipped,
-            "watchlist indicators for undeclared sources were left in the state database"
-        );
-    }
     let now = Utc::now();
+    if skipped > 0 {
+        let mut undeclared: Vec<String> = rows
+            .iter()
+            .filter(|row| !known.contains(row.source_id.as_str()))
+            .map(|row| row.source_id.clone())
+            .collect();
+        undeclared.sort();
+        undeclared.dedup();
+        match store.archive_watchlist_rows(&undeclared, now).await {
+            Ok(archived) => {
+                tracing::info!(
+                    archived,
+                    "Archived saved indicators of undeclared watchlists"
+                )
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to archive saved indicators of undeclared watchlists")
+            }
+        }
+    }
     let restored = registry.restore(&rows, now);
     if restored.expired > 0
         && let Err(error) = store.delete_expired_watchlist_rows(now).await
@@ -536,6 +561,9 @@ pub(crate) async fn restore_from_store(
             indicators = restored.over_cap,
             "watchlist indicators above the source cap were left in the state database"
         );
+    }
+    if let Err(error) = store.prune_watchlist_archive(now, max_age).await {
+        tracing::warn!(error = %error, "failed to prune the watchlist archive");
     }
     for id in ids {
         if let Ok(values) = registry.values(id, now) {
@@ -662,7 +690,9 @@ mod tests {
             .collect();
         WatchlistApi::new(
             Arc::new(WatchlistRegistry::from_sources(&owned)),
-            Arc::new(DaemonSourceRegistry::from_external(external).unwrap()),
+            Arc::new(ArcSwap::from_pointee(
+                DaemonSourceRegistry::from_external(external).unwrap(),
+            )),
             None,
             Arc::new(Metrics::new()),
         )
@@ -1087,7 +1117,15 @@ mod tests {
         registry.apply_reference_limits(&ids, 2);
         let metrics = Metrics::new();
         preregister_metrics(&metrics, &["c2".into()]);
-        restore_from_store(&store, &registry, &["c2".into()], &metrics, false).await;
+        restore_from_store(
+            &store,
+            &registry,
+            &["c2".into()],
+            &metrics,
+            false,
+            Duration::from_secs(3600),
+        )
+        .await;
         assert_eq!(registry.values("c2", Utc::now()).unwrap(), vec!["a", "b"]);
     }
 }

@@ -36,12 +36,17 @@ impl InstrumentedResolver {
         self.inner.set_nats_config(config);
     }
 
-    /// Read TAXII credentials for `sources` before the first poll.
+    /// Read TAXII credentials for `sources`; preparation adds to the set.
     pub fn prepare_taxii(
-        &mut self,
+        &self,
         sources: &[rsigma_eval::pipeline::sources::DynamicSource],
     ) -> Result<(), rsigma_runtime::sources::SourceError> {
         self.inner.prepare_taxii(sources)
+    }
+
+    /// Drop prepared TAXII definitions that are no longer declared.
+    pub fn retain_taxii(&self, sources: &[rsigma_eval::pipeline::sources::DynamicSource]) {
+        self.inner.retain_taxii(sources);
     }
 
     /// Drop the cached value of `source_id` (see
@@ -119,14 +124,7 @@ impl SourceResolver for InstrumentedResolver {
                     );
                 }
                 Err(e) => {
-                    let error_kind = match &e.kind {
-                        rsigma_runtime::SourceErrorKind::Fetch(_) => "Fetch",
-                        rsigma_runtime::SourceErrorKind::Parse(_) => "Parse",
-                        rsigma_runtime::SourceErrorKind::Extract(_) => "Extract",
-                        rsigma_runtime::SourceErrorKind::Timeout => "Timeout",
-                        rsigma_runtime::SourceErrorKind::ResourceLimit(_) => "ResourceLimit",
-                        rsigma_runtime::SourceErrorKind::Panic(_) => "Panic",
-                    };
+                    let error_kind = super::metrics::source_error_kind(&e.kind);
                     self.metrics
                         .source_resolve_errors
                         .with_label_values(&[source.id.as_str(), error_kind])
@@ -147,7 +145,7 @@ impl SourceResolver for InstrumentedResolver {
     }
 }
 
-fn source_type_label(st: &SourceType) -> &'static str {
+pub(crate) fn source_type_label(st: &SourceType) -> &'static str {
     match st {
         SourceType::File { .. } => "file",
         SourceType::Command { .. } => "command",

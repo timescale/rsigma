@@ -282,6 +282,8 @@ Writing `default: null` injects `null` on a miss; omitting `default` leaves the 
 
 `lookup` requires at least one dynamic source to be configured on the daemon via `--source <file>`. The loader surfaces a clear error at startup if a `lookup` enricher is configured without a source cache. Source declarations live only in standalone `--source` files. A pipeline is not required. See [Using dynamic sources with `lookup` enrichers](#using-dynamic-sources-with-lookup-enrichers).
 
+A source a `lookup` enricher names must be declared. At startup an undeclared ID only logs a warning, so a config that starts today keeps starting. A reload of the enrichers file that adds a `lookup` on an undeclared source is rejected: the previous pipeline stays, the error is logged, and `rsigma_reloads_failed_total` increments. A source change that removes a source a `lookup` enricher still names is rejected, and the error names the source and the enrichers. The check uses the enrichers that run after the reload, so removing the enricher in the same change lets the source go. {{ added "unreleased" }}
+
 ### `stix`: local STIX store lookup
 
 {{ added "0.23.0" }}

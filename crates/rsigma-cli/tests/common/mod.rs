@@ -601,6 +601,125 @@ pub fn http_delete_bearer(url: &str, token: &str) -> (u16, String) {
     (status, body)
 }
 
+/// Spawn the daemon and return its exit status, killing it when `deadline`
+/// elapses.
+pub fn spawn_expect_exit(args: &[&str], deadline: Duration) -> std::process::ExitStatus {
+    let mut child = StdCommand::new(rsigma_bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn rsigma engine daemon");
+
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if start.elapsed() > deadline {
+            terminate_child(&mut child, Duration::from_secs(2));
+            panic!("daemon did not exit within {deadline:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Make sure a reload starts after this call. A 429 means reloads are already
+/// queued (the file watcher may have queued them for the same write), and a
+/// queued reload has not started yet, so it reads the current files too.
+pub fn retry_reload(daemon: &DaemonProcess) {
+    for _ in 0..10 {
+        let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");
+        if status == 200 || status == 429 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!("reload failed after retries");
+}
+
+/// Read and parse the daemon `/api/v1/status` payload.
+pub fn read_status(daemon: &DaemonProcess) -> serde_json::Value {
+    let (_, body) = http_get(&daemon.url("/api/v1/status"));
+    serde_json::from_str(&body).expect("status should be valid JSON")
+}
+
+/// Poll `/api/v1/status` until `pred` holds, returning the matching payload.
+pub fn wait_for_status(
+    daemon: &DaemonProcess,
+    deadline: Duration,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let end = Instant::now() + deadline;
+    loop {
+        let v = read_status(daemon);
+        if pred(&v) {
+            return v;
+        }
+        if Instant::now() >= end {
+            panic!("status condition not met within {deadline:?}: {v}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Like [`wait_for_status`] but returns whether the condition was observed
+/// instead of panicking.
+pub fn observe_status(
+    daemon: &DaemonProcess,
+    deadline: Duration,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
+    let end = Instant::now() + deadline;
+    loop {
+        if pred(&read_status(daemon)) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Post `payload` repeatedly until `detection_matches` reaches `target` or the
+/// deadline elapses. Robust to asynchronous reloads and re-resolution: events
+/// posted before the rebuilt engine is live simply do not match.
+pub fn wait_for_detections(
+    daemon: &DaemonProcess,
+    payload: &str,
+    target: u64,
+    deadline: Duration,
+) -> serde_json::Value {
+    let end = Instant::now() + deadline;
+    loop {
+        http_post(&daemon.url("/api/v1/events"), payload);
+        std::thread::sleep(Duration::from_millis(100));
+        let v = read_status(daemon);
+        if v["detection_matches"].as_u64().unwrap_or(0) >= target {
+            return v;
+        }
+        if Instant::now() >= end {
+            panic!("detection_matches did not reach {target} within {deadline:?}: {v}");
+        }
+    }
+}
+
+/// Total source-resolution activity (resolves + errors) reported by the daemon.
+pub fn resolve_activity(v: &serde_json::Value) -> u64 {
+    let ds = &v["dynamic_sources"];
+    ds["resolves_total"].as_u64().unwrap_or(0) + ds["errors_total"].as_u64().unwrap_or(0)
+}
+
+/// Write `content` to `path` and flush it, so a file watcher sees the change.
+pub fn write_source_file(path: &std::path::Path, content: &str) {
+    let mut f = std::fs::File::create(path).unwrap();
+    f.write_all(content.as_bytes()).unwrap();
+    f.flush().unwrap();
+    f.sync_all().unwrap();
+}
+
 /// Poll `check` every 50ms until it returns `Some(value)` or `deadline`
 /// elapses. Use this in place of fixed sleeps when you want to wait for a
 /// specific observable condition.

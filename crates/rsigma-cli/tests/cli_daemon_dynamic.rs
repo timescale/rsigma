@@ -17,255 +17,13 @@
 
 use crate::common;
 
-use common::{temp_file, terminate_child};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use common::{
+    DaemonProcess, http_delete, http_get, http_post, observe_status, read_status, resolve_activity,
+    retry_reload, spawn_expect_exit, temp_file, wait_for_detections, wait_for_status,
+    write_source_file,
+};
+use std::process::Command;
 use std::time::Duration;
-
-fn rsigma_bin() -> String {
-    assert_cmd::cargo::cargo_bin("rsigma")
-        .to_str()
-        .unwrap()
-        .to_string()
-}
-
-struct DaemonProcess {
-    child: std::process::Child,
-    api_addr: String,
-    stderr_lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl DaemonProcess {
-    fn spawn(args: &[&str]) -> Self {
-        let mut child = Command::new(rsigma_bin())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn rsigma engine daemon");
-
-        let stderr = child.stderr.take().unwrap();
-        let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let lines_clone = stderr_lines.clone();
-
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                lines_clone.lock().unwrap().push(line);
-            }
-        });
-
-        let mut api_addr = String::new();
-        let start = std::time::Instant::now();
-        let timeout = Duration::from_secs(15);
-
-        loop {
-            if start.elapsed() > timeout {
-                let lines = stderr_lines.lock().unwrap();
-                panic!(
-                    "daemon did not start within timeout. stderr:\n{}",
-                    lines.join("\n")
-                );
-            }
-
-            let lines = stderr_lines.lock().unwrap();
-            for line in lines.iter() {
-                if line.contains("API server listening")
-                    && api_addr.is_empty()
-                    && let Some(addr) = extract_addr(line)
-                {
-                    api_addr = addr;
-                }
-            }
-            let found_sink = lines.iter().any(|l| l.contains("Sink started"));
-            drop(lines);
-
-            if !api_addr.is_empty() && found_sink {
-                break;
-            }
-
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        Self {
-            child,
-            api_addr,
-            stderr_lines,
-        }
-    }
-
-    fn spawn_expect_exit(args: &[&str]) -> std::process::ExitStatus {
-        let mut child = Command::new(rsigma_bin())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn rsigma engine daemon");
-
-        let timeout = Duration::from_secs(10);
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                return status;
-            }
-            if start.elapsed() > timeout {
-                terminate_child(&mut child, Duration::from_secs(2));
-                panic!("daemon did not exit within timeout");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.api_addr)
-    }
-
-    #[allow(dead_code)]
-    fn stderr_log(&self) -> String {
-        self.stderr_lines.lock().unwrap().join("\n")
-    }
-
-    fn kill(&mut self) {
-        terminate_child(&mut self.child, Duration::from_secs(5));
-    }
-}
-
-impl Drop for DaemonProcess {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-fn extract_addr(line: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|v| v["fields"]["addr"].as_str().map(|s| s.to_string()))
-}
-
-fn http_get(url: &str) -> (u16, String) {
-    let resp = ureq::get(url).call().expect("HTTP GET failed");
-    let status = resp.status().as_u16();
-    let body = resp.into_body().read_to_string().unwrap();
-    (status, body)
-}
-
-fn http_post(url: &str, body: &str) -> (u16, String) {
-    match ureq::post(url).send(body) {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let body = resp.into_body().read_to_string().unwrap();
-            (status, body)
-        }
-        Err(ureq::Error::StatusCode(code)) => (code, String::new()),
-        Err(e) => panic!("HTTP POST failed: {e}"),
-    }
-}
-
-/// Make sure a reload starts after this call. A 429 means reloads are already
-/// queued (the file watcher may have queued them for the same write), and a
-/// queued reload has not started yet, so it reads the current files too.
-fn retry_reload(daemon: &DaemonProcess) {
-    for _ in 0..10 {
-        let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");
-        if status == 200 || status == 429 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    panic!("reload failed after retries");
-}
-
-fn http_delete(url: &str) -> (u16, String) {
-    match ureq::delete(url).call() {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let body = resp.into_body().read_to_string().unwrap();
-            (status, body)
-        }
-        Err(ureq::Error::StatusCode(code)) => (code, String::new()),
-        Err(e) => panic!("HTTP DELETE failed: {e}"),
-    }
-}
-
-/// Read and parse the daemon `/api/v1/status` payload.
-fn read_status(daemon: &DaemonProcess) -> serde_json::Value {
-    let (_, body) = http_get(&daemon.url("/api/v1/status"));
-    serde_json::from_str(&body).expect("status should be valid JSON")
-}
-
-/// Poll `/api/v1/status` until `pred` holds, returning the matching payload.
-/// Replaces fixed sleeps that waited for asynchronous event processing.
-fn wait_for_status(
-    daemon: &DaemonProcess,
-    deadline: Duration,
-    pred: impl Fn(&serde_json::Value) -> bool,
-) -> serde_json::Value {
-    let end = std::time::Instant::now() + deadline;
-    loop {
-        let v = read_status(daemon);
-        if pred(&v) {
-            return v;
-        }
-        if std::time::Instant::now() >= end {
-            panic!("status condition not met within {deadline:?}: {v}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Like [`wait_for_status`] but returns whether the condition was observed
-/// instead of panicking. Used for best-effort waits (e.g. a source resolve
-/// attempt completing) where a later assertion is the real check.
-fn observe_status(
-    daemon: &DaemonProcess,
-    deadline: Duration,
-    pred: impl Fn(&serde_json::Value) -> bool,
-) -> bool {
-    let end = std::time::Instant::now() + deadline;
-    loop {
-        if pred(&read_status(daemon)) {
-            return true;
-        }
-        if std::time::Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Post `payload` repeatedly until `detection_matches` reaches `target` or the
-/// deadline elapses. Robust to asynchronous reload/re-resolution: events posted
-/// before the rebuilt engine is live simply do not match, so the loop keeps
-/// trying until the new engine takes effect.
-fn wait_for_detections(
-    daemon: &DaemonProcess,
-    payload: &str,
-    target: u64,
-    deadline: Duration,
-) -> serde_json::Value {
-    let end = std::time::Instant::now() + deadline;
-    loop {
-        http_post(&daemon.url("/api/v1/events"), payload);
-        std::thread::sleep(Duration::from_millis(100));
-        let v = read_status(daemon);
-        if v["detection_matches"].as_u64().unwrap_or(0) >= target {
-            return v;
-        }
-        if std::time::Instant::now() >= end {
-            panic!("detection_matches did not reach {target} within {deadline:?}: {v}");
-        }
-    }
-}
-
-/// Total source-resolution activity (resolves + errors) reported by the daemon.
-/// Used to detect that a triggered re-resolution has completed.
-fn resolve_activity(v: &serde_json::Value) -> u64 {
-    let ds = &v["dynamic_sources"];
-    ds["resolves_total"].as_u64().unwrap_or(0) + ds["errors_total"].as_u64().unwrap_or(0)
-}
 
 // Rule that uses a %placeholder% for the detection value.
 // The pipeline var `malicious_commands` is filled dynamically from a source.
@@ -283,11 +41,8 @@ detection:
 level: high
 "#;
 
-fn write_source_file(path: &std::path::Path, content: &str) {
-    let mut f = std::fs::File::create(path).unwrap();
-    f.write_all(content.as_bytes()).unwrap();
-    f.flush().unwrap();
-    f.sync_all().unwrap();
+fn rsigma_bin() -> String {
+    common::rsigma_bin()
 }
 
 /// A pipeline that references the external `cmd_list` source (no inline
@@ -620,18 +375,21 @@ fn daemon_required_source_fail_exits() {
         &sources_yaml_required_fail("/nonexistent/path/that/does/not/exist.json"),
     );
 
-    let status = DaemonProcess::spawn_expect_exit(&[
-        "engine",
-        "daemon",
-        "-r",
-        rule_file.path().to_str().unwrap(),
-        "--source",
-        sources_file.path().to_str().unwrap(),
-        "--input",
-        "http",
-        "--api-addr",
-        "127.0.0.1:0",
-    ]);
+    let status = spawn_expect_exit(
+        &[
+            "engine",
+            "daemon",
+            "-r",
+            rule_file.path().to_str().unwrap(),
+            "--source",
+            sources_file.path().to_str().unwrap(),
+            "--input",
+            "http",
+            "--api-addr",
+            "127.0.0.1:0",
+        ],
+        Duration::from_secs(10),
+    );
 
     assert!(
         !status.success(),

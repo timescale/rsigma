@@ -69,7 +69,7 @@ async fn bearer_token_is_sent_from_the_environment() {
             ..TaxiiAuthConfig::default()
         },
     );
-    let mut resolver = DefaultSourceResolver::new().with_stix_clock(clock());
+    let resolver = DefaultSourceResolver::new().with_stix_clock(clock());
     resolver
         .prepare_taxii_with(
             std::slice::from_ref(&declared),

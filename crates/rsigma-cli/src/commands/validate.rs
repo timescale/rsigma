@@ -487,6 +487,7 @@ fn resolve_validate_sources(
                     process::exit(crate::exit_code::CONFIG_ERROR);
                 });
 
+            #[cfg_attr(not(feature = "daemon-nats"), allow(unused_mut))]
             let mut resolver = rsigma_runtime::DefaultSourceResolver::new();
             #[cfg(feature = "daemon-nats")]
             resolver.set_nats_config(nats);

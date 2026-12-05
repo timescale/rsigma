@@ -192,9 +192,12 @@ impl DefaultSourceResolver {
 
     /// Read TAXII credentials and build clients for `sources`.
     ///
-    /// A missing environment variable is an error that names the variable.
-    /// Without the `stix-source` feature, a `type: taxii` source is rejected.
-    pub fn prepare_taxii(&mut self, sources: &[DynamicSource]) -> Result<(), SourceError> {
+    /// Preparation adds to the set already prepared; it does not replace it.
+    /// Use [`retain_taxii`](Self::retain_taxii) to drop definitions that are
+    /// no longer declared. A missing environment variable is an error that
+    /// names the variable. Without the `stix-source` feature, a `type: taxii`
+    /// source is rejected.
+    pub fn prepare_taxii(&self, sources: &[DynamicSource]) -> Result<(), SourceError> {
         self.prepare_taxii_with(sources, crate::default_egress_policy(), false)
     }
 
@@ -203,7 +206,7 @@ impl DefaultSourceResolver {
     /// `allow_insecure_http` is for tests. Source YAML has no such field.
     #[doc(hidden)]
     pub fn prepare_taxii_with(
-        &mut self,
+        &self,
         sources: &[DynamicSource],
         policy: crate::EgressPolicy,
         allow_insecure_http: bool,
@@ -229,6 +232,20 @@ impl DefaultSourceResolver {
             }
             Ok(())
         }
+    }
+
+    /// Drop prepared TAXII definitions that are not in `sources`.
+    ///
+    /// Poll cursors of definitions that stay are kept. Without the
+    /// `stix-source` feature this does nothing.
+    pub fn retain_taxii(&self, sources: &[DynamicSource]) {
+        #[cfg(feature = "stix-source")]
+        {
+            let mut taxii = self.taxii.lock().unwrap_or_else(|err| err.into_inner());
+            taxii.retain(sources);
+        }
+        #[cfg(not(feature = "stix-source"))]
+        let _ = sources;
     }
 
     /// Resolve STIX lifecycle checks at `now` instead of the wall clock.
@@ -398,13 +415,13 @@ impl DefaultSourceResolver {
         {
             let (prepared, previous) = {
                 let mut taxii = self.taxii.lock().unwrap_or_else(|err| err.into_inner());
-                taxii.take_poll(&source.id)?
+                taxii.take_poll(source)?
             };
             let (state, built) = taxii::poll(&prepared, previous, &self.stix_now()).await;
             self.taxii
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
-                .commit(&source.id, state);
+                .commit(source, state);
             Ok(self.finish_stix(&source.id, built?))
         }
     }
@@ -874,9 +891,35 @@ pub async fn resolve_all_cache_first_with_previous(
     sources: &[DynamicSource],
     previous: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>, SourceError> {
+    resolve_all_cache_first_pinned(
+        resolver,
+        sources,
+        previous,
+        &std::collections::HashMap::new(),
+    )
+    .await
+}
+
+/// Resolve sources from the cache, but use a pinned value where one exists.
+///
+/// A value in `pinned` wins over the cache and over `previous`, so a source
+/// change rebuild uses exactly the values it fetched before the rules were
+/// built, even if an older definition of the source refreshed meanwhile.
+/// Every other source resolves as in
+/// [`resolve_all_cache_first_with_previous`].
+pub async fn resolve_all_cache_first_pinned(
+    resolver: &dyn SourceResolver,
+    sources: &[DynamicSource],
+    previous: &std::collections::HashMap<String, serde_json::Value>,
+    pinned: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, SourceError> {
     let mut resolved = std::collections::HashMap::new();
     let mut misses = Vec::new();
     for source in sources {
+        if let Some(value) = pinned.get(&source.id) {
+            resolved.insert(source.id.clone(), value.clone());
+            continue;
+        }
         if let Some(cached) = resolver.cached(&source.id) {
             resolved.insert(source.id.clone(), cached);
             continue;

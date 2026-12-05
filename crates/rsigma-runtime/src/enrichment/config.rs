@@ -13,7 +13,7 @@
 //! in-process consumer of the enrichment pipeline shares one loader.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -128,6 +128,44 @@ pub struct EnrichersFile {
     /// enrichers file with an empty list during a rollout.
     #[serde(default)]
     pub enrichers: Vec<EnricherConfig>,
+}
+
+impl EnrichersFile {
+    /// The declared dynamic source each `lookup` enricher reads, mapped to
+    /// the IDs of the enrichers that name it.
+    ///
+    /// ```
+    /// use rsigma_runtime::parse_enrichers_config;
+    ///
+    /// let file = parse_enrichers_config(r#"
+    /// enrichers:
+    ///   - id: employee
+    ///     kind: detection
+    ///     type: lookup
+    ///     inject_field: employee
+    ///     source: employee_directory
+    /// "#)
+    /// .unwrap();
+    /// let lookups = file.lookup_sources();
+    /// assert_eq!(lookups["employee_directory"], ["employee"]);
+    /// ```
+    pub fn lookup_sources(&self) -> BTreeMap<String, Vec<String>> {
+        let mut lookups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for enricher in &self.enrichers {
+            if enricher.type_name == "lookup"
+                && let Some(source) = &enricher.source
+            {
+                lookups
+                    .entry(source.clone())
+                    .or_default()
+                    .insert(enricher.id.clone());
+            }
+        }
+        lookups
+            .into_iter()
+            .map(|(source, ids)| (source, ids.into_iter().collect()))
+            .collect()
+    }
 }
 
 /// The `circuit_breaker` block of an enrichers file. Omitted keys take the
@@ -3234,6 +3272,39 @@ enrichers:
                 None,
             ),
         ]);
+    }
+
+    #[test]
+    fn lookup_sources_maps_each_named_source_to_its_enrichers() {
+        let file = parse_enrichers_config(
+            r#"
+enrichers:
+  - id: employee
+    kind: detection
+    type: lookup
+    inject_field: employee
+    source: employee_directory
+  - id: owner
+    kind: detection
+    type: lookup
+    inject_field: owner
+    source: employee_directory
+  - id: runbook
+    kind: detection
+    type: template
+    inject_field: runbook_url
+    template: "https://wiki/${detection.rule.id}"
+"#,
+        )
+        .unwrap();
+        let lookups = file.lookup_sources();
+        assert_eq!(
+            lookups,
+            BTreeMap::from([(
+                "employee_directory".to_string(),
+                vec!["employee".to_string(), "owner".to_string()]
+            )])
+        );
     }
 
     #[test]

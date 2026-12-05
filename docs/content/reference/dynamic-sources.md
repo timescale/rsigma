@@ -10,7 +10,7 @@ Dynamic sources let the daemon fetch reusable values from files, local commands,
 
 Dynamic pipelines and `lookup` enrichers are currently the only consumers of dynamic sources. This page documents the consumer-independent source specification: every source type, the data formats, the three extract languages, the five refresh policies, the three error policies, and every resource limit the runtime enforces.
 
-For pipeline-specific `${source.<id>}` and `include:` syntax, see [Dynamic Pipelines](dynamic-pipelines.md). For post-evaluation lookups, see [Enrichers: dynamic sources](../guide/enrichers.md#using-dynamic-sources-with-lookup-enrichers). For source testing, see [`pipeline resolve`](../cli/pipeline/resolve.md). For runtime metrics, see [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-13-metrics).
+For pipeline-specific `${source.<id>}` and `include:` syntax, see [Dynamic Pipelines](dynamic-pipelines.md). For post-evaluation lookups, see [Enrichers: dynamic sources](../guide/enrichers.md#using-dynamic-sources-with-lookup-enrichers). For source testing, see [`pipeline resolve`](../cli/pipeline/resolve.md). For runtime metrics, see [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-14-metrics).
 
 ## Source declaration
 
@@ -496,6 +496,7 @@ The source is declared once in a standalone `--source` file. It does not need to
 |---------|-----------|
 | A referenced source value changes (file watch, interval, NATS message, watchlist push, or a resolve that returns a new value) | Rules are rebuilt from cached source values. Sources that are already cached are not fetched again. A failed rebuild keeps the previous rules. |
 | Filesystem change to a `.yml`/`.yaml` rules or pipeline file | Full reload: rules and pipelines are re-read and built from cached source values, then every dynamic source is re-fetched in the background; a value that changed rebuilds the rules again. A source that is slow or never answers cannot hold the reload, unless it has no cached value and the running rules hold none either; then the reload waits for it up to its `timeout`. {{ added "0.29.0" }} |
+| Filesystem change to a `.yml`/`.yaml` file given to `--source`, or to a top-level file of a directory given to it | Full reload, including the source declarations: added, changed, and removed sources are applied together with the rule rebuild, or the whole source change is rejected and the previous sources and rules keep running. {{ added "unreleased" }} |
 | `SIGHUP` | Same as a full reload. |
 | `POST /api/v1/reload` | Same as a full reload. |
 | `POST /api/v1/sources/resolve` | Re-resolves every dynamic source. The request body is ignored. Rules reload only if a referenced value changes. |
@@ -507,6 +508,24 @@ The source is declared once in a standalone `--source` file. It does not need to
 A full reload and a pending rebuild collapse into the full reload. The rebuild itself does not fetch sources that already have a cached value, and it does not schedule another rebuild. A watchlist with no cached value is read from its indicator set. An optional source with no cached value keeps the value the running rules were built with, without a fetch: its last refresh failed or its cache was invalidated, and the scheduler fetches it again on its `refresh:` policy or after the invalidation. Only a source the running rules hold no value for, or a required source, is fetched during the rebuild, and an optional one that still fails expands to null. {{ added "0.29.0" }}
 
 Resolve requests from the API, `SIGHUP`, watchlist changes, and watchlist expiry are never dropped. Requests for one source coalesce, and a request that arrives while the source resolves runs it once more afterwards. Network, command, and TAXII sources share the `MAX_CONCURRENT_RESOLVES` slots; a watchlist resolves from memory without one, so sources that never answer cannot delay indicator pushes. {{ added "0.29.0" }}
+
+## Adding, changing, and removing sources
+
+{{ added "unreleased" }}
+
+A reload re-reads every `--source` path. Sources are keyed by `id`: a new ID is added, a missing ID is removed, and an ID whose declaration changed is treated as a removal plus an addition, so its tasks restart and its value is fetched again. The paths themselves are read at startup; only the contents of the files reload.
+
+A source change is applied together with the rule rebuild, or rejected as a whole. The daemon reads and collision-checks the candidate set, prepares TAXII clients, fetches the added and changed sources, and rebuilds the rules against them. If any step fails, including a file that cannot be read, a duplicate ID, a missing TAXII credential, a required source that does not resolve, a pipeline that still uses a removed source, or a removed source a `lookup` enricher still reads, the previous sources, cached values, TAXII cursors, and rules keep running, the error is logged, and `rsigma_source_reloads_total{result="error"}` increments. Rule edits in the same reload still apply against the previous sources.
+
+A pipeline may use a source only once it is declared, and a source may be removed only once no pipeline uses it. Write the sources file before the pipeline, or write both in one change. If they arrive in separate bursts, the first reload is rejected and the second applies.
+
+Added and changed sources are fetched before the rebuild, and the rebuild uses exactly those values, so an older definition that was still refreshing cannot leak into the new rules. After the change commits, the fetched values of changed sources replace anything the old definition stored meanwhile. Removed sources are dropped from the cache, so nothing reads a removed source's last value. Removing a source that a `lookup` enricher still names is rejected. Their metric series are removed too, including `rsigma_source_resolves_total`, `rsigma_source_resolve_errors_total`, `rsigma_source_last_resolved_timestamp`, the watchlist series, and the STIX source series when built, so `/api/v1/status` `dynamic_sources.total` drops.
+
+A watchlist added at runtime starts empty and expires its indicators on the same sweeper as a declared one. A removed watchlist's in-memory indicators are dropped and its saved rows move to the `rsigma_watchlist_removed_indicators` archive; re-adding it starts empty. Archived rows are pruned once past their expiry or older than `daemon.state.watchlist_archive_max_age` (default `90d`). A changed watchlist keeps its indicators and takes its new caps and default TTL; a lowered cap applies to later pushes.
+
+TAXII preparation is additive. A changed definition gets a new client and poll cursor, while the old one keeps its cursor until the change commits; a rejected reload drops only what it added. A removed source's cursor is dropped with its entry.
+
+`rsigma_source_reloads_total{result}` counts reloads where the declarations differed from the running set (`success`) or could not be read or applied (`error`). A reload with unchanged declarations counts nothing; rule reload failures stay in `rsigma_reloads_failed_total`.
 
 ## Resource limits
 
@@ -541,7 +560,7 @@ Exceeding any limit produces a `SourceErrorKind::ResourceLimit` failure with a d
 - [Disposition Source Recipes](../guide/disposition-recipes.md) for worked HTTP sources (env-header auth, POST `body`, jq `extract`) that pull case-system verdicts into the triage loop.
 - [`pipeline resolve`](../cli/pipeline/resolve.md) for offline source testing.
 - [`rule validate --resolve-sources`](../cli/rule/validate.md) for the strict CI gate.
-- [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-13-metrics) for what every successful and failing resolve exposes.
+- [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-14-metrics) for what every successful and failing resolve exposes.
 - [HTTP API: sources](http-api.md#dynamic-sources) for the daemon control endpoints.
 - [Security Hardening](security.md) for every other resource limit the runtime enforces.
 - [`rsigma_runtime::sources` source](https://github.com/timescale/rsigma/tree/main/crates/rsigma-runtime/src/sources) for the implementation.

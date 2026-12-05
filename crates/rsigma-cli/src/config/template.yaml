@@ -211,6 +211,8 @@ daemon:
     # db: /var/lib/rsigma/state.db
     # Seconds between periodic state snapshots.
     save_interval: 30
+    # How long saved indicators of a removed watchlist stay archived.
+    watchlist_archive_max_age: 90d
 
   engine:
     # Enable bloom-filter pre-filtering of positive substring matchers.

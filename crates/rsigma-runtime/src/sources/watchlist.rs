@@ -13,6 +13,8 @@ use parking_lot::RwLock;
 use rsigma_eval::pipeline::sources::{DynamicSource, SourceType};
 use serde::Deserialize;
 
+use super::refresh::SourceDiff;
+
 /// Most indicators one push, replace, or delete request may carry.
 pub const MAX_WATCHLIST_ITEMS_PER_REQUEST: usize = 10_000;
 
@@ -455,6 +457,64 @@ impl WatchlistRegistry {
         }
         changed.sort_by(|a, b| a.0.cmp(&b.0));
         changed
+    }
+
+    /// Match the registry to the watchlists declared in `sources`.
+    ///
+    /// New watchlists start empty. Removed ones are dropped. A changed
+    /// watchlist keeps its indicators and revisions and takes the new
+    /// `max_indicators`, `max_value_length`, and `default_ttl`; its effective
+    /// cap returns to the configured maximum. Sources that are not watchlists
+    /// are ignored.
+    pub fn sync(&self, sources: &[DynamicSource]) -> SourceDiff {
+        let mut configured: HashMap<String, (usize, usize, Option<Duration>)> = HashMap::new();
+        for source in sources {
+            if let SourceType::Watchlist {
+                max_indicators,
+                max_value_length,
+                default_ttl,
+            } = &source.source_type
+            {
+                configured.insert(
+                    source.id.clone(),
+                    (*max_indicators, *max_value_length, *default_ttl),
+                );
+            }
+        }
+
+        let mut lists = self.lists.write();
+        let mut diff = SourceDiff::default();
+        for id in lists.keys() {
+            if !configured.contains_key(id) {
+                diff.removed.push(id.clone());
+            }
+        }
+        for (id, (max_indicators, max_value_length, default_ttl)) in &configured {
+            if !lists.contains_key(id) {
+                lists.insert(
+                    id.clone(),
+                    Watchlist::from_source(*max_indicators, *max_value_length, *default_ttl),
+                );
+                diff.added.push(id.clone());
+                continue;
+            }
+            let list = lists.get_mut(id).expect("checked above");
+            if list.configured_max != *max_indicators
+                || list.max_value_length != *max_value_length
+                || list.default_ttl != *default_ttl
+            {
+                list.configured_max = *max_indicators;
+                list.max_value_length = *max_value_length;
+                list.default_ttl = *default_ttl;
+                list.max_indicators = *max_indicators;
+                diff.changed.push(id.clone());
+            }
+        }
+        lists.retain(|id, _| configured.contains_key(id));
+        diff.added.sort();
+        diff.removed.sort();
+        diff.changed.sort();
+        diff
     }
 
     /// The declared watchlist ids, in no set order.
@@ -1000,6 +1060,93 @@ mod tests {
         assert_eq!(registry.apply_reference_limits(&HashSet::new(), 2), 0);
         registry.add("c2", &[bare("c")], None, now()).unwrap();
         assert_eq!(registry.values("c2", now()).unwrap(), vec!["a", "b", "c"]);
+    }
+
+    fn watchlist_source(
+        id: &str,
+        max_indicators: usize,
+        max_value_length: usize,
+        default_ttl: Option<Duration>,
+    ) -> DynamicSource {
+        DynamicSource {
+            id: id.into(),
+            source_type: SourceType::Watchlist {
+                max_indicators,
+                max_value_length,
+                default_ttl,
+            },
+            refresh: rsigma_eval::pipeline::sources::RefreshPolicy::Once,
+            timeout: None,
+            on_error: rsigma_eval::pipeline::sources::ErrorPolicy::UseCached,
+            required: true,
+            default: None,
+            wildcards: false,
+        }
+    }
+
+    #[test]
+    fn sync_adds_a_watchlist_that_accepts_pushes() {
+        let registry = WatchlistRegistry::from_sources(&[]);
+        let diff = registry.sync(&[watchlist_source("c2", 10, 16, None)]);
+        assert_eq!(diff.added, ["c2"]);
+        let summary = registry.add("c2", &[bare("a")], None, now()).unwrap();
+        assert_eq!(summary.added, 1);
+        assert_eq!(registry.values("c2", now()).unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn sync_removes_a_watchlist_that_is_no_longer_declared() {
+        let registry = sample(10, None);
+        registry.add("c2", &[bare("a")], None, now()).unwrap();
+        let diff = registry.sync(&[]);
+        assert_eq!(diff.removed, ["c2"]);
+        assert_eq!(
+            registry.values("c2", now()).unwrap_err(),
+            WatchlistError::UnknownSource
+        );
+    }
+
+    #[test]
+    fn sync_keeps_indicators_but_takes_a_lowered_cap() {
+        let registry = sample(10, None);
+        registry
+            .add("c2", &[bare("a"), bare("b"), bare("c")], None, now())
+            .unwrap();
+        let diff = registry.sync(&[watchlist_source("c2", 2, 16, None)]);
+        assert_eq!(diff.changed, ["c2"]);
+        assert_eq!(registry.values("c2", now()).unwrap(), vec!["a", "b", "c"]);
+        let err = registry.add("c2", &[bare("d")], None, now()).unwrap_err();
+        assert_eq!(err, WatchlistError::LimitExceeded { max: 2 });
+    }
+
+    #[test]
+    fn sync_ignores_sources_that_are_not_watchlists() {
+        let file = DynamicSource {
+            id: "feed".into(),
+            source_type: SourceType::File {
+                path: "feed.json".into(),
+                format: rsigma_eval::pipeline::sources::DataFormat::Json,
+                extract: None,
+                stix: None,
+            },
+            refresh: rsigma_eval::pipeline::sources::RefreshPolicy::Once,
+            timeout: None,
+            on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        };
+        let registry = sample(10, None);
+        let diff = registry.sync(&[file, watchlist_source("c2", 10, 16, None)]);
+        assert!(diff.is_empty());
+        assert_eq!(registry.ids(), vec!["c2"]);
+    }
+
+    #[test]
+    fn sync_with_the_same_set_is_a_no_op() {
+        let declared = watchlist_source("c2", 10, 16, None);
+        let registry = WatchlistRegistry::from_sources(std::slice::from_ref(&declared));
+        assert!(registry.sync(&[declared]).is_empty());
     }
 
     #[test]

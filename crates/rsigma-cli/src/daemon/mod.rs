@@ -16,6 +16,7 @@ mod metrics;
 mod otlp;
 mod reload;
 pub(crate) mod server;
+mod source_reload;
 mod store;
 pub(crate) mod tail;
 pub(crate) mod tap;

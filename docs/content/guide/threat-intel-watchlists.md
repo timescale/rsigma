@@ -34,6 +34,16 @@ rsigma engine daemon -r rules/ -p pipelines/c2.yml \
 
 `--clear-state` deletes the saved indicators on startup. A restart that finds more saved indicators than the cap loads the cap and logs how many were left out. Those rows stay in the database until a later write replaces the set.
 
+## Add or remove a watchlist without a restart
+
+{{ added "unreleased" }}
+
+Writing the sources file adds or removes a watchlist on the next full reload, with no restart. An added watchlist starts empty and its indicators expire on the same sweeper as a declared one, including a daemon that started with no watchlist at all. A removed watchlist's in-memory indicators are dropped, and a push for it returns `404 unknown source`.
+
+The saved rows of a removed watchlist move to the `rsigma_watchlist_removed_indicators` table instead of staying in `rsigma_watchlist_indicators`. That also happens at startup for every saved ID the sources do not declare. Archived rows are pruned once past their expiry or older than `daemon.state.watchlist_archive_max_age` (default `90d`); `--clear-state` clears both tables. Re-adding a watchlist starts it empty because its rows are in the archive, not the live table.
+
+A changed watchlist keeps its indicators and takes its new `max_indicators`, `max_value_length`, and `default_ttl`; a lowered cap applies to later pushes, and indicators already stored stay.
+
 ## Match them from a rule
 
 ```yaml

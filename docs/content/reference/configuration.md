@@ -244,6 +244,7 @@ daemon:
     emit_detections: false      # include detection and correlation matches that only feed correlations
   state:
     save_interval: 30
+    watchlist_archive_max_age: 90d  # retention for saved indicators of removed watchlists
   runtime:                  # thread pools; unset keys keep the environment variable or default
     # worker_threads: 4     # Tokio workers (--worker-threads)
     # detect_threads: 8     # parsing and detection pool (--detect-threads, else RAYON_NUM_THREADS)

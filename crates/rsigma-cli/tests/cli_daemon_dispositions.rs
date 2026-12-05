@@ -5,7 +5,11 @@
 
 use crate::common;
 
-use common::{DaemonProcess, SIMPLE_RULE, SIMPLE_RULE_ID, http_get, temp_file};
+use common::{
+    DaemonProcess, SIMPLE_RULE, SIMPLE_RULE_ID, http_get, poll_until, retry_reload, temp_file,
+    write_source_file,
+};
+use std::time::Duration;
 
 fn spawn() -> (DaemonProcess, tempfile::NamedTempFile) {
     let rule = temp_file(".yml", SIMPLE_RULE);
@@ -82,6 +86,91 @@ fn a_batch_over_the_record_limit_is_refused_whole() {
         "{body}"
     );
     assert_eq!(tracked_rules(&daemon), 0);
+}
+
+fn disposition_counts(daemon: &DaemonProcess) -> (u64, u64) {
+    let (_, body) = http_get(&daemon.url("/api/v1/dispositions"));
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rule = value["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["rule_id"].as_str() == Some(SIMPLE_RULE_ID))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    (
+        rule["false_positives"].as_u64().unwrap_or(0),
+        rule["true_positives"].as_u64().unwrap_or(0),
+    )
+}
+
+fn pull_sources(path: &std::path::Path) -> String {
+    format!(
+        "sources:\n  - id: disp\n    type: file\n    path: {}\n    format: json\n    refresh: on_demand\n",
+        path.display()
+    )
+}
+
+#[test]
+fn the_pull_source_reloads_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let rule = dir.path().join("rule.yml");
+    let sources = dir.path().join("sources.yml");
+    let a = dir.path().join("a.json");
+    let b = dir.path().join("b.json");
+    write_source_file(&rule, SIMPLE_RULE);
+    write_source_file(
+        &a,
+        &format!(
+            r#"[{{"rule_id":"{SIMPLE_RULE_ID}","verdict":"false_positive","fingerprint":"a"}}]"#
+        ),
+    );
+    write_source_file(
+        &b,
+        &format!(
+            r#"[{{"rule_id":"{SIMPLE_RULE_ID}","verdict":"true_positive","fingerprint":"b"}}]"#
+        ),
+    );
+    write_source_file(&sources, &pull_sources(&a));
+
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.to_str().unwrap(),
+        "--disposition-source",
+        sources.to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ]);
+    poll_until(Duration::from_secs(10), || {
+        (disposition_counts(&daemon) == (1, 0)).then_some(())
+    })
+    .expect("a.json is ingested");
+
+    write_source_file(&sources, &pull_sources(&b));
+    retry_reload(&daemon);
+    poll_until(Duration::from_secs(10), || {
+        (disposition_counts(&daemon) == (1, 1)).then_some(())
+    })
+    .expect("b.json is ingested without a restart");
+
+    write_source_file(&sources, "sources: []\n");
+    retry_reload(&daemon);
+    write_source_file(
+        &b,
+        &format!(
+            r#"[{{"rule_id":"{SIMPLE_RULE_ID}","verdict":"true_positive","fingerprint":"c"}}]"#
+        ),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        disposition_counts(&daemon),
+        (1, 1),
+        "an empty source file stops the pull"
+    );
 }
 
 #[test]

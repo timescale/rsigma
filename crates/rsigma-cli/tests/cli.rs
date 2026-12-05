@@ -43,6 +43,7 @@ mod cli_daemon_schema_routing;
 mod cli_daemon_schemas;
 mod cli_daemon_silence_limits;
 mod cli_daemon_sink_format;
+mod cli_daemon_source_reload;
 mod cli_daemon_status;
 mod cli_daemon_stix_enrichment;
 mod cli_daemon_stix_source;
