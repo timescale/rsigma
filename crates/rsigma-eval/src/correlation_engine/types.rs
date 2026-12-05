@@ -221,6 +221,13 @@ pub struct CorrelationConfig {
     /// clock. Either way no window, session, or suppression is anchored in
     /// the future. Default: 300.
     pub max_future_skew: u64,
+
+    /// Default maximum lag, in seconds, for absence correlations. A deadline
+    /// whose negated source lags is held for up to this long.
+    ///
+    /// Can be overridden per-correlation via `rsigma.absence_max_lag`.
+    /// Default: 0, which keeps today's behavior.
+    pub absence_max_lag: u64,
 }
 
 impl CorrelationConfig {
@@ -274,6 +281,7 @@ impl Default for CorrelationConfig {
             max_absence_entries: 100_000,
             require_tenant: false,
             max_future_skew: DEFAULT_MAX_FUTURE_SKEW_SECS,
+            absence_max_lag: 0,
         }
     }
 }

@@ -41,6 +41,7 @@ use crate::pipeline::transformations::Transformation;
 use crate::result::MatchDetailLevel;
 use crate::rule_metadata::RuleMetadataLookup;
 use crate::schema::{OnUnknown, RouteDecision, RoutingPlan, SchemaClassifier};
+use crate::source_key::LogSourceKey;
 use crate::tenant::{TenantId, tenant_at};
 
 /// Per-schema logsource pruning summary: how many rules a schema's events
@@ -569,6 +570,25 @@ impl<L> SchemaRouter<L> {
             ce.set_include_event(include_event);
             ce.set_match_detail(match_detail);
             ce.add_collection(collection)?;
+            let copies: Vec<_> = engines
+                .iter()
+                .flat_map(|engine| {
+                    engine
+                        .rules()
+                        .iter()
+                        .zip(engine.rule_sources())
+                        .map(|(rule, source)| {
+                            (
+                                rule.id.clone(),
+                                rule.name.clone(),
+                                *source,
+                                LogSourceKey::of(&rule.logsource),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ce.register_rule_sources(copies);
             Some(ce)
         };
 

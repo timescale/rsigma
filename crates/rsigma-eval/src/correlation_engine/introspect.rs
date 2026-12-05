@@ -42,6 +42,10 @@ pub struct CorrelationInfo {
     pub timespan_secs: u64,
     pub group_by: Vec<String>,
     pub rule_refs: Vec<String>,
+    /// Log sources of the negated refs, when every one resolves to a
+    /// detection rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub negated_sources: Vec<crate::source_key::LogSourceKey>,
     /// The threshold predicates rendered for display, e.g. `>= 5`.
     pub threshold: String,
     /// Number of live group windows for this correlation.
@@ -134,6 +138,10 @@ pub struct AbsenceGroupInfo {
     /// The tenant's event-time clock at the time of the projection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock: Option<i64>,
+    /// The minimum clock over the group's negated source set, when it has one
+    /// and every source has a clock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_clock: Option<i64>,
 }
 
 impl<L> CorrelationEngine<L> {
@@ -183,6 +191,17 @@ impl<L> CorrelationEngine<L> {
                 timespan_secs: c.timespan_secs,
                 group_by: c.group_by.iter().map(|g| g.name().to_string()).collect(),
                 rule_refs: c.rule_refs.clone(),
+                negated_sources: c
+                    .absence
+                    .as_ref()
+                    .and_then(|absence| absence.negated_sources)
+                    .and_then(|id| self.source_sets.get(id))
+                    .map(|set| {
+                        set.iter()
+                            .filter_map(|source| self.source_names.get(source).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 threshold: render_threshold(c),
                 active_groups: active_per_corr[i],
                 ruleset: None,
@@ -218,6 +237,7 @@ impl<L> CorrelationEngine<L> {
                         next_deadline,
                         deadman_deadline: deadman.as_ref().map(|d| d.deadline),
                         clock: self.clock(key.tenant.as_ref()),
+                        source_clock: self.source_gate_clock(key.corr_idx, key.tenant.as_ref()),
                     })
                 }
                 _ => None,

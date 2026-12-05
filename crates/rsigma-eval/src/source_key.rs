@@ -79,7 +79,7 @@ impl SourceKey {
 /// };
 /// assert_eq!(key.to_string(), "linux/process_creation/");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct LogSourceKey {
     /// Lowercased product, empty when unset.
     pub product: String,

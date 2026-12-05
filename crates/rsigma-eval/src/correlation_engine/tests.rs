@@ -7858,3 +7858,197 @@ detection:
     assert_eq!(identities[0].source, Some(expected));
     assert_eq!(found.source, Some(expected));
 }
+
+// =========================================================================
+// Per-source clocks
+// =========================================================================
+
+fn source_clock_rules() -> &'static str {
+    r#"
+title: A
+id: a
+logsource:
+    product: alpha
+    category: test
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+    category: test
+detection:
+    selection:
+        Action: b
+    condition: selection
+"#
+}
+
+fn source_clock_engine(max_lag: &str) -> CorrelationEngine {
+    let correlation = format!(
+        r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: {max_lag}
+"#
+    );
+    let yaml = format!("{}{correlation}", source_clock_rules());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+#[test]
+fn source_clocks_advance_only_for_tracked_sources() {
+    let mut engine = source_clock_engine("10m");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    assert!(
+        engine.source_clocks(None).is_empty(),
+        "a detection hit from an untracked source must not create a clock"
+    );
+
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 120);
+    let clocks = engine.source_clocks(None);
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0].0.to_string(), "beta/test/");
+    assert_eq!(clocks[0].1, 120);
+}
+
+#[test]
+fn source_clocks_are_per_tenant() {
+    let mut engine = source_clock_engine("10m");
+    let tenant = TenantId::new("acme").unwrap();
+    let b = json!({"Action": "b", "User": "alice"});
+    engine
+        .process_event_at_for_tenant(&JsonEvent::borrow(&b), 100, Some(&tenant))
+        .len();
+    engine.process_event_at(&JsonEvent::borrow(&b), 200);
+
+    assert_eq!(engine.source_clocks(Some(&tenant))[0].1, 100);
+    assert_eq!(engine.source_clocks(None)[0].1, 200);
+}
+
+#[test]
+fn a_wall_clock_fallback_does_not_advance_source_clocks() {
+    let mut engine = source_clock_engine("10m");
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event(&JsonEvent::borrow(&b));
+    assert!(engine.source_clocks(None).is_empty());
+}
+
+#[test]
+fn source_clocks_are_clamped_to_the_wall_clock() {
+    let mut engine = source_clock_engine("10m");
+    let b = json!({"Action": "b", "User": "alice"});
+    let ahead = chrono::Utc::now().timestamp() + 100;
+    engine.process_event_at(&JsonEvent::borrow(&b), ahead);
+    let clock = engine.source_clocks(None)[0].1;
+    assert!(clock <= chrono::Utc::now().timestamp());
+}
+
+#[test]
+fn a_chained_negated_ref_yields_no_source_set() {
+    let yaml = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [a]
+    timespan: 60s
+    condition:
+        gte: 1
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_max_lag: 10m
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    let parent = engine
+        .correlations
+        .iter()
+        .find(|c| c.title == "Parent")
+        .unwrap();
+    assert!(parent.absence.as_ref().unwrap().negated_sources.is_none());
+    assert!(engine.tracked_sources.is_empty());
+}
+
+#[test]
+fn registering_a_schema_copy_unions_the_negated_source_set() {
+    let mut engine = source_clock_engine("10m");
+    let gamma = SourceKey::of(&rsigma_parser::LogSource {
+        product: Some("gamma".into()),
+        category: Some("test".into()),
+        ..rsigma_parser::LogSource::default()
+    });
+    engine.register_rule_sources(vec![(
+        Some("b".into()),
+        None,
+        gamma,
+        LogSourceKey {
+            product: "gamma".into(),
+            category: "test".into(),
+            service: String::new(),
+        },
+    )]);
+    let sources = &engine.introspect().correlations[0].negated_sources;
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().any(|s| s.product == "beta"));
+    assert!(sources.iter().any(|s| s.product == "gamma"));
+}
+
+#[test]
+fn zero_max_lag_tracks_no_source_clocks() {
+    let mut engine = source_clock_engine("0s");
+    for action in ["a", "b"] {
+        let event = json!({"Action": action, "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&event), 100);
+    }
+    assert!(engine.source_clocks(None).is_empty());
+    assert!(engine.tracked_sources.is_empty());
+}
+
+#[test]
+fn an_invalid_absence_max_lag_fails_to_compile() {
+    let yaml = format!(
+        r#"{}
+---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: nonsense
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    assert!(engine.add_collection(&collection).is_err());
+}

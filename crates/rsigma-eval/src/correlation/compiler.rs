@@ -16,6 +16,15 @@ use super::{CompiledAbsence, CompiledCondition, CompiledCorrelation, GroupByFiel
 
 /// Compile a parsed `CorrelationRule` into a `CompiledCorrelation`.
 pub fn compile_correlation(rule: &CorrelationRule) -> Result<CompiledCorrelation> {
+    compile_correlation_with(rule, 0)
+}
+
+/// Compile a parsed `CorrelationRule` with the engine's default absence
+/// settings.
+pub(crate) fn compile_correlation_with(
+    rule: &CorrelationRule,
+    default_max_lag_secs: u64,
+) -> Result<CompiledCorrelation> {
     // Build group-by fields, resolving aliases
     let alias_map: HashMap<&str, &FieldAlias> =
         rule.aliases.iter().map(|a| (a.alias.as_str(), a)).collect();
@@ -82,12 +91,31 @@ pub fn compile_correlation(rule: &CorrelationRule) -> Result<CompiledCorrelation
                 })
                 .transpose()?
                 .unwrap_or(0);
+            let max_lag_secs = match rule.custom_attributes.get("rsigma.absence_max_lag") {
+                Some(value) => value
+                    .as_str()
+                    .and_then(|s| Timespan::parse(s).ok())
+                    .map(|ts| ts.seconds)
+                    .ok_or_else(|| {
+                        let shown = value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{value:?}"));
+                        EvalError::CorrelationError(format!(
+                            "invalid rsigma.absence_max_lag '{shown}', expected a duration such as 10m (correlation: {})",
+                            rule.title
+                        ))
+                    })?,
+                None => default_max_lag_secs,
+            };
             Some(CompiledAbsence {
                 kind: shape.kind,
                 positive: shape.positive,
                 positive_refs: shape.positive_refs,
                 negated: shape.negated,
                 grace_secs,
+                max_lag_secs,
+                negated_sources: None,
             })
         }
         Ok(None) => None,

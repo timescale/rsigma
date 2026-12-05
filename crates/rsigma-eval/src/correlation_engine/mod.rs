@@ -34,8 +34,9 @@ use rsigma_parser::{
 
 use crate::correlation::{
     CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, GroupKey, Obligation, RefEntry,
-    Retained, WindowDecision, WindowState, apply_window_open, bucket_start, compile_correlation,
-    obligation_for, satisfying_set_ordered, satisfying_set_unordered, sliding_cutoff,
+    Retained, SourceSetId, WindowDecision, WindowState, apply_window_open, bucket_start,
+    compile_correlation_with, obligation_for, satisfying_set_ordered, satisfying_set_unordered,
+    sliding_cutoff,
 };
 use crate::engine::{Engine, IdentifiedEvaluation};
 use crate::error::{EvalError, Result};
@@ -46,7 +47,7 @@ use crate::result::{
     AbsenceDetail, CorrelationBody, EvaluationResult, EventSource, ResultBody, RuleHeader,
 };
 use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
-use crate::source_key::SourceKey;
+use crate::source_key::{LogSourceKey, SourceKey};
 use crate::tenant::TenantId;
 use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
 
@@ -262,6 +263,21 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     /// Newest tenant clock at the last `last_alert` reclaim from the deadline
     /// path, which scans every entry and so runs at most once per second.
     last_alert_reclaimed_at: Option<i64>,
+    /// Interned log-source sets of the negated refs of every absence
+    /// correlation that resolves them all to detection rules.
+    source_sets: Vec<Vec<SourceKey>>,
+    /// Every source named by a loaded negated source set, tracked for clocks.
+    tracked_sources: HashSet<SourceKey>,
+    /// Display triples for tracked sources, for introspection and metrics.
+    source_names: HashMap<SourceKey, LogSourceKey>,
+    /// Per-tenant event-time clock per tracked source, advanced from the
+    /// sources of detection hits while a non-zero max lag is configured.
+    source_clocks: HashMap<Option<TenantId>, HashMap<SourceKey, i64>>,
+    /// Whether any loaded absence correlation has a non-zero max lag.
+    track_source_clocks: bool,
+    /// Rule copies from per-schema engines that resolve negated refs, so the
+    /// source gate sees the logsource each pipeline produces.
+    extra_rule_sources: Vec<(Option<String>, Option<String>, SourceKey, LogSourceKey)>,
 }
 
 impl CorrelationEngine {
@@ -313,6 +329,12 @@ impl<L> CorrelationEngine<L> {
             deadlines: HashMap::new(),
             deadline_of: HashMap::new(),
             last_alert_reclaimed_at: None,
+            source_sets: Vec::new(),
+            tracked_sources: HashSet::new(),
+            source_names: HashMap::new(),
+            source_clocks: HashMap::new(),
+            track_source_clocks: false,
+            extra_rule_sources: Vec::new(),
         }
     }
 
@@ -469,6 +491,7 @@ impl<L> CorrelationEngine<L> {
             ));
             self.engine.add_compiled_rule(compiled);
         }
+        self.rebuild_source_sets();
         Ok(())
     }
 
@@ -531,7 +554,7 @@ impl<L> CorrelationEngine<L> {
         // correlation rule (e.g. rsigma.timestamp_field).
         self.apply_custom_attributes(&effective.custom_attributes);
 
-        let compiled = compile_correlation(effective)?;
+        let compiled = compile_correlation_with(effective, self.config.absence_max_lag)?;
         let idx = self.correlations.len();
 
         // Index by each referenced rule ID/name
@@ -558,6 +581,7 @@ impl<L> CorrelationEngine<L> {
         }
         self.correlations.push(compiled);
         self.retention_dirty = true;
+        self.rebuild_source_sets();
         Ok(())
     }
 
@@ -605,6 +629,7 @@ impl<L> CorrelationEngine<L> {
         self.validate_rule_refs()?;
         self.detect_correlation_cycles()?;
         self.validate_chained_fields()?;
+        self.rebuild_source_sets();
         Ok(())
     }
 
@@ -675,6 +700,146 @@ impl<L> CorrelationEngine<L> {
             }
         }
         Ok(())
+    }
+
+    /// Register detection-rule copies from per-schema engines so a negated ref
+    /// resolves to the logsource each pipeline produces.
+    pub(crate) fn register_rule_sources<I>(&mut self, rules: I)
+    where
+        I: IntoIterator<Item = (Option<String>, Option<String>, SourceKey, LogSourceKey)>,
+    {
+        for entry in rules {
+            if !self.extra_rule_sources.contains(&entry) {
+                self.extra_rule_sources.push(entry);
+            }
+        }
+        self.rebuild_source_sets();
+    }
+
+    /// Resolve every absence correlation's negated refs to detection rules and
+    /// intern their source sets.
+    fn rebuild_source_sets(&mut self) {
+        let mut identities: HashMap<String, Vec<(SourceKey, LogSourceKey)>> = HashMap::new();
+        let sources = self.engine.rule_sources();
+        for (idx, rule) in self.engine.rules().iter().enumerate() {
+            let Some(&source) = sources.get(idx) else {
+                continue;
+            };
+            let display = LogSourceKey::of(&rule.logsource);
+            for key in rule.id.iter().chain(rule.name.iter()) {
+                let entry = identities.entry(key.clone()).or_default();
+                let value = (source, display.clone());
+                if !entry.contains(&value) {
+                    entry.push(value);
+                }
+            }
+        }
+        for (id, name, source, display) in &self.extra_rule_sources {
+            for key in id.iter().chain(name.iter()) {
+                let entry = identities.entry(key.clone()).or_default();
+                let value = (*source, display.clone());
+                if !entry.contains(&value) {
+                    entry.push(value);
+                }
+            }
+        }
+
+        let mut sets: Vec<Vec<SourceKey>> = Vec::new();
+        let mut resolved: Vec<Option<SourceSetId>> = vec![None; self.correlations.len()];
+        let mut names: HashMap<SourceKey, LogSourceKey> = HashMap::new();
+        let mut track = false;
+
+        for (idx, corr) in self.correlations.iter().enumerate() {
+            let Some(absence) = corr.absence.as_ref() else {
+                continue;
+            };
+            if absence.max_lag_secs > 0 {
+                track = true;
+            }
+            let mut set: Vec<SourceKey> = Vec::new();
+            let mut available = true;
+            for negated in &absence.negated {
+                let Some(copies) = identities.get(negated) else {
+                    available = false;
+                    break;
+                };
+                for (source, display) in copies {
+                    if !set.contains(source) {
+                        set.push(*source);
+                    }
+                    names.entry(*source).or_insert_with(|| display.clone());
+                }
+            }
+            if available {
+                set.sort_unstable();
+                let id = match sets.iter().position(|candidate| candidate == &set) {
+                    Some(id) => id,
+                    None => {
+                        sets.push(set);
+                        sets.len() - 1
+                    }
+                };
+                resolved[idx] = Some(id);
+            }
+        }
+
+        for (idx, corr) in self.correlations.iter_mut().enumerate() {
+            if let Some(absence) = corr.absence.as_mut() {
+                absence.negated_sources = resolved[idx];
+            }
+        }
+
+        self.track_source_clocks = track;
+        self.tracked_sources = if track {
+            sets.iter().flatten().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        self.source_sets = sets;
+        self.source_names = names;
+        if self.track_source_clocks {
+            let tracked = self.tracked_sources.clone();
+            self.source_clocks.retain(|_, clocks| {
+                clocks.retain(|source, _| tracked.contains(source));
+                !clocks.is_empty()
+            });
+        } else {
+            self.source_clocks.clear();
+        }
+    }
+
+    /// Every tracked source's clock for `tenant`, ordered by display triple.
+    pub fn source_clocks(&self, tenant: Option<&TenantId>) -> Vec<(LogSourceKey, i64)> {
+        let Some(clocks) = self.source_clocks.get(&tenant.cloned()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(LogSourceKey, i64)> = clocks
+            .iter()
+            .filter_map(|(source, clock)| {
+                self.source_names
+                    .get(source)
+                    .map(|name| (name.clone(), *clock))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// The minimum clock over a correlation's negated source set for `tenant`,
+    /// or `None` when the set is unavailable or a source has no clock yet.
+    fn source_gate_clock(&self, corr_idx: usize, tenant: Option<&TenantId>) -> Option<i64> {
+        let set_id = self
+            .correlations
+            .get(corr_idx)
+            .and_then(|correlation| correlation.absence.as_ref())
+            .and_then(|absence| absence.negated_sources)?;
+        let set = self.source_sets.get(set_id)?;
+        let clocks = self.source_clocks.get(&tenant.cloned())?;
+        let mut minimum = i64::MAX;
+        for source in set {
+            minimum = minimum.min(*clocks.get(source)?);
+        }
+        Some(minimum)
     }
 
     /// Validate that every correlation's `rule_refs` resolve to at least one
@@ -989,7 +1154,19 @@ impl<L> CorrelationEngine<L> {
                 .get(&tenant_key)
                 .is_none_or(|&clock| timestamp_secs > clock)
             {
-                self.clocks.insert(tenant_key, timestamp_secs);
+                self.clocks.insert(tenant_key.clone(), timestamp_secs);
+                if self.track_source_clocks {
+                    let tracked = &self.tracked_sources;
+                    let clocks = self.source_clocks.entry(tenant_key.clone()).or_default();
+                    for identity in &identities {
+                        if let Some(source) = identity.source
+                            && tracked.contains(&source)
+                        {
+                            let clock = clocks.entry(source).or_insert(timestamp_secs);
+                            *clock = (*clock).max(timestamp_secs);
+                        }
+                    }
+                }
                 pre = self.fire_due(tenant, timestamp_secs);
             }
         }

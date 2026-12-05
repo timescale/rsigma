@@ -75,7 +75,15 @@ pub(crate) struct CompiledAbsence {
     pub(crate) positive_refs: Vec<String>,
     pub(crate) negated: Vec<String>,
     pub(crate) grace_secs: u64,
+    /// How long a deadline may be held while a negated source lags.
+    pub(crate) max_lag_secs: u64,
+    /// The interned set of log sources of the negated refs, or `None` when a
+    /// ref names a correlation or resolves to no detection rule.
+    pub(crate) negated_sources: Option<SourceSetId>,
 }
+
+/// Index into the correlation engine's interned negated source sets.
+pub(crate) type SourceSetId = usize;
 
 /// A group-by field, potentially aliased per referenced rule.
 #[derive(Debug, Clone)]

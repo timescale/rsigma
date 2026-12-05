@@ -17,9 +17,10 @@ use buffers::FullEntry;
 pub use buffers::{EventBuffer, EventRef, EventRefBuffer};
 pub(crate) use buffers::{RefEntry, Retained};
 pub use compiler::compile_correlation;
+pub(crate) use compiler::compile_correlation_with;
 pub use distinct::DistinctValues;
 pub use keys::GroupKey;
-pub(crate) use types::CompiledAbsence;
+pub(crate) use types::{CompiledAbsence, SourceSetId};
 pub use types::{CompiledCondition, CompiledCorrelation, GroupByField};
 pub use window::{
     Deadman, Obligation, WindowDecision, WindowState, apply_window_open, sliding_cutoff,
