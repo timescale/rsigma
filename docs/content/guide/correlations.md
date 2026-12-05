@@ -190,7 +190,18 @@ An absence result carries an `absence` object with the missing rule references, 
 
 Pending obligations and armed deadmen keep their deadlines across a state restore and a rule reload, however long the `timespan`; only one opened by a hit further ahead of the wall clock than `max_future_skew` is dropped. {{ added "0.29.0" }}
 
-A negated hit that arrives after the obligation fired cannot retract the alert. The daemon counts such late hits in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. {{ added "0.29.0" }}
+#### Late and delayed events
+
+Absence is decided on event time, not arrival time. Each tenant has one clock, the newest event timestamp the engine has seen, and the daemon also advances it while input is idle (see [Absence correlations in the daemon](streaming-detection.md#absence-correlations-in-the-daemon)). A negated hit cancels an obligation by its own timestamp, however late it arrives, as long as the obligation has not fired yet. A pipeline that delays every source by the same amount therefore only shifts the deadlines. {{ added "0.29.0" }}
+
+A negated hit that arrives after the obligation fired cannot retract the alert. A deadman heartbeat whose timestamp plus the `timespan` plus grace is already behind the clock is late too: it neither re-arms the entity nor slides its deadline. Both count in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. Grace delays firing without widening the interval in which a negated hit cancels. {{ added "0.29.0" }}
+
+Grace covers delays up to its own length. Two kinds of delay go past it:
+
+- **A source that lags behind the others.** The fastest source of a tenant moves its clock. When negated hits or heartbeats come through a slower path than the positive hits, they arrive behind the clock by the difference, so grace must be larger than the largest expected lag between them.
+- **A pipeline stall.** While no new events arrive, the daemon advances the clock in real time, which cannot tell a silent host from a silent pipeline. A stall longer than the `timespan` plus grace fires every pending obligation and armed deadman of the tenant. When the backlog then arrives, its events are older than the clock: a positive hit opens an obligation whose deadline has already passed, so it fires at once, before the negated hit behind it in the backlog is read, and that negated hit counts as late.
+
+The engine has no maintenance window. To mute absence alerts during planned maintenance, add a [silence](alert-pipeline.md#silencing) with a `rule` matcher and a `correlation.group_key.<field>` matcher for the entities under maintenance, and an `ends_at`. A silenced absence alert still fires in the engine and counts in `rsigma_correlation_absence_fired_total`; the alert pipeline drops it before the sinks. {{ added "0.29.0" }}
 
 ## Aliases
 
