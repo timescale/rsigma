@@ -407,6 +407,8 @@ pub struct AbsenceCounters {
     pub held: u64,
     /// Retractions emitted for late negated hits and heartbeats.
     pub retracted: u64,
+    /// Obligations restored after a parent's chained child retracted.
+    pub restored: u64,
 }
 
 /// Outcome of importing a snapshot.

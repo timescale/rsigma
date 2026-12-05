@@ -47,6 +47,8 @@ pub enum WindowState {
         last_fired: Option<(i64, i64)>,
         #[serde(default)]
         fired: VecDeque<FiredRecord>,
+        #[serde(default)]
+        cancelled_by_child: VecDeque<CancelledRecord>,
     },
 }
 
@@ -97,6 +99,18 @@ pub struct Deadman {
     pub last_heartbeat: i64,
     /// Last second in which another heartbeat can arrive.
     pub deadline: i64,
+}
+
+/// One obligation a chained child hit cancelled, kept while the child alert
+/// could still be retracted so the cancellation can be undone.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CancelledRecord {
+    /// The obligation the child hit cancelled.
+    pub obligation: Obligation,
+    /// Index of the child correlation that cancelled it.
+    pub child_idx: usize,
+    /// The child alert's time, which is the hit time it fed the parent.
+    pub child_alert_ts: i64,
 }
 
 /// One absence alert that has fired and can still be retracted by a late
@@ -153,6 +167,7 @@ impl WindowState {
             deadman: None,
             last_fired: None,
             fired: VecDeque::new(),
+            cancelled_by_child: VecDeque::new(),
         }
     }
 
@@ -213,6 +228,7 @@ impl WindowState {
                 obligations,
                 deadman,
                 fired,
+                cancelled_by_child,
                 ..
             } => {
                 positive_hits.is_empty()
@@ -220,6 +236,7 @@ impl WindowState {
                     && obligations.is_empty()
                     && deadman.is_none()
                     && fired.is_empty()
+                    && cancelled_by_child.is_empty()
             }
         }
     }
@@ -375,12 +392,14 @@ impl WindowState {
                 last_negative,
                 obligations,
                 deadman,
+                cancelled_by_child,
                 ..
             } => {
                 positive_hits.clear();
                 last_negative.clear();
                 obligations.clear();
                 *deadman = None;
+                cancelled_by_child.clear();
             }
         }
     }
@@ -550,6 +569,130 @@ impl WindowState {
         }
     }
 
+    /// Keep a cancellation a chained child caused, dropping the oldest past
+    /// `cap`.
+    pub fn record_cancelled(&mut self, record: CancelledRecord, cap: usize) {
+        if let WindowState::Absence {
+            cancelled_by_child, ..
+        } = self
+        {
+            cancelled_by_child.push_back(record);
+            let cap = cap.max(1);
+            while cancelled_by_child.len() > cap {
+                cancelled_by_child.pop_front();
+            }
+        }
+    }
+
+    /// Remove and return the cancellations a child alert at `alert_ts`
+    /// caused.
+    pub fn take_cancelled(&mut self, child_idx: usize, alert_ts: i64) -> Vec<Obligation> {
+        let mut restored = Vec::new();
+        if let WindowState::Absence {
+            cancelled_by_child, ..
+        } = self
+        {
+            let mut index = 0;
+            while index < cancelled_by_child.len() {
+                let matches = cancelled_by_child.get(index).is_some_and(|record| {
+                    record.child_idx == child_idx && record.child_alert_ts == alert_ts
+                });
+                if matches {
+                    if let Some(record) = cancelled_by_child.remove(index) {
+                        restored.push(record.obligation);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        restored
+    }
+
+    /// Drop cancellations whose child can no longer retract.
+    pub fn expire_cancelled(&mut self, child_idx: usize, cutoff: i64) {
+        if let WindowState::Absence {
+            cancelled_by_child, ..
+        } = self
+        {
+            cancelled_by_child
+                .retain(|record| record.child_idx != child_idx || record.child_alert_ts >= cutoff);
+        }
+    }
+
+    /// Remove one `event_count` timestamp, one temporal hit, one value_count
+    /// value, or one numeric entry, matching what a chained child added.
+    pub fn remove_hit(&mut self, rule_ref: &str, ts: i64, value: Option<&str>) -> bool {
+        match self {
+            WindowState::EventCount { timestamps } => remove_one(timestamps, |&t| t == ts),
+            WindowState::ValueCount(values) => value.is_some_and(|value| values.remove(ts, value)),
+            WindowState::Temporal { rule_hits } => {
+                let Some(hits) = rule_hits.get_mut(rule_ref) else {
+                    return false;
+                };
+                let removed = remove_one(hits, |&t| t == ts);
+                if hits.is_empty() {
+                    rule_hits.remove(rule_ref);
+                }
+                removed
+            }
+            WindowState::NumericAgg { entries } => remove_one(entries, |(t, _)| *t == ts),
+            WindowState::Absence { positive_hits, .. } => {
+                let Some(hits) = positive_hits.get_mut(rule_ref) else {
+                    return false;
+                };
+                let removed = remove_one(hits, |&t| t == ts);
+                if hits.is_empty() {
+                    positive_hits.remove(rule_ref);
+                }
+                removed
+            }
+        }
+    }
+
+    /// Remove every pending obligation whose satisfying interval contains
+    /// `ts`, returning them.
+    pub fn take_obligations_at(&mut self, ts: i64) -> Vec<Obligation> {
+        let mut removed = Vec::new();
+        if let WindowState::Absence { obligations, .. } = self {
+            let mut index = 0;
+            while index < obligations.len() {
+                let matches = obligations
+                    .get(index)
+                    .is_some_and(|o| ts >= o.s_min && ts <= o.s_max);
+                if matches {
+                    if let Some(obligation) = obligations.remove(index) {
+                        removed.push(obligation);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove every fired record whose satisfying interval contains `ts`.
+    pub fn retract_fired_at(&mut self, ts: i64) -> Vec<FiredRecord> {
+        let mut removed = Vec::new();
+        if let WindowState::Absence { fired, .. } = self {
+            let mut index = 0;
+            while index < fired.len() {
+                let matches = fired
+                    .get(index)
+                    .is_some_and(|record| ts >= record.s_min && ts <= record.s_max);
+                if matches {
+                    if let Some(record) = fired.remove(index) {
+                        removed.push(record);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        removed
+    }
+
     /// Bring restored state in line with what live processing produces:
     /// drop entries after `drop_after`, clamp entries after `clamp_to` down to
     /// it, and order every deque by timestamp. State from an older release or
@@ -595,6 +738,7 @@ impl WindowState {
                 deadman,
                 last_fired,
                 fired,
+                cancelled_by_child,
             } => {
                 for hits in positive_hits.values_mut() {
                     bound(hits, clamp_to, drop_after, |t| t, |&t| t);
@@ -637,6 +781,12 @@ impl WindowState {
                     record.window_start = record.window_start.min(clamp_to);
                     record.cancel_lo = record.cancel_lo.min(clamp_to);
                     record.deadline = record.deadline.min(clamp_to);
+                }
+                cancelled_by_child.retain(|record| record.obligation.s_max <= drop_after);
+                for record in cancelled_by_child.iter_mut() {
+                    record.child_alert_ts = record.child_alert_ts.min(clamp_to);
+                    record.obligation.s_min = record.obligation.s_min.min(clamp_to);
+                    record.obligation.s_max = record.obligation.s_max.min(clamp_to);
                 }
             }
         }
@@ -739,6 +889,7 @@ impl WindowState {
                 obligations,
                 deadman,
                 fired,
+                cancelled_by_child,
                 ..
             } => {
                 positive_hits.values().map(VecDeque::len).sum::<usize>()
@@ -746,6 +897,7 @@ impl WindowState {
                     + obligations.len()
                     + usize::from(deadman.is_some())
                     + fired.len()
+                    + cancelled_by_child.len()
             }
         }
     }
@@ -794,6 +946,16 @@ impl WindowState {
             }
             _ => None,
         }
+    }
+}
+
+/// Remove the first entry matching `pred`, returning whether one was removed.
+fn remove_one<T>(deque: &mut VecDeque<T>, pred: impl Fn(&T) -> bool) -> bool {
+    if let Some(index) = deque.iter().position(pred) {
+        deque.remove(index);
+        true
+    } else {
+        false
     }
 }
 

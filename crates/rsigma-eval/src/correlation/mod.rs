@@ -23,8 +23,8 @@ pub use keys::GroupKey;
 pub(crate) use types::{CompiledAbsence, SourceSetId};
 pub use types::{CompiledCondition, CompiledCorrelation, GroupByField};
 pub use window::{
-    Deadman, FiredRecord, Obligation, WindowDecision, WindowState, apply_window_open,
-    sliding_cutoff,
+    CancelledRecord, Deadman, FiredRecord, Obligation, WindowDecision, WindowState,
+    apply_window_open, sliding_cutoff,
 };
 pub(crate) use window::{
     bucket_start, obligation_for, satisfying_set_ordered, satisfying_set_unordered,

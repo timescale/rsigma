@@ -127,8 +127,8 @@ pub use compiler::{
     RuntimePlaceholderRule, compile_rule, compile_to_compiled, evaluate_rule,
 };
 pub use correlation::{
-    CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,
-    FiredRecord, GroupByField, GroupKey, Obligation, WindowState,
+    CancelledRecord, CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef,
+    EventRefBuffer, FiredRecord, GroupByField, GroupKey, Obligation, WindowState,
 };
 pub use correlation_engine::{
     AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode,

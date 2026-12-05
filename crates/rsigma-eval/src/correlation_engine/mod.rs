@@ -34,10 +34,10 @@ use rsigma_parser::{
 };
 
 use crate::correlation::{
-    CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, FiredRecord, GroupKey, Obligation,
-    RefEntry, Retained, SourceSetId, WindowDecision, WindowState, apply_window_open, bucket_start,
-    compile_correlation_with, extract_event_id, obligation_for, satisfying_set_ordered,
-    satisfying_set_unordered, sliding_cutoff,
+    CancelledRecord, CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, FiredRecord,
+    GroupKey, Obligation, RefEntry, Retained, SourceSetId, WindowDecision, WindowState,
+    apply_window_open, bucket_start, compile_correlation_with, extract_event_id, obligation_for,
+    satisfying_set_ordered, satisfying_set_unordered, sliding_cutoff,
 };
 use crate::engine::{Engine, IdentifiedEvaluation};
 use crate::error::{EvalError, Result};
@@ -1251,6 +1251,7 @@ impl<L> CorrelationEngine<L> {
                 .zip(fired_indices)
                 .zip(fired_retained)
             {
+                let idx = self.correlation_index_for_result(&result).unwrap_or(idx);
                 if is_status_result(&result) {
                     retractions.push((result, idx));
                 } else {
@@ -1542,6 +1543,18 @@ impl<L> CorrelationEngine<L> {
         }
     }
 
+    /// Resolve a correlation result to its correlation index by the header's
+    /// id, name, or title.
+    fn correlation_index_for_result(&self, result: &EvaluationResult) -> Option<usize> {
+        let id = result.header.rule_id.as_deref();
+        let title = result.header.rule_title.as_str();
+        self.correlations.iter().position(|correlation| {
+            id.is_some_and(|id| correlation.id.as_deref() == Some(id))
+                || correlation.name.as_deref() == Some(title)
+                || correlation.title == title
+        })
+    }
+
     /// Whether output for a rule (detection or correlation) with these
     /// identities is suppressed: only correlations without `generate: true`
     /// reference it, and `emit_detections` is off.
@@ -1746,6 +1759,7 @@ impl<L> CorrelationEngine<L> {
                 source_rule,
                 event_seq,
                 event_json,
+                None,
                 None,
                 None,
                 out,
@@ -2071,6 +2085,7 @@ impl<L> CorrelationEngine<L> {
         event_json: Option<serde_json::Value>,
         retained: Option<&Retained>,
         via: Option<&Arc<str>>,
+        child_idx: Option<usize>,
         out: &mut Vec<EvaluationResult>,
     ) -> Option<Retained> {
         let absence = self.correlations[corr_idx].absence.clone()?;
@@ -2132,6 +2147,9 @@ impl<L> CorrelationEngine<L> {
                     Some(state) => state.retract_fired(ts, true),
                     None => Vec::new(),
                 };
+                let group_pairs = state_key
+                    .group_key
+                    .to_pairs(&self.correlations[corr_idx].group_by);
                 for record in retracted {
                     let result = self.emit_retraction(
                         &state_key,
@@ -2143,6 +2161,14 @@ impl<L> CorrelationEngine<L> {
                     );
                     out.push(result);
                     self.absence_counters.retracted += 1;
+                    self.unchain_correlations(
+                        corr_idx,
+                        &group_pairs,
+                        tenant,
+                        record.deadline,
+                        1,
+                        out,
+                    );
                 }
                 // Until the tenant clock exists, a heartbeat is compared with
                 // the event's own timestamp, so it is never late.
@@ -2201,6 +2227,14 @@ impl<L> CorrelationEngine<L> {
                     self.refresh_absence_index(&state_key);
                 }
             } else {
+                let cancelled_obligations = match self.state.get(&state_key) {
+                    Some(WindowState::Absence { obligations, .. }) => obligations
+                        .iter()
+                        .filter(|o| ts >= o.cancel_lo && ts <= o.deadline)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
                 let cancelled = match self.state.get_mut(&state_key) {
                     Some(state) => {
                         state.set_last_negative(rule_ref, ts);
@@ -2209,6 +2243,27 @@ impl<L> CorrelationEngine<L> {
                     None => 0,
                 };
                 self.absence_counters.cancelled += cancelled as u64;
+                if let Some(child_idx) = child_idx {
+                    let child_retracts = self
+                        .correlations
+                        .get(child_idx)
+                        .and_then(|correlation| correlation.absence.as_ref())
+                        .is_some_and(|absence| absence.retract_secs.is_some());
+                    if child_retracts {
+                        for obligation in cancelled_obligations {
+                            if let Some(state) = self.state.get_mut(&state_key) {
+                                state.record_cancelled(
+                                    CancelledRecord {
+                                        obligation,
+                                        child_idx,
+                                        child_alert_ts: ts,
+                                    },
+                                    max_group_entries,
+                                );
+                            }
+                        }
+                    }
+                }
                 let event_mode = self.correlations[corr_idx]
                     .event_mode
                     .unwrap_or(self.config.correlation_event_mode);
@@ -2240,6 +2295,17 @@ impl<L> CorrelationEngine<L> {
                     );
                     out.push(result);
                     self.absence_counters.retracted += 1;
+                    let group_pairs = state_key
+                        .group_key
+                        .to_pairs(&self.correlations[corr_idx].group_by);
+                    self.unchain_correlations(
+                        corr_idx,
+                        &group_pairs,
+                        tenant,
+                        record.deadline,
+                        1,
+                        out,
+                    );
                 }
             }
             self.refresh_absence_index(&state_key);
@@ -2690,6 +2756,22 @@ impl<L> CorrelationEngine<L> {
     /// Drop fired records whose retraction horizon has passed the tenant
     /// clock, and groups left with nothing.
     fn expire_fired_records(&mut self, tenant: &Option<TenantId>, now: i64) {
+        let children: Vec<(usize, i64)> = self
+            .correlations
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, correlation)| {
+                correlation.absence.as_ref().and_then(|absence| {
+                    absence.retract_secs.map(|horizon| {
+                        (
+                            idx,
+                            now.saturating_sub(absence.grace_secs as i64)
+                                .saturating_sub(horizon as i64),
+                        )
+                    })
+                })
+            })
+            .collect();
         let keys: Vec<StateKey> = self
             .state
             .iter()
@@ -2715,6 +2797,9 @@ impl<L> CorrelationEngine<L> {
             let mut empty = false;
             if let Some(state) = self.state.get_mut(&key) {
                 state.expire_fired(cutoff);
+                for &(child_idx, child_cutoff) in &children {
+                    state.expire_cancelled(child_idx, child_cutoff);
+                }
                 empty = state.is_empty();
             }
             if empty {
@@ -3489,6 +3574,7 @@ impl<L> CorrelationEngine<L> {
                 String,
                 Option<TenantId>,
                 Option<usize>,
+                usize,
             )> = Vec::new();
             let mut seen = std::collections::HashSet::<(usize, String, Option<TenantId>)>::new();
             for (source_idx, group_key, tenant, slot) in &pending {
@@ -3502,6 +3588,7 @@ impl<L> CorrelationEngine<L> {
                                     key.clone(),
                                     tenant.clone(),
                                     *slot,
+                                    *source_idx,
                                 ));
                             }
                         }
@@ -3511,7 +3598,7 @@ impl<L> CorrelationEngine<L> {
 
             let mut next_pending = Vec::new();
             let mut next_retained = Vec::new();
-            for (corr_idx, group_key_pairs, fired_ref, tenant, slot) in work {
+            for (corr_idx, group_key_pairs, fired_ref, tenant, slot, source_idx) in work {
                 let (
                     corr_type,
                     timespan,
@@ -3560,6 +3647,7 @@ impl<L> CorrelationEngine<L> {
                         None,
                         entries,
                         via,
+                        Some(source_idx),
                         out,
                     );
                     continue;
@@ -3678,6 +3766,140 @@ impl<L> CorrelationEngine<L> {
                  This may indicate a cycle in correlation references.",
                 pending.len()
             );
+        }
+    }
+
+    /// Withdraw a retracted child alert from every parent that consumed it:
+    /// remove the hit from non-absence windows, drop or retract an absence
+    /// parent's obligations built on it, restore obligations a negated child
+    /// cancelled, and recurse through absence parents with retraction on.
+    fn unchain_correlations(
+        &mut self,
+        child_idx: usize,
+        child_pairs: &[(String, String)],
+        tenant: Option<&TenantId>,
+        alert_ts: i64,
+        depth: usize,
+        out: &mut Vec<EvaluationResult>,
+    ) {
+        if depth > MAX_CHAIN_DEPTH {
+            return;
+        }
+        let child_keys = self.chain_lookup_keys(child_idx);
+        let mut parents: Vec<usize> = Vec::new();
+        for key in &child_keys {
+            if let Some(indices) = self.rule_index.get(key) {
+                for &parent in indices {
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+            }
+        }
+
+        for parent_idx in parents {
+            let (absence, group_by) = {
+                let parent = &self.correlations[parent_idx];
+                (parent.absence.clone(), parent.group_by.clone())
+            };
+            let child_refs: Vec<&str> = child_keys.iter().map(String::as_str).collect();
+            let Some(group_key) = GroupKey::from_child_pairs(child_pairs, &group_by, &child_refs)
+            else {
+                continue;
+            };
+            let Some(fired_ref) = self.correlations[parent_idx]
+                .rule_refs
+                .iter()
+                .find(|rule_ref| child_keys.contains(rule_ref))
+                .cloned()
+            else {
+                continue;
+            };
+            let state_key = StateKey {
+                tenant: tenant.cloned(),
+                corr_idx: parent_idx,
+                group_key,
+            };
+
+            let Some(absence) = absence else {
+                let contribution =
+                    chained_contribution(&self.correlations[parent_idx], child_pairs);
+                if let Some(state) = self.state.get_mut(&state_key) {
+                    match contribution {
+                        Contribution::Value(value) => {
+                            state.remove_hit(&fired_ref, alert_ts, Some(&value));
+                        }
+                        Contribution::Numeric(_) | Contribution::Count => {
+                            state.remove_hit(&fired_ref, alert_ts, None);
+                        }
+                        Contribution::Missing => {}
+                    }
+                }
+                continue;
+            };
+
+            let negated = absence.negated.iter().any(|rule| rule == &fired_ref);
+            if negated {
+                let restored = match self.state.get_mut(&state_key) {
+                    Some(state) => state.take_cancelled(child_idx, alert_ts),
+                    None => Vec::new(),
+                };
+                if restored.is_empty() {
+                    continue;
+                }
+                let mut restored_count = 0u64;
+                if let Some(state) = self.state.get_mut(&state_key) {
+                    for obligation in restored {
+                        if state.push_obligation(obligation) {
+                            restored_count += 1;
+                        }
+                    }
+                }
+                self.absence_counters.restored += restored_count;
+                self.refresh_absence_index(&state_key);
+                let clock = self.clock(tenant).unwrap_or(alert_ts);
+                let mut fired = Vec::new();
+                self.fire_group_due(&state_key, tenant, clock, &mut fired);
+                self.refresh_absence_index(&state_key);
+                out.extend(fired.into_iter().map(|(result, _)| result));
+                continue;
+            }
+
+            if !absence.positive_refs.iter().any(|rule| rule == &fired_ref) {
+                continue;
+            }
+
+            if let Some(state) = self.state.get_mut(&state_key) {
+                state.remove_hit(&fired_ref, alert_ts, None);
+                let _ = state.take_obligations_at(alert_ts);
+            }
+            self.refresh_absence_index(&state_key);
+
+            if absence.retract_secs.is_none() {
+                continue;
+            }
+            let records = match self.state.get_mut(&state_key) {
+                Some(state) => state.retract_fired_at(alert_ts),
+                None => Vec::new(),
+            };
+            let parent_pairs = state_key.group_key.to_pairs(&group_by);
+            for record in records {
+                let event_mode = self.correlations[parent_idx]
+                    .event_mode
+                    .unwrap_or(self.config.correlation_event_mode);
+                let result = self
+                    .emit_retraction(&state_key, &record, alert_ts, &fired_ref, None, event_mode);
+                out.push(result);
+                self.absence_counters.retracted += 1;
+                self.unchain_correlations(
+                    parent_idx,
+                    &parent_pairs,
+                    tenant,
+                    record.deadline,
+                    depth + 1,
+                    out,
+                );
+            }
         }
     }
 
