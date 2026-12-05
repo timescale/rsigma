@@ -42,6 +42,9 @@ pub enum Selector {
     Enrichment(Vec<String>),
     /// `correlation.group_key.<field>`: a group-by value (correlation only).
     CorrelationGroupKey(String),
+    /// `correlation.absence.status`: the status of an absence status result,
+    /// `fired` for every other correlation, and absent for detections.
+    CorrelationAbsenceStatus,
 }
 
 /// What a selector resolves to, with a value that was not computed kept
@@ -91,6 +94,9 @@ impl Selector {
         if s == "level" {
             return Ok(Selector::Level);
         }
+        if s == "correlation.absence.status" {
+            return Ok(Selector::CorrelationAbsenceStatus);
+        }
         if let Some(rest) = s.strip_prefix("correlation.group_key.") {
             if rest.is_empty() {
                 return Err(err("empty correlation.group_key field"));
@@ -132,6 +138,7 @@ impl Selector {
             Selector::Match(field) => format!("match.{field}"),
             Selector::Enrichment(path) => format!("enrichment.{}", path.join(".")),
             Selector::CorrelationGroupKey(field) => format!("correlation.group_key.{field}"),
+            Selector::CorrelationAbsenceStatus => "correlation.absence.status".to_string(),
         }
     }
 
@@ -181,6 +188,15 @@ impl Selector {
                     .iter()
                     .find(|(k, _)| k == field)
                     .map(|(_, v)| Value::String(v.clone())),
+                ResultBody::Detection(_) => None,
+            },
+            Selector::CorrelationAbsenceStatus => match &result.body {
+                ResultBody::Correlation(c) => Some(Value::String(
+                    c.absence
+                        .as_ref()
+                        .and_then(|absence| absence.status)
+                        .map_or_else(|| "fired".to_string(), absence_status_text),
+                )),
                 ResultBody::Detection(_) => None,
             },
         }
@@ -277,7 +293,24 @@ impl Selector {
                     .map(|(_, v)| Cow::Borrowed(v.as_str())),
                 ResultBody::Detection(_) => None,
             },
+            Selector::CorrelationAbsenceStatus => match &result.body {
+                ResultBody::Correlation(c) => Some(Cow::Owned(
+                    c.absence
+                        .as_ref()
+                        .and_then(|absence| absence.status)
+                        .map_or_else(|| "fired".to_string(), absence_status_text),
+                )),
+                ResultBody::Detection(_) => None,
+            },
         }
+    }
+}
+
+fn absence_status_text(status: rsigma_eval::AbsenceStatus) -> String {
+    match status {
+        rsigma_eval::AbsenceStatus::Retracted => "retracted".to_string(),
+        rsigma_eval::AbsenceStatus::Stalled => "stalled".to_string(),
+        rsigma_eval::AbsenceStatus::Resumed => "resumed".to_string(),
     }
 }
 

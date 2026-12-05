@@ -7,8 +7,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rsigma_eval::{DetectionBody, EvaluationResult, FieldMatch, ResultBody, RuleHeader};
-use rsigma_parser::Level;
+use rsigma_eval::{
+    AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, EvaluationResult, FieldMatch,
+    ResultBody, RuleHeader,
+};
+use rsigma_parser::{CorrelationType, Level};
 use rsigma_runtime::{AlertPipelineState, NoopMetrics, parse_alert_pipeline_config};
 
 fn detection() -> EvaluationResult {
@@ -156,4 +159,83 @@ fn tenanted_incident_wire_shape() {
             "refs": [{"rule": "rule-1", "level": "high"}]
         })
     );
+}
+
+fn absence(status: Option<AbsenceStatus>) -> EvaluationResult {
+    EvaluationResult {
+        header: RuleHeader {
+            rule_title: "Login without MFA".to_string(),
+            rule_id: Some("login-without-mfa".to_string()),
+            tenant_id: None,
+            level: Some(Level::High),
+            tags: Vec::new(),
+            custom_attributes: Arc::new(HashMap::new()),
+            enrichments: None,
+            ruleset: None,
+        },
+        body: ResultBody::Correlation(CorrelationBody {
+            correlation_type: CorrelationType::TemporalOrdered,
+            group_key: vec![("User".to_string(), "alice".to_string())],
+            aggregated_value: 0.0,
+            timespan_secs: 60,
+            events: None,
+            event_refs: None,
+            event_sources: None,
+            absence: Some(AbsenceDetail {
+                missing: vec!["mfa".to_string()],
+                window_start: 100,
+                deadline: 160,
+                status,
+            }),
+        }),
+        enrichment_status: Default::default(),
+        identity_digest: None,
+    }
+}
+
+#[test]
+fn a_dedup_summary_resolved_by_retraction_carries_the_reason() {
+    let pipeline =
+        parse_alert_pipeline_config("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n")
+            .unwrap();
+    let mut st = AlertPipelineState::default();
+    let m = NoopMetrics;
+    let _ = pipeline.process(vec![absence(None)], &mut st, 1_000, &m);
+    let kept = pipeline.process(
+        vec![absence(Some(AbsenceStatus::Retracted))],
+        &mut st,
+        1_010,
+        &m,
+    );
+    assert_eq!(kept.len(), 1);
+    let resolved = st.take_resolved();
+    assert_eq!(resolved.dedup_lines.len(), 1);
+    let line = &resolved.dedup_lines[0];
+    assert_eq!(line["enrichments"]["dedup_state"], "resolved");
+    assert_eq!(line["enrichments"]["dedup_resolved_by"], "retraction");
+}
+
+#[test]
+fn a_retracted_incident_reports_its_withdrawn_contribution() {
+    let pipeline = parse_alert_pipeline_config(
+        "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\ngroup:\n  by: [rule]\n  group_wait: 0s\n  group_interval: 0s\n",
+    )
+    .unwrap();
+    let mut st = AlertPipelineState::default();
+    let m = NoopMetrics;
+    let _ = pipeline.process(vec![absence(None)], &mut st, 1_000, &m);
+    let _ = pipeline.process(
+        vec![absence(Some(AbsenceStatus::Retracted))],
+        &mut st,
+        1_010,
+        &m,
+    );
+    let resolved = st.take_resolved();
+    assert_eq!(resolved.incidents.len(), 1);
+    let incident = &resolved.incidents[0];
+    assert_eq!(incident.state, "resolved");
+    assert_eq!(incident.trigger, "retracted");
+    assert_eq!(incident.result_count, 0);
+    assert_eq!(incident.retracted_count, 1);
+    assert_eq!(incident.rule_counts.len(), 0);
 }

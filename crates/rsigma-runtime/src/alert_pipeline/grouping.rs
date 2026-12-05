@@ -128,6 +128,9 @@ pub struct IncidentResult {
     pub max_level: Option<String>,
     /// Number of contributing results.
     pub result_count: u64,
+    /// Contributing results withdrawn by retractions. Skipped when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub retracted_count: u64,
     /// Per-rule contributing-result counts.
     pub rule_counts: BTreeMap<String, u64>,
     /// group_by mode: the group key field values.
@@ -198,6 +201,15 @@ pub(crate) struct Incident {
     rule_counts: BTreeMap<String, u64>,
     result_count: u64,
     refs: Vec<IncidentRef>,
+    /// Per-level contributing-result counts, for recomputing `max_level`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    level_counts: BTreeMap<String, u32>,
+    /// Absence alerts that contributed to this incident.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    absence: HashMap<super::dedup::AbsenceKey, AbsenceContribution>,
+    /// Contributions withdrawn by retractions.
+    #[serde(default)]
+    retracted_count: u64,
     /// Finding uids index-aligned with `refs`; in memory only.
     #[serde(skip)]
     ref_uids: Vec<Option<String>>,
@@ -289,6 +301,69 @@ impl IncidentStore {
     /// incident is already open, or the store still has room.
     pub fn can_assign(&self, key: &IdentityKey, max_open_incidents: usize) -> bool {
         self.group_ids.contains_key(key) || self.incidents.len() < max_open_incidents
+    }
+
+    /// Remove a retracted absence contribution from every incident that
+    /// absorbed it. Returns resolved emissions for incidents left with none.
+    pub(crate) fn retract(
+        &mut self,
+        key: &super::dedup::AbsenceKey,
+        now: i64,
+        cfg: &GroupConfig,
+    ) -> Vec<IncidentEmission> {
+        let ids: Vec<String> = self
+            .incidents
+            .iter()
+            .filter(|(_, incident)| incident.absence.contains_key(key))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let resolved = {
+                let Some(incident) = self.incidents.get_mut(&id) else {
+                    continue;
+                };
+                let Some(contribution) = incident.absence.remove(key) else {
+                    continue;
+                };
+                incident.result_count = incident.result_count.saturating_sub(1);
+                if let Some(count) = incident.rule_counts.get_mut(&contribution.rule) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        incident.rule_counts.remove(&contribution.rule);
+                    }
+                }
+                if let Some(level) = &contribution.level
+                    && let Some(count) = incident.level_counts.get_mut(level)
+                {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        incident.level_counts.remove(level);
+                    }
+                }
+                incident.retracted_count += 1;
+                incident.dirty = true;
+                incident.last_seen = now;
+                incident.max_level = incident
+                    .level_counts
+                    .keys()
+                    .filter_map(|level| level.parse::<Level>().ok())
+                    .max_by_key(|level| level_rank(*level));
+                incident.results.pop();
+                incident.refs.pop();
+                (incident.result_count == 0)
+                    .then(|| incident.to_result("resolved", "retracted", cfg.include))
+            };
+            if let Some((result, links)) = resolved {
+                out.push(IncidentEmission {
+                    trigger: "retracted",
+                    result,
+                    links,
+                });
+                self.remove_incident(&id);
+            }
+        }
+        out
     }
 
     /// A snapshot of every open incident, for the admin API.
@@ -854,6 +929,9 @@ impl Incident {
             rule_counts: BTreeMap::new(),
             result_count: 0,
             refs: Vec::new(),
+            level_counts: BTreeMap::new(),
+            absence: HashMap::new(),
+            retracted_count: 0,
             ref_uids: Vec::new(),
             results: Vec::new(),
             result_uids: Vec::new(),
@@ -871,12 +949,37 @@ impl Incident {
         self.dirty = true;
         self.result_count += 1;
         self.max_level = max_level(self.max_level, result.header.level);
+        if let Some(level) = result.header.level {
+            *self
+                .level_counts
+                .entry(level.as_str().to_string())
+                .or_insert(0) += 1;
+        }
         let rule = result
             .header
             .rule_id
             .clone()
             .unwrap_or_else(|| result.header.rule_title.clone());
         *self.rule_counts.entry(rule.clone()).or_insert(0) += 1;
+        let opens = result
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .is_none_or(|absence| {
+                !matches!(
+                    absence.status,
+                    Some(rsigma_eval::AbsenceStatus::Retracted)
+                        | Some(rsigma_eval::AbsenceStatus::Resumed)
+                )
+            });
+        if opens && let Some(absence) = super::dedup::AbsenceKey::of(result) {
+            self.absence.insert(
+                absence,
+                AbsenceContribution {
+                    rule: rule.clone(),
+                    level: result.header.level.map(|l| l.as_str().to_string()),
+                },
+            );
+        }
         match cfg.include {
             IncludeMode::Refs => {
                 if self.refs.len() < cfg.caps.max_results_per_incident {
@@ -948,6 +1051,7 @@ impl Incident {
                 last_seen: self.last_seen,
                 max_level: self.max_level.map(|l| l.as_str().to_string()),
                 result_count: self.result_count,
+                retracted_count: self.retracted_count,
                 rule_counts: self.rule_counts.clone(),
                 group_by,
                 entities,
@@ -978,6 +1082,17 @@ impl Incident {
             (true, true) => SampleMode::None,
         }
     }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One absence alert an incident absorbed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AbsenceContribution {
+    rule: String,
+    level: Option<String>,
 }
 
 /// Serde for an incident's shared key, persisted as a plain [`IdentityKey`].

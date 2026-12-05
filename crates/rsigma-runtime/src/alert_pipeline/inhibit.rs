@@ -107,6 +107,40 @@ impl InhibitStore {
         self.evaluate_counted(cfg, result, now, max_per_tenant, on_refused, &NoopMetrics)
     }
 
+    /// Check whether `result` is an inhibited target, without recording it as
+    /// a source. Used for resolving results, which are targets only.
+    pub(crate) fn evaluate_target(
+        &mut self,
+        cfg: &InhibitConfig,
+        result: &EvaluationResult,
+        now: i64,
+        metrics: &dyn MetricsHook,
+    ) -> Option<String> {
+        let tenant = result.header.tenant_id.clone();
+        let mut unenriched = false;
+        for rule in &cfg.rules {
+            if rule.target_match.matches(result) && !rule.source_match.matches(result) {
+                let Some(equal) = equal_key(&rule.equal, result, &self.enrichment_fields) else {
+                    unenriched = true;
+                    continue;
+                };
+                let key = (rule.name.clone(), tenant.clone(), equal);
+                if let Some(&last) = self.sources.get(&key)
+                    && now - last < rule.duration.as_secs() as i64
+                {
+                    if unenriched {
+                        metrics.on_alert_identity_incomplete("inhibit");
+                    }
+                    return Some(rule.name.clone());
+                }
+            }
+        }
+        if unenriched {
+            metrics.on_alert_identity_incomplete("inhibit");
+        }
+        None
+    }
+
     /// [`Self::evaluate`], counting the result in `metrics` under the
     /// `inhibit` stage when a rule's `equal` selector read a field that was
     /// not computed, so the rule was left out for it.

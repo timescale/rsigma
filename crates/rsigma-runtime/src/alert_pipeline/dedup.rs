@@ -45,6 +45,35 @@ pub struct DedupConfig {
     pub max_active_alerts: usize,
 }
 
+/// Identity of one absence alert: tenant, rule, group key, and window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct AbsenceKey {
+    tenant: Option<TenantId>,
+    rule: String,
+    group_key: Vec<(String, String)>,
+    window_start: i64,
+    deadline: i64,
+}
+
+impl AbsenceKey {
+    /// Build the key of an absence or stall result.
+    pub(crate) fn of(result: &rsigma_eval::EvaluationResult) -> Option<Self> {
+        let body = result.as_correlation()?;
+        let absence = body.absence.as_ref()?;
+        Some(AbsenceKey {
+            tenant: result.header.tenant_id.clone(),
+            rule: result
+                .header
+                .rule_id
+                .clone()
+                .unwrap_or_else(|| result.header.rule_title.clone()),
+            group_key: body.group_key.clone(),
+            window_start: absence.window_start,
+            deadline: absence.deadline,
+        })
+    }
+}
+
 /// One identity's active-alert state.
 ///
 /// `sample` is the event-stripped first-fire result as a JSON [`Value`] (rather
@@ -71,6 +100,10 @@ pub(crate) struct ActiveAlert {
     /// Tenant that owns this alert, when tenancy is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tenant: Option<TenantId>,
+    /// Absence alerts that back this dedup alert, so a retraction can resolve
+    /// it.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    absence_keys: HashSet<AbsenceKey>,
 }
 
 /// One persisted active alert. Snapshots before version 3 hold bare
@@ -103,6 +136,8 @@ pub struct DedupStore {
     fingerprints: HashMap<String, Arc<IdentityKey>>,
     /// Display ids per tenant, kept in step with `alerts`.
     tenant_fingerprints: HashMap<Option<TenantId>, HashSet<String>>,
+    /// Absence alert to the dedup alert it backs.
+    absence_index: HashMap<AbsenceKey, Arc<IdentityKey>>,
 }
 
 /// A summary record produced by the periodic tick, tagged with its state so
@@ -142,13 +177,46 @@ impl DedupStore {
         key.allocate_id(|id| self.fingerprints.contains_key(id))
     }
 
+    /// Resolve the dedup alert backed by `absence`, returning its resolved
+    /// summary when no other absence alert backs it.
+    pub(crate) fn resolve_absence(
+        &mut self,
+        absence: &AbsenceKey,
+        reason: &'static str,
+        _now: i64,
+    ) -> Option<Value> {
+        let key = self.absence_index.remove(absence)?;
+        let empty = match self.alerts.get_mut(&key) {
+            Some(alert) => {
+                alert.absence_keys.remove(absence);
+                alert.absence_keys.is_empty()
+            }
+            None => true,
+        };
+        if !empty {
+            return None;
+        }
+        let alert = self.remove_alert(&key)?;
+        Some(build_record(&alert, "resolved", Some(reason)))
+    }
+
     /// Fold a duplicate into the active alert for `key`. Returns whether one
     /// was open.
-    pub(crate) fn fold(&mut self, key: &IdentityKey, now: i64) -> bool {
+    pub(crate) fn fold(
+        &mut self,
+        key: &IdentityKey,
+        now: i64,
+        absence: Option<AbsenceKey>,
+    ) -> bool {
         match self.alerts.get_mut(key) {
             Some(alert) => {
                 alert.fire_count += 1;
                 alert.last_seen = now;
+                if let Some(absence) = absence {
+                    self.absence_index
+                        .insert(absence.clone(), Arc::new(key.clone()));
+                    alert.absence_keys.insert(absence);
+                }
                 true
             }
             None => false,
@@ -157,6 +225,7 @@ impl DedupStore {
 
     /// Open a new active alert for a first-fire result, under `fingerprint`
     /// when it is still free (see [`Self::allocate_fingerprint`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &mut self,
         key: IdentityKey,
@@ -164,6 +233,7 @@ impl DedupStore {
         now: i64,
         sample: Value,
         fields: Vec<(String, Value)>,
+        absence: Option<AbsenceKey>,
     ) {
         let fingerprint = match self.fingerprints.get(&fingerprint) {
             Some(holder) if **holder != key => self.allocate_fingerprint(&key),
@@ -182,6 +252,7 @@ impl DedupStore {
                 sample,
                 fields,
                 tenant,
+                absence_keys: absence.into_iter().collect(),
             },
         );
     }
@@ -198,7 +269,7 @@ impl DedupStore {
             if now - alert.last_seen >= resolve_secs {
                 out.push(DedupRecord {
                     state: "resolved",
-                    json: build_record(alert, "resolved"),
+                    json: build_record(alert, "resolved", None),
                 });
                 resolved.push(key.clone());
             } else if repeat_secs > 0
@@ -207,7 +278,7 @@ impl DedupStore {
             {
                 out.push(DedupRecord {
                     state: "repeat",
-                    json: build_record(alert, "repeat"),
+                    json: build_record(alert, "repeat", None),
                 });
                 alert.last_emitted = now;
                 alert.emitted_count = alert.fire_count;
@@ -228,11 +299,23 @@ impl DedupStore {
             .entry(alert.tenant.clone())
             .or_default()
             .insert(alert.fingerprint.clone());
+        for absence in &alert.absence_keys {
+            self.absence_index.insert(absence.clone(), key.clone());
+        }
         self.alerts.insert(key, alert);
     }
 
     fn remove_alert(&mut self, key: &IdentityKey) -> Option<ActiveAlert> {
         let alert = self.alerts.remove(key)?;
+        for absence in &alert.absence_keys {
+            if self
+                .absence_index
+                .get(absence)
+                .is_some_and(|holder| **holder == *key)
+            {
+                self.absence_index.remove(absence);
+            }
+        }
         self.fingerprints.remove(&alert.fingerprint);
         if let Some(fingerprints) = self.tenant_fingerprints.get_mut(&alert.tenant) {
             fingerprints.remove(&alert.fingerprint);
@@ -379,7 +462,11 @@ impl DedupStore {
 
 /// Build a `repeat` / `resolved` summary line (a JSON [`Value`]) from an active
 /// alert by injecting the `dedup_*` keys into the sample's `enrichments` object.
-fn build_record(alert: &ActiveAlert, state: &'static str) -> Value {
+fn build_record(
+    alert: &ActiveAlert,
+    state: &'static str,
+    resolved_by: Option<&'static str>,
+) -> Value {
     let mut result = alert.sample.clone();
     if !result.is_object() {
         result = Value::Object(serde_json::Map::new());
@@ -395,6 +482,12 @@ fn build_record(alert: &ActiveAlert, state: &'static str) -> Value {
         .as_object_mut()
         .expect("enrichments is an object");
     map.insert("dedup_state".to_string(), Value::String(state.to_string()));
+    if let Some(reason) = resolved_by {
+        map.insert(
+            "dedup_resolved_by".to_string(),
+            Value::String(reason.to_string()),
+        );
+    }
     map.insert(
         "dedup_fingerprint".to_string(),
         Value::String(alert.fingerprint.clone()),
@@ -479,6 +572,7 @@ mod tests {
             now,
             sample_of(r),
             display_values(key.names(), &c.fingerprint, r),
+            None,
         );
         key
     }
@@ -510,12 +604,12 @@ mod tests {
         let key = IdentityKey::dedup(&c.fingerprint, &r);
 
         assert!(!store.contains(&key));
-        assert!(!store.fold(&key, 99), "nothing to fold into yet");
+        assert!(!store.fold(&key, 99, None), "nothing to fold into yet");
         open(&mut store, &c, &r, 100);
         assert_eq!(store.len(), 1);
 
-        assert!(store.fold(&key, 105));
-        assert!(store.fold(&key, 110));
+        assert!(store.fold(&key, 105, None));
+        assert!(store.fold(&key, 110, None));
         // Three fires total: one insert + two folds. Jump past resolve_timeout.
         let records = store.tick(&c, 200);
         assert_eq!(records.len(), 1);
@@ -541,7 +635,7 @@ mod tests {
         assert!(store.tick(&c, 20).is_empty());
 
         // A fold then a due tick emits one repeat carrying the new count.
-        store.fold(&key, 25);
+        store.fold(&key, 25, None);
         let records = store.tick(&c, 40);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].state, "repeat");
@@ -560,7 +654,7 @@ mod tests {
         let c = cfg(0, 100);
         let mut store = DedupStore::default();
         let key = open(&mut store, &c, &result("10.0.0.1"), 0);
-        store.fold(&key, 10);
+        store.fold(&key, 10, None);
         // No repeats ever, even with new fires.
         assert!(store.tick(&c, 50).is_empty());
         // Only a resolved record on expiry.
@@ -602,7 +696,7 @@ mod tests {
         );
         assert_ne!(fa, fb, "the second alert takes the next candidate id");
 
-        assert!(store.fold(&kb, 2));
+        assert!(store.fold(&kb, 2, None));
         let records = store.tick(&c, 100);
         let mut seen: Vec<(String, u64)> = records
             .iter()
@@ -629,7 +723,7 @@ mod tests {
         let held = store.fingerprint_of(&ka).unwrap().to_string();
         let r = result("10.0.0.2");
         let kb = IdentityKey::dedup(&c.fingerprint, &r);
-        store.insert(kb.clone(), held.clone(), 1, sample_of(&r), vec![]);
+        store.insert(kb.clone(), held.clone(), 1, sample_of(&r), vec![], None);
         assert_eq!(store.fingerprint_of(&ka), Some(held.as_str()));
         assert_ne!(store.fingerprint_of(&kb), Some(held.as_str()));
     }
@@ -673,7 +767,7 @@ mod tests {
         let key = IdentityKey::dedup(&c.fingerprint, &r);
         assert_eq!(store.fingerprint_of(&key), Some(legacy_fingerprint));
         assert!(
-            store.fold(&key, 11),
+            store.fold(&key, 11, None),
             "a live fire folds into the restored alert"
         );
     }

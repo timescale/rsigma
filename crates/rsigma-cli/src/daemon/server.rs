@@ -3516,7 +3516,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             let alert_snapshot = alert_pipeline_swap_for_sink.load_full();
             if let Some(alert_pipeline) = alert_snapshot.as_ref() {
                 let now = chrono::Utc::now().timestamp();
-                let kept = {
+                let (kept, resolved) = {
                     let mut st = alert_state_for_sink
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
@@ -3561,8 +3561,53 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             strip_auto_retained_event(result);
                         }
                     }
-                    kept
+                    (kept, st.take_resolved())
                 };
+                for line in &resolved.dedup_lines {
+                    let json = match serde_json::to_string(line) {
+                        Ok(json) => json,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to serialize dedup summary");
+                            continue;
+                        }
+                    };
+                    let env = with_ocsf_lines(
+                        FormattedIncidentEnvelope::new(
+                            IncidentEnvelope::new(json, None).with_tenant(tenant_from_json(line)),
+                        ),
+                        &ocsf_options,
+                        "dedup summary",
+                        |opts| Ok(rsigma_runtime::ocsf::dedup_summary_finding_opts(line, opts)),
+                    );
+                    dispatcher.dispatch_formatted_incident(env).await;
+                }
+                let subject = alert_pipeline
+                    .incident_nats_subject()
+                    .map(|s| s.to_string());
+                for (incident, links) in resolved.incidents.into_iter().zip(resolved.finding_links)
+                {
+                    match serde_json::to_string(&incident) {
+                        Ok(json) => {
+                            let env = with_ocsf_lines(
+                                FormattedIncidentEnvelope::new(
+                                    IncidentEnvelope::new(json, subject.clone())
+                                        .with_tenant(incident.tenant_id.clone()),
+                                ),
+                                &ocsf_options,
+                                "incident",
+                                |opts| {
+                                    rsigma_runtime::ocsf::incident_finding_in_class(
+                                        &incident, &links, opts,
+                                    )
+                                },
+                            );
+                            dispatcher.dispatch_formatted_incident(env).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to serialize incident");
+                        }
+                    }
+                }
                 if kept.is_empty() {
                     for token in ack_tokens {
                         let _ = empty_ack_tx.send(token);

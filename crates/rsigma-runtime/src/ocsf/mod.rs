@@ -1532,6 +1532,7 @@ mod tests {
             last_seen: 20,
             max_level: Some("medium".to_string()),
             result_count: 1,
+            retracted_count: 0,
             rule_counts,
             group_by,
             entities: Map::new(),
