@@ -65,6 +65,11 @@ impl SourceKey {
     pub fn get(self) -> u64 {
         self.0
     }
+
+    /// Rebuild a key from a stored hash.
+    pub(crate) fn from_hash(hash: u64) -> SourceKey {
+        SourceKey(hash)
+    }
 }
 
 /// The display form of a [`SourceKey`]: the lowercased log source triple.

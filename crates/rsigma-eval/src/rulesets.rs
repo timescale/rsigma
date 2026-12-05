@@ -874,6 +874,7 @@ impl RulesetEngines {
             event_ref_buffers: HashMap::new(),
             tenants: Vec::new(),
             rulesets,
+            maintenance: Vec::new(),
         }
     }
 
@@ -893,7 +894,7 @@ impl RulesetEngines {
         &mut self,
         snapshot: &CorrelationSnapshot,
     ) -> Option<crate::ImportStats> {
-        if !matches!(snapshot.version, 1..=3) {
+        if !matches!(snapshot.version, 1..=4) {
             return None;
         }
         if snapshot.rulesets.is_empty() {

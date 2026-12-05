@@ -7589,6 +7589,7 @@ mod tests {
                 event_ref_buffers: HashMap::new(),
                 tenants,
                 rulesets,
+                maintenance: Vec::new(),
             };
             let nested = snapshot_of(
                 vec![entry(Some("acme")), entry(Some("globex"))],

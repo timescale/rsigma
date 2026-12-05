@@ -7,6 +7,8 @@ use crate::correlation::{EventRefBuffer, GroupKey, WindowState};
 use crate::result::EvaluationResult;
 use crate::tenant::TenantId;
 
+use super::maintenance::MaintenanceWindow;
+
 // =============================================================================
 // Configuration
 // =============================================================================
@@ -336,7 +338,9 @@ pub type ProcessResult = Vec<EvaluationResult>;
 /// Inner maps use `Vec<(GroupKey, T)>` instead of `HashMap<GroupKey, T>` because
 /// `GroupKey` cannot be used as a JSON object key.
 ///
-/// Version 3 adds absence state and per-tenant clocks; version 2 nests state
+/// Version 4 adds source clocks, reorder state, retraction ledgers, and API
+/// maintenance windows; version 3 adds absence state and per-tenant clocks;
+/// version 2 nests state
 /// under [`Self::tenants`]; version 1 snapshots keep their top-level layout and
 /// are read as tenant `None`. The engine writes version 2 unless absence state
 /// or a clock is present.
@@ -365,6 +369,9 @@ pub struct CorrelationSnapshot {
     /// collection.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rulesets: BTreeMap<String, CorrelationSnapshot>,
+    /// API maintenance windows, persisted across reloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maintenance: Vec<MaintenanceWindow>,
 }
 
 /// State belonging to one tenant in a version 2 or 3 snapshot.
@@ -383,6 +390,12 @@ pub struct TenantStateSnapshot {
     /// The tenant's event-time clock, when absence correlations are loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<i64>,
+    /// Tracked per-source clocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_clocks: Vec<SourceClockSnapshot>,
+    /// Reorder state, when a reorder window is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reorder: Option<ReorderSnapshot>,
 }
 
 impl TenantStateSnapshot {
@@ -395,6 +408,8 @@ impl TenantStateSnapshot {
             event_buffers: HashMap::new(),
             event_ref_buffers: HashMap::new(),
             clock: None,
+            source_clocks: Vec::new(),
+            reorder: None,
         }
     }
 
@@ -449,6 +464,65 @@ pub struct CorrelationCounters {
     pub reorder_forced: u64,
 }
 
+/// One tracked source's clock in a version 4 snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct SourceClockSnapshot {
+    /// Lowercased product part.
+    pub product: String,
+    /// Lowercased category part.
+    pub category: String,
+    /// Lowercased service part.
+    pub service: String,
+    /// The source's event-time clock.
+    pub clock: i64,
+}
+
+/// One held correlation input in a version 4 snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct HeldEventSnapshot {
+    /// Event timestamp.
+    pub ts: i64,
+    /// Sequence number within the tenant's held set.
+    pub seq: u64,
+    /// The event body.
+    pub event: serde_json::Value,
+    /// Detection identities that feed correlations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<IdentitySnapshot>,
+    /// Router field map, when the event was routed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping: Option<HashMap<String, Vec<String>>>,
+    /// The event logsource the router resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logsource: Option<rsigma_parser::LogSource>,
+}
+
+/// One detection identity in a held event snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct IdentitySnapshot {
+    /// Rule id, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Rule name, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The rule's source key hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<u64>,
+}
+
+/// A tenant's reorder state in a version 4 snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ReorderSnapshot {
+    /// Newest event time seen.
+    pub max_seen: i64,
+    /// The watermark at export time.
+    pub watermark: i64,
+    /// Held events, ordered by `(ts, seq)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldEventSnapshot>,
+}
+
 /// Outcome of importing a snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportStats {
@@ -483,6 +557,7 @@ impl CorrelationSnapshot {
             || !self.event_buffers.is_empty()
             || !self.event_ref_buffers.is_empty()
             || !self.tenants.is_empty()
+            || !self.maintenance.is_empty()
     }
 
     /// Window entries in the snapshot and every per-ruleset snapshot.

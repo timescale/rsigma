@@ -1099,6 +1099,7 @@ mod tests {
             event_ref_buffers: HashMap::new(),
             tenants: Vec::new(),
             rulesets: BTreeMap::new(),
+            maintenance: Vec::new(),
         }
     }
 

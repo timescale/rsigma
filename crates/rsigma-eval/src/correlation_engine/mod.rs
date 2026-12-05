@@ -70,7 +70,7 @@ struct RuleIdentity {
 // =============================================================================
 
 /// Current snapshot schema version. Bump when the serialized format changes.
-pub(crate) const SNAPSHOT_VERSION: u32 = 3;
+pub(crate) const SNAPSHOT_VERSION: u32 = 4;
 
 /// Parent hops evaluated after a first-level correlation fire in one event.
 /// The first-level result is produced by `feed_detections`; each loop
@@ -1068,7 +1068,7 @@ impl<L> CorrelationEngine<L> {
             tenant,
             advances_clock,
             event_logsource,
-            None,
+            mapping,
         )
     }
 
@@ -4899,14 +4899,94 @@ impl<L> CorrelationEngine<L> {
                 .clock = Some(*clock);
         }
 
-        // Version 3 carries absence state and clocks; a deployment without
-        // absence rules keeps writing version 2 so older binaries can read it.
+        for (tenant, clocks) in &self.source_clocks {
+            let snapshot = by_tenant
+                .entry(tenant.clone())
+                .or_insert_with(|| TenantStateSnapshot::empty(tenant.clone()));
+            for (source, clock) in clocks {
+                if let Some(name) = self.source_names.get(source) {
+                    snapshot.source_clocks.push(SourceClockSnapshot {
+                        product: name.product.clone(),
+                        category: name.category.clone(),
+                        service: name.service.clone(),
+                        clock: *clock,
+                    });
+                }
+            }
+            snapshot.source_clocks.sort_by(|a, b| {
+                (&a.product, &a.category, &a.service).cmp(&(&b.product, &b.category, &b.service))
+            });
+        }
+
+        for (tenant, state) in &self.reorder {
+            let snapshot = by_tenant
+                .entry(tenant.clone())
+                .or_insert_with(|| TenantStateSnapshot::empty(tenant.clone()));
+            snapshot.reorder = Some(ReorderSnapshot {
+                max_seen: state.max_seen,
+                watermark: state.watermark,
+                held: state
+                    .held
+                    .values()
+                    .map(|held| HeldEventSnapshot {
+                        ts: held.ts,
+                        seq: held.seq,
+                        event: held.event.clone(),
+                        identities: held
+                            .identities
+                            .iter()
+                            .map(|identity| IdentitySnapshot {
+                                id: identity.id.clone(),
+                                name: identity.name.clone(),
+                                source: identity.source.map(SourceKey::get),
+                            })
+                            .collect(),
+                        mapping: held.mapping.clone(),
+                        logsource: held.logsource.clone(),
+                    })
+                    .collect(),
+            });
+        }
+
+        let maintenance: Vec<MaintenanceWindow> = self
+            .maintenance
+            .iter()
+            .filter(|window| window.origin == MaintenanceOrigin::Api)
+            .cloned()
+            .collect();
+
+        // Version 4 carries source clocks, reorder state, API maintenance
+        // windows, and the retraction ledgers. A deployment without them keeps
+        // writing version 3 or 2 so older binaries can read it.
+        let has_retraction_state = self.state.values().any(|state| match state {
+            WindowState::Absence {
+                obligations,
+                fired,
+                cancelled_by_child,
+                ..
+            } => {
+                !fired.is_empty()
+                    || !cancelled_by_child.is_empty()
+                    || obligations.iter().any(|o| o.held_from.is_some())
+            }
+            _ => false,
+        });
+        let has_v4 = self.source_clocks.values().any(|clocks| !clocks.is_empty())
+            || self.reorder.values().any(|state| state.len() > 0)
+            || !maintenance.is_empty()
+            || has_retraction_state;
         let has_absence = self
             .state
             .values()
             .any(|state| matches!(state, WindowState::Absence { .. }))
             || !self.clocks.is_empty();
-        let version = if has_absence { SNAPSHOT_VERSION } else { 2 };
+        let version = if has_v4 {
+            SNAPSHOT_VERSION
+        } else if has_absence {
+            3
+        } else {
+            2
+        };
 
         CorrelationSnapshot {
             version,
@@ -4916,6 +4996,7 @@ impl<L> CorrelationEngine<L> {
             event_ref_buffers: HashMap::new(),
             tenants: by_tenant.into_values().collect(),
             rulesets: BTreeMap::new(),
+            maintenance,
         }
     }
 
@@ -4936,7 +5017,7 @@ impl<L> CorrelationEngine<L> {
     /// Like [`import_state`](Self::import_state), returning the counts of
     /// restored and discarded entries.
     ///
-    /// Accepts versions 1, 2, and 3. Attribution follows
+    /// Accepts versions 1, 2, 3, and 4. Attribution follows
     /// [`CorrelationConfig::require_tenant`]: with it set, untenanted entries
     /// are discarded; without it, tenanted entries are discarded. Returns
     /// `None` for an unknown version or a multi-ruleset snapshot that does not
@@ -4945,7 +5026,7 @@ impl<L> CorrelationEngine<L> {
         &mut self,
         mut snapshot: CorrelationSnapshot,
     ) -> Option<ImportStats> {
-        if !matches!(snapshot.version, 1..=3) {
+        if !matches!(snapshot.version, 1..=4) {
             return None;
         }
         if !snapshot.rulesets.is_empty() {
@@ -4972,6 +5053,8 @@ impl<L> CorrelationEngine<L> {
             event_buffers: snapshot.event_buffers,
             event_ref_buffers: snapshot.event_ref_buffers,
             clock: None,
+            source_clocks: Vec::new(),
+            reorder: None,
         });
 
         let mut dropped_groups: HashSet<(String, GroupKey)> = HashSet::new();
@@ -5003,6 +5086,59 @@ impl<L> CorrelationEngine<L> {
                 let clock = clock.min(clamp_to);
                 let entry = self.clocks.entry(tenant.clone()).or_insert(clock);
                 *entry = (*entry).max(clock);
+            }
+
+            if self.track_source_clocks {
+                for source in tenant_state.source_clocks {
+                    let logsource = LogSource {
+                        product: (!source.product.is_empty()).then(|| source.product.clone()),
+                        category: (!source.category.is_empty()).then(|| source.category.clone()),
+                        service: (!source.service.is_empty()).then(|| source.service.clone()),
+                        ..LogSource::default()
+                    };
+                    let key = SourceKey::of(&logsource);
+                    if self.tracked_sources.contains(&key) {
+                        let clock = source.clock.min(clamp_to);
+                        let clocks = self.source_clocks.entry(tenant.clone()).or_default();
+                        let entry = clocks.entry(key).or_insert(clock);
+                        *entry = (*entry).max(clock);
+                    }
+                }
+            }
+
+            if self.config.reorder_window > 0
+                && let Some(reorder) = tenant_state.reorder
+            {
+                let state = self.reorder.entry(tenant.clone()).or_default();
+                state.max_seen = state.max_seen.max(reorder.max_seen.min(clamp_to));
+                state.watermark = state.watermark.max(reorder.watermark.min(clamp_to));
+                for held in reorder.held {
+                    let ts = held.ts.min(clamp_to);
+                    if ts > drop_after {
+                        continue;
+                    }
+                    let seq = held.seq.max(state.next_seq.saturating_add(1));
+                    state.next_seq = state.next_seq.max(seq);
+                    state.held.insert(
+                        (ts, seq),
+                        HeldEvent {
+                            ts,
+                            seq,
+                            event: held.event,
+                            identities: held
+                                .identities
+                                .into_iter()
+                                .map(|identity| RuleIdentity {
+                                    id: identity.id,
+                                    name: identity.name,
+                                    source: identity.source.map(SourceKey::from_hash),
+                                })
+                                .collect(),
+                            mapping: held.mapping,
+                            logsource: held.logsource,
+                        },
+                    );
+                }
             }
 
             for (corr_id, groups) in tenant_state.windows {
@@ -5112,6 +5248,13 @@ impl<L> CorrelationEngine<L> {
                  the other state kind (absence vs. threshold)"
             );
         }
+
+        let api: Vec<MaintenanceWindow> = snapshot
+            .maintenance
+            .into_iter()
+            .filter(|window| window.origin == MaintenanceOrigin::Api)
+            .collect();
+        self.set_maintenance_windows(MaintenanceOrigin::Api, api);
 
         self.resequence_imported_buffers();
         let pending: Vec<StateKey> = self
