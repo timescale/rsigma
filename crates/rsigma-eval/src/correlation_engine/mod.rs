@@ -29,7 +29,8 @@ use std::sync::Arc;
 use chrono::Utc;
 
 use rsigma_parser::{
-    AbsenceKind, CorrelationRule, CorrelationType, SigmaCollection, SigmaRule, WindowMode,
+    AbsenceKind, CorrelationRule, CorrelationType, LogSource, SigmaCollection, SigmaRule,
+    WindowMode,
 };
 
 use crate::correlation::{
@@ -947,8 +948,13 @@ impl<L> CorrelationEngine<L> {
     where
         L: ExtractLogSource<E>,
     {
-        let detections = self.engine.evaluate_identified(event);
-        self.correlate_identified_detections_for_tenant(event, detections, tenant)
+        let (detections, event_logsource) = self.engine.evaluate_identified(event);
+        self.correlate_identified_detections_for_tenant(
+            event,
+            detections,
+            tenant,
+            event_logsource.as_ref(),
+        )
     }
 
     /// Run the correlation layer over externally-produced detections.
@@ -980,7 +986,7 @@ impl<L> CorrelationEngine<L> {
             .iter()
             .map(|detection| self.find_rule_identity(detection))
             .collect();
-        self.correlate_with_identities(event, all_detections, identities, tenant)
+        self.correlate_with_identities(event, all_detections, identities, tenant, None)
     }
 
     /// Run the correlation layer over detections identified by this engine's
@@ -990,9 +996,10 @@ impl<L> CorrelationEngine<L> {
         event: &impl Event,
         detections: Vec<IdentifiedEvaluation>,
         tenant: Option<&TenantId>,
+        event_logsource: Option<&LogSource>,
     ) -> ProcessResult {
         let (all_detections, identities) = split_identified(detections);
-        self.correlate_with_identities(event, all_detections, identities, tenant)
+        self.correlate_with_identities(event, all_detections, identities, tenant, event_logsource)
     }
 
     fn correlate_with_identities(
@@ -1001,6 +1008,7 @@ impl<L> CorrelationEngine<L> {
         all_detections: Vec<EvaluationResult>,
         identities: Vec<RuleIdentity>,
         tenant: Option<&TenantId>,
+        event_logsource: Option<&LogSource>,
     ) -> ProcessResult {
         let (ts, advances_clock) = match self.extract_event_timestamp(event) {
             Some(ts) => (ts, true),
@@ -1019,6 +1027,7 @@ impl<L> CorrelationEngine<L> {
             ts,
             tenant,
             advances_clock,
+            event_logsource,
         )
     }
 
@@ -1044,7 +1053,7 @@ impl<L> CorrelationEngine<L> {
     where
         L: ExtractLogSource<E>,
     {
-        let detections = self.engine.evaluate_identified(event);
+        let (detections, event_logsource) = self.engine.evaluate_identified(event);
         let (all_detections, identities) = split_identified(detections);
         self.process_with_detection_identities(
             event,
@@ -1053,6 +1062,7 @@ impl<L> CorrelationEngine<L> {
             timestamp_secs,
             tenant,
             true,
+            event_logsource.as_ref(),
         )
     }
 
@@ -1096,6 +1106,7 @@ impl<L> CorrelationEngine<L> {
             timestamp_secs,
             tenant,
             true,
+            None,
         )
     }
 
@@ -1108,6 +1119,7 @@ impl<L> CorrelationEngine<L> {
         timestamp_secs: i64,
         tenant: Option<&TenantId>,
         advances_clock: bool,
+        event_logsource: Option<&LogSource>,
     ) -> ProcessResult {
         let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
 
@@ -1164,6 +1176,14 @@ impl<L> CorrelationEngine<L> {
                         {
                             let clock = clocks.entry(source).or_insert(timestamp_secs);
                             *clock = (*clock).max(timestamp_secs);
+                        }
+                    }
+                    if let Some(event_ls) = event_logsource {
+                        for (source, name) in &self.source_names {
+                            if tracked.contains(source) && source_compatible(name, event_ls) {
+                                let clock = clocks.entry(*source).or_insert(timestamp_secs);
+                                *clock = (*clock).max(timestamp_secs);
+                            }
                         }
                     }
                 }
@@ -1400,16 +1420,16 @@ impl<L> CorrelationEngine<L> {
         let engine = &self.engine;
         let ts_fields = &self.config.timestamp_fields;
 
-        let batch_results: Vec<(Vec<IdentifiedEvaluation>, Option<i64>)> =
+        let batch_results: Vec<(Vec<IdentifiedEvaluation>, Option<LogSource>, Option<i64>)> =
             crate::parallel::map_ordered(events, |e| {
-                let detections = engine.evaluate_identified(e);
+                let (detections, logsource) = engine.evaluate_identified(e);
                 let ts = extract_event_ts(e, ts_fields);
-                (detections, ts)
+                (detections, logsource, ts)
             });
 
         // Sequential correlation phase
         let mut results = Vec::with_capacity(events.len());
-        for (index, ((identified, ts_opt), event)) in
+        for (index, ((identified, logsource, ts_opt), event)) in
             batch_results.into_iter().zip(events).enumerate()
         {
             let tenant = crate::tenant::tenant_at(tenants, index);
@@ -1432,6 +1452,7 @@ impl<L> CorrelationEngine<L> {
                 ts,
                 tenant,
                 advances_clock,
+                logsource.as_ref(),
             ));
         }
         results
@@ -4038,6 +4059,18 @@ fn stronger_mode(a: CorrelationEventMode, b: CorrelationEventMode) -> Correlatio
         }
         _ => CorrelationEventMode::None,
     }
+}
+
+/// Whether an extracted event logsource is compatible with a tracked source
+/// triple, by the same conflict rule logsource pruning uses: a dimension
+/// conflicts only when both sides set it to different values.
+fn source_compatible(name: &LogSourceKey, event_ls: &LogSource) -> bool {
+    fn conflicts(source: &str, event: Option<&str>) -> bool {
+        !source.is_empty() && event.is_some_and(|value| !source.eq_ignore_ascii_case(value))
+    }
+    !(conflicts(&name.product, event_ls.product.as_deref())
+        || conflicts(&name.category, event_ls.category.as_deref())
+        || conflicts(&name.service, event_ls.service.as_deref()))
 }
 
 fn split_identified(

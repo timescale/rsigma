@@ -967,12 +967,16 @@ impl<L> Engine<L> {
         L: ExtractLogSource<E>,
     {
         self.evaluate_identified(event)
+            .0
             .into_iter()
             .map(|identified| identified.result)
             .collect()
     }
 
-    pub(crate) fn evaluate_identified<E: Event>(&self, event: &E) -> Vec<IdentifiedEvaluation>
+    pub(crate) fn evaluate_identified<E: Event>(
+        &self,
+        event: &E,
+    ) -> (Vec<IdentifiedEvaluation>, Option<LogSource>)
     where
         L: ExtractLogSource<E>,
     {
@@ -980,7 +984,8 @@ impl<L> Engine<L> {
             .logsource_extractor
             .as_ref()
             .map(|ex| ex.extract(event));
-        self.evaluate_identified_inner(event, event_logsource.as_ref())
+        let detections = self.evaluate_identified_inner(event, event_logsource.as_ref());
+        (detections, event_logsource)
     }
 
     /// Evaluate an event with a caller-resolved event logsource for
@@ -998,6 +1003,7 @@ impl<L> Engine<L> {
         event_logsource: &LogSource,
     ) -> Vec<EvaluationResult> {
         self.evaluate_pruned_identified(event, event_logsource)
+            .0
             .into_iter()
             .map(|identified| identified.result)
             .collect()
@@ -1007,8 +1013,11 @@ impl<L> Engine<L> {
         &self,
         event: &E,
         event_logsource: &LogSource,
-    ) -> Vec<IdentifiedEvaluation> {
-        self.evaluate_identified_inner(event, Some(event_logsource))
+    ) -> (Vec<IdentifiedEvaluation>, Option<LogSource>) {
+        (
+            self.evaluate_identified_inner(event, Some(event_logsource)),
+            Some(event_logsource.clone()),
+        )
     }
 
     fn evaluate_identified_inner<E: Event>(

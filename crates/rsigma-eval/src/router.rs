@@ -107,6 +107,9 @@ enum Routed1 {
     Eval {
         set: usize,
         detections: Vec<IdentifiedEvaluation>,
+        /// The event logsource the router resolved, when an extractor is
+        /// configured, for advancing per-source clocks.
+        logsource: Option<LogSource>,
     },
 }
 
@@ -335,7 +338,7 @@ impl<L> RouteCtx<'_, L> {
         set: usize,
         classified: &Classified<'_>,
         event: &E,
-    ) -> Vec<IdentifiedEvaluation>
+    ) -> (Vec<IdentifiedEvaluation>, Option<LogSource>)
     where
         L: ExtractLogSource<E>,
     {
@@ -343,22 +346,22 @@ impl<L> RouteCtx<'_, L> {
         match self.extractor {
             Some(ex) => {
                 let ls = resolve_event_logsource(ex, classified.implied, event);
-                let mut detections = self.engines[set].evaluate_pruned_identified(event, &ls);
+                let mut detections = self.engines[set].evaluate_pruned_identified(event, &ls).0;
                 if let Some(fallback) = fallback
                     && !fallback.covers(ls.product.as_deref())
                 {
-                    detections.extend(fallback.engine().evaluate_pruned_identified(event, &ls));
+                    detections.extend(fallback.engine().evaluate_pruned_identified(event, &ls).0);
                 }
-                detections
+                (detections, Some(ls))
             }
             None => {
-                let mut detections = self.engines[set].evaluate_identified(event);
+                let mut detections = self.engines[set].evaluate_identified(event).0;
                 if classified.ambiguous
                     && let Some(fallback) = fallback
                 {
-                    detections.extend(fallback.engine().evaluate_identified(event));
+                    detections.extend(fallback.engine().evaluate_identified(event).0);
                 }
-                detections
+                (detections, None)
             }
         }
     }
@@ -372,10 +375,14 @@ fn detect_one<E: Event, L: ExtractLogSource<E>>(ctx: &RouteCtx<'_, L>, event: &E
     let classified = ctx.classify(event);
     match ctx.plan.decide(classified.schema.as_deref()) {
         RouteDecision::Drop | RouteDecision::Error => Routed1::Skip,
-        RouteDecision::Evaluate { set, .. } => Routed1::Eval {
-            set,
-            detections: ctx.evaluate(set, &classified, event),
-        },
+        RouteDecision::Evaluate { set, .. } => {
+            let (detections, logsource) = ctx.evaluate(set, &classified, event);
+            Routed1::Eval {
+                set,
+                detections,
+                logsource,
+            }
+        }
     }
 }
 
@@ -1104,12 +1111,17 @@ impl<L> SchemaRouter<L> {
             .enumerate()
             .map(|(index, (routed, event))| match routed {
                 Routed1::Skip => Vec::new(),
-                Routed1::Eval { set, detections } => {
+                Routed1::Eval {
+                    set,
+                    detections,
+                    logsource,
+                } => {
                     let mapped = MappedEvent::new(*event, &field_maps[set]);
                     correlation.correlate_identified_detections_for_tenant(
                         &mapped,
                         detections,
                         tenant_at(tenants, index),
+                        logsource.as_ref(),
                     )
                 }
             })
@@ -1137,7 +1149,7 @@ impl<L> SchemaRouter<L> {
         let classified = ctx.classify(event);
         let decision = self.plan.decide(classified.schema.as_deref());
         let detections = match decision {
-            RouteDecision::Evaluate { set, .. } => ctx.evaluate(set, &classified, event),
+            RouteDecision::Evaluate { set, .. } => ctx.evaluate(set, &classified, event).0,
             RouteDecision::Drop | RouteDecision::Error => Vec::new(),
         };
         let schema = classified.schema;
@@ -1153,10 +1165,18 @@ impl<L> SchemaRouter<L> {
                 outcome: RouteOutcome::Errored,
             },
             RouteDecision::Evaluate { set, unknown } => {
+                let logsource = ctx
+                    .extractor
+                    .map(|ex| resolve_event_logsource(ex, classified.implied, event));
                 let results = match &mut self.correlation {
                     Some(ce) => {
                         let mapped = MappedEvent::new(event, &self.field_maps[set]);
-                        ce.correlate_identified_detections_for_tenant(&mapped, detections, tenant)
+                        ce.correlate_identified_detections_for_tenant(
+                            &mapped,
+                            detections,
+                            tenant,
+                            logsource.as_ref(),
+                        )
                     }
                     None => detections
                         .into_iter()
@@ -1778,5 +1798,60 @@ correlation:
         assert_eq!(router.absence_pending(), 0);
         assert_eq!(router.finalize().len(), 0);
         assert_eq!(router.take_absence_counters().fired, 1);
+    }
+
+    #[test]
+    fn a_routed_event_without_a_match_advances_a_schema_source_clock() {
+        let rules = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+        let collection = parse_sigma_yaml(rules).unwrap();
+        let mut router = SchemaRouter::build(
+            &collection,
+            SchemaClassifier::builtin(),
+            plan(&[]),
+            vec![vec![]],
+            CorrelationConfig::default(),
+            false,
+            MatchDetailLevel::Off,
+            Some(LogSourceExtractor::new()),
+            false,
+        )
+        .unwrap();
+        let event = json!({
+            "product": "beta",
+            "Action": "z",
+            "@timestamp": "2025-01-01T00:00:00Z"
+        });
+        let result = router.route(&JsonEvent::borrow(&event));
+        assert_eq!(result.outcome, RouteOutcome::Evaluated);
+        let clocks = router.correlation.as_ref().unwrap().source_clocks(None);
+        assert_eq!(clocks.len(), 1);
+        assert_eq!(clocks[0].0.to_string(), "beta//");
+        assert_eq!(clocks[0].1, 1735689600);
     }
 }

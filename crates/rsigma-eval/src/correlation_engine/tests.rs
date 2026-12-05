@@ -7851,7 +7851,7 @@ detection:
 
     let event = json!({"CommandLine": "whoami", "@timestamp": "2025-01-01T00:00:00Z"});
     let event = JsonEvent::borrow(&event);
-    let (results, identities) = split_identified(engine.engine().evaluate_identified(&event));
+    let (results, identities) = split_identified(engine.engine().evaluate_identified(&event).0);
     let found = engine.find_rule_identity(&results[0]);
 
     let expected = SourceKey::of(&engine.engine().rules()[0].logsource);
@@ -8051,4 +8051,45 @@ rsigma.absence_max_lag: nonsense
     let collection = parse_sigma_yaml(&yaml).unwrap();
     let mut engine = CorrelationEngine::new(CorrelationConfig::default());
     assert!(engine.add_collection(&collection).is_err());
+}
+
+#[test]
+fn an_event_matching_no_rule_advances_a_compatible_source_clock() {
+    let correlation = r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+    let yaml = format!("{}{correlation}", source_clock_rules());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let compatible = json!({"product": "beta", "Action": "z"});
+    engine.process_event_at(&JsonEvent::borrow(&compatible), 100);
+    assert_eq!(engine.source_clocks(None)[0].1, 100);
+
+    let incompatible = json!({"product": "gamma", "Action": "z"});
+    engine.process_event_at(&JsonEvent::borrow(&incompatible), 200);
+    assert_eq!(
+        engine.source_clocks(None)[0].1,
+        100,
+        "an incompatible extracted logsource must not advance the source"
+    );
+}
+
+#[test]
+fn without_an_extractor_only_matches_advance_source_clocks() {
+    let mut engine = source_clock_engine("10m");
+    let unmatched = json!({"product": "beta", "Action": "z"});
+    engine.process_event_at(&JsonEvent::borrow(&unmatched), 100);
+    assert!(engine.source_clocks(None).is_empty());
 }
