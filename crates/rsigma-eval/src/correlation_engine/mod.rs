@@ -13,6 +13,7 @@
 //! 4. Correlation results can chain into higher-level correlations
 
 mod introspect;
+mod maintenance;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -20,6 +21,7 @@ mod types;
 pub use introspect::{
     AbsenceGroupInfo, CorrelationInfo, CorrelationStateSnapshot, GroupKeyPart, GroupStateInfo,
 };
+pub use maintenance::*;
 pub use types::*;
 
 use std::borrow::Cow;
@@ -242,6 +244,10 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     retention_dirty: bool,
     /// Absence outcome counters, drained by `take_absence_counters`.
     absence_counters: AbsenceCounters,
+    /// Correlation outcome counters, drained by `take_correlation_counters`.
+    correlation_counters: CorrelationCounters,
+    /// Loaded maintenance windows, static and API.
+    maintenance: Vec<MaintenanceWindow>,
     /// Event time of the last absence cap warning, and the refusals and
     /// evictions since then.
     absence_cap_warned_at: Option<i64>,
@@ -332,6 +338,8 @@ impl<L> CorrelationEngine<L> {
             retention: Vec::new(),
             retention_dirty: true,
             absence_counters: AbsenceCounters::default(),
+            correlation_counters: CorrelationCounters::default(),
+            maintenance: Vec::new(),
             absence_cap_warned_at: None,
             absence_cap_warn_pending: 0,
             absence_compiled: false,
@@ -1932,6 +1940,24 @@ impl<L> CorrelationEngine<L> {
             return None;
         }
 
+        if emission.absence.is_none() {
+            let identity = self.maintenance_identity(corr_idx);
+            let group = key.group_key.to_pairs(&corr.group_by);
+            if self
+                .maintenance_occurrence(
+                    key.tenant.as_ref(),
+                    &identity,
+                    &group,
+                    emission.alert_ts,
+                    emission.alert_ts,
+                )
+                .is_some()
+            {
+                self.correlation_counters.maintenance_suppressed += 1;
+                return None;
+            }
+        }
+
         let reported = match emission.report {
             ReportRange::Window => self.reported_events(key, event_mode, max_events),
             ReportRange::Between(lo, hi) => {
@@ -2834,12 +2860,34 @@ impl<L> CorrelationEngine<L> {
         obligation: &Obligation,
         out: &mut Vec<(EvaluationResult, usize)>,
     ) {
-        self.absence_counters.fired += 1;
-
         let absence = self
             .correlations
             .get(key.corr_idx)
             .and_then(|correlation| correlation.absence.as_ref());
+        let identity = self.maintenance_identity(key.corr_idx);
+        let group = key
+            .group_key
+            .to_pairs(&self.correlations[key.corr_idx].group_by);
+        if self
+            .maintenance_occurrence(
+                key.tenant.as_ref(),
+                &identity,
+                &group,
+                obligation.cancel_lo,
+                obligation.deadline,
+            )
+            .is_some()
+        {
+            self.absence_counters.maintenance_dropped += 1;
+            if let Some(state) = self.state.get_mut(key)
+                && let WindowState::Absence { obligations, .. } = state
+            {
+                obligations.retain(|pending| pending.key != obligation.key);
+            }
+            self.refresh_absence_index(key);
+            return;
+        }
+        self.absence_counters.fired += 1;
         let missing = absence
             .map(|absence| absence.negated.clone())
             .unwrap_or_default();
@@ -2997,7 +3045,38 @@ impl<L> CorrelationEngine<L> {
             }
         }
 
-        if let Some(deadman) = deadman {
+        if let Some(mut deadman) = deadman {
+            let identity = self.maintenance_identity(corr_idx);
+            let group = key
+                .group_key
+                .to_pairs(&self.correlations[corr_idx].group_by);
+            let timespan = self.correlations[corr_idx].timespan_secs as i64;
+            if let Some((_, end)) = self.maintenance_occurrence(
+                tenant,
+                &identity,
+                &group,
+                deadman.last_heartbeat,
+                deadman.deadline,
+            ) {
+                let extended = deadman.deadline.max(end.saturating_add(timespan));
+                if extended != deadman.deadline {
+                    self.absence_counters.maintenance_extended += 1;
+                    if let Some(state) = self.state.get_mut(key)
+                        && let WindowState::Absence {
+                            deadman: Some(armed),
+                            ..
+                        } = state
+                    {
+                        armed.deadline = extended;
+                    }
+                    self.refresh_absence_index(key);
+                    let fire_at = extended.saturating_add(grace as i64);
+                    if !self.gates_released(corr_idx, tenant, fire_at, fire_at, before) {
+                        return true;
+                    }
+                    deadman.deadline = extended;
+                }
+            }
             self.absence_counters.fired += 1;
             let missing = self
                 .correlations
@@ -4382,6 +4461,91 @@ impl<L> CorrelationEngine<L> {
     /// Drain the absence outcome counters.
     pub fn take_absence_counters(&mut self) -> AbsenceCounters {
         std::mem::take(&mut self.absence_counters)
+    }
+
+    /// Drain the correlation outcome counters.
+    pub fn take_correlation_counters(&mut self) -> CorrelationCounters {
+        std::mem::take(&mut self.correlation_counters)
+    }
+
+    /// Replace every window of `origin` with `windows`. Invalid windows are
+    /// rejected with a warning, so a caller that needs the error uses
+    /// [`Self::add_maintenance_window`] instead.
+    pub fn set_maintenance_windows(
+        &mut self,
+        origin: MaintenanceOrigin,
+        windows: Vec<MaintenanceWindow>,
+    ) {
+        self.maintenance.retain(|window| window.origin != origin);
+        for window in windows {
+            if let Err(error) = window.validate() {
+                log::warn!(
+                    "Ignoring invalid maintenance window '{}': {error}",
+                    window.id
+                );
+                continue;
+            }
+            self.maintenance.push(window);
+        }
+    }
+
+    /// Add one maintenance window after validating it.
+    pub fn add_maintenance_window(
+        &mut self,
+        window: MaintenanceWindow,
+    ) -> std::result::Result<(), MaintenanceError> {
+        window.validate()?;
+        if self
+            .maintenance
+            .iter()
+            .any(|existing| existing.id == window.id)
+        {
+            return Err(MaintenanceError::DuplicateId(window.id));
+        }
+        self.maintenance.push(window);
+        Ok(())
+    }
+
+    /// Remove the window with `id`, returning whether it existed.
+    pub fn remove_maintenance_window(&mut self, id: &str) -> bool {
+        let before = self.maintenance.len();
+        self.maintenance.retain(|window| window.id != id);
+        self.maintenance.len() != before
+    }
+
+    /// Every loaded maintenance window.
+    pub fn maintenance_windows(&self) -> Vec<MaintenanceWindow> {
+        self.maintenance.clone()
+    }
+
+    /// The latest occurrence of a matching window that overlaps `[lo, hi]`.
+    fn maintenance_occurrence(
+        &self,
+        tenant: Option<&TenantId>,
+        identity: &[&str],
+        group: &[(String, String)],
+        lo: i64,
+        hi: i64,
+    ) -> Option<(i64, i64)> {
+        self.maintenance
+            .iter()
+            .filter(|window| window.matches(tenant, identity, group))
+            .filter_map(|window| window.overlap(lo, hi))
+            .max_by_key(|(_, end)| *end)
+    }
+
+    /// The correlation's id, name, and title for maintenance matching.
+    fn maintenance_identity(&self, corr_idx: usize) -> Vec<&str> {
+        let correlation = &self.correlations[corr_idx];
+        let mut identity = Vec::with_capacity(3);
+        if let Some(id) = correlation.id.as_deref() {
+            identity.push(id);
+        }
+        if let Some(name) = correlation.name.as_deref() {
+            identity.push(name);
+        }
+        identity.push(correlation.title.as_str());
+        identity
     }
 
     /// Set the cap on absence groups with pending deadlines.

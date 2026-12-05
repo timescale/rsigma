@@ -409,6 +409,23 @@ pub struct AbsenceCounters {
     pub retracted: u64,
     /// Obligations restored after a parent's chained child retracted.
     pub restored: u64,
+    /// Obligations dropped because a maintenance window overlapped them.
+    pub maintenance_dropped: u64,
+    /// Deadmen re-armed past a maintenance window.
+    pub maintenance_extended: u64,
+}
+
+/// Counters for every correlation outcome, drained by
+/// [`crate::CorrelationEngine::take_correlation_counters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorrelationCounters {
+    /// Alerts suppressed by a matching maintenance window.
+    pub maintenance_suppressed: u64,
+    /// Events applied at once because they were behind the reorder
+    /// watermark.
+    pub reorder_late: u64,
+    /// Held events released early because the reorder cap was reached.
+    pub reorder_forced: u64,
 }
 
 /// Outcome of importing a snapshot.

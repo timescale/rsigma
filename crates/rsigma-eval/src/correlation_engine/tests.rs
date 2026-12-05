@@ -8771,3 +8771,278 @@ rsigma.absence_retract: 1h
         "an expired cancellation is not restored"
     );
 }
+
+// =========================================================================
+// Maintenance windows
+// =========================================================================
+
+fn maintenance_window(
+    id: &str,
+    rules: &[&str],
+    starts_at: i64,
+    ends_at: i64,
+    origin: MaintenanceOrigin,
+) -> MaintenanceWindow {
+    MaintenanceWindow {
+        id: id.to_string(),
+        tenant: None,
+        rules: rules.iter().map(|rule| rule.to_string()).collect(),
+        group: Vec::new(),
+        starts_at: Some(starts_at),
+        ends_at: Some(ends_at),
+        comment: None,
+        created_by: None,
+        origin,
+    }
+}
+
+#[test]
+fn a_maintenance_window_drops_an_overlapping_obligation() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+    assert_eq!(engine.take_absence_counters().maintenance_dropped, 1);
+}
+
+#[test]
+fn a_maintenance_window_re_arms_a_deadman_past_its_end() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Stopped"],
+            50,
+            200,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    let results = tick(&mut engine, "alpha", 111);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Stopped"));
+    let armed = deadman(&engine, "Stopped", "alice").expect("re-armed");
+    assert_eq!(armed.deadline, 260);
+    assert_eq!(engine.take_absence_counters().maintenance_extended, 1);
+
+    let results = tick(&mut engine, "alpha", 261);
+    assert!(results.iter().any(|r| r.header.rule_title == "Stopped"));
+}
+
+#[test]
+fn a_maintenance_window_suppresses_another_correlation_type_without_reset() {
+    let yaml = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Many
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 2
+rsigma.action: reset
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Many"],
+            100,
+            115,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+
+    for ts in [100, 110] {
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), ts);
+    }
+    match parent_state(&engine, "Many", "alice") {
+        Some(WindowState::EventCount { timestamps }) => assert_eq!(timestamps.len(), 2),
+        other => panic!("unexpected state: {other:?}"),
+    }
+    assert_eq!(engine.take_correlation_counters().maintenance_suppressed, 1);
+
+    let a = json!({"Action": "a", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&a), 120);
+    assert!(results.iter().any(|r| r.header.rule_title == "Many"));
+}
+
+#[test]
+fn a_window_added_after_an_obligation_opened_still_applies() {
+    let mut engine = backlog_engine("0s");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+}
+
+#[test]
+fn a_tenant_window_only_applies_to_that_tenant() {
+    let mut engine = backlog_engine("0s");
+    let tenant = TenantId::new("acme").unwrap();
+    let mut window = maintenance_window("w", &["Missing"], 50, 170, MaintenanceOrigin::Api);
+    window.tenant = Some(tenant.clone());
+    engine.add_maintenance_window(window).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&a), 100, Some(&tenant));
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    engine.advance_clock(Some(&tenant), 161);
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert_eq!(engine.take_absence_counters().maintenance_dropped, 1);
+}
+
+#[test]
+fn windows_match_by_id_name_and_title() {
+    for (label, matcher) in [
+        ("Missing", "Missing"),
+        ("missing-id", "missing-id"),
+        ("missing-name", "missing-name"),
+    ] {
+        let yaml = format!(
+            r#"{}
+---
+title: Missing
+id: missing-id
+name: missing-name
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+"#,
+            source_clock_rules()
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        let mut engine = CorrelationEngine::with_logsource_extractor(
+            CorrelationConfig::default(),
+            crate::LogSourceExtractor::new(),
+        );
+        engine.add_collection(&collection).unwrap();
+        engine
+            .add_maintenance_window(maintenance_window(
+                "w",
+                &[matcher],
+                50,
+                170,
+                MaintenanceOrigin::Static,
+            ))
+            .unwrap();
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), 100);
+        let results = tick(&mut engine, "alpha", 161);
+        assert!(
+            !results.iter().any(|r| r.header.rule_title == label),
+            "window naming {matcher} must match"
+        );
+    }
+}
+
+#[test]
+fn replacing_static_windows_keeps_api_windows() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "api",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    engine.set_maintenance_windows(
+        MaintenanceOrigin::Static,
+        vec![maintenance_window(
+            "static",
+            &["Missing"],
+            0,
+            10,
+            MaintenanceOrigin::Static,
+        )],
+    );
+    let ids: Vec<_> = engine
+        .maintenance_windows()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    assert!(ids.contains(&"api".to_string()));
+    assert!(ids.contains(&"static".to_string()));
+
+    assert!(engine.remove_maintenance_window("api"));
+    assert_eq!(engine.maintenance_windows().len(), 1);
+}
+
+#[test]
+fn a_removed_window_no_longer_applies() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    engine.remove_maintenance_window("w");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+}
