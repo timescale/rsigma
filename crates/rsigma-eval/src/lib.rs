@@ -128,7 +128,7 @@ pub use compiler::{
 };
 pub use correlation::{
     CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,
-    GroupByField, GroupKey, Obligation, WindowState,
+    FiredRecord, GroupByField, GroupKey, Obligation, WindowState,
 };
 pub use correlation_engine::{
     AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode,
@@ -165,8 +165,9 @@ pub use pipeline::{
     transform_rule, validate_source_refs,
 };
 pub use result::{
-    AbsenceDetail, CorrelationBody, DetectionBody, Evaluation, EvaluationResult, EventSource,
-    FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
+    AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, Evaluation, EvaluationResult,
+    EventSource, FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody,
+    RuleHeader,
 };
 pub use router::{RouteOutcome, RouteResult, SchemaPruning, SchemaRouter};
 pub use rule_draft::{

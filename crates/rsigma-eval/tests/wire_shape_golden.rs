@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rsigma_eval::{
-    AbsenceDetail, CorrelationBody, DetectionBody, EvaluationResult, EventRef, EventSource,
-    FieldMatch, MatcherKind, ResultBody, RuleHeader,
+    AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, EvaluationResult, EventRef,
+    EventSource, FieldMatch, MatcherKind, ResultBody, RuleHeader,
 };
 use rsigma_parser::{CorrelationType, Level};
 
@@ -420,6 +420,7 @@ fn absence_golden_ndjson_line() {
                 missing: vec!["mfa_success".to_string()],
                 window_start: 1_735_689_600,
                 deadline: 1_735_689_900,
+                status: None,
             }),
         }),
         enrichment_status: Default::default(),
@@ -431,5 +432,44 @@ fn absence_golden_ndjson_line() {
     assert_eq!(
         actual, expected,
         "Absence wire shape drift. If this change is intentional, update this golden and the CHANGELOG."
+    );
+}
+
+/// A retraction carries the absence status and zero aggregate, with the late
+/// event as its only evidence.
+#[test]
+fn absence_retracted_golden_ndjson_line() {
+    let result = EvaluationResult {
+        header: header("Login without MFA"),
+        body: ResultBody::Correlation(CorrelationBody {
+            correlation_type: CorrelationType::TemporalOrdered,
+            group_key: vec![("user.name".to_string(), "alice".to_string())],
+            aggregated_value: 0.0,
+            timespan_secs: 300,
+            events: None,
+            event_refs: Some(vec![EventRef {
+                timestamp: 1_735_689_650,
+                id: None,
+            }]),
+            event_sources: Some(vec![EventSource {
+                rule: Some("mfa_success".to_string()),
+                via: None,
+            }]),
+            absence: Some(AbsenceDetail {
+                missing: vec!["mfa_success".to_string()],
+                window_start: 1_735_689_600,
+                deadline: 1_735_689_900,
+                status: Some(AbsenceStatus::Retracted),
+            }),
+        }),
+        enrichment_status: Default::default(),
+        identity_digest: None,
+    };
+
+    let actual = serde_json::to_string(&result).unwrap();
+    let expected = r#"{"rule_title":"Login without MFA","rule_id":"Login without MFA-id","level":"high","tags":["attack.execution","attack.t1059.001"],"correlation_type":"temporal_ordered","group_key":[["user.name","alice"]],"aggregated_value":0.0,"timespan_secs":300,"event_refs":[{"timestamp":1735689650}],"event_sources":[{"rule":"mfa_success"}],"absence":{"missing":["mfa_success"],"window_start":1735689600,"deadline":1735689900,"status":"retracted"}}"#;
+    assert_eq!(
+        actual, expected,
+        "Retracted absence wire shape drift. If this change is intentional, update this golden."
     );
 }

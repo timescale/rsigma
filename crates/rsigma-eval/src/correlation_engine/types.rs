@@ -228,6 +228,14 @@ pub struct CorrelationConfig {
     /// Can be overridden per-correlation via `rsigma.absence_max_lag`.
     /// Default: 0, which keeps today's behavior.
     pub absence_max_lag: u64,
+
+    /// Default retraction horizon, in seconds, for absence correlations. A
+    /// fired absence alert can be retracted by a late negated hit for this
+    /// long after its deadline.
+    ///
+    /// Can be overridden per-correlation via `rsigma.absence_retract`.
+    /// Default: `None`, which keeps today's behavior.
+    pub absence_retract: Option<u64>,
 }
 
 impl CorrelationConfig {
@@ -282,6 +290,7 @@ impl Default for CorrelationConfig {
             require_tenant: false,
             max_future_skew: DEFAULT_MAX_FUTURE_SKEW_SECS,
             absence_max_lag: 0,
+            absence_retract: None,
         }
     }
 }
@@ -396,6 +405,8 @@ pub struct AbsenceCounters {
     pub late_negatives: u64,
     /// Overdue obligations held for their sources to catch up.
     pub held: u64,
+    /// Retractions emitted for late negated hits and heartbeats.
+    pub retracted: u64,
 }
 
 /// Outcome of importing a snapshot.

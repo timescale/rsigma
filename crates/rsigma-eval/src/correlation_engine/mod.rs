@@ -34,10 +34,10 @@ use rsigma_parser::{
 };
 
 use crate::correlation::{
-    CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, GroupKey, Obligation, RefEntry,
-    Retained, SourceSetId, WindowDecision, WindowState, apply_window_open, bucket_start,
-    compile_correlation_with, obligation_for, satisfying_set_ordered, satisfying_set_unordered,
-    sliding_cutoff,
+    CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, FiredRecord, GroupKey, Obligation,
+    RefEntry, Retained, SourceSetId, WindowDecision, WindowState, apply_window_open, bucket_start,
+    compile_correlation_with, extract_event_id, obligation_for, satisfying_set_ordered,
+    satisfying_set_unordered, sliding_cutoff,
 };
 use crate::engine::{Engine, IdentifiedEvaluation};
 use crate::error::{EvalError, Result};
@@ -45,7 +45,8 @@ use crate::event::{Event, EventValue};
 use crate::logsource::{ExtractLogSource, LogSourceExtractor};
 use crate::pipeline::{Pipeline, apply_pipelines, apply_pipelines_to_correlation};
 use crate::result::{
-    AbsenceDetail, CorrelationBody, EvaluationResult, EventSource, ResultBody, RuleHeader,
+    AbsenceDetail, AbsenceStatus, CorrelationBody, EvaluationResult, EventSource, ResultBody,
+    RuleHeader,
 };
 use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 use crate::source_key::{LogSourceKey, SourceKey};
@@ -566,7 +567,11 @@ impl<L> CorrelationEngine<L> {
         // correlation rule (e.g. rsigma.timestamp_field).
         self.apply_custom_attributes(&effective.custom_attributes);
 
-        let compiled = compile_correlation_with(effective, self.config.absence_max_lag)?;
+        let compiled = compile_correlation_with(
+            effective,
+            self.config.absence_max_lag,
+            self.config.absence_retract,
+        )?;
         let idx = self.correlations.len();
 
         // Index by each referenced rule ID/name
@@ -1178,6 +1183,7 @@ impl<L> CorrelationEngine<L> {
                 .is_none_or(|&clock| timestamp_secs > clock);
             if moved {
                 self.clocks.insert(tenant_key.clone(), timestamp_secs);
+                self.expire_fired_records(&tenant_key, timestamp_secs);
             }
             let mut changed_sources = HashSet::new();
             if self.track_source_clocks {
@@ -1230,18 +1236,50 @@ impl<L> CorrelationEngine<L> {
 
         // Chain — parent firings go into a separate vec so we do not
         // alias `correlations` as both the input slice and the output.
+        // Retractions never feed parents, so they are split out first.
         let mut chained = Vec::new();
         let mut chained_indices = Vec::new();
-        self.chain_correlations(
-            &correlations,
-            &fired_indices,
-            fired_retained,
-            timestamp_secs,
-            &mut chained,
-            &mut chained_indices,
-        );
-        correlations.extend(chained);
-        fired_indices.extend(chained_indices);
+        let mut retractions = Vec::new();
+        let mut direct = Vec::new();
+        let has_retraction = correlations.iter().any(is_status_result);
+        if has_retraction {
+            let mut chain_results = Vec::new();
+            let mut chain_indices = Vec::new();
+            let mut chain_retained = Vec::new();
+            for ((result, idx), retained) in correlations
+                .into_iter()
+                .zip(fired_indices)
+                .zip(fired_retained)
+            {
+                if is_status_result(&result) {
+                    retractions.push((result, idx));
+                } else {
+                    chain_results.push(result.clone());
+                    chain_indices.push(idx);
+                    chain_retained.push(retained);
+                    direct.push((result, idx));
+                }
+            }
+            self.chain_correlations(
+                &chain_results,
+                &chain_indices,
+                chain_retained,
+                timestamp_secs,
+                &mut chained,
+                &mut chained_indices,
+            );
+        } else {
+            self.chain_correlations(
+                &correlations,
+                &fired_indices,
+                fired_retained,
+                timestamp_secs,
+                &mut chained,
+                &mut chained_indices,
+            );
+            direct.extend(correlations.into_iter().zip(fired_indices));
+        }
+        direct.extend(chained.into_iter().zip(chained_indices));
 
         // Step 3: fire deadlines that became due while applying this event,
         // such as an obligation opened by a late positive hit that is already
@@ -1258,9 +1296,8 @@ impl<L> CorrelationEngine<L> {
         // correlations that reference them.
         let mut out = self.filter_detections(all_detections, identities);
         out.extend(self.visible_correlations(pre));
-        out.extend(
-            self.visible_correlations(correlations.into_iter().zip(fired_indices).collect()),
-        );
+        out.extend(self.visible_correlations(direct));
+        out.extend(self.visible_correlations(retractions));
         out.extend(self.visible_correlations(post));
         out
     }
@@ -1563,9 +1600,9 @@ impl<L> CorrelationEngine<L> {
             let retained = self.update_correlation(
                 corr_idx, event, ts, tenant, &rule_id, &rule_name, event_seq, out,
             );
-            if out.len() > before {
+            for _ in before..out.len() {
                 fired_indices.push(corr_idx);
-                fired_retained.push(retained);
+                fired_retained.push(retained.clone());
             }
         }
     }
@@ -1693,7 +1730,12 @@ impl<L> CorrelationEngine<L> {
         // An absence correlation tracks positive hits, negated hits, and
         // deadlines instead of a threshold window, so it takes its own path.
         if self.correlations[corr_idx].absence.is_some() {
-            let event_json = (self.retention[corr_idx].mode != CorrelationEventMode::None)
+            let retracts = self.correlations[corr_idx]
+                .absence
+                .as_ref()
+                .is_some_and(|absence| absence.retract_secs.is_some());
+            let event_json = (self.retention[corr_idx].mode != CorrelationEventMode::None
+                || retracts)
                 .then(|| event.to_json());
             return self.apply_absence_hit(
                 corr_idx,
@@ -1934,6 +1976,83 @@ impl<L> CorrelationEngine<L> {
         })
     }
 
+    /// Build a retraction result for a fired absence alert a late hit
+    /// withdraws. It bypasses suppression, does not update `last_alert`, and
+    /// never chains; the late event is its only evidence.
+    fn emit_retraction(
+        &self,
+        key: &StateKey,
+        record: &FiredRecord,
+        late_ts: i64,
+        rule_ref: &str,
+        event_json: Option<&serde_json::Value>,
+        event_mode: CorrelationEventMode,
+    ) -> EvaluationResult {
+        let corr = &self.correlations[key.corr_idx];
+        let missing = corr
+            .absence
+            .as_ref()
+            .map(|absence| absence.negated.clone())
+            .unwrap_or_default();
+        let (events, event_refs, event_sources) = match event_mode {
+            CorrelationEventMode::Full => match event_json {
+                Some(json) => (
+                    Some(vec![json.clone()]),
+                    None,
+                    Some(vec![EventSource {
+                        rule: Some(rule_ref.to_string()),
+                        via: None,
+                    }]),
+                ),
+                None => Default::default(),
+            },
+            CorrelationEventMode::Refs => {
+                let id = event_json.and_then(extract_event_id);
+                (
+                    None,
+                    Some(vec![EventRef {
+                        timestamp: late_ts,
+                        id,
+                    }]),
+                    Some(vec![EventSource {
+                        rule: Some(rule_ref.to_string()),
+                        via: None,
+                    }]),
+                )
+            }
+            CorrelationEventMode::None => Default::default(),
+        };
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: corr.title.clone(),
+                rule_id: corr.id.clone(),
+                tenant_id: key.tenant.clone(),
+                level: corr.level,
+                tags: corr.tags.clone(),
+                custom_attributes: corr.custom_attributes.clone(),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: corr.correlation_type,
+                group_key: key.group_key.to_pairs(&corr.group_by),
+                aggregated_value: 0.0,
+                timespan_secs: corr.timespan_secs,
+                events,
+                event_refs,
+                event_sources,
+                absence: Some(AbsenceDetail {
+                    missing,
+                    window_start: record.window_start,
+                    deadline: record.deadline,
+                    status: Some(AbsenceStatus::Retracted),
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
     /// Apply one hit to an absence correlation.
     ///
     /// Positive hits open obligations, negated hits cancel them or arm a
@@ -1952,7 +2071,7 @@ impl<L> CorrelationEngine<L> {
         event_json: Option<serde_json::Value>,
         retained: Option<&Retained>,
         via: Option<&Arc<str>>,
-        _out: &mut Vec<EvaluationResult>,
+        out: &mut Vec<EvaluationResult>,
     ) -> Option<Retained> {
         let absence = self.correlations[corr_idx].absence.clone()?;
         let timespan = self.correlations[corr_idx].timespan_secs;
@@ -2006,6 +2125,25 @@ impl<L> CorrelationEngine<L> {
 
         if is_negated {
             if absence.kind == AbsenceKind::Deadman {
+                let event_mode = self.correlations[corr_idx]
+                    .event_mode
+                    .unwrap_or(self.config.correlation_event_mode);
+                let retracted = match self.state.get_mut(&state_key) {
+                    Some(state) => state.retract_fired(ts, true),
+                    None => Vec::new(),
+                };
+                for record in retracted {
+                    let result = self.emit_retraction(
+                        &state_key,
+                        &record,
+                        ts,
+                        rule_ref,
+                        event_json.as_ref(),
+                        event_mode,
+                    );
+                    out.push(result);
+                    self.absence_counters.retracted += 1;
+                }
                 // Until the tenant clock exists, a heartbeat is compared with
                 // the event's own timestamp, so it is never late.
                 let max_lag = self.absence_max_lag(corr_idx) as i64;
@@ -2071,14 +2209,37 @@ impl<L> CorrelationEngine<L> {
                     None => 0,
                 };
                 self.absence_counters.cancelled += cancelled as u64;
-                let late = match self.state.get(&state_key) {
-                    Some(state) => state
-                        .last_fired()
-                        .is_some_and(|(lo, hi)| ts >= lo && ts <= hi),
-                    None => false,
+                let event_mode = self.correlations[corr_idx]
+                    .event_mode
+                    .unwrap_or(self.config.correlation_event_mode);
+                let retracted = match self.state.get_mut(&state_key) {
+                    Some(state) => state.retract_fired(ts, false),
+                    None => Vec::new(),
                 };
-                if late {
-                    self.absence_counters.late_negatives += 1;
+                if !retracted.is_empty() {
+                    self.absence_counters.late_negatives += retracted.len() as u64;
+                } else {
+                    let late = match self.state.get(&state_key) {
+                        Some(state) => state
+                            .last_fired()
+                            .is_some_and(|(lo, hi)| ts >= lo && ts <= hi),
+                        None => false,
+                    };
+                    if late {
+                        self.absence_counters.late_negatives += 1;
+                    }
+                }
+                for record in retracted {
+                    let result = self.emit_retraction(
+                        &state_key,
+                        &record,
+                        ts,
+                        rule_ref,
+                        event_json.as_ref(),
+                        event_mode,
+                    );
+                    out.push(result);
+                    self.absence_counters.retracted += 1;
                 }
             }
             self.refresh_absence_index(&state_key);
@@ -2526,6 +2687,61 @@ impl<L> CorrelationEngine<L> {
         }
     }
 
+    /// Drop fired records whose retraction horizon has passed the tenant
+    /// clock, and groups left with nothing.
+    fn expire_fired_records(&mut self, tenant: &Option<TenantId>, now: i64) {
+        let keys: Vec<StateKey> = self
+            .state
+            .iter()
+            .filter(|(key, state)| {
+                &key.tenant == tenant && matches!(state, WindowState::Absence { .. })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            let Some(absence) = self
+                .correlations
+                .get(key.corr_idx)
+                .and_then(|correlation| correlation.absence.as_ref())
+            else {
+                continue;
+            };
+            let Some(horizon) = absence.retract_secs else {
+                continue;
+            };
+            let cutoff = now
+                .saturating_sub(absence.grace_secs as i64)
+                .saturating_sub(horizon as i64);
+            let mut empty = false;
+            if let Some(state) = self.state.get_mut(&key) {
+                state.expire_fired(cutoff);
+                empty = state.is_empty();
+            }
+            if empty {
+                self.remove_state_entry(&key);
+            }
+        }
+    }
+
+    /// Record a fired absence alert when the correlation has retraction on.
+    fn record_fired_alert(&mut self, key: &StateKey, record: FiredRecord) {
+        let retracts = self
+            .correlations
+            .get(key.corr_idx)
+            .and_then(|correlation| correlation.absence.as_ref())
+            .is_some_and(|absence| absence.retract_secs.is_some());
+        if !retracts {
+            return;
+        }
+        let cap = self.correlations[key.corr_idx]
+            .max_group_entries
+            .or(self.config.max_group_entries)
+            .unwrap_or(DEFAULT_ABSENCE_GROUP_ENTRIES);
+        if let Some(state) = self.state.get_mut(key) {
+            state.record_fired(record, cap);
+        }
+    }
+
     /// Fire one due obligation and chain its result into parent correlations.
     fn fire_obligation(
         &mut self,
@@ -2561,6 +2777,7 @@ impl<L> CorrelationEngine<L> {
             missing,
             window_start,
             deadline: obligation.deadline,
+            status: None,
         };
         let emission = Emission {
             agg_value: obligation.positives as f64,
@@ -2569,7 +2786,35 @@ impl<L> CorrelationEngine<L> {
             absence: Some(detail),
         };
 
+        let hits = match self.state.get(key) {
+            Some(WindowState::Absence { positive_hits, .. }) => {
+                let mut hits: Vec<i64> = positive_hits
+                    .values()
+                    .flatten()
+                    .copied()
+                    .filter(|ts| *ts >= obligation.s_min && *ts <= obligation.s_max)
+                    .collect();
+                hits.sort_unstable();
+                hits
+            }
+            _ => Vec::new(),
+        };
         let fired = self.emit_fired(key, emission);
+        if fired.is_some() {
+            self.record_fired_alert(
+                key,
+                FiredRecord {
+                    key: obligation.key,
+                    s_min: obligation.s_min,
+                    s_max: obligation.s_max,
+                    window_start,
+                    cancel_lo: obligation.cancel_lo,
+                    deadline: obligation.deadline,
+                    deadman: false,
+                    hits,
+                },
+            );
+        }
         if let Some(state) = self.state.get_mut(key)
             && let WindowState::Absence {
                 obligations,
@@ -2683,9 +2928,25 @@ impl<L> CorrelationEngine<L> {
                     missing,
                     window_start: deadman.last_heartbeat,
                     deadline: deadman.deadline,
+                    status: None,
                 }),
             };
             let fired = self.emit_fired(key, emission);
+            if fired.is_some() {
+                self.record_fired_alert(
+                    key,
+                    FiredRecord {
+                        key: deadman.last_heartbeat,
+                        s_min: deadman.last_heartbeat,
+                        s_max: deadman.last_heartbeat,
+                        window_start: deadman.last_heartbeat,
+                        cancel_lo: deadman.last_heartbeat,
+                        deadline: deadman.deadline,
+                        deadman: true,
+                        hits: vec![deadman.last_heartbeat],
+                    },
+                );
+            }
             if let Some(fired) = fired {
                 let mut chained = Vec::new();
                 let mut chained_indices = Vec::new();
@@ -2700,7 +2961,29 @@ impl<L> CorrelationEngine<L> {
                 out.push((fired.result, fired.corr_idx));
                 out.extend(chained.into_iter().zip(chained_indices));
             }
-            self.drop_absence_group(key);
+            let has_records = self
+                .state
+                .get(key)
+                .and_then(WindowState::fired_records)
+                .is_some_and(|records| !records.is_empty());
+            if has_records {
+                if let Some(state) = self.state.get_mut(key) {
+                    state.clear();
+                }
+                self.index_clear(key);
+                self.event_buffers.remove(key);
+                self.event_ref_buffers.remove(key);
+                let suppress = self
+                    .correlations
+                    .get(key.corr_idx)
+                    .and_then(|correlation| correlation.suppress_secs)
+                    .or(self.config.suppress);
+                if suppress.is_none() {
+                    self.last_alert.remove(key);
+                }
+            } else {
+                self.drop_absence_group(key);
+            }
         }
         true
     }
@@ -4355,6 +4638,16 @@ fn stronger_mode(a: CorrelationEventMode, b: CorrelationEventMode) -> Correlatio
         }
         _ => CorrelationEventMode::None,
     }
+}
+
+/// Whether a correlation result carries an absence status, which marks it as
+/// a resolving result that never feeds parents.
+fn is_status_result(result: &EvaluationResult) -> bool {
+    result
+        .as_correlation()
+        .and_then(|body| body.absence.as_ref())
+        .and_then(|absence| absence.status)
+        .is_some()
 }
 
 /// Whether an extracted event logsource is compatible with a tracked source

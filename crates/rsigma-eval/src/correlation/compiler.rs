@@ -16,7 +16,7 @@ use super::{CompiledAbsence, CompiledCondition, CompiledCorrelation, GroupByFiel
 
 /// Compile a parsed `CorrelationRule` into a `CompiledCorrelation`.
 pub fn compile_correlation(rule: &CorrelationRule) -> Result<CompiledCorrelation> {
-    compile_correlation_with(rule, 0)
+    compile_correlation_with(rule, 0, None)
 }
 
 /// Compile a parsed `CorrelationRule` with the engine's default absence
@@ -24,6 +24,7 @@ pub fn compile_correlation(rule: &CorrelationRule) -> Result<CompiledCorrelation
 pub(crate) fn compile_correlation_with(
     rule: &CorrelationRule,
     default_max_lag_secs: u64,
+    default_retract_secs: Option<u64>,
 ) -> Result<CompiledCorrelation> {
     // Build group-by fields, resolving aliases
     let alias_map: HashMap<&str, &FieldAlias> =
@@ -108,6 +109,25 @@ pub(crate) fn compile_correlation_with(
                     })?,
                 None => default_max_lag_secs,
             };
+            let retract_secs = match rule.custom_attributes.get("rsigma.absence_retract") {
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .and_then(|s| Timespan::parse(s).ok())
+                        .map(|ts| ts.seconds)
+                        .ok_or_else(|| {
+                            let shown = value
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{value:?}"));
+                            EvalError::CorrelationError(format!(
+                                "invalid rsigma.absence_retract '{shown}', expected a duration such as 1h (correlation: {})",
+                                rule.title
+                            ))
+                        })?,
+                ),
+                None => default_retract_secs,
+            };
             Some(CompiledAbsence {
                 kind: shape.kind,
                 positive: shape.positive,
@@ -116,6 +136,7 @@ pub(crate) fn compile_correlation_with(
                 grace_secs,
                 max_lag_secs,
                 negated_sources: None,
+                retract_secs,
             })
         }
         Ok(None) => None,

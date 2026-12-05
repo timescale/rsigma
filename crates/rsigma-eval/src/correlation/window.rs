@@ -45,6 +45,8 @@ pub enum WindowState {
         deadman: Option<Deadman>,
         #[serde(default)]
         last_fired: Option<(i64, i64)>,
+        #[serde(default)]
+        fired: VecDeque<FiredRecord>,
     },
 }
 
@@ -97,6 +99,31 @@ pub struct Deadman {
     pub deadline: i64,
 }
 
+/// One absence alert that has fired and can still be retracted by a late
+/// negated hit.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FiredRecord {
+    /// Deduplication key of the obligation, or the heartbeat time of a deadman.
+    pub key: i64,
+    /// Earliest timestamp in the satisfying positive set.
+    #[serde(default)]
+    pub s_min: i64,
+    /// Latest timestamp in the satisfying positive set.
+    #[serde(default)]
+    pub s_max: i64,
+    /// Start of the interval the alert reported.
+    pub window_start: i64,
+    /// First timestamp at which a negated hit retracts the alert.
+    pub cancel_lo: i64,
+    /// Last second in which a negated hit retracts the alert.
+    pub deadline: i64,
+    /// Whether this record is a deadman alert rather than an obligation.
+    pub deadman: bool,
+    /// Timestamps of the positive hits that contributed to the alert.
+    #[serde(default)]
+    pub hits: Vec<i64>,
+}
+
 impl WindowState {
     /// Create a new empty window state for the given correlation type.
     pub fn new_for(corr_type: CorrelationType) -> Self {
@@ -125,6 +152,7 @@ impl WindowState {
             obligations: VecDeque::new(),
             deadman: None,
             last_fired: None,
+            fired: VecDeque::new(),
         }
     }
 
@@ -184,12 +212,14 @@ impl WindowState {
                 last_negative,
                 obligations,
                 deadman,
+                fired,
                 ..
             } => {
                 positive_hits.is_empty()
                     && last_negative.is_empty()
                     && obligations.is_empty()
                     && deadman.is_none()
+                    && fired.is_empty()
             }
         }
     }
@@ -463,6 +493,63 @@ impl WindowState {
         }
     }
 
+    /// Record a fired absence alert for possible retraction, dropping the
+    /// oldest records past `cap`.
+    pub fn record_fired(&mut self, record: FiredRecord, cap: usize) {
+        if let WindowState::Absence { fired, .. } = self {
+            fired.push_back(record);
+            let cap = cap.max(1);
+            while fired.len() > cap {
+                fired.pop_front();
+            }
+        }
+    }
+
+    /// Remove and return every fired record a hit at `ts` retracts: an
+    /// obligation record whose inclusive interval contains it, or a deadman
+    /// record whose half-open heartbeat interval contains it.
+    pub fn retract_fired(&mut self, ts: i64, deadman: bool) -> Vec<FiredRecord> {
+        let mut retracted = Vec::new();
+        if let WindowState::Absence { fired, .. } = self {
+            let mut index = 0;
+            while index < fired.len() {
+                let matches = match fired.get(index) {
+                    Some(record) if record.deadman == deadman => {
+                        if deadman {
+                            ts > record.window_start && ts <= record.deadline
+                        } else {
+                            ts >= record.cancel_lo && ts <= record.deadline
+                        }
+                    }
+                    _ => false,
+                };
+                if matches {
+                    if let Some(record) = fired.remove(index) {
+                        retracted.push(record);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        retracted
+    }
+
+    /// Drop every fired record whose deadline is before `deadline_cutoff`.
+    pub fn expire_fired(&mut self, deadline_cutoff: i64) {
+        if let WindowState::Absence { fired, .. } = self {
+            fired.retain(|record| record.deadline >= deadline_cutoff);
+        }
+    }
+
+    /// The fired records still eligible for retraction.
+    pub fn fired_records(&self) -> Option<&VecDeque<FiredRecord>> {
+        match self {
+            WindowState::Absence { fired, .. } => Some(fired),
+            _ => None,
+        }
+    }
+
     /// Bring restored state in line with what live processing produces:
     /// drop entries after `drop_after`, clamp entries after `clamp_to` down to
     /// it, and order every deque by timestamp. State from an older release or
@@ -507,6 +594,7 @@ impl WindowState {
                 obligations,
                 deadman,
                 last_fired,
+                fired,
             } => {
                 for hits in positive_hits.values_mut() {
                     bound(hits, clamp_to, drop_after, |t| t, |&t| t);
@@ -541,6 +629,14 @@ impl WindowState {
                 if let Some((lo, hi)) = last_fired {
                     *lo = (*lo).min(clamp_to);
                     *hi = (*hi).min(clamp_to);
+                }
+                fired.retain(|record| record.deadline <= drop_after);
+                for record in fired.iter_mut() {
+                    record.s_min = record.s_min.min(clamp_to);
+                    record.s_max = record.s_max.min(clamp_to);
+                    record.window_start = record.window_start.min(clamp_to);
+                    record.cancel_lo = record.cancel_lo.min(clamp_to);
+                    record.deadline = record.deadline.min(clamp_to);
                 }
             }
         }
@@ -642,12 +738,14 @@ impl WindowState {
                 last_negative,
                 obligations,
                 deadman,
+                fired,
                 ..
             } => {
                 positive_hits.values().map(VecDeque::len).sum::<usize>()
                     + last_negative.len()
                     + obligations.len()
                     + usize::from(deadman.is_some())
+                    + fired.len()
             }
         }
     }

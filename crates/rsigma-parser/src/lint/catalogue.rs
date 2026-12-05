@@ -16,7 +16,7 @@
 //! use rsigma_parser::lint::catalogue::catalogue;
 //!
 //! let entries = catalogue();
-//! assert_eq!(entries.len(), 105);
+//! assert_eq!(entries.len(), 106);
 //! let invalid_status = entries.iter().find(|e| e.name == "invalid_status").unwrap();
 //! assert!(invalid_status.fix.is_some()); // has a safe auto-fix
 //! ```
@@ -135,6 +135,7 @@ lint_catalogue! {
     InvalidAbsenceGrace => (Severity::Error, NONE, "'rsigma.absence_grace' is not a valid duration."),
     AbsenceGraceWithoutAbsence => (Severity::Warning, NONE, "'rsigma.absence_grace' has no effect on a correlation that is not an absence correlation."),
     InvalidAbsenceMaxLag => (Severity::Error, NONE, "'rsigma.absence_max_lag' is not a valid duration."),
+    InvalidAbsenceRetract => (Severity::Error, NONE, "'rsigma.absence_retract' is not a valid duration."),
     AbsenceAttributeWithoutAbsence => (Severity::Warning, NONE, "An 'rsigma.absence_*' attribute has no effect on a correlation that is not an absence correlation."),
     ChainedCorrelationFieldMissing => (Severity::Error, NONE, "A correlation over another correlation needs a group-by or condition field the child's results do not carry."),
 
@@ -327,6 +328,7 @@ const LINT_RULE_NAMES: &[(LintRule, &str)] = &[
         "absence_grace_without_absence",
     ),
     (LintRule::InvalidAbsenceMaxLag, "invalid_absence_max_lag"),
+    (LintRule::InvalidAbsenceRetract, "invalid_absence_retract"),
     (
         LintRule::AbsenceAttributeWithoutAbsence,
         "absence_attribute_without_absence",
@@ -411,13 +413,13 @@ mod tests {
 
     #[test]
     fn catalogue_covers_every_rule() {
-        // 105 LintRule variants. The exhaustive `describe` match guarantees a
+        // 106 LintRule variants. The exhaustive `describe` match guarantees a
         // metadata entry per variant at compile time; this asserts the count
         // and the `ALL_LINT_RULES`/`LINT_RULE_NAMES` lists stay in sync.
         let entries = catalogue();
-        assert_eq!(entries.len(), 105, "expected 105 catalogue entries");
-        assert_eq!(ALL_LINT_RULES.len(), 105);
-        assert_eq!(LINT_RULE_NAMES.len(), 105);
+        assert_eq!(entries.len(), 106, "expected 106 catalogue entries");
+        assert_eq!(ALL_LINT_RULES.len(), 106);
+        assert_eq!(LINT_RULE_NAMES.len(), 106);
     }
 
     #[test]

@@ -618,7 +618,7 @@ pub(crate) enum Retained {
 ///
 /// Checks (in order): `id`, `_id`, `event_id`, `EventRecordID`, `event.id`.
 /// Returns the first found value as a string.
-pub(super) fn extract_event_id(event: &serde_json::Value) -> Option<String> {
+pub(crate) fn extract_event_id(event: &serde_json::Value) -> Option<String> {
     const ID_FIELDS: &[&str] = &["id", "_id", "event_id", "EventRecordID", "event.id"];
     for field in ID_FIELDS {
         if let Some(val) = event.get(field) {

@@ -191,21 +191,45 @@ pub enum Evaluation {
     UndecidedBudget,
 }
 
+/// Status of an absence correlation result that is not a fired alert.
+///
+/// A fired absence result carries no status, so its wire shape is unchanged.
+///
+/// ```
+/// use rsigma_eval::AbsenceStatus;
+///
+/// assert_eq!(
+///     serde_json::to_string(&AbsenceStatus::Retracted).unwrap(),
+///     r#""retracted""#
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsenceStatus {
+    /// A late negated hit withdrew an alert that had already fired.
+    Retracted,
+    /// A tenant's input stalled and its absence clock stopped.
+    Stalled,
+    /// Input resumed for a stalled tenant.
+    Resumed,
+}
+
 /// Details of an absence correlation result: which rules never matched, the
 /// start of the interval in which they could have matched, and the deadline
 /// the engine waited for.
 ///
 /// ```
-/// use rsigma_eval::AbsenceDetail;
+/// use rsigma_eval::{AbsenceDetail, AbsenceStatus};
 ///
 /// let detail = AbsenceDetail {
 ///     missing: vec!["mfa_success".into()],
 ///     window_start: 1_735_689_600,
 ///     deadline: 1_735_689_900,
+///     status: Some(AbsenceStatus::Retracted),
 /// };
 /// assert_eq!(
 ///     serde_json::to_string(&detail).unwrap(),
-///     r#"{"missing":["mfa_success"],"window_start":1735689600,"deadline":1735689900}"#
+///     r#"{"missing":["mfa_success"],"window_start":1735689600,"deadline":1735689900,"status":"retracted"}"#
 /// );
 /// ```
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -217,6 +241,9 @@ pub struct AbsenceDetail {
     pub window_start: i64,
     /// Last second in which a missing rule could still have arrived.
     pub deadline: i64,
+    /// The result's status, absent on a fired alert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<AbsenceStatus>,
 }
 
 /// Correlation-specific result fields.

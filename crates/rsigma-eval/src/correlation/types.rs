@@ -80,6 +80,9 @@ pub(crate) struct CompiledAbsence {
     /// The interned set of log sources of the negated refs, or `None` when a
     /// ref names a correlation or resolves to no detection rule.
     pub(crate) negated_sources: Option<SourceSetId>,
+    /// How long after its deadline a fired alert can be retracted, or `None`
+    /// when retraction is off.
+    pub(crate) retract_secs: Option<u64>,
 }
 
 /// Index into the correlation engine's interned negated source sets.

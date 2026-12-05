@@ -889,6 +889,7 @@ fn absence_correlation_detail_is_unmapped() {
                 missing: vec!["mfa_success".to_string()],
                 window_start: 1_735_689_600,
                 deadline: 1_735_689_900,
+                status: None,
             }),
         }),
         enrichment_status: Default::default(),

@@ -369,6 +369,29 @@ pub(crate) fn lint_correlation_rule(m: &yaml_serde::Mapping, warnings: &mut Vec<
         }
     }
 
+    // ── rsigma.absence_retract ───────────────────────────────────────────
+    let (retract, retract_present, retract_ptr) =
+        attribute_spelling(m, corr, "rsigma.absence_retract", None);
+    if retract_present {
+        match retract {
+            Some(value) if crate::value::Timespan::parse(value).is_ok() => {
+                if !is_absence {
+                    warnings.push(warning(
+                        LintRule::AbsenceAttributeWithoutAbsence,
+                        "rsigma.absence_retract has no effect on a correlation that is not an \
+                         absence correlation",
+                        retract_ptr,
+                    ));
+                }
+            }
+            _ => warnings.push(err(
+                LintRule::InvalidAbsenceRetract,
+                "rsigma.absence_retract must be a duration like 1h",
+                retract_ptr,
+            )),
+        }
+    }
+
     // ── Conditional requirements per correlation type ─────────────────────
     if let Some(ct) = corr_type {
         if !corr.contains_key(key("group-by")) {
@@ -1256,5 +1279,41 @@ rsigma.absence_max_lag: 10m
         );
         assert!(!has_rule(&w, LintRule::InvalidAbsenceMaxLag));
         assert!(!has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence));
+    }
+
+    #[test]
+    fn invalid_absence_retract_is_an_error() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+rsigma.absence_retract: 1hour
+"#,
+        );
+        assert!(has_rule(&w, LintRule::InvalidAbsenceRetract));
+    }
+
+    #[test]
+    fn absence_retract_without_absence_is_a_warning() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 3
+rsigma.absence_retract: 1h
+"#,
+        );
+        assert!(has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence));
+        assert!(!has_rule(&w, LintRule::InvalidAbsenceRetract));
     }
 }

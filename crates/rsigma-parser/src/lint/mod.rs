@@ -138,6 +138,7 @@ pub enum LintRule {
     InvalidAbsenceGrace,
     AbsenceGraceWithoutAbsence,
     InvalidAbsenceMaxLag,
+    InvalidAbsenceRetract,
     AbsenceAttributeWithoutAbsence,
     ChainedCorrelationFieldMissing,
 
@@ -256,6 +257,7 @@ impl fmt::Display for LintRule {
             LintRule::InvalidAbsenceGrace => "invalid_absence_grace",
             LintRule::AbsenceGraceWithoutAbsence => "absence_grace_without_absence",
             LintRule::InvalidAbsenceMaxLag => "invalid_absence_max_lag",
+            LintRule::InvalidAbsenceRetract => "invalid_absence_retract",
             LintRule::AbsenceAttributeWithoutAbsence => "absence_attribute_without_absence",
             LintRule::ChainedCorrelationFieldMissing => "chained_correlation_field_missing",
             LintRule::MissingFilter => "missing_filter",
@@ -444,6 +446,7 @@ static KEY_CACHE: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         "rsigma.window",
         "rsigma.absence_grace",
         "rsigma.absence_max_lag",
+        "rsigma.absence_retract",
         "rules",
         "scope",
         "selection",
