@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Dynamic sources reload without a restart
+### Dynamic sources reload without a restart (#880)
 
 The daemon now re-reads `--source` files on a file change, `SIGHUP`, `POST /api/v1/reload`, and `rsigma config reload`. Added, changed, and removed sources are applied together with the rule rebuild, or rejected as a whole: a file that cannot be read, a duplicate ID, a missing TAXII credential, a required source that fails to resolve, a pipeline that still uses a removed source, or a removed source a `lookup` enricher still reads keeps the previous sources, cached values, TAXII cursors, and rules running, logs the error, and increments `rsigma_source_reloads_total{result="error"}`. Rule edits in the same reload still apply. Write the sources file before the pipeline, or write both in one change. A changed source is re-fetched and its tasks restart. Removed sources are dropped from the cache and their metric series are removed. `rsigma_source_reloads_total{result="success"}` counts applied changes; unchanged declarations count nothing.
 
