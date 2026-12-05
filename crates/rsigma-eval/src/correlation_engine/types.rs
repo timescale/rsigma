@@ -394,6 +394,8 @@ pub struct AbsenceCounters {
     /// Negated hits that arrived after their obligation fired, and late
     /// deadman heartbeats.
     pub late_negatives: u64,
+    /// Overdue obligations held for their sources to catch up.
+    pub held: u64,
 }
 
 /// Outcome of importing a snapshot.

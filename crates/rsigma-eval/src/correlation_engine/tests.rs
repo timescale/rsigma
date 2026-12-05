@@ -8241,3 +8241,79 @@ rsigma.absence_max_lag: 10m
     );
     engine.assert_absence_index_consistent();
 }
+
+// =========================================================================
+// Catch-up
+// =========================================================================
+
+fn backlog_engine(max_lag: &str) -> CorrelationEngine {
+    gated_engine(&gated_correlation(max_lag))
+}
+
+fn late_a(engine: &mut CorrelationEngine, ts: i64) -> Vec<EvaluationResult> {
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), ts)
+}
+
+#[test]
+fn a_backlog_obligation_does_not_fire_before_a_late_negated_hit_cancels_it() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1000);
+    let results = late_a(&mut engine, 100);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the late negated hit must cancel the held obligation"
+    );
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+    assert_eq!(engine.take_absence_counters().held, 1);
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_held_obligation_fires_when_its_source_passes_the_deadline() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1000);
+    late_a(&mut engine, 100);
+
+    let results = tick(&mut engine, "beta", 200);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the source gate must fire the held obligation once the backlog passes"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_late_positive_hit_fires_at_once_when_its_negated_source_is_current() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 500);
+    let results = late_a(&mut engine, 100);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert_eq!(engine.take_absence_counters().held, 1);
+}
+
+#[test]
+fn the_tenant_gate_fires_a_held_obligation_whose_source_never_catches_up() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1000);
+    late_a(&mut engine, 100);
+    let results = tick(&mut engine, "alpha", 1601);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_zero_max_lag_keeps_the_immediate_fire_of_an_overdue_hit() {
+    let mut engine = backlog_engine("0s");
+    tick(&mut engine, "alpha", 1000);
+    let results = late_a(&mut engine, 100);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert_eq!(engine.take_absence_counters().held, 0);
+}

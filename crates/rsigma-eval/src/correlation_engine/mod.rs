@@ -1172,36 +1172,40 @@ impl<L> CorrelationEngine<L> {
                 self.wall_clock_tenants.remove(&tenant.cloned());
             }
             let tenant_key = tenant.cloned();
-            if self
+            let moved = self
                 .clocks
                 .get(&tenant_key)
-                .is_none_or(|&clock| timestamp_secs > clock)
-            {
+                .is_none_or(|&clock| timestamp_secs > clock);
+            if moved {
                 self.clocks.insert(tenant_key.clone(), timestamp_secs);
-                let mut changed_sources = HashSet::new();
-                if self.track_source_clocks {
-                    let tracked = &self.tracked_sources;
-                    let clocks = self.source_clocks.entry(tenant_key.clone()).or_default();
-                    for identity in &identities {
-                        if let Some(source) = identity.source
-                            && tracked.contains(&source)
-                        {
-                            let clock = clocks.entry(source).or_insert(timestamp_secs);
-                            *clock = (*clock).max(timestamp_secs);
-                            changed_sources.insert(source);
-                        }
+            }
+            let mut changed_sources = HashSet::new();
+            if self.track_source_clocks {
+                let tracked = &self.tracked_sources;
+                let clocks = self.source_clocks.entry(tenant_key.clone()).or_default();
+                for identity in &identities {
+                    if let Some(source) = identity.source
+                        && tracked.contains(&source)
+                    {
+                        let clock = clocks.entry(source).or_insert(timestamp_secs);
+                        *clock = (*clock).max(timestamp_secs);
+                        changed_sources.insert(source);
                     }
-                    if let Some(event_ls) = event_logsource {
-                        for (source, name) in &self.source_names {
-                            if tracked.contains(source) && source_compatible(name, event_ls) {
-                                let clock = clocks.entry(*source).or_insert(timestamp_secs);
-                                *clock = (*clock).max(timestamp_secs);
-                                changed_sources.insert(*source);
-                            }
+                }
+                if let Some(event_ls) = event_logsource {
+                    for (source, name) in &self.source_names {
+                        if tracked.contains(source) && source_compatible(name, event_ls) {
+                            let clock = clocks.entry(*source).or_insert(timestamp_secs);
+                            *clock = (*clock).max(timestamp_secs);
+                            changed_sources.insert(*source);
                         }
                     }
                 }
-                pre = self.fire_due_source_gate(tenant, Some(&changed_sources));
+            }
+            if !changed_sources.is_empty() {
+                pre.extend(self.fire_due_source_gate(tenant, Some(&changed_sources)));
+            }
+            if moved {
                 pre.extend(self.fire_due_tenant_gate(tenant, timestamp_secs));
             }
         }
@@ -2148,6 +2152,15 @@ impl<L> CorrelationEngine<L> {
             s_max,
             positives,
         );
+        let mut obligation = obligation;
+        let fire_at = obligation
+            .deadline
+            .saturating_add(absence.grace_secs as i64);
+        let tenant_clock = self.clocks.get(&tenant.cloned()).copied().unwrap_or(ts);
+        if absence.max_lag_secs > 0 && fire_at < tenant_clock {
+            obligation.held_from = Some(tenant_clock);
+            self.absence_counters.held += 1;
+        }
 
         let pre_empted = match self.state.get(&state_key) {
             Some(WindowState::Absence { last_negative, .. }) => last_negative
@@ -2306,10 +2319,11 @@ impl<L> CorrelationEngine<L> {
             } => obligations
                 .iter()
                 .map(|obligation| {
-                    obligation
-                        .deadline
-                        .saturating_add(grace)
-                        .saturating_add(max_lag)
+                    let fire_at = obligation.deadline.saturating_add(grace);
+                    let release = obligation
+                        .held_from
+                        .map_or(fire_at, |held| held.max(fire_at));
+                    release.saturating_add(max_lag)
                 })
                 .chain(
                     deadman
@@ -2614,7 +2628,10 @@ impl<L> CorrelationEngine<L> {
                 .iter()
                 .filter(|obligation| {
                     let fire_at = obligation.deadline.saturating_add(grace as i64);
-                    self.gates_released(corr_idx, tenant, fire_at, fire_at, before)
+                    let release = obligation
+                        .held_from
+                        .map_or(fire_at, |held| held.max(fire_at));
+                    self.gates_released(corr_idx, tenant, fire_at, release, before)
                 })
                 .cloned()
                 .collect(),

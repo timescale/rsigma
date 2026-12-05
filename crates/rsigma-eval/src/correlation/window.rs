@@ -81,6 +81,10 @@ pub struct Obligation {
     pub deadline: i64,
     /// Number of distinct positive rules in the satisfying set.
     pub positives: u32,
+    /// Tenant clock when this obligation opened already overdue, so it waits
+    /// for its negated sources to catch up. `None` when it opened on time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_from: Option<i64>,
 }
 
 /// An armed deadman entity: a heartbeat was seen and no further heartbeat has
@@ -522,6 +526,9 @@ impl WindowState {
                 for o in obligations.iter_mut() {
                     o.s_min = o.s_min.min(clamp_to);
                     o.s_max = o.s_max.min(clamp_to);
+                    if let Some(held) = o.held_from {
+                        o.held_from = Some(held.min(clamp_to));
+                    }
                 }
                 obligations.make_contiguous().sort_by_key(|o| o.key);
                 if let Some(d) = deadman {
@@ -981,6 +988,7 @@ pub(crate) fn obligation_for(
             },
             deadline,
             positives,
+            held_from: None,
         }
     } else {
         Obligation {
@@ -994,6 +1002,7 @@ pub(crate) fn obligation_for(
             },
             deadline: s_min.saturating_add(timespan),
             positives,
+            held_from: None,
         }
     }
 }
