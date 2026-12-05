@@ -281,6 +281,15 @@ struct AppState {
     audit: Option<Arc<super::audit::AuditLog>>,
     /// Indicator push API for `type: watchlist` sources.
     watchlists: super::watchlist_api::WatchlistApi,
+    /// Limits for API maintenance windows.
+    maintenance_limits: MaintenanceLimits,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MaintenanceLimits {
+    max_duration: Option<Duration>,
+    max_windows: usize,
+    max_per_tenant: Option<usize>,
 }
 
 impl axum::extract::FromRef<AppState> for super::watchlist_api::WatchlistApi {
@@ -1809,6 +1818,20 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         disposition_state,
         audit: audit_log,
         watchlists: watchlists.clone(),
+        maintenance_limits: {
+            let file = config
+                .maintenance
+                .as_deref()
+                .and_then(|path| crate::maintenance_file::load_maintenance_file(path).ok());
+            MaintenanceLimits {
+                max_duration: file
+                    .as_ref()
+                    .and_then(|f| f.max_duration)
+                    .or(Some(Duration::from_secs(720 * 3600))),
+                max_windows: file.as_ref().and_then(|f| f.max_windows).unwrap_or(1000),
+                max_per_tenant: config.tenancy.quotas.maintenance,
+            }
+        },
     };
 
     let silence_routes =
@@ -1829,6 +1852,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         .route("/api/v1/incidents/{id}", get(get_incident))
         .route("/api/v1/incidents/{id}/bundle", get(get_incident_bundle))
         .route("/api/v1/risk", get(list_risk_entities))
+        .route(
+            "/api/v1/maintenance",
+            get(list_maintenance).post(create_maintenance),
+        )
+        .route("/api/v1/maintenance/{id}", delete(delete_maintenance))
         .route("/api/v1/silences", silence_routes)
         .route("/api/v1/silences/{id}", delete(delete_silence))
         .route(
@@ -5569,6 +5597,257 @@ async fn list_dispositions(
     match state.disposition_state.as_ref() {
         Some(dispositions) => Json(dispositions.view_for_tenant(tenant.as_ref())).into_response(),
         None => dispositions_disabled(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintenanceRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    rules: Vec<String>,
+    #[serde(default)]
+    group: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    starts_at: Option<String>,
+    #[serde(default)]
+    ends_at: Option<String>,
+    #[serde(default)]
+    schedule: Option<MaintenanceScheduleRequest>,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    created_by: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintenanceScheduleRequest {
+    cron: String,
+    duration: String,
+    #[serde(default)]
+    timezone: Option<String>,
+}
+
+/// `GET /api/v1/maintenance` — maintenance windows.
+async fn list_maintenance(
+    State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Query(query): Query<super::tenancy::TenantQuery>,
+) -> Response {
+    let tenant = match read_tenant(
+        &state,
+        identity.as_ref().map(|e| &e.0),
+        query.tenant.as_deref(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(response) => return response,
+    };
+    let windows: Vec<_> = state
+        .processor
+        .maintenance_windows()
+        .into_iter()
+        .filter(|window| window.tenant.is_none() || window.tenant == tenant)
+        .collect();
+    let count = windows.len();
+    Json(serde_json::json!({ "windows": windows, "count": count })).into_response()
+}
+
+/// `POST /api/v1/maintenance` — create a window.
+async fn create_maintenance(
+    State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    body: String,
+) -> Response {
+    if body.len() > 65_536 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "maintenance request exceeds 65536 bytes" })),
+        )
+            .into_response();
+    }
+    if !state.processor.has_absence_correlations() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "no absence correlation is loaded, so this window would have no effect",
+                "hint": "maintenance windows require an absence correlation",
+            })),
+        )
+            .into_response();
+    }
+    let mut request: MaintenanceRequest = match serde_json::from_str(&body) {
+        Ok(request) => request,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid maintenance JSON: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let body_tenant = request.tenant.take();
+    let tenant = match super::tenancy::write_tenant(
+        state.tenancy_enabled,
+        identity.as_ref().map(|e| &e.0),
+        body_tenant.as_deref(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(response) => return response,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let starts_at = match request.starts_at.as_deref() {
+        Some(value) => match rsigma_eval::correlation_engine::parse_rfc3339(value) {
+            Ok(ts) => ts,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid starts_at '{value}'") })),
+                )
+                    .into_response();
+            }
+        },
+        None => now,
+    };
+    let Some(ends_at_value) = request.ends_at.as_deref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "ends_at is required" })),
+        )
+            .into_response();
+    };
+    let ends_at = match rsigma_eval::correlation_engine::parse_rfc3339(ends_at_value) {
+        Ok(ts) => ts,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid ends_at '{ends_at_value}'") })),
+            )
+                .into_response();
+        }
+    };
+    if let Some(max) = state.maintenance_limits.max_duration
+        && ends_at.saturating_sub(now) > max.as_secs() as i64
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("ends_at is more than {} seconds from now", max.as_secs()),
+                "hint": "raise max_maintenance_duration in the maintenance file",
+            })),
+        )
+            .into_response();
+    }
+    let schedule = match request.schedule {
+        Some(schedule) => {
+            let duration = match rsigma_parser::Timespan::parse(&schedule.duration) {
+                Ok(ts) => ts.seconds,
+                Err(error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("invalid schedule duration '{}': {error}", schedule.duration)
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            Some(rsigma_eval::MaintenanceSchedule {
+                cron: schedule.cron,
+                duration_secs: duration,
+                timezone: schedule.timezone,
+            })
+        }
+        None => None,
+    };
+    let window = rsigma_eval::MaintenanceWindow {
+        id: request.id.unwrap_or_else(|| {
+            format!(
+                "api-{}",
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(now)
+            )
+        }),
+        tenant,
+        rules: request.rules,
+        group: request.group.into_iter().collect(),
+        starts_at: Some(starts_at),
+        ends_at: Some(ends_at),
+        schedule,
+        comment: request.comment,
+        created_by: request.created_by,
+        origin: rsigma_eval::MaintenanceOrigin::Api,
+    };
+    if window.id.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "id exceeds 256 bytes" })),
+        )
+            .into_response();
+    }
+    let existing: Vec<_> = state
+        .processor
+        .maintenance_windows()
+        .into_iter()
+        .filter(|w| w.origin == rsigma_eval::MaintenanceOrigin::Api)
+        .collect();
+    if existing.len() >= state.maintenance_limits.max_windows {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": format!("maintenance window limit reached ({})", state.maintenance_limits.max_windows)
+            })),
+        )
+            .into_response();
+    }
+    if let Some(quota) = state.maintenance_limits.max_per_tenant {
+        let for_tenant = existing
+            .iter()
+            .filter(|w| w.tenant == window.tenant)
+            .count();
+        if for_tenant >= quota {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": format!("this tenant's maintenance quota is reached ({quota})"),
+                    "hint": "raise daemon.tenancy.quotas.maintenance",
+                })),
+            )
+                .into_response();
+        }
+    }
+    let id = window.id.clone();
+    let target = window.tenant.clone();
+    let response = match state.processor.add_maintenance_window(window) {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "status": "created", "id": id })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    };
+    super::audit::with_audit_target(response, target.as_ref())
+}
+
+/// `DELETE /api/v1/maintenance/{id}` — remove a window.
+async fn delete_maintenance(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if state.processor.remove_maintenance_window(&id) {
+        Json(serde_json::json!({ "status": "deleted", "id": id })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("no maintenance window with id '{id}'") })),
+        )
+            .into_response()
     }
 }
 

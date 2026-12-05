@@ -28,6 +28,7 @@ pub(crate) struct TenantQuotas {
     pub incidents: Option<usize>,
     pub risk_entities: Option<usize>,
     pub silences: Option<usize>,
+    pub maintenance: Option<usize>,
     pub inhibition_sources: Option<usize>,
     pub stream_sessions: Option<usize>,
     pub capture_spool_bytes: Option<usize>,
@@ -35,13 +36,14 @@ pub(crate) struct TenantQuotas {
 
 impl TenantQuotas {
     /// Each quota with its config key.
-    fn named(&self) -> [(&'static str, Option<usize>); 8] {
+    fn named(&self) -> [(&'static str, Option<usize>); 9] {
         [
             ("correlation_state", self.correlation_state),
             ("active_alerts", self.active_alerts),
             ("incidents", self.incidents),
             ("risk_entities", self.risk_entities),
             ("silences", self.silences),
+            ("maintenance", self.maintenance),
             ("inhibition_sources", self.inhibition_sources),
             ("stream_sessions", self.stream_sessions),
             ("capture_spool_bytes", self.capture_spool_bytes),
@@ -67,6 +69,7 @@ impl From<TenantQuotasPartial> for TenantQuotas {
             incidents: partial.incidents,
             risk_entities: partial.risk_entities,
             silences: partial.silences,
+            maintenance: partial.maintenance,
             inhibition_sources: partial.inhibition_sources,
             stream_sessions: partial.stream_sessions,
             capture_spool_bytes: partial.capture_spool_bytes,

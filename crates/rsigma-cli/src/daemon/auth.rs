@@ -146,6 +146,9 @@ pub fn required_access(method: &Method, path: &str) -> Access {
         // resource rather than widening what an incident reader can see.
         (&Method::GET, "/api/v1/incidents/{id}/bundle") => req("incident-bundles", "read"),
         (&Method::GET, "/api/v1/risk") => req("risk", "read"),
+        (&Method::GET, "/api/v1/maintenance") => req("maintenance", "read"),
+        (&Method::POST, "/api/v1/maintenance") => req("maintenance", "write"),
+        (&Method::DELETE, "/api/v1/maintenance/{id}") => req("maintenance", "write"),
         (&Method::GET, "/api/v1/silences") => req("silences", "read"),
         (&Method::POST, "/api/v1/silences") => req("silences", "write"),
         (&Method::DELETE, "/api/v1/silences/{id}") => req("silences", "write"),
@@ -294,6 +297,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str])] = &[
         "operator",
         &[
             "*:read",
+            "maintenance:write",
             "silences:write",
             "dispositions:write",
             "capture:write",

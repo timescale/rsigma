@@ -363,6 +363,8 @@ pub(crate) struct TenantQuotasPartial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silences: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inhibition_sources: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_sessions: Option<usize>,
@@ -380,6 +382,7 @@ impl Merge for TenantQuotasPartial {
             incidents: over.incidents.or(self.incidents),
             risk_entities: over.risk_entities.or(self.risk_entities),
             silences: over.silences.or(self.silences),
+            maintenance: over.maintenance.or(self.maintenance),
             inhibition_sources: over.inhibition_sources.or(self.inhibition_sources),
             stream_sessions: over.stream_sessions.or(self.stream_sessions),
             capture_spool_bytes: over.capture_spool_bytes.or(self.capture_spool_bytes),

@@ -29,6 +29,19 @@ pub struct Metrics {
     pub correlation_absence_refused_total: IntCounterVec,
     pub correlation_absence_evicted_total: IntCounterVec,
     pub correlation_absence_late_negatives_total: IntCounter,
+    pub correlation_absence_held_total: IntCounter,
+    pub correlation_absence_retracted_total: IntCounter,
+    pub correlation_absence_restored_total: IntCounter,
+    pub correlation_maintenance_total: IntCounterVec,
+    pub correlation_maintenance_windows: IntGaugeVec,
+    pub correlation_absence_source_lag_seconds: prometheus::GaugeVec,
+    pub correlation_reorder_held: IntGauge,
+    pub correlation_reorder_late_total: IntCounter,
+    pub correlation_reorder_forced_total: IntCounter,
+    pub input_stalls_total: IntCounter,
+    pub input_stalled_tenants: IntGauge,
+    pub alert_retraction_resolutions_total: IntCounterVec,
+    pub risk_retractions_total: IntCounter,
     pub correlation_state_evictions_total: IntCounter,
     pub correlation_window_truncated_total: IntCounter,
     pub reloads_total: IntCounter,
@@ -308,6 +321,102 @@ impl Metrics {
         let correlation_absence_late_negatives_total = IntCounter::with_opts(Opts::new(
             "rsigma_correlation_absence_late_negatives_total",
             "Negated hits that arrived after their obligation fired, and late deadman heartbeats",
+        ))
+        .unwrap();
+        let correlation_absence_held_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_absence_held_total",
+            "Overdue absence obligations held for their sources to catch up",
+        ))
+        .unwrap();
+        let correlation_absence_retracted_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_absence_retracted_total",
+            "Absence alerts retracted by a late negated hit",
+        ))
+        .unwrap();
+        let correlation_absence_restored_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_absence_restored_total",
+            "Absence obligations restored after a parent's chained child retracted",
+        ))
+        .unwrap();
+        let correlation_maintenance_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_correlation_maintenance_total",
+                "Maintenance outcomes by kind (obligation_dropped, deadman_extended, correlation_suppressed)",
+            ),
+            &["kind"],
+        )
+        .unwrap();
+        for kind in [
+            "obligation_dropped",
+            "deadman_extended",
+            "correlation_suppressed",
+        ] {
+            correlation_maintenance_total
+                .with_label_values(&[kind])
+                .inc_by(0);
+        }
+        let correlation_maintenance_windows = IntGaugeVec::new(
+            Opts::new(
+                "rsigma_correlation_maintenance_windows",
+                "Loaded maintenance windows by origin (static, api)",
+            ),
+            &["origin"],
+        )
+        .unwrap();
+        for origin in ["static", "api"] {
+            correlation_maintenance_windows
+                .with_label_values(&[origin])
+                .set(0);
+        }
+        let correlation_absence_source_lag_seconds = prometheus::GaugeVec::new(
+            Opts::new(
+                "rsigma_correlation_absence_source_lag_seconds",
+                "Largest tenant clock minus source clock, labeled product/category/service",
+            ),
+            &["source"],
+        )
+        .unwrap();
+        let correlation_reorder_held = IntGauge::with_opts(Opts::new(
+            "rsigma_correlation_reorder_held",
+            "Correlation events held for reordering",
+        ))
+        .unwrap();
+        let correlation_reorder_late_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_reorder_late_total",
+            "Events applied at once because they were behind the reorder watermark",
+        ))
+        .unwrap();
+        let correlation_reorder_forced_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_reorder_forced_total",
+            "Held events released early at the reorder cap",
+        ))
+        .unwrap();
+        let input_stalls_total = IntCounter::with_opts(Opts::new(
+            "rsigma_input_stalls_total",
+            "Watched tenants that stalled",
+        ))
+        .unwrap();
+        let input_stalled_tenants = IntGauge::with_opts(Opts::new(
+            "rsigma_input_stalled_tenants",
+            "Watched tenants currently stalled",
+        ))
+        .unwrap();
+        let alert_retraction_resolutions_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_alert_retraction_resolutions_total",
+                "Alerts resolved by a retraction or resume, by target (dedup, incident)",
+            ),
+            &["target"],
+        )
+        .unwrap();
+        for target in ["dedup", "incident"] {
+            alert_retraction_resolutions_total
+                .with_label_values(&[target])
+                .inc_by(0);
+        }
+        let risk_retractions_total = IntCounter::with_opts(Opts::new(
+            "rsigma_risk_retractions_total",
+            "Risk contributions subtracted by a retraction",
         ))
         .unwrap();
         for reason in ["global_cap", "tenant_quota", "group_cap"] {
@@ -615,6 +724,24 @@ impl Metrics {
         registry
             .register(Box::new(correlation_absence_late_negatives_total.clone()))
             .unwrap();
+        for collector in [
+            Box::new(correlation_absence_held_total.clone())
+                as Box<dyn prometheus::core::Collector>,
+            Box::new(correlation_absence_retracted_total.clone()),
+            Box::new(correlation_absence_restored_total.clone()),
+            Box::new(correlation_maintenance_total.clone()),
+            Box::new(correlation_maintenance_windows.clone()),
+            Box::new(correlation_absence_source_lag_seconds.clone()),
+            Box::new(correlation_reorder_held.clone()),
+            Box::new(correlation_reorder_late_total.clone()),
+            Box::new(correlation_reorder_forced_total.clone()),
+            Box::new(input_stalls_total.clone()),
+            Box::new(input_stalled_tenants.clone()),
+            Box::new(alert_retraction_resolutions_total.clone()),
+            Box::new(risk_retractions_total.clone()),
+        ] {
+            registry.register(collector).unwrap();
+        }
         registry
             .register(Box::new(correlation_state_evictions_total.clone()))
             .unwrap();
@@ -2008,6 +2135,19 @@ impl Metrics {
             correlation_absence_refused_total,
             correlation_absence_evicted_total,
             correlation_absence_late_negatives_total,
+            correlation_absence_held_total,
+            correlation_absence_retracted_total,
+            correlation_absence_restored_total,
+            correlation_maintenance_total,
+            correlation_maintenance_windows,
+            correlation_absence_source_lag_seconds,
+            correlation_reorder_held,
+            correlation_reorder_late_total,
+            correlation_reorder_forced_total,
+            input_stalls_total,
+            input_stalled_tenants,
+            alert_retraction_resolutions_total,
+            risk_retractions_total,
             correlation_state_evictions_total,
             correlation_window_truncated_total,
             reloads_total,
@@ -2441,6 +2581,66 @@ impl MetricsHook for Metrics {
 
     fn on_correlation_absence_late_negatives(&self, count: u64) {
         self.correlation_absence_late_negatives_total.inc_by(count);
+    }
+
+    fn on_correlation_absence_held(&self, count: u64) {
+        self.correlation_absence_held_total.inc_by(count);
+    }
+
+    fn on_correlation_absence_retracted(&self, count: u64) {
+        self.correlation_absence_retracted_total.inc_by(count);
+    }
+
+    fn on_correlation_absence_restored(&self, count: u64) {
+        self.correlation_absence_restored_total.inc_by(count);
+    }
+
+    fn on_correlation_maintenance(&self, kind: &'static str, count: u64) {
+        self.correlation_maintenance_total
+            .with_label_values(&[kind])
+            .inc_by(count);
+    }
+
+    fn set_correlation_maintenance_windows(&self, origin: &'static str, count: u64) {
+        self.correlation_maintenance_windows
+            .with_label_values(&[origin])
+            .set(count as i64);
+    }
+
+    fn set_correlation_absence_source_lag(&self, source: &str, seconds: f64) {
+        self.correlation_absence_source_lag_seconds
+            .with_label_values(&[source])
+            .set(seconds);
+    }
+
+    fn set_correlation_reorder_held(&self, count: u64) {
+        self.correlation_reorder_held.set(count as i64);
+    }
+
+    fn on_correlation_reorder_late(&self, count: u64) {
+        self.correlation_reorder_late_total.inc_by(count);
+    }
+
+    fn on_correlation_reorder_forced(&self, count: u64) {
+        self.correlation_reorder_forced_total.inc_by(count);
+    }
+
+    fn on_input_stall(&self, count: u64) {
+        self.input_stalls_total.inc_by(count);
+    }
+
+    fn set_input_stalled_tenants(&self, count: u64) {
+        self.input_stalled_tenants.set(count as i64);
+    }
+
+    fn on_alert_retraction_resolution(&self, target: &'static str, count: u64) {
+        self.alert_retraction_resolutions_total
+            .with_label_values(&[target])
+            .inc_by(count);
+    }
+
+    fn on_risk_retraction(&self, count: u64) {
+        self.risk_retractions_total.inc_by(count);
     }
 
     fn on_correlation_window_truncated(&self, count: u64) {
