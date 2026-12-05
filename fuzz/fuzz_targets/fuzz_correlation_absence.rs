@@ -53,6 +53,8 @@ correlation:
     group-by: [User]
     timespan: 60s
     condition: a-rule and not b-rule
+rsigma.absence_max_lag: 10m
+rsigma.absence_retract: 1h
 "#,
     // Temporal with a negated hit before the positive one.
     r#"
@@ -349,7 +351,13 @@ enum Op {
         group: u8,
         tenant: u8,
         dt: i8,
+        source: u8,
     },
+    AddWindow {
+        start: i8,
+        end: i8,
+    },
+    RemoveWindow,
     Advance {
         tenant: u8,
         dt: u8,
@@ -377,13 +385,19 @@ impl<'a> Arbitrary<'a> for Input {
         let mut ops = Vec::new();
         while !u.is_empty() && ops.len() < 128 {
             let kind = u.arbitrary::<u8>()?;
-            let op = match kind % 4 {
+            let op = match kind % 6 {
                 0 => Op::Hit {
                     ref_idx: u.arbitrary::<u8>()?,
                     group: u.arbitrary::<u8>()?,
                     tenant: u.arbitrary::<u8>()?,
                     dt: u.arbitrary::<i8>()?,
+                    source: u.arbitrary::<u8>()?,
                 },
+                4 => Op::AddWindow {
+                    start: u.arbitrary::<i8>()?,
+                    end: u.arbitrary::<i8>()?,
+                },
+                5 => Op::RemoveWindow,
                 1 => Op::Advance {
                     tenant: u.arbitrary::<u8>()?,
                     dt: u.arbitrary::<u8>()?,
@@ -494,11 +508,13 @@ fn run(input: Input) {
                 group,
                 tenant: tenant_idx,
                 dt,
+                source,
             } => {
                 let event = json!({
                     "@timestamp": BASE + dt as i64,
                     "Action": actions[ref_idx as usize % actions.len()],
                     "User": format!("g{}", group % 4),
+                    "source": format!("s{}", source % 4),
                 });
                 let tenant = tenant(tenant_idx);
                 let _ = engine.process_event_at_for_tenant(
@@ -510,6 +526,29 @@ fn run(input: Input) {
             Op::Advance { tenant: tenant_idx, dt } => {
                 let tenant = tenant(tenant_idx);
                 let _ = engine.advance_clock(Some(&tenant), BASE + dt as i64);
+            }
+            Op::AddWindow { start, end } => {
+                let start = BASE + start as i64;
+                let end = (BASE + end as i64).max(start + 1);
+                let window = rsigma_eval::MaintenanceWindow {
+                    id: format!("w{start}"),
+                    tenant: None,
+                    rules: Vec::new(),
+                    group: vec![("User".to_string(), "g0".to_string())],
+                    starts_at: Some(start),
+                    ends_at: Some(end),
+                    schedule: None,
+                    comment: None,
+                    created_by: None,
+                    origin: rsigma_eval::MaintenanceOrigin::Api,
+                };
+                let _ = engine.add_maintenance_window(window);
+            }
+            Op::RemoveWindow => {
+                let windows = engine.maintenance_windows();
+                if let Some(window) = windows.first() {
+                    engine.remove_maintenance_window(&window.id);
+                }
             }
             Op::Finalize => {
                 let _ = engine.finalize();

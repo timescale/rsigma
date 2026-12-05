@@ -341,6 +341,16 @@ path = "fuzz_targets/fuzz_correlation_absence.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_correlation_reorder"
+path = "fuzz_targets/fuzz_correlation_reorder.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_maintenance_request"
+path = "fuzz_targets/fuzz_maintenance_request.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_correlation_chain"
 path = "fuzz_targets/fuzz_correlation_chain.rs"
 doc = false
