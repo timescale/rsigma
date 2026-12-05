@@ -1012,6 +1012,74 @@ impl<L> SchemaRouter<L> {
             })
     }
 
+    /// Drain the correlation outcome counters from the shared store.
+    pub fn take_correlation_counters(&mut self) -> crate::CorrelationCounters {
+        self.correlation
+            .as_mut()
+            .map_or_else(crate::CorrelationCounters::default, |c| {
+                c.take_correlation_counters()
+            })
+    }
+
+    /// Every tracked source clock for `tenant` in the shared store.
+    pub fn source_clocks(
+        &self,
+        tenant: Option<&crate::tenant::TenantId>,
+    ) -> Vec<(crate::LogSourceKey, i64)> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.source_clocks(tenant))
+    }
+
+    /// The tenant's reorder watermark in the shared store.
+    pub fn watermark(&self, tenant: Option<&crate::tenant::TenantId>) -> Option<i64> {
+        self.correlation.as_ref().and_then(|c| c.watermark(tenant))
+    }
+
+    /// Correlation events held for reordering in the shared store.
+    pub fn reorder_held(&self) -> usize {
+        self.correlation.as_ref().map_or(0, |c| c.reorder_held())
+    }
+
+    /// Replace every window of `origin` in the shared store.
+    pub fn set_maintenance_windows(
+        &mut self,
+        origin: crate::MaintenanceOrigin,
+        windows: Vec<crate::MaintenanceWindow>,
+    ) {
+        if let Some(correlation) = &mut self.correlation {
+            correlation.set_maintenance_windows(origin, windows);
+        }
+    }
+
+    /// Add one maintenance window to the shared store.
+    pub fn add_maintenance_window(
+        &mut self,
+        window: crate::MaintenanceWindow,
+    ) -> std::result::Result<(), crate::MaintenanceError> {
+        match &mut self.correlation {
+            Some(correlation) => correlation.add_maintenance_window(window),
+            None => {
+                window.validate()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove the window with `id` from the shared store.
+    pub fn remove_maintenance_window(&mut self, id: &str) -> bool {
+        self.correlation
+            .as_mut()
+            .is_some_and(|c| c.remove_maintenance_window(id))
+    }
+
+    /// Every maintenance window in the shared store.
+    pub fn maintenance_windows(&self) -> Vec<crate::MaintenanceWindow> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.maintenance_windows())
+    }
+
     /// Import previously exported correlation state into the shared store.
     /// No-op (returns `true`) when there is no correlation store.
     pub fn import_state(&mut self, snapshot: CorrelationSnapshot) -> bool {
@@ -1855,5 +1923,72 @@ rsigma.absence_max_lag: 10m
         assert_eq!(clocks.len(), 1);
         assert_eq!(clocks[0].0.to_string(), "beta//");
         assert_eq!(clocks[0].1, 1735689600);
+    }
+
+    #[test]
+    fn the_new_correlation_api_is_forwarded_to_the_shared_store() {
+        let rules = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+        let collection = parse_sigma_yaml(rules).unwrap();
+        let mut router = SchemaRouter::build(
+            &collection,
+            SchemaClassifier::builtin(),
+            plan(&[]),
+            vec![vec![]],
+            CorrelationConfig::default(),
+            false,
+            MatchDetailLevel::Off,
+            None,
+            false,
+        )
+        .unwrap();
+        let window = crate::MaintenanceWindow {
+            id: "w".into(),
+            tenant: None,
+            rules: vec!["Missing".into()],
+            group: Vec::new(),
+            starts_at: Some(0),
+            ends_at: Some(10),
+            schedule: None,
+            comment: None,
+            created_by: None,
+            origin: crate::MaintenanceOrigin::Api,
+        };
+        router.add_maintenance_window(window).unwrap();
+        assert_eq!(router.maintenance_windows().len(), 1);
+        assert!(router.remove_maintenance_window("w"));
+        assert!(router.maintenance_windows().is_empty());
+        assert_eq!(router.reorder_held(), 0);
+        assert!(router.source_clocks(None).is_empty());
+        assert!(router.watermark(None).is_none());
+        assert_eq!(
+            router.take_correlation_counters(),
+            crate::CorrelationCounters::default()
+        );
     }
 }
