@@ -25,6 +25,20 @@ pub struct RiskStateSnapshot {
     pub version: u32,
     /// One entry per tracked entity.
     pub entities: Vec<EntitySnapshot>,
+    /// Absence-alert contributions, so a retraction can subtract them after a
+    /// restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absence: Vec<LedgerSnapshot>,
+}
+
+/// One absence alert's risk contributions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerSnapshot {
+    pub key: crate::alert_pipeline::AbsenceKey,
+    pub tenant: Option<TenantId>,
+    pub entity_type: String,
+    pub entity_value: String,
+    pub contribution: Contribution,
 }
 
 /// Parts of a snapshot [`RiskStateSnapshot::from_json`] could not read.
@@ -67,6 +81,7 @@ impl RiskStateSnapshot {
         let mut snapshot = RiskStateSnapshot {
             version: raw.version,
             entities: Vec::new(),
+            absence: Vec::new(),
         };
         let mut skips = RiskSnapshotSkips::default();
         if !(1..=SNAPSHOT_VERSION).contains(&raw.version) {

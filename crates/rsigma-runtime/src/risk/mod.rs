@@ -71,6 +71,9 @@ pub struct RiskEvent {
     pub risk_object: RiskObject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<rsigma_eval::TenantId>,
+    /// Whether this event subtracts risk because an alert was retracted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retracted: bool,
 }
 
 /// Output of [`RiskLayer::process`]: the annotated pass-through results and the
@@ -207,6 +210,58 @@ impl RiskLayer {
                 continue;
             }
 
+            let absence_status = result
+                .as_correlation()
+                .and_then(|body| body.absence.as_ref())
+                .and_then(|absence| absence.status);
+            if let Some(status) = absence_status {
+                if matches!(
+                    status,
+                    rsigma_eval::AbsenceStatus::Retracted | rsigma_eval::AbsenceStatus::Resumed
+                ) && let Some(key) = crate::alert_pipeline::AbsenceKey::of(&result)
+                    && let Some(cfg) = self.incident.as_ref()
+                {
+                    let (entries, incidents) = state.subtract_absence(cfg, &key, now);
+                    for entry in &entries {
+                        metrics.on_risk_retraction(1);
+                        if self.emit_risk_events {
+                            out.risk_events.push(
+                                serde_json::to_value(RiskEvent {
+                                    risk_event: true,
+                                    timestamp: now,
+                                    rule: result
+                                        .header
+                                        .rule_id
+                                        .clone()
+                                        .unwrap_or_else(|| result.header.rule_title.clone()),
+                                    rule_title: result.header.rule_title.clone(),
+                                    level: result.header.level.map(|l| l.as_str().to_string()),
+                                    risk_score: -entry.contribution.score,
+                                    risk_object: RiskObject {
+                                        object_type: entry.entity_type.clone(),
+                                        value: entry.entity_value.clone(),
+                                    },
+                                    tenant_id: result.header.tenant_id.clone(),
+                                    retracted: true,
+                                })
+                                .unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                    for (incident, links) in incidents {
+                        metrics.on_risk_incident_emitted(incident.trigger);
+                        out.incidents.push(incident);
+                        out.finding_links.push(links);
+                    }
+                }
+                if self.strip_event {
+                    crate::record_identity_digest(&mut result);
+                    strip_event_payloads(&mut result);
+                }
+                out.kept.push(result);
+                continue;
+            }
+
             let score = self.score.resolve(&result);
             let unenriched = |o: &ObjectSelector| {
                 !result.enrichment_status.is_empty()
@@ -307,6 +362,7 @@ impl RiskLayer {
             None
         };
 
+        let ledger_key = crate::alert_pipeline::AbsenceKey::of(result);
         for object in objects {
             let contribution = Contribution {
                 ts: now,
@@ -322,9 +378,20 @@ impl RiskLayer {
                 result.header.tenant_id.as_ref(),
                 &object.object_type,
                 &object.value,
-                contribution,
+                contribution.clone(),
                 now,
             );
+            if let Some(key) = &ledger_key {
+                state.record_absence(
+                    key.clone(),
+                    accumulator::LedgerEntry {
+                        tenant: result.header.tenant_id.clone(),
+                        entity_type: object.object_type.clone(),
+                        entity_value: object.value.clone(),
+                        contribution: contribution.clone(),
+                    },
+                );
+            }
             if outcome.quota_evicted {
                 metrics.on_tenant_quota_eviction("risk_entities");
             }
@@ -457,6 +524,7 @@ fn risk_event(result: &EvaluationResult, score: i64, object: &RiskObject, now: i
         risk_score: score,
         risk_object: object.clone(),
         tenant_id: result.header.tenant_id.clone(),
+        retracted: false,
     }
 }
 
@@ -464,8 +532,11 @@ fn risk_event(result: &EvaluationResult, score: i64, object: &RiskObject, now: i
 mod tests {
     use super::*;
     use crate::NoopMetrics;
-    use rsigma_eval::{DetectionBody, FieldMatch, ResultBody, RuleHeader};
-    use rsigma_parser::Level;
+    use rsigma_eval::{
+        AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, FieldMatch, ResultBody,
+        RuleHeader,
+    };
+    use rsigma_parser::{CorrelationType, Level};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -824,5 +895,109 @@ mod tests {
         let correlation = result.as_correlation().unwrap();
         assert!(correlation.events.is_none());
         assert!(correlation.event_sources.is_none());
+    }
+
+    fn absence(status: Option<AbsenceStatus>) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: "Login without MFA".to_string(),
+                rule_id: Some("login-without-mfa".to_string()),
+                tenant_id: None,
+                level: Some(Level::High),
+                tags: vec!["attack.initial_access".to_string()],
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: CorrelationType::TemporalOrdered,
+                group_key: vec![("User".to_string(), "alice".to_string())],
+                aggregated_value: 1.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(AbsenceDetail {
+                    missing: vec!["mfa".to_string()],
+                    window_start: 100,
+                    deadline: 160,
+                    status,
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
+    #[test]
+    fn status_results_never_add_risk() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(out.kept.len(), 1);
+        assert!(out.risk_events.is_empty());
+        assert!(st.is_empty());
+        assert!(out.kept[0].header.enrichments.is_none());
+    }
+
+    #[test]
+    fn a_retraction_subtracts_the_risk_a_fired_absence_alert_added() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nemit_risk_events: true\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        let fired = p.process(vec![absence(None), absence(None)], &mut st, 0, &NoopMetrics);
+        assert_eq!(fired.incidents.len(), 1, "two contributions cross 100");
+
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(out.kept.len(), 1);
+        assert_eq!(out.risk_events.len(), 2);
+        let event: RiskEvent = serde_json::from_value(out.risk_events[0].clone()).unwrap();
+        assert!(event.retracted);
+        assert_eq!(event.risk_score, -60);
+        assert_eq!(event.risk_object.value, "alice");
+        assert_eq!(out.incidents.len(), 1);
+        assert_eq!(out.incidents[0].trigger, "retracted");
+        assert_eq!(out.incidents[0].score, 0);
+    }
+
+    #[test]
+    fn the_absence_ledger_survives_a_snapshot_round_trip() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        p.process(vec![absence(None), absence(None)], &mut st, 0, &NoopMetrics);
+        let snap = p.snapshot(&st);
+        let json = serde_json::to_string(&snap).unwrap();
+        let mut restored = RiskState::default();
+        assert!(p.restore(
+            &mut restored,
+            serde_json::from_str(&json).unwrap(),
+            1,
+            false
+        ));
+
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut restored,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(out.incidents.len(), 1);
+        assert_eq!(out.incidents[0].trigger, "retracted");
+        assert_eq!(out.incidents[0].score, 0);
     }
 }

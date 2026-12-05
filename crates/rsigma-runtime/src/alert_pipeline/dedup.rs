@@ -47,7 +47,7 @@ pub struct DedupConfig {
 
 /// Identity of one absence alert: tenant, rule, group key, and window.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct AbsenceKey {
+pub struct AbsenceKey {
     tenant: Option<TenantId>,
     rule: String,
     group_key: Vec<(String, String)>,

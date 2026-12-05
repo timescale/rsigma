@@ -337,6 +337,7 @@ fn incident(state: &'static str, trigger: &'static str) -> IncidentResult {
         last_seen: 1_767_225_600,
         max_level: Some("high".to_string()),
         result_count: 4,
+        retracted_count: 0,
         rule_counts: BTreeMap::from([("rule-1".to_string(), 3), ("rule-2".to_string(), 1)]),
         group_by: serde_json::Map::from_iter([("match.User".to_string(), json!("alice"))]),
         entities: serde_json::Map::new(),
@@ -764,6 +765,7 @@ fn risk_event_is_a_create_finding() {
             value: "203.0.113.4".to_string(),
         },
         tenant_id: None,
+        retracted: false,
     };
     check_both_versions("risk_event", |opts| {
         risk_event_finding_with_opts(&event, &FixedSource::new(), opts)

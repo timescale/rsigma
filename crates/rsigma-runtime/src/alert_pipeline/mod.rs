@@ -34,6 +34,7 @@ pub use config::{
     GroupFile, GroupModeLabel, IncludeLabel, ScopeConfig, build_alert_pipeline,
     load_alert_pipeline_file, parse_alert_pipeline_config,
 };
+pub use dedup::AbsenceKey;
 pub use dedup::DedupStore;
 pub use grouping::{
     Caps, GroupMode, IncidentRef, IncidentResult, IncidentStore, IncludeMode, SampleMode,
