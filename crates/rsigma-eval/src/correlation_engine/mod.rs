@@ -253,14 +253,23 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     /// Tenants whose latest event had no timestamp and took the wall-clock
     /// fallback, which does not move the event-time clock.
     wall_clock_tenants: std::collections::HashSet<Option<TenantId>>,
-    /// Per-tenant earliest absence deadline per group, keyed by
-    /// `(fire_at, group, correlation index)`. An entry exists exactly when its
-    /// group has a pending obligation or an armed deadman, so the number of
-    /// entries is the number of pending groups `max_absence_entries` bounds.
+    /// Per-tenant earliest tenant-gate release per group, keyed by
+    /// `(release + max_lag, group, correlation index)`. An entry exists exactly
+    /// when its group has a pending obligation or an armed deadman, so the
+    /// number of entries is the number of pending groups `max_absence_entries`
+    /// bounds.
     deadlines: HashMap<Option<TenantId>, BTreeSet<(i64, GroupKey, usize)>>,
-    /// Each pending group's `fire_at` in `deadlines`, so its entry is found
-    /// without a scan.
+    /// Each pending group's tenant-gate key in `deadlines`, so its entry is
+    /// found without a scan.
     deadline_of: HashMap<StateKey, i64>,
+    /// Per-tenant source-gate deadlines, keyed by interned negated source set
+    /// and `(fire_at, group, correlation index)`. Entries exist only for
+    /// correlations with a non-zero max lag and an available source gate.
+    source_deadlines:
+        HashMap<Option<TenantId>, HashMap<SourceSetId, BTreeSet<(i64, GroupKey, usize)>>>,
+    /// Each source-gated group's source set and `fire_at`, for removal without
+    /// a scan.
+    source_index: HashMap<StateKey, (SourceSetId, i64)>,
     /// Newest tenant clock at the last `last_alert` reclaim from the deadline
     /// path, which scans every entry and so runs at most once per second.
     last_alert_reclaimed_at: Option<i64>,
@@ -329,6 +338,8 @@ impl<L> CorrelationEngine<L> {
             wall_clock_tenants: std::collections::HashSet::new(),
             deadlines: HashMap::new(),
             deadline_of: HashMap::new(),
+            source_deadlines: HashMap::new(),
+            source_index: HashMap::new(),
             last_alert_reclaimed_at: None,
             source_sets: Vec::new(),
             tracked_sources: HashSet::new(),
@@ -1167,6 +1178,7 @@ impl<L> CorrelationEngine<L> {
                 .is_none_or(|&clock| timestamp_secs > clock)
             {
                 self.clocks.insert(tenant_key.clone(), timestamp_secs);
+                let mut changed_sources = HashSet::new();
                 if self.track_source_clocks {
                     let tracked = &self.tracked_sources;
                     let clocks = self.source_clocks.entry(tenant_key.clone()).or_default();
@@ -1176,6 +1188,7 @@ impl<L> CorrelationEngine<L> {
                         {
                             let clock = clocks.entry(source).or_insert(timestamp_secs);
                             *clock = (*clock).max(timestamp_secs);
+                            changed_sources.insert(source);
                         }
                     }
                     if let Some(event_ls) = event_logsource {
@@ -1183,11 +1196,13 @@ impl<L> CorrelationEngine<L> {
                             if tracked.contains(source) && source_compatible(name, event_ls) {
                                 let clock = clocks.entry(*source).or_insert(timestamp_secs);
                                 *clock = (*clock).max(timestamp_secs);
+                                changed_sources.insert(*source);
                             }
                         }
                     }
                 }
-                pre = self.fire_due(tenant, timestamp_secs);
+                pre = self.fire_due_source_gate(tenant, Some(&changed_sources));
+                pre.extend(self.fire_due_tenant_gate(tenant, timestamp_secs));
             }
         }
 
@@ -1231,7 +1246,8 @@ impl<L> CorrelationEngine<L> {
         let mut post = Vec::new();
         if absence {
             let clock = self.clock(tenant).unwrap_or(timestamp_secs);
-            post = self.fire_due(tenant, clock);
+            post = self.fire_due_source_gate(tenant, None);
+            post.extend(self.fire_due_tenant_gate(tenant, clock));
         }
 
         // Filter detections and correlations by the generate flag of the
@@ -1988,10 +2004,16 @@ impl<L> CorrelationEngine<L> {
             if absence.kind == AbsenceKind::Deadman {
                 // Until the tenant clock exists, a heartbeat is compared with
                 // the event's own timestamp, so it is never late.
+                let max_lag = self.absence_max_lag(corr_idx) as i64;
                 let late = ts
                     .saturating_add(timespan as i64)
                     .saturating_add(absence.grace_secs as i64)
-                    < self.clocks.get(&tenant.cloned()).copied().unwrap_or(ts);
+                    < self
+                        .clocks
+                        .get(&tenant.cloned())
+                        .copied()
+                        .unwrap_or(ts)
+                        .saturating_sub(max_lag);
                 if late {
                     self.absence_counters.late_negatives += 1;
                 } else if !was_pending
@@ -2263,8 +2285,71 @@ impl<L> CorrelationEngine<L> {
             .map(|deadline| deadline.saturating_add(grace))
     }
 
-    /// Point the tenant deadline index at `fire_at` for this group, replacing
-    /// any earlier entry.
+    /// The correlation's configured max lag.
+    fn absence_max_lag(&self, corr_idx: usize) -> u64 {
+        self.correlations
+            .get(corr_idx)
+            .and_then(|correlation| correlation.absence.as_ref())
+            .map_or(0, |absence| absence.max_lag_secs)
+    }
+
+    /// The earliest tenant-gate release of a group: the minimum of
+    /// `release + max_lag` over its pending obligations and armed deadman.
+    fn earliest_tenant_gate_fire(&self, key: &StateKey) -> Option<i64> {
+        let grace = self.absence_grace(key.corr_idx) as i64;
+        let max_lag = self.absence_max_lag(key.corr_idx) as i64;
+        match self.state.get(key)? {
+            WindowState::Absence {
+                obligations,
+                deadman,
+                ..
+            } => obligations
+                .iter()
+                .map(|obligation| {
+                    obligation
+                        .deadline
+                        .saturating_add(grace)
+                        .saturating_add(max_lag)
+                })
+                .chain(
+                    deadman
+                        .iter()
+                        .map(|d| d.deadline.saturating_add(grace).saturating_add(max_lag)),
+                )
+                .min(),
+            _ => None,
+        }
+    }
+
+    /// Whether a deadline's gates have released it for firing before `before`.
+    ///
+    /// With a zero max lag this is the tenant clock passing `fire_at`, as
+    /// before. With a non-zero max lag the source gate releases the deadline
+    /// when the minimum clock over the negated sources passes `fire_at`, and
+    /// the tenant gate releases it after `max_lag` more.
+    fn gates_released(
+        &self,
+        corr_idx: usize,
+        tenant: Option<&TenantId>,
+        fire_at: i64,
+        release: i64,
+        before: i64,
+    ) -> bool {
+        let max_lag = self.absence_max_lag(corr_idx) as i64;
+        if max_lag == 0 {
+            return before > fire_at;
+        }
+        if self
+            .source_gate_clock(corr_idx, tenant)
+            .is_some_and(|clock| clock > fire_at)
+        {
+            return true;
+        }
+        before > release.saturating_add(max_lag)
+    }
+
+    /// Point the tenant-gate index at `fire_at` for this group, replacing any
+    /// earlier entry.
     fn index_set(&mut self, key: &StateKey, fire_at: i64) {
         let set = self.deadlines.entry(key.tenant.clone()).or_default();
         if let Some(old) = self.deadline_of.insert(key.clone(), fire_at) {
@@ -2276,7 +2361,7 @@ impl<L> CorrelationEngine<L> {
         set.insert((fire_at, key.group_key.clone(), key.corr_idx));
     }
 
-    /// Drop this group's deadline-index entry.
+    /// Drop this group's tenant-gate and source-gate index entries.
     fn index_clear(&mut self, key: &StateKey) {
         if let Some(old) = self.deadline_of.remove(key)
             && let Some(set) = self.deadlines.get_mut(&key.tenant)
@@ -2284,6 +2369,57 @@ impl<L> CorrelationEngine<L> {
             set.remove(&(old, key.group_key.clone(), key.corr_idx));
             if set.is_empty() {
                 self.deadlines.remove(&key.tenant);
+            }
+        }
+        self.source_index_clear(key);
+    }
+
+    /// Point the source-gate index at `fire_at` for this group, or clear it
+    /// when the correlation has no source gate.
+    fn refresh_source_index(&mut self, key: &StateKey) {
+        let source_set = self
+            .correlations
+            .get(key.corr_idx)
+            .and_then(|correlation| correlation.absence.as_ref())
+            .filter(|absence| absence.max_lag_secs > 0)
+            .and_then(|absence| absence.negated_sources);
+        let (Some(set_id), Some(fire_at)) = (source_set, self.earliest_absence_fire(key)) else {
+            self.source_index_clear(key);
+            return;
+        };
+        if let Some((old_set, old_fire_at)) =
+            self.source_index.insert(key.clone(), (set_id, fire_at))
+        {
+            if old_set == set_id && old_fire_at == fire_at {
+                return;
+            }
+            self.source_set_remove(key, old_set, old_fire_at);
+        }
+        self.source_deadlines
+            .entry(key.tenant.clone())
+            .or_default()
+            .entry(set_id)
+            .or_default()
+            .insert((fire_at, key.group_key.clone(), key.corr_idx));
+    }
+
+    /// Drop this group's source-gate index entry.
+    fn source_index_clear(&mut self, key: &StateKey) {
+        if let Some((set_id, fire_at)) = self.source_index.remove(key) {
+            self.source_set_remove(key, set_id, fire_at);
+        }
+    }
+
+    fn source_set_remove(&mut self, key: &StateKey, set_id: SourceSetId, fire_at: i64) {
+        if let Some(sets) = self.source_deadlines.get_mut(&key.tenant) {
+            if let Some(entries) = sets.get_mut(&set_id) {
+                entries.remove(&(fire_at, key.group_key.clone(), key.corr_idx));
+                if entries.is_empty() {
+                    sets.remove(&set_id);
+                }
+            }
+            if sets.is_empty() {
+                self.source_deadlines.remove(&key.tenant);
             }
         }
     }
@@ -2347,12 +2483,14 @@ impl<L> CorrelationEngine<L> {
         );
     }
 
-    /// Rebuild this group's deadline-index entry from its current state.
+    /// Rebuild this group's tenant-gate and source-gate index entries from its
+    /// current state.
     fn refresh_absence_index(&mut self, key: &StateKey) {
-        match self.earliest_absence_fire(key) {
+        match self.earliest_tenant_gate_fire(key) {
             Some(fire_at) => self.index_set(key, fire_at),
             None => self.index_clear(key),
         }
+        self.refresh_source_index(key);
     }
 
     /// Drop an absence group after its deadman fired. When the correlation
@@ -2444,9 +2582,115 @@ impl<L> CorrelationEngine<L> {
         }
     }
 
-    /// Fire every due obligation and deadman of `tenant` whose `fire_at` is
-    /// strictly before `before`, in deadline order.
-    fn fire_due(
+    /// The minimum clock over an interned source set for `tenant`, or `None`
+    /// when the set is unavailable or a source has no clock yet.
+    fn source_gate_clock_for_set(
+        &self,
+        set_id: SourceSetId,
+        tenant: Option<&TenantId>,
+    ) -> Option<i64> {
+        let set = self.source_sets.get(set_id)?;
+        let clocks = self.source_clocks.get(&tenant.cloned())?;
+        let mut minimum = i64::MAX;
+        for source in set {
+            minimum = minimum.min(*clocks.get(source)?);
+        }
+        Some(minimum)
+    }
+
+    /// Fire every deadline of one group that either gate has released before
+    /// `before`, the tenant clock. Returns whether anything fired.
+    fn fire_group_due(
+        &mut self,
+        key: &StateKey,
+        tenant: Option<&TenantId>,
+        before: i64,
+        out: &mut Vec<(EvaluationResult, usize)>,
+    ) -> bool {
+        let corr_idx = key.corr_idx;
+        let grace = self.absence_grace(corr_idx);
+        let mut due_obligations: Vec<Obligation> = match self.state.get(key) {
+            Some(WindowState::Absence { obligations, .. }) => obligations
+                .iter()
+                .filter(|obligation| {
+                    let fire_at = obligation.deadline.saturating_add(grace as i64);
+                    self.gates_released(corr_idx, tenant, fire_at, fire_at, before)
+                })
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        due_obligations.sort_by_key(|obligation| obligation.deadline);
+
+        let deadman = match self.state.get(key) {
+            Some(WindowState::Absence {
+                deadman: Some(deadman),
+                ..
+            }) => {
+                let fire_at = deadman.deadline.saturating_add(grace as i64);
+                self.gates_released(corr_idx, tenant, fire_at, fire_at, before)
+                    .then(|| deadman.clone())
+            }
+            _ => None,
+        };
+
+        if due_obligations.is_empty() && deadman.is_none() {
+            return false;
+        }
+
+        for obligation in due_obligations {
+            let still_pending = match self.state.get(key) {
+                Some(WindowState::Absence { obligations, .. }) => obligations
+                    .iter()
+                    .any(|pending| pending.key == obligation.key),
+                _ => false,
+            };
+            if still_pending {
+                self.fire_obligation(key, &obligation, out);
+            }
+        }
+
+        if let Some(deadman) = deadman {
+            self.absence_counters.fired += 1;
+            let missing = self
+                .correlations
+                .get(corr_idx)
+                .and_then(|correlation| correlation.absence.as_ref())
+                .map(|absence| absence.negated.clone())
+                .unwrap_or_default();
+            let emission = Emission {
+                agg_value: 0.0,
+                alert_ts: deadman.deadline,
+                report: ReportRange::Between(deadman.last_heartbeat, deadman.last_heartbeat),
+                absence: Some(AbsenceDetail {
+                    missing,
+                    window_start: deadman.last_heartbeat,
+                    deadline: deadman.deadline,
+                }),
+            };
+            let fired = self.emit_fired(key, emission);
+            if let Some(fired) = fired {
+                let mut chained = Vec::new();
+                let mut chained_indices = Vec::new();
+                self.chain_correlations(
+                    std::slice::from_ref(&fired.result),
+                    &[fired.corr_idx],
+                    vec![fired.retained],
+                    deadman.deadline,
+                    &mut chained,
+                    &mut chained_indices,
+                );
+                out.push((fired.result, fired.corr_idx));
+                out.extend(chained.into_iter().zip(chained_indices));
+            }
+            self.drop_absence_group(key);
+        }
+        true
+    }
+
+    /// Fire every deadline of `tenant` whose tenant gate released it before
+    /// `before`, in deadline order.
+    fn fire_due_tenant_gate(
         &mut self,
         tenant: Option<&TenantId>,
         before: i64,
@@ -2459,13 +2703,13 @@ impl<L> CorrelationEngine<L> {
         // The group's entry stays in the index while it fires, so a result
         // chained into an absence parent sees the true pending count. Firing
         // removes every due obligation or drops the group, so the refresh at
-        // the end of each pass moves the entry past `fire_at` or clears it.
-        while let Some((fire_at, group, corr_idx)) = self
+        // the end of each pass moves the entry past the gate key or clears it.
+        while let Some((gate, group, corr_idx)) = self
             .deadlines
             .get(&tenant_key)
             .and_then(|set| set.iter().next().cloned())
         {
-            if fire_at >= before {
+            if gate >= before {
                 break;
             }
             let key = StateKey {
@@ -2473,89 +2717,9 @@ impl<L> CorrelationEngine<L> {
                 corr_idx,
                 group_key: group,
             };
-
-            let grace = self.absence_grace(corr_idx);
-            let mut due_obligations: Vec<Obligation> = match self.state.get(&key) {
-                Some(WindowState::Absence { obligations, .. }) => obligations
-                    .iter()
-                    .filter(|obligation| obligation.deadline.saturating_add(grace as i64) < before)
-                    .cloned()
-                    .collect(),
-                _ => Vec::new(),
-            };
-            due_obligations.sort_by_key(|obligation| obligation.deadline);
-
-            let deadman_due = match self.state.get(&key) {
-                Some(WindowState::Absence {
-                    deadman: Some(deadman),
-                    ..
-                }) => deadman.deadline.saturating_add(grace as i64) < before,
-                _ => false,
-            };
-
-            if due_obligations.is_empty() && !deadman_due {
+            if !self.fire_group_due(&key, tenant, before, &mut out) {
                 self.refresh_absence_index(&key);
-                continue;
-            }
-
-            for obligation in due_obligations {
-                let still_pending = match self.state.get(&key) {
-                    Some(WindowState::Absence { obligations, .. }) => obligations
-                        .iter()
-                        .any(|pending| pending.key == obligation.key),
-                    _ => false,
-                };
-                if still_pending {
-                    self.fire_obligation(&key, &obligation, &mut out);
-                }
-            }
-
-            if deadman_due {
-                let deadman = match self.state.get(&key) {
-                    Some(WindowState::Absence {
-                        deadman: Some(deadman),
-                        ..
-                    }) => Some(deadman.clone()),
-                    _ => None,
-                };
-                if let Some(deadman) = deadman {
-                    self.absence_counters.fired += 1;
-                    let missing = self
-                        .correlations
-                        .get(corr_idx)
-                        .and_then(|correlation| correlation.absence.as_ref())
-                        .map(|absence| absence.negated.clone())
-                        .unwrap_or_default();
-                    let emission = Emission {
-                        agg_value: 0.0,
-                        alert_ts: deadman.deadline,
-                        report: ReportRange::Between(
-                            deadman.last_heartbeat,
-                            deadman.last_heartbeat,
-                        ),
-                        absence: Some(AbsenceDetail {
-                            missing,
-                            window_start: deadman.last_heartbeat,
-                            deadline: deadman.deadline,
-                        }),
-                    };
-                    let fired = self.emit_fired(&key, emission);
-                    if let Some(fired) = fired {
-                        let mut chained = Vec::new();
-                        let mut chained_indices = Vec::new();
-                        self.chain_correlations(
-                            std::slice::from_ref(&fired.result),
-                            &[fired.corr_idx],
-                            vec![fired.retained],
-                            deadman.deadline,
-                            &mut chained,
-                            &mut chained_indices,
-                        );
-                        out.push((fired.result, fired.corr_idx));
-                        out.extend(chained.into_iter().zip(chained_indices));
-                    }
-                    self.drop_absence_group(&key);
-                }
+                break;
             }
             self.refresh_absence_index(&key);
         }
@@ -2566,7 +2730,65 @@ impl<L> CorrelationEngine<L> {
         out
     }
 
-    /// Verify that the tenant deadline index matches the live absence state.
+    /// Fire every deadline whose source gate released it after one of
+    /// `changed` advanced, or after every tracked source when `changed` is
+    /// `None`.
+    fn fire_due_source_gate(
+        &mut self,
+        tenant: Option<&TenantId>,
+        changed: Option<&HashSet<SourceKey>>,
+    ) -> Vec<(EvaluationResult, usize)> {
+        if !self.track_source_clocks {
+            return Vec::new();
+        }
+        if self.retention_dirty {
+            self.refresh_retention();
+        }
+        let tenant_key = tenant.cloned();
+        let set_ids: Vec<SourceSetId> = self
+            .source_sets
+            .iter()
+            .enumerate()
+            .filter(|(_, set)| {
+                changed.is_none_or(|changed| set.iter().any(|source| changed.contains(source)))
+            })
+            .map(|(id, _)| id)
+            .collect();
+
+        let mut out = Vec::new();
+        for set_id in set_ids {
+            let Some(minimum) = self.source_gate_clock_for_set(set_id, tenant) else {
+                continue;
+            };
+            loop {
+                let Some((fire_at, group, corr_idx)) = self
+                    .source_deadlines
+                    .get(&tenant_key)
+                    .and_then(|sets| sets.get(&set_id))
+                    .and_then(|set| set.iter().next().cloned())
+                else {
+                    break;
+                };
+                if fire_at >= minimum {
+                    break;
+                }
+                let key = StateKey {
+                    tenant: tenant_key.clone(),
+                    corr_idx,
+                    group_key: group,
+                };
+                let clock = self.clock(tenant).unwrap_or(minimum);
+                if !self.fire_group_due(&key, tenant, clock, &mut out) {
+                    self.refresh_absence_index(&key);
+                    break;
+                }
+                self.refresh_absence_index(&key);
+            }
+        }
+        out
+    }
+
+    /// Verify that both absence deadline indexes match the live absence state.
     #[cfg(test)]
     fn assert_absence_index_consistent(&self) {
         for (tenant, set) in &self.deadlines {
@@ -2579,9 +2801,9 @@ impl<L> CorrelationEngine<L> {
                 let state = self.state.get(&key).expect("index entry has state");
                 assert!(state.absence_pending());
                 assert_eq!(
-                    self.earliest_absence_fire(&key),
+                    self.earliest_tenant_gate_fire(&key),
                     Some(*fire_at),
-                    "index fire_at must be the group's earliest"
+                    "index fire_at must be the group's earliest tenant gate"
                 );
                 assert_eq!(
                     self.deadline_of.get(&key),
@@ -2596,6 +2818,48 @@ impl<L> CorrelationEngine<L> {
             indexed,
             "deadline_of and the index must hold the same groups"
         );
+
+        for (tenant, sets) in &self.source_deadlines {
+            for (set_id, entries) in sets {
+                for (fire_at, group, corr_idx) in entries {
+                    let key = StateKey {
+                        tenant: tenant.clone(),
+                        corr_idx: *corr_idx,
+                        group_key: group.clone(),
+                    };
+                    let state = self.state.get(&key).expect("source index entry has state");
+                    assert!(state.absence_pending());
+                    let absence = self.correlations[*corr_idx]
+                        .absence
+                        .as_ref()
+                        .expect("source-gated correlation is an absence correlation");
+                    assert!(absence.max_lag_secs > 0);
+                    assert_eq!(absence.negated_sources, Some(*set_id));
+                    assert_eq!(
+                        self.earliest_absence_fire(&key),
+                        Some(*fire_at),
+                        "source index must hold the group's earliest fire_at"
+                    );
+                    assert_eq!(
+                        self.source_index.get(&key),
+                        Some(&(*set_id, *fire_at)),
+                        "source_index must point at the group's source entry"
+                    );
+                }
+            }
+        }
+        let source_indexed: usize = self
+            .source_deadlines
+            .values()
+            .flat_map(|sets| sets.values())
+            .map(BTreeSet::len)
+            .sum();
+        assert_eq!(
+            self.source_index.len(),
+            source_indexed,
+            "source_index and the source index must hold the same groups"
+        );
+
         assert_eq!(
             self.deadline_of.len(),
             self.state.values().filter(|s| s.absence_pending()).count(),
@@ -2611,6 +2875,17 @@ impl<L> CorrelationEngine<L> {
                     set.iter()
                         .any(|(_, group, corr)| group == &key.group_key && *corr == key.corr_idx),
                     "pending group must have an index entry"
+                );
+                let source_gated = self.correlations[key.corr_idx]
+                    .absence
+                    .as_ref()
+                    .is_some_and(|absence| {
+                        absence.max_lag_secs > 0 && absence.negated_sources.is_some()
+                    });
+                assert_eq!(
+                    self.source_index.contains_key(key),
+                    source_gated,
+                    "a group has a source index entry exactly when its source gate is available"
                 );
             }
         }
@@ -3527,7 +3802,7 @@ impl<L> CorrelationEngine<L> {
             return Vec::new();
         }
         self.clocks.insert(tenant_key, to_secs);
-        let fired = self.fire_due(tenant, to_secs);
+        let fired = self.fire_due_tenant_gate(tenant, to_secs);
         self.visible_correlations(fired)
     }
 
@@ -3574,6 +3849,8 @@ impl<L> CorrelationEngine<L> {
             .collect();
         self.deadlines.clear();
         self.deadline_of.clear();
+        self.source_deadlines.clear();
+        self.source_index.clear();
         for key in pending {
             self.refresh_absence_index(&key);
         }
@@ -3916,6 +4193,8 @@ impl<L> CorrelationEngine<L> {
             .collect();
         self.deadlines.clear();
         self.deadline_of.clear();
+        self.source_deadlines.clear();
+        self.source_index.clear();
         for key in pending {
             self.refresh_absence_index(&key);
         }

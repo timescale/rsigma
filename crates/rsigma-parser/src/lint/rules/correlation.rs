@@ -346,6 +346,29 @@ pub(crate) fn lint_correlation_rule(m: &yaml_serde::Mapping, warnings: &mut Vec<
         }
     }
 
+    // ── rsigma.absence_max_lag ───────────────────────────────────────────
+    let (max_lag, max_lag_present, max_lag_ptr) =
+        attribute_spelling(m, corr, "rsigma.absence_max_lag", None);
+    if max_lag_present {
+        match max_lag {
+            Some(value) if crate::value::Timespan::parse(value).is_ok() => {
+                if !is_absence {
+                    warnings.push(warning(
+                        LintRule::AbsenceAttributeWithoutAbsence,
+                        "rsigma.absence_max_lag has no effect on a correlation that is not an \
+                         absence correlation",
+                        max_lag_ptr,
+                    ));
+                }
+            }
+            _ => warnings.push(err(
+                LintRule::InvalidAbsenceMaxLag,
+                "rsigma.absence_max_lag must be a duration like 10m (0s is allowed)",
+                max_lag_ptr,
+            )),
+        }
+    }
+
     // ── Conditional requirements per correlation type ─────────────────────
     if let Some(ct) = corr_type {
         if !corr.contains_key(key("group-by")) {
@@ -1173,5 +1196,65 @@ rsigma.absence_grace: 30s
         );
         assert!(has_rule(&w, LintRule::AbsenceGraceWithoutAbsence));
         assert!(!has_rule(&w, LintRule::InvalidAbsenceGrace));
+    }
+
+    #[test]
+    fn invalid_absence_max_lag_is_reported_at_its_winning_spelling() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+rsigma.absence_max_lag: 10minutes
+custom_attributes:
+    rsigma.absence_max_lag: 10minutes
+"#,
+        );
+        let invalid = w
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidAbsenceMaxLag)
+            .expect("invalid max lag");
+        assert_eq!(invalid.path, "/custom_attributes/rsigma.absence_max_lag");
+    }
+
+    #[test]
+    fn absence_max_lag_without_absence_is_a_warning() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 3
+rsigma.absence_max_lag: 10m
+"#,
+        );
+        assert!(has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence));
+        assert!(!has_rule(&w, LintRule::InvalidAbsenceMaxLag));
+    }
+
+    #[test]
+    fn a_valid_absence_max_lag_on_an_absence_correlation_is_silent() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#,
+        );
+        assert!(!has_rule(&w, LintRule::InvalidAbsenceMaxLag));
+        assert!(!has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence));
     }
 }

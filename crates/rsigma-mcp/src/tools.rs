@@ -589,7 +589,7 @@ mod tests {
                 .any(|m| m["name"] == "contains")
         );
         let cat = to_value(&catalogue());
-        assert_eq!(cat.as_array().unwrap().len(), 103);
+        assert_eq!(cat.as_array().unwrap().len(), 105);
     }
 
     #[test]

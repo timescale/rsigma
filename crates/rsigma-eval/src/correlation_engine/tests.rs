@@ -8093,3 +8093,151 @@ fn without_an_extractor_only_matches_advance_source_clocks() {
     engine.process_event_at(&JsonEvent::borrow(&unmatched), 100);
     assert!(engine.source_clocks(None).is_empty());
 }
+
+// =========================================================================
+// Two-gate firing
+// =========================================================================
+
+fn gated_engine(correlation: &str) -> CorrelationEngine {
+    let yaml = format!("{}{correlation}", source_clock_rules());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+fn gated_correlation(max_lag: &str) -> String {
+    format!(
+        r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: {max_lag}
+"#
+    )
+}
+
+fn tick(engine: &mut CorrelationEngine, product: &str, ts: i64) -> Vec<EvaluationResult> {
+    let event = json!({"product": product, "Action": "z", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&event), ts)
+}
+
+#[test]
+fn a_lagging_negated_source_holds_until_it_passes_the_deadline() {
+    let mut engine = gated_engine(&gated_correlation("10m"));
+    tick(&mut engine, "beta", 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let results = tick(&mut engine, "alpha", 200);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Missing"),
+        "a lagging source must hold past the deadline"
+    );
+
+    let results = tick(&mut engine, "beta", 300);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the source gate must fire once the source passes the deadline"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn the_tenant_gate_fires_a_held_deadline_when_its_source_never_catches_up() {
+    let mut engine = gated_engine(&gated_correlation("10m"));
+    tick(&mut engine, "beta", 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+
+    let results = tick(&mut engine, "alpha", 761);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the tenant gate must fire after the deadline plus max lag"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_deadman_held_by_a_lagging_heartbeat_source_fires_at_the_tenant_gate() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+rsigma.absence_max_lag: 10m
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    let results = tick(&mut engine, "alpha", 111);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Stopped"),
+        "the lagging heartbeat source must hold the deadman"
+    );
+    let results = tick(&mut engine, "alpha", 711);
+    assert!(results.iter().any(|r| r.header.rule_title == "Stopped"));
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_source_less_negated_set_falls_back_to_the_tenant_gate() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [b]
+    timespan: 60s
+    condition:
+        gte: 1
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_max_lag: 10m
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    let a = json!({"Action": "a", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Parent"));
+    let results = tick(&mut engine, "alpha", 761);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Parent"),
+        "an unavailable source gate must fall back to the tenant gate"
+    );
+    engine.assert_absence_index_consistent();
+}

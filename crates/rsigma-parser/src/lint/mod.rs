@@ -137,6 +137,8 @@ pub enum LintRule {
     AbsenceSemantics,
     InvalidAbsenceGrace,
     AbsenceGraceWithoutAbsence,
+    InvalidAbsenceMaxLag,
+    AbsenceAttributeWithoutAbsence,
     ChainedCorrelationFieldMissing,
 
     // ── Filter rules ─────────────────────────────────────────────────────
@@ -253,6 +255,8 @@ impl fmt::Display for LintRule {
             LintRule::AbsenceSemantics => "absence_semantics",
             LintRule::InvalidAbsenceGrace => "invalid_absence_grace",
             LintRule::AbsenceGraceWithoutAbsence => "absence_grace_without_absence",
+            LintRule::InvalidAbsenceMaxLag => "invalid_absence_max_lag",
+            LintRule::AbsenceAttributeWithoutAbsence => "absence_attribute_without_absence",
             LintRule::ChainedCorrelationFieldMissing => "chained_correlation_field_missing",
             LintRule::MissingFilter => "missing_filter",
             LintRule::MissingFilterRules => "missing_filter_rules",
@@ -439,6 +443,7 @@ static KEY_CACHE: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         "rsigma.gap",
         "rsigma.window",
         "rsigma.absence_grace",
+        "rsigma.absence_max_lag",
         "rules",
         "scope",
         "selection",
