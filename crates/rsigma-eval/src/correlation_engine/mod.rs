@@ -46,10 +46,16 @@ use crate::result::{
     AbsenceDetail, CorrelationBody, EvaluationResult, EventSource, ResultBody, RuleHeader,
 };
 use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
+use crate::source_key::SourceKey;
 use crate::tenant::TenantId;
 use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
 
-type RuleIdentity = (Option<String>, Option<String>);
+#[derive(Debug, Clone)]
+struct RuleIdentity {
+    id: Option<String>,
+    name: Option<String>,
+    source: Option<SourceKey>,
+}
 
 // =============================================================================
 // Correlation Engine
@@ -177,9 +183,9 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     /// Maps rule ID/name -> indices into `correlations` that reference it.
     /// This allows quick lookup: "which correlations care about rule X?"
     rule_index: HashMap<String, Vec<usize>>,
-    /// Maps detection rule index -> (rule_id, rule_name, rule_title) for reverse lookup.
+    /// Maps detection rule index -> (rule_id, rule_name, rule_title, source key) for reverse lookup.
     /// Used to find which correlations a detection match triggers.
-    rule_ids: Vec<(Option<String>, Option<String>, String)>,
+    rule_ids: Vec<(Option<String>, Option<String>, String, SourceKey)>,
     /// Per-(tenant, correlation_index, group_key) window state.
     state: HashMap<StateKey, WindowState>,
     /// Last alert timestamp per (tenant, correlation_index, group_key) for suppression.
@@ -435,21 +441,32 @@ impl<L> CorrelationEngine<L> {
     pub fn add_rule(&mut self, rule: &SigmaRule) -> Result<()> {
         if self.pipelines.is_empty() {
             self.apply_custom_attributes(&rule.custom_attributes);
-            self.rule_ids
-                .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
             self.engine.add_rule(rule)?;
+            let source = self
+                .engine
+                .rule_sources()
+                .last()
+                .copied()
+                .unwrap_or_else(|| SourceKey::of(&rule.logsource));
+            self.rule_ids.push((
+                rule.id.clone(),
+                rule.name.clone(),
+                rule.title.clone(),
+                source,
+            ));
         } else {
             let mut transformed = rule.clone();
             apply_pipelines(&self.pipelines, &mut transformed)?;
             self.apply_custom_attributes(&transformed.custom_attributes);
+            // Use compile_rule + add_compiled_rule to bypass inner engine's pipelines
+            let compiled = crate::compiler::compile_rule(&transformed)?;
+            self.engine.check_runtime_placeholders(&compiled)?;
             self.rule_ids.push((
                 transformed.id.clone(),
                 transformed.name.clone(),
                 transformed.title.clone(),
+                SourceKey::of(&compiled.logsource),
             ));
-            // Use compile_rule + add_compiled_rule to bypass inner engine's pipelines
-            let compiled = crate::compiler::compile_rule(&transformed)?;
-            self.engine.check_runtime_placeholders(&compiled)?;
             self.engine.add_compiled_rule(compiled);
         }
         Ok(())
@@ -568,12 +585,16 @@ impl<L> CorrelationEngine<L> {
                 &transformed
             };
             self.apply_custom_attributes(&rule.custom_attributes);
-            self.rule_ids
-                .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
             // Bypass the inner engine's pipelines (would double-transform)
             let mut compiled = crate::compiler::compile_rule(rule)?;
             compiled.filters = filters.for_rule(source, &self.pipelines)?;
             self.engine.check_loaded_rule(&compiled)?;
+            self.rule_ids.push((
+                rule.id.clone(),
+                rule.name.clone(),
+                rule.title.clone(),
+                SourceKey::of(&compiled.logsource),
+            ));
             compiled_batch.push(compiled);
         }
         filters.warn_unapplied();
@@ -597,7 +618,7 @@ impl<L> CorrelationEngine<L> {
         let detection_refs: std::collections::HashSet<&str> = self
             .rule_ids
             .iter()
-            .flat_map(|(id, name, _)| id.iter().chain(name.iter()).map(String::as_str))
+            .flat_map(|(id, name, _, _)| id.iter().chain(name.iter()).map(String::as_str))
             .collect();
         let mut children: HashMap<&str, usize> = HashMap::new();
         for (idx, corr) in self.correlations.iter().enumerate() {
@@ -661,7 +682,7 @@ impl<L> CorrelationEngine<L> {
     fn validate_rule_refs(&self) -> Result<()> {
         let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
-        for (id, name, _) in &self.rule_ids {
+        for (id, name, _, _) in &self.rule_ids {
             if let Some(id) = id {
                 known.insert(id.as_str());
             }
@@ -1098,8 +1119,8 @@ impl<L> CorrelationEngine<L> {
 
     /// Whether any of the detections names a rule a correlation references.
     fn feeds_correlation(&self, identities: &[RuleIdentity]) -> bool {
-        identities.iter().any(|(id, name)| {
-            [id, name]
+        identities.iter().any(|identity| {
+            [identity.id.as_deref(), identity.name.as_deref()]
                 .into_iter()
                 .flatten()
                 .any(|key| self.rule_index.contains_key(key))
@@ -1252,8 +1273,12 @@ impl<L> CorrelationEngine<L> {
             all_detections
                 .into_iter()
                 .zip(identities)
-                .filter_map(|(detection, (id, name))| {
-                    let identities = id.as_deref().into_iter().chain(name.as_deref());
+                .filter_map(|(detection, identity)| {
+                    let identities = identity
+                        .id
+                        .as_deref()
+                        .into_iter()
+                        .chain(identity.name.as_deref());
                     (!self.is_correlation_only(identities)).then_some(detection)
                 })
                 .collect()
@@ -1293,15 +1318,15 @@ impl<L> CorrelationEngine<L> {
         // borrow conflicts between self.rule_ids and self.update_correlation.
         let mut work: Vec<(usize, Option<String>, Option<String>)> = Vec::new();
 
-        for (rule_id, rule_name) in identities {
+        for identity in identities {
             // Collect correlation indices that reference this rule
             let mut corr_indices = Vec::new();
-            if let Some(id) = rule_id
+            if let Some(id) = identity.id.as_deref()
                 && let Some(indices) = self.rule_index.get(id)
             {
                 corr_indices.extend(indices);
             }
-            if let Some(name) = rule_name
+            if let Some(name) = identity.name.as_deref()
                 && let Some(indices) = self.rule_index.get(name)
             {
                 corr_indices.extend(indices);
@@ -1311,7 +1336,7 @@ impl<L> CorrelationEngine<L> {
             corr_indices.dedup();
 
             for &corr_idx in &corr_indices {
-                work.push((corr_idx, rule_id.clone(), rule_name.clone()));
+                work.push((corr_idx, identity.id.clone(), identity.name.clone()));
             }
         }
 
@@ -1331,9 +1356,13 @@ impl<L> CorrelationEngine<L> {
     fn find_rule_identity(&self, det: &EvaluationResult) -> RuleIdentity {
         // Prefer the stable ID carried by the result.
         if let Some(ref match_id) = det.header.rule_id {
-            for (id, name, _) in &self.rule_ids {
+            for (id, name, _, source) in &self.rule_ids {
                 if id.as_deref() == Some(match_id.as_str()) {
-                    return (id.clone(), name.clone());
+                    return RuleIdentity {
+                        id: id.clone(),
+                        name: name.clone(),
+                        source: Some(*source),
+                    };
                 }
             }
         }
@@ -1344,14 +1373,22 @@ impl<L> CorrelationEngine<L> {
         let mut title_matches = self
             .rule_ids
             .iter()
-            .filter(|(_, _, title)| title == &det.header.rule_title);
-        if let Some((id, name, _)) = title_matches.next()
+            .filter(|(_, _, title, _)| title == &det.header.rule_title);
+        if let Some((id, name, _, source)) = title_matches.next()
             && title_matches.next().is_none()
         {
-            return (id.clone(), name.clone());
+            return RuleIdentity {
+                id: id.clone(),
+                name: name.clone(),
+                source: Some(*source),
+            };
         }
 
-        (det.header.rule_id.clone(), None)
+        RuleIdentity {
+            id: det.header.rule_id.clone(),
+            name: None,
+            source: None,
+        }
     }
 
     /// Update a single correlation's state and check its condition.
@@ -3834,7 +3871,11 @@ fn split_identified(
         .map(|identified| {
             (
                 identified.result,
-                (identified.rule_id, identified.rule_name),
+                RuleIdentity {
+                    id: identified.rule_id,
+                    name: identified.rule_name,
+                    source: Some(identified.source),
+                },
             )
         })
         .unzip()

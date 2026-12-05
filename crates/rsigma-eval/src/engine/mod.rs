@@ -30,6 +30,7 @@ use crate::logsource::{ExtractLogSource, LogSourceExtractor};
 use crate::pipeline::{Pipeline, TransformedRule, apply_pipelines, transform_collection};
 use crate::result::{EvaluationResult, MatchDetailLevel};
 use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
+use crate::source_key::SourceKey;
 
 use bloom_index::{BloomCache, BloomLookup, FieldBloomIndex};
 
@@ -45,6 +46,7 @@ pub(crate) struct IdentifiedEvaluation {
     pub result: EvaluationResult,
     pub rule_id: Option<String>,
     pub rule_name: Option<String>,
+    pub source: SourceKey,
 }
 
 /// The main rule evaluation engine.
@@ -89,6 +91,9 @@ pub(crate) struct IdentifiedEvaluation {
 /// ```
 pub struct Engine<L = LogSourceExtractor> {
     rules: Vec<CompiledRule>,
+    /// [`SourceKey`] of each rule in `rules`, index-aligned, so a detection
+    /// hit can carry the log source of the rule that matched.
+    rule_sources: Vec<SourceKey>,
     /// Post-pipeline, pre-filter HIR for rules added via the parsed-rule paths,
     /// retained so [`Engine::save_hir`] can serialize a restart cache. Empty
     /// unless [`Engine::set_retain_hir`] enabled retention; rules added via
@@ -197,6 +202,7 @@ impl<L> Engine<L> {
     fn from_parts(pipelines: Vec<Pipeline>, logsource_extractor: Option<L>) -> Self {
         Engine {
             rules: Vec::new(),
+            rule_sources: Vec::new(),
             ir_rules: Vec::new(),
             retain_hir: false,
             unretained_hir: 0,
@@ -669,6 +675,7 @@ impl<L> Engine<L> {
         } else {
             self.unretained_hir += 1;
         }
+        self.rule_sources.push(SourceKey::of(&compiled.logsource));
         self.rules.push(compiled);
     }
 
@@ -871,6 +878,7 @@ impl<L> Engine<L> {
     /// toggle), this falls back to a full rebuild because daachorse has
     /// no incremental update path.
     pub fn add_compiled_rule(&mut self, rule: CompiledRule) {
+        self.rule_sources.push(SourceKey::of(&rule.logsource));
         self.rules.push(rule);
         self.index_append_last_rule();
     }
@@ -882,7 +890,10 @@ impl<L> Engine<L> {
     where
         I: IntoIterator<Item = CompiledRule>,
     {
-        self.rules.extend(rules);
+        for rule in rules {
+            self.rule_sources.push(SourceKey::of(&rule.logsource));
+            self.rules.push(rule);
+        }
         self.rebuild_index();
     }
 
@@ -1105,6 +1116,7 @@ impl<L> Engine<L> {
                     result: m,
                     rule_id: rule.id.clone(),
                     rule_name: rule.name.clone(),
+                    source: self.rule_sources[idx],
                 });
             }
         }
@@ -1314,6 +1326,12 @@ impl<L> Engine<L> {
     }
 
     /// Number of rules loaded in the engine.
+    /// Access the [`SourceKey`] of every loaded rule, index-aligned with
+    /// [`Engine::rules`].
+    pub(crate) fn rule_sources(&self) -> &[SourceKey] {
+        &self.rule_sources
+    }
+
     pub fn rule_count(&self) -> usize {
         self.rules.len()
     }

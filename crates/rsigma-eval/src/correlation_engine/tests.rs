@@ -7783,3 +7783,78 @@ correlation:
     assert_eq!(total("inf", 1002), None);
     assert_eq!(total("50", 1003), Some(110.0));
 }
+
+// =========================================================================
+// Rule source keys
+// =========================================================================
+
+#[test]
+fn a_source_key_is_derived_from_the_post_pipeline_logsource() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Linux whoami
+id: whoami
+logsource:
+    product: linux
+    category: process_creation
+detection:
+    selection:
+        CommandLine: whoami
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let pipeline = crate::pipeline::parse_pipeline(
+        r#"
+name: to windows
+priority: 20
+transformations:
+  - type: change_logsource
+    product: windows
+"#,
+    )
+    .unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_pipeline(pipeline);
+    engine.add_collection(&collection).unwrap();
+
+    let compiled = &engine.engine().rules()[0];
+    assert_eq!(
+        engine.rule_ids[0].3,
+        SourceKey::of(&compiled.logsource),
+        "the side table must carry the post-pipeline logsource"
+    );
+    assert_ne!(
+        engine.rule_ids[0].3,
+        SourceKey::of(&collection.rules[0].logsource)
+    );
+}
+
+#[test]
+fn both_identity_paths_carry_the_same_source_key() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Linux whoami
+id: whoami
+logsource:
+    product: linux
+    category: process_creation
+detection:
+    selection:
+        CommandLine: whoami
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+
+    let event = json!({"CommandLine": "whoami", "@timestamp": "2025-01-01T00:00:00Z"});
+    let event = JsonEvent::borrow(&event);
+    let (results, identities) = split_identified(engine.engine().evaluate_identified(&event));
+    let found = engine.find_rule_identity(&results[0]);
+
+    let expected = SourceKey::of(&engine.engine().rules()[0].logsource);
+    assert_eq!(identities[0].source, Some(expected));
+    assert_eq!(found.source, Some(expected));
+}
