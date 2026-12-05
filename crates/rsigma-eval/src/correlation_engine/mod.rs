@@ -14,6 +14,7 @@
 
 mod introspect;
 mod maintenance;
+mod reorder;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -43,7 +44,7 @@ use crate::correlation::{
 };
 use crate::engine::{Engine, IdentifiedEvaluation};
 use crate::error::{EvalError, Result};
-use crate::event::{Event, EventValue};
+use crate::event::{Event, EventValue, JsonEvent, MappedEvent};
 use crate::logsource::{ExtractLogSource, LogSourceExtractor};
 use crate::pipeline::{Pipeline, apply_pipelines, apply_pipelines_to_correlation};
 use crate::result::{
@@ -54,6 +55,8 @@ use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 use crate::source_key::{LogSourceKey, SourceKey};
 use crate::tenant::TenantId;
 use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
+
+use reorder::{HeldEvent, ReorderState};
 
 #[derive(Debug, Clone)]
 struct RuleIdentity {
@@ -248,6 +251,8 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     correlation_counters: CorrelationCounters,
     /// Loaded maintenance windows, static and API.
     maintenance: Vec<MaintenanceWindow>,
+    /// Per-tenant reorder state while a reorder window is configured.
+    reorder: HashMap<Option<TenantId>, ReorderState>,
     /// Event time of the last absence cap warning, and the refusals and
     /// evictions since then.
     absence_cap_warned_at: Option<i64>,
@@ -340,6 +345,7 @@ impl<L> CorrelationEngine<L> {
             absence_counters: AbsenceCounters::default(),
             correlation_counters: CorrelationCounters::default(),
             maintenance: Vec::new(),
+            reorder: HashMap::new(),
             absence_cap_warned_at: None,
             absence_cap_warn_pending: 0,
             absence_compiled: false,
@@ -978,6 +984,7 @@ impl<L> CorrelationEngine<L> {
             detections,
             tenant,
             event_logsource.as_ref(),
+            None,
         )
     }
 
@@ -1010,7 +1017,7 @@ impl<L> CorrelationEngine<L> {
             .iter()
             .map(|detection| self.find_rule_identity(detection))
             .collect();
-        self.correlate_with_identities(event, all_detections, identities, tenant, None)
+        self.correlate_with_identities(event, all_detections, identities, tenant, None, None)
     }
 
     /// Run the correlation layer over detections identified by this engine's
@@ -1021,9 +1028,17 @@ impl<L> CorrelationEngine<L> {
         detections: Vec<IdentifiedEvaluation>,
         tenant: Option<&TenantId>,
         event_logsource: Option<&LogSource>,
+        mapping: Option<HashMap<String, Vec<String>>>,
     ) -> ProcessResult {
         let (all_detections, identities) = split_identified(detections);
-        self.correlate_with_identities(event, all_detections, identities, tenant, event_logsource)
+        self.correlate_with_identities(
+            event,
+            all_detections,
+            identities,
+            tenant,
+            event_logsource,
+            mapping,
+        )
     }
 
     fn correlate_with_identities(
@@ -1033,6 +1048,7 @@ impl<L> CorrelationEngine<L> {
         identities: Vec<RuleIdentity>,
         tenant: Option<&TenantId>,
         event_logsource: Option<&LogSource>,
+        mapping: Option<HashMap<String, Vec<String>>>,
     ) -> ProcessResult {
         let (ts, advances_clock) = match self.extract_event_timestamp(event) {
             Some(ts) => (ts, true),
@@ -1052,6 +1068,7 @@ impl<L> CorrelationEngine<L> {
             tenant,
             advances_clock,
             event_logsource,
+            None,
         )
     }
 
@@ -1087,6 +1104,7 @@ impl<L> CorrelationEngine<L> {
             tenant,
             true,
             event_logsource.as_ref(),
+            None,
         )
     }
 
@@ -1131,31 +1149,31 @@ impl<L> CorrelationEngine<L> {
             tenant,
             true,
             None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn process_with_detection_identities(
+    fn apply_correlation(
         &mut self,
         event: &impl Event,
-        all_detections: Vec<EvaluationResult>,
         identities: Vec<RuleIdentity>,
         timestamp_secs: i64,
         tenant: Option<&TenantId>,
         advances_clock: bool,
         event_logsource: Option<&LogSource>,
-    ) -> ProcessResult {
+    ) -> Vec<(EvaluationResult, usize)> {
         let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
 
         // A shared `None` bucket is never allowed when tenancy is required:
         // skip the event's correlation update and count it.
         if self.config.require_tenant && tenant.is_none() {
             self.untenanted_skipped += 1;
-            return self.filter_detections(all_detections, identities);
+            return Vec::new();
         }
 
         let Some(timestamp_secs) = self.bound_by_wall_clock(timestamp_secs, &identities) else {
-            return self.filter_detections(all_detections, identities);
+            return Vec::new();
         };
         self.high_water = self.high_water.max(timestamp_secs);
 
@@ -1301,14 +1319,208 @@ impl<L> CorrelationEngine<L> {
             post.extend(self.fire_due_tenant_gate(tenant, clock));
         }
 
-        // Filter detections and correlations by the generate flag of the
-        // correlations that reference them.
+        let mut fired = pre;
+        fired.extend(direct);
+        fired.extend(retractions);
+        fired.extend(post);
+        fired
+    }
+
+    /// Apply one event's correlation input, holding it when a reorder window is
+    /// configured until the watermark passes it.
+    #[allow(clippy::too_many_arguments)]
+    fn process_with_detection_identities(
+        &mut self,
+        event: &impl Event,
+        all_detections: Vec<EvaluationResult>,
+        identities: Vec<RuleIdentity>,
+        timestamp_secs: i64,
+        tenant: Option<&TenantId>,
+        advances_clock: bool,
+        event_logsource: Option<&LogSource>,
+        mapping: Option<HashMap<String, Vec<String>>>,
+    ) -> ProcessResult {
+        if self.config.reorder_window == 0 {
+            let fired = self.apply_correlation(
+                event,
+                identities.clone(),
+                timestamp_secs,
+                tenant,
+                advances_clock,
+                event_logsource,
+            );
+            let mut out = self.filter_detections(all_detections, identities);
+            out.extend(self.visible_correlations(fired));
+            return out;
+        }
+
+        let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
+        if self.config.require_tenant && tenant.is_none() {
+            self.untenanted_skipped += 1;
+            return self.filter_detections(all_detections, identities);
+        }
+        let Some(timestamp_secs) = self.bound_by_wall_clock(timestamp_secs, &identities) else {
+            return self.filter_detections(all_detections, identities);
+        };
+
+        let window = self.config.reorder_window as i64;
+        let tenant_key = tenant.cloned();
+        let watermark = {
+            let state = self.reorder.entry(tenant_key.clone()).or_default();
+            if advances_clock {
+                state.advance_max_seen(timestamp_secs, window)
+            } else {
+                state.watermark
+            }
+        };
+
+        let mut fired = Vec::new();
+        if timestamp_secs <= watermark {
+            self.correlation_counters.reorder_late += 1;
+            fired.extend(self.apply_correlation(
+                event,
+                identities.clone(),
+                timestamp_secs,
+                tenant,
+                advances_clock,
+                event_logsource,
+            ));
+        } else if self.feeds_correlation(&identities) {
+            let held = self.reorder.get(&tenant_key).map_or(0, ReorderState::len);
+            if held >= self.config.max_reorder_events
+                && let Some(oldest) = self
+                    .reorder
+                    .get_mut(&tenant_key)
+                    .and_then(ReorderState::pop_oldest)
+            {
+                let watermark = self
+                    .reorder
+                    .get_mut(&tenant_key)
+                    .map_or(oldest.ts, |state| state.raise_watermark(oldest.ts));
+                self.correlation_counters.reorder_forced += 1;
+                fired.extend(self.release_one(oldest, tenant, watermark));
+            }
+            self.reorder
+                .entry(tenant_key.clone())
+                .or_default()
+                .hold(HeldEvent {
+                    ts: timestamp_secs,
+                    seq: 0,
+                    event: event.to_json(),
+                    identities: identities.clone(),
+                    mapping,
+                    logsource: event_logsource.cloned(),
+                });
+        } else if self.track_source_clocks
+            && let Some(logsource) = event_logsource
+        {
+            fired.extend(self.advance_source_clocks_from_logsource(
+                tenant,
+                logsource,
+                timestamp_secs.min(watermark),
+            ));
+        }
+
+        fired.extend(self.release_due(tenant, watermark));
+
+        // Absence firing never runs ahead of released input.
+        if self.has_absence_correlations() {
+            self.clocks.insert(tenant_key.clone(), watermark);
+            self.expire_fired_records(&tenant_key, watermark);
+            let mut gates = self.fire_due_source_gate(tenant, None);
+            gates.extend(self.fire_due_tenant_gate(tenant, watermark));
+            fired.extend(gates);
+        }
+
         let mut out = self.filter_detections(all_detections, identities);
-        out.extend(self.visible_correlations(pre));
-        out.extend(self.visible_correlations(direct));
-        out.extend(self.visible_correlations(retractions));
-        out.extend(self.visible_correlations(post));
+        out.extend(self.visible_correlations(fired));
         out
+    }
+
+    /// Release every held event at or before `watermark`, applying its
+    /// correlation input in `(ts, seq)` order.
+    fn release_due(
+        &mut self,
+        tenant: Option<&TenantId>,
+        watermark: i64,
+    ) -> Vec<(EvaluationResult, usize)> {
+        let tenant_key = tenant.cloned();
+        let due = self
+            .reorder
+            .get_mut(&tenant_key)
+            .map_or_else(Vec::new, |state| state.pop_due(watermark));
+        let mut fired = Vec::new();
+        for held in due {
+            fired.extend(self.release_one(held, tenant, watermark));
+        }
+        fired
+    }
+
+    fn release_one(
+        &mut self,
+        held: HeldEvent,
+        tenant: Option<&TenantId>,
+        _watermark: i64,
+    ) -> Vec<(EvaluationResult, usize)> {
+        let event = JsonEvent::owned(held.event);
+        match held.mapping {
+            Some(mapping) => {
+                let mapped = MappedEvent::new(&event, &mapping);
+                self.apply_correlation(
+                    &mapped,
+                    held.identities,
+                    held.ts,
+                    tenant,
+                    true,
+                    held.logsource.as_ref(),
+                )
+            }
+            None => self.apply_correlation(
+                &event,
+                held.identities,
+                held.ts,
+                tenant,
+                true,
+                held.logsource.as_ref(),
+            ),
+        }
+    }
+
+    /// Advance tracked source clocks from an extracted event logsource, capped
+    /// at `cap`.
+    fn advance_source_clocks_from_logsource(
+        &mut self,
+        tenant: Option<&TenantId>,
+        logsource: &LogSource,
+        cap: i64,
+    ) -> Vec<(EvaluationResult, usize)> {
+        let tenant_key = tenant.cloned();
+        let tracked = &self.tracked_sources;
+        let clocks = self.source_clocks.entry(tenant_key.clone()).or_default();
+        let mut changed = HashSet::new();
+        for (source, name) in &self.source_names {
+            if tracked.contains(source) && source_compatible(name, logsource) {
+                let clock = clocks.entry(*source).or_insert(cap);
+                *clock = (*clock).max(cap);
+                changed.insert(*source);
+            }
+        }
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        self.fire_due_source_gate(tenant, Some(&changed))
+    }
+
+    /// Number of correlation events currently held for reordering.
+    pub fn reorder_held(&self) -> usize {
+        self.reorder.values().map(ReorderState::len).sum()
+    }
+
+    /// The tenant's reorder watermark, when it has one.
+    pub fn watermark(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        self.reorder
+            .get(&tenant.cloned())
+            .map(|state| state.watermark)
     }
 
     /// Keep only correlation results whose rule is not correlation-only under
@@ -1519,6 +1731,7 @@ impl<L> CorrelationEngine<L> {
                 tenant,
                 advances_clock,
                 logsource.as_ref(),
+                None,
             ));
         }
         results
@@ -4391,6 +4604,22 @@ impl<L> CorrelationEngine<L> {
         tenant: Option<&TenantId>,
         to_secs: i64,
     ) -> Vec<EvaluationResult> {
+        if self.config.reorder_window > 0 {
+            let tenant_key = tenant.cloned();
+            let watermark = self
+                .reorder
+                .entry(tenant_key.clone())
+                .or_default()
+                .raise_watermark(to_secs);
+            let mut fired = self.release_due(tenant, watermark);
+            if self.absence_compiled {
+                self.clocks.insert(tenant_key.clone(), watermark);
+                self.expire_fired_records(&tenant_key, watermark);
+                fired.extend(self.fire_due_source_gate(tenant, None));
+                fired.extend(self.fire_due_tenant_gate(tenant, watermark));
+            }
+            return self.visible_correlations(fired);
+        }
         if !self.absence_compiled {
             return Vec::new();
         }
@@ -4414,6 +4643,20 @@ impl<L> CorrelationEngine<L> {
         if self.retention_dirty {
             self.refresh_retention();
         }
+        let mut released = Vec::new();
+        if self.config.reorder_window > 0 {
+            let tenants: Vec<Option<TenantId>> = self.reorder.keys().cloned().collect();
+            for tenant in tenants {
+                let held = self
+                    .reorder
+                    .get_mut(&tenant)
+                    .map(ReorderState::drain)
+                    .unwrap_or_default();
+                for event in held {
+                    released.extend(self.release_one(event, tenant.as_ref(), i64::MAX));
+                }
+            }
+        }
         let mut due: Vec<(i64, StateKey, Obligation)> = Vec::new();
         for (key, state) in &self.state {
             if let WindowState::Absence { obligations, .. } = state {
@@ -4429,7 +4672,7 @@ impl<L> CorrelationEngine<L> {
         }
         due.sort_by_key(|(fire_at, _, _)| *fire_at);
 
-        let mut fired = Vec::new();
+        let mut fired = released;
         for (_, key, obligation) in due {
             let still_pending = match self.state.get(&key) {
                 Some(WindowState::Absence { obligations, .. }) => obligations

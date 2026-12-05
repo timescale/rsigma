@@ -236,6 +236,20 @@ pub struct CorrelationConfig {
     /// Can be overridden per-correlation via `rsigma.absence_retract`.
     /// Default: `None`, which keeps today's behavior.
     pub absence_retract: Option<u64>,
+
+    /// Event-time reorder window, in seconds. Correlation input is held until
+    /// the tenant watermark passes it, so a bounded amount of out-of-order
+    /// input is applied in event-time order. Detections are emitted at once.
+    ///
+    /// Default: 0, which keeps today's immediate application.
+    pub reorder_window: u64,
+
+    /// Maximum number of held correlation events per tenant. At the cap the
+    /// oldest held event is released early and the watermark moves to its
+    /// timestamp.
+    ///
+    /// Default: 100_000.
+    pub max_reorder_events: usize,
 }
 
 impl CorrelationConfig {
@@ -250,6 +264,11 @@ impl CorrelationConfig {
                 "max_absence_entries ({}) must not be larger than max_state_entries ({})",
                 self.max_absence_entries, self.max_state_entries
             )));
+        }
+        if self.reorder_window > 0 && self.max_reorder_events == 0 {
+            return Err(crate::error::EvalError::CorrelationError(
+                "max_reorder_events must be at least 1 when reorder_window is set".to_string(),
+            ));
         }
         Ok(())
     }
@@ -291,6 +310,8 @@ impl Default for CorrelationConfig {
             max_future_skew: DEFAULT_MAX_FUTURE_SKEW_SECS,
             absence_max_lag: 0,
             absence_retract: None,
+            reorder_window: 0,
+            max_reorder_events: 100_000,
         }
     }
 }

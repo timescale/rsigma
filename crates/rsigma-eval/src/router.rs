@@ -1122,6 +1122,7 @@ impl<L> SchemaRouter<L> {
                         detections,
                         tenant_at(tenants, index),
                         logsource.as_ref(),
+                        Some(field_maps[set].clone()),
                     )
                 }
             })
@@ -1176,6 +1177,7 @@ impl<L> SchemaRouter<L> {
                             detections,
                             tenant,
                             logsource.as_ref(),
+                            Some(self.field_maps[set].clone()),
                         )
                     }
                     None => detections
