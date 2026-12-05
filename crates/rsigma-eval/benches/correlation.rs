@@ -717,6 +717,43 @@ fn bench_correlation_absence(c: &mut Criterion) {
             },
         );
 
+        for max_lag in ["0s", "10m"] {
+            let yaml = format!(
+                "{}rsigma.absence_max_lag: {max_lag}\n",
+                absence_rules_yaml("24h", false)
+            );
+            let collection = parse_sigma_yaml(&yaml).unwrap();
+            group.throughput(criterion::Throughput::Elements(n_groups as u64));
+            group.bench_with_input(
+                BenchmarkId::new(format!("source_clocks_lag_{max_lag}"), n_groups),
+                &n_groups,
+                |b, &n_groups| {
+                    b.iter_with_setup(
+                        || {
+                            let mut engine = CorrelationEngine::with_logsource_extractor(
+                                CorrelationConfig::default(),
+                                rsigma_eval::LogSourceExtractor::new(),
+                            );
+                            engine.add_collection(&collection).unwrap();
+                            engine
+                        },
+                        |mut engine| {
+                            let base_ts = 1_000_000i64;
+                            for i in 0..n_groups {
+                                let user = format!("user_{i:06}");
+                                let a = serde_json::json!({"Action": "a", "User": user, "product": "alpha"});
+                                let b = serde_json::json!({"Action": "b", "User": user, "product": "beta"});
+                                let ts = base_ts + i as i64;
+                                let _ = engine.process_event_at(&JsonEvent::borrow(&a), ts);
+                                let _ = engine.process_event_at(&JsonEvent::borrow(&b), ts);
+                            }
+                            black_box(engine.source_clocks(None).len());
+                        },
+                    );
+                },
+            );
+        }
+
         group.throughput(criterion::Throughput::Elements(n_groups as u64));
         group.bench_with_input(
             BenchmarkId::new("deadline_firing", n_groups),
@@ -782,6 +819,42 @@ fn bench_correlation_absence(c: &mut Criterion) {
 // Criterion harness
 // ---------------------------------------------------------------------------
 
+fn bench_correlation_reorder(c: &mut Criterion) {
+    let mut group = c.benchmark_group("correlation_reorder");
+    group.sample_size(10);
+    let yaml = absence_rules_yaml("24h", false);
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    for window in [0u64, 10, 30] {
+        group.bench_with_input(
+            BenchmarkId::new("window_secs", window),
+            &window,
+            |b, &window| {
+                b.iter_with_setup(
+                    || {
+                        let mut engine = CorrelationEngine::new(CorrelationConfig {
+                            reorder_window: window,
+                            max_reorder_events: 100_000,
+                            ..CorrelationConfig::default()
+                        });
+                        engine.add_collection(&collection).unwrap();
+                        engine
+                    },
+                    |mut engine| {
+                        let base_ts = 1_000_000i64;
+                        for i in 0..1_000i64 {
+                            let user = format!("user_{:06}", i % 100);
+                            let a = serde_json::json!({"Action": "a", "User": user});
+                            let _ = engine.process_event_at(&JsonEvent::borrow(&a), base_ts + i);
+                        }
+                        black_box(engine.reorder_held());
+                    },
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_correlation_event_count,
@@ -795,5 +868,6 @@ criterion_group!(
     bench_correlation_tenants,
     bench_correlation_chained_events,
     bench_correlation_absence,
+    bench_correlation_reorder,
 );
 criterion_main!(benches);

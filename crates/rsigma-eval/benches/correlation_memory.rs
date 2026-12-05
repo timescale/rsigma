@@ -416,6 +416,40 @@ fn scenario_absence(n_groups: usize, deadman: bool) -> RunStats {
     }
 }
 
+fn scenario_reorder_held(n_events: usize) -> RunStats {
+    let yaml = absence_rules_yaml("7d", false);
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        reorder_window: 3_600,
+        max_reorder_events: 1_000_000,
+        ..CorrelationConfig::default()
+    });
+    engine
+        .add_collection(&parse_sigma_yaml(&yaml).unwrap())
+        .unwrap();
+
+    let baseline = live_bytes();
+    reset_peak();
+    let start = Instant::now();
+    let base_ts = 1_000_000i64;
+    for i in 0..n_events {
+        let v = serde_json::json!({
+            "Action": "a",
+            "User": format!("user_{i:08}"),
+        });
+        let event = JsonEvent::borrow(&v);
+        let _ = engine.process_event_at(&event, base_ts + i as i64);
+    }
+
+    RunStats {
+        events: n_events,
+        secs: start.elapsed().as_secs_f64(),
+        peak_delta: peak_bytes().saturating_sub(baseline),
+        settled_delta: live_bytes().saturating_sub(baseline),
+        groups: engine.reorder_held(),
+        alerts: 0,
+    }
+}
+
 fn main() {
     println!(
         "\n=== A. High-cardinality session windows (1 event/key, event_count, gap 5m, cap 2h) ==="
@@ -535,6 +569,10 @@ fn main() {
     report("absence 100k pending obligations", &stats);
     let stats = scenario_absence(100_000, true);
     report("absence 100k armed deadmen", &stats);
+
+    println!("\n=== F. Reorder buffer held events ===");
+    let stats = scenario_reorder_held(100_000);
+    report("reorder 100k held events", &stats);
 
     println!();
 }
