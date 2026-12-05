@@ -148,7 +148,7 @@ pub struct InputWatch {
 
 /// A persisted stall: the tenant, the absence window it reported, and when it
 /// stalled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StallRecord {
     /// The stalled tenant.
     pub tenant: Option<TenantId>,
@@ -207,6 +207,8 @@ pub struct LogProcessor {
     /// Resume notices queued by a batch for a stalled tenant, emitted by the
     /// next tick.
     pending_notices: Mutex<Vec<EvaluationResult>>,
+    /// Static maintenance windows, reapplied after a rule reload.
+    static_maintenance: Mutex<Vec<rsigma_eval::MaintenanceWindow>>,
     /// Identities of the loaded rules, kept beside the engine so a lookup
     /// never waits on a batch holding the engine lock.
     rule_identities: ArcSwap<crate::engine::RuleIdentities>,
@@ -241,6 +243,7 @@ impl LogProcessor {
             watched_tenants: Mutex::new(Vec::new()),
             input_watch: Mutex::new(HashMap::new()),
             pending_notices: Mutex::new(Vec::new()),
+            static_maintenance: Mutex::new(Vec::new()),
             retired_budget_exceeded: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -431,6 +434,50 @@ impl LogProcessor {
     /// goes stale as soon as the next ordered batch runs.
     pub fn engine_snapshot(&self) -> arc_swap::Guard<Arc<RwLock<RuntimeEngine>>> {
         self.engine.load()
+    }
+
+    /// Remember and apply static maintenance windows, reapplied after reload.
+    pub fn set_static_maintenance_windows(&self, windows: Vec<rsigma_eval::MaintenanceWindow>) {
+        *self.static_maintenance.lock() = windows.clone();
+        self.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows);
+    }
+
+    /// Replace every maintenance window of `origin` in the current engine.
+    pub fn set_maintenance_windows(
+        &self,
+        origin: rsigma_eval::MaintenanceOrigin,
+        windows: Vec<rsigma_eval::MaintenanceWindow>,
+    ) {
+        let _order_guard = self.processing_order.lock();
+        self.engine
+            .load()
+            .write()
+            .set_maintenance_windows(origin, windows);
+    }
+
+    /// Add one maintenance window to the current engine.
+    pub fn add_maintenance_window(
+        &self,
+        window: rsigma_eval::MaintenanceWindow,
+    ) -> Result<(), rsigma_eval::MaintenanceError> {
+        let _order_guard = self.processing_order.lock();
+        self.engine.load().write().add_maintenance_window(window)
+    }
+
+    /// Remove the window with `id` from the current engine.
+    pub fn remove_maintenance_window(&self, id: &str) -> bool {
+        let _order_guard = self.processing_order.lock();
+        self.engine.load().write().remove_maintenance_window(id)
+    }
+
+    /// Every maintenance window in the current engine.
+    pub fn maintenance_windows(&self) -> Vec<rsigma_eval::MaintenanceWindow> {
+        self.engine.load().read().maintenance_windows()
+    }
+
+    /// Whether an input stall watch is configured.
+    pub fn has_stall_watch(&self) -> bool {
+        self.stall_after.lock().is_some()
     }
 
     /// Whether this processor's current engine can evaluate batches concurrently.
@@ -1483,6 +1530,10 @@ impl LogProcessor {
             (live.export_state(), live.include_event())
         };
         new_engine.set_include_event(include_event);
+        new_engine.set_maintenance_windows(
+            rsigma_eval::MaintenanceOrigin::Static,
+            self.static_maintenance.lock().clone(),
+        );
         if let Some(state) = live_state
             && !new_engine.import_state(&state)
         {

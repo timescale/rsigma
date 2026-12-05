@@ -15,6 +15,7 @@ pub(crate) mod fetch;
 mod fix;
 pub(crate) mod fsutil;
 pub(crate) mod logsource_opts;
+mod maintenance_file;
 pub(crate) mod metrics_source;
 pub(crate) mod output;
 pub(crate) mod rule_meta;
@@ -945,6 +946,10 @@ pub(crate) fn build_correlation_config(
     max_future_skew: &str,
     extra_timestamp_fields: Vec<String>,
     timestamp_fallback: &str,
+    absence_max_lag: &str,
+    absence_retract: Option<&str>,
+    reorder_window: &str,
+    max_reorder_events: usize,
 ) -> CorrelationConfig {
     let suppress_secs = suppress.map(|s| match rsigma_parser::Timespan::parse(&s) {
         Ok(ts) => ts.seconds,
@@ -961,6 +966,18 @@ pub(crate) fn build_correlation_config(
             process::exit(exit_code::CONFIG_ERROR);
         }
     };
+
+    let parse_duration = |flag: &str, value: &str| match rsigma_parser::Timespan::parse(value) {
+        Ok(ts) => ts.seconds,
+        Err(e) => {
+            eprintln!("Invalid {flag} duration '{value}': {e}");
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+    };
+    let absence_max_lag_secs = parse_duration("--absence-max-lag", absence_max_lag);
+    let absence_retract_secs =
+        absence_retract.map(|value| parse_duration("--absence-retract", value));
+    let reorder_window_secs = parse_duration("--reorder-window", reorder_window);
 
     let action_on_match = action
         .map(|s| {
@@ -1002,6 +1019,10 @@ pub(crate) fn build_correlation_config(
         max_group_entries,
         max_future_skew,
         timestamp_fallback: ts_fallback,
+        absence_max_lag: absence_max_lag_secs,
+        absence_retract: absence_retract_secs,
+        reorder_window: reorder_window_secs,
+        max_reorder_events,
         ..Default::default()
     };
 
@@ -1281,6 +1302,10 @@ mod config_default_drift {
             "5m",
             Vec::new(),
             "wallclock",
+            "0s",
+            None,
+            "0s",
+            100_000,
         )
     }
 

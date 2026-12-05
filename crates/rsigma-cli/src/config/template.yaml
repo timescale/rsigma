@@ -192,6 +192,16 @@ daemon:
     # deadman; a hit that would make a group pending at the cap is refused.
     # Must not be larger than max_state_entries.
     max_absence_entries: 100000
+    # How long an absence deadline may be held while its negated source lags.
+    absence_max_lag: 0s
+    # How long after its deadline a fired absence alert can be retracted.
+    # absence_retract: 1h
+    # Event-time reorder window for correlation input; 0s applies at once.
+    reorder_window: 0s
+    # Maximum correlation events held per tenant for reordering.
+    max_reorder_events: 100000
+    # Maintenance window file (`windows:` plus API limits).
+    # maintenance: /etc/rsigma/maintenance.yml
     # Cap on retained entries within a single group's window state.
     # Unset = 10000, raised for count conditions with a larger threshold.
     # max_group_entries: 10000

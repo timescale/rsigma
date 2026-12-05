@@ -259,6 +259,10 @@ pub(crate) struct DaemonPartial {
     pub output: Option<OutputPartial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation: Option<CorrelationPartial>,
+    /// How long a watched tenant may go without input before it is stalled
+    /// (e.g. `30s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<StatePartial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,6 +403,7 @@ impl Merge for DaemonPartial {
             input: merge_opt(self.input, over.input),
             output: merge_opt(self.output, over.output),
             correlation: merge_opt(self.correlation, over.correlation),
+            stall_after: over.stall_after.or(self.stall_after),
             state: merge_opt(self.state, over.state),
             engine: merge_opt(self.engine, over.engine),
             nats: merge_opt(self.nats, over.nats),
@@ -781,6 +786,23 @@ pub(crate) struct CorrelationPartial {
     /// Deprecated inverse of `emit_detections`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_detections: Option<bool>,
+    /// How long an absence deadline may be held while its negated source lags
+    /// (e.g. `10m`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence_max_lag: Option<String>,
+    /// How long after its deadline a fired absence alert can be retracted
+    /// (e.g. `1h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence_retract: Option<String>,
+    /// Event-time reorder window for correlation input (e.g. `30s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reorder_window: Option<String>,
+    /// Maximum correlation events held per tenant for reordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reorder_events: Option<usize>,
+    /// Maintenance window file (`windows:` plus API limits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<PathBuf>,
 }
 
 impl Merge for CorrelationPartial {
@@ -803,6 +825,11 @@ impl Merge for CorrelationPartial {
                 .or(over.no_detections.map(|v| !v))
                 .or(self.emit_detections),
             no_detections: over.no_detections.or(self.no_detections),
+            absence_max_lag: over.absence_max_lag.or(self.absence_max_lag),
+            absence_retract: over.absence_retract.or(self.absence_retract),
+            reorder_window: over.reorder_window.or(self.reorder_window),
+            max_reorder_events: over.max_reorder_events.or(self.max_reorder_events),
+            maintenance: over.maintenance.or(self.maintenance),
         }
     }
 }

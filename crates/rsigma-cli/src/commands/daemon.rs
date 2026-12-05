@@ -162,6 +162,32 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "max-absence-entries", default_value_t = config::defaults::MAX_ABSENCE_ENTRIES)]
     pub max_absence_entries: usize,
 
+    /// How long an absence deadline may be held while its negated source lags
+    /// (e.g. 10m). 0s keeps today's behavior.
+    #[arg(long = "absence-max-lag", default_value = "0s")]
+    pub absence_max_lag: String,
+
+    /// How long after its deadline a fired absence alert can be retracted by a
+    /// late negated hit (e.g. 1h). Unset disables retraction.
+    #[arg(long = "absence-retract")]
+    pub absence_retract: Option<String>,
+
+    /// Event-time reorder window for correlation input (e.g. 30s).
+    #[arg(long = "reorder-window", default_value = "0s")]
+    pub reorder_window: String,
+
+    /// Maximum correlation events held per tenant for reordering.
+    #[arg(long = "max-reorder-events", default_value_t = 100_000)]
+    pub max_reorder_events: usize,
+
+    /// Stall a watched tenant that delivers no input for this long (e.g. 30s).
+    #[arg(long = "stall-after")]
+    pub stall_after: Option<String>,
+
+    /// Maintenance window file (`windows:` plus API limits).
+    #[arg(long = "maintenance")]
+    pub maintenance: Option<std::path::PathBuf>,
+
     /// Cap on retained entries within a single correlation group's window
     /// state. Bounds within-window growth of chatty groups; oldest entries
     /// are dropped (session windows keep their span anchor). Unset = 10000,
@@ -964,6 +990,12 @@ pub(crate) fn cmd_daemon(
         max_correlation_events,
         max_state_entries,
         max_absence_entries,
+        absence_max_lag,
+        absence_retract,
+        reorder_window,
+        max_reorder_events,
+        stall_after,
+        maintenance,
         max_group_entries,
         max_future_skew,
         tenancy: _cli_tenancy,
@@ -1190,6 +1222,12 @@ pub(crate) fn cmd_daemon(
         max_correlation_events,
         max_state_entries,
         max_absence_entries,
+        absence_max_lag,
+        absence_retract,
+        reorder_window,
+        max_reorder_events,
+        stall_after,
+        maintenance,
         max_group_entries,
         max_future_skew,
         tenancy,
@@ -1896,6 +1934,11 @@ fn apply_daemon_config(
         }
     }
 
+    if !explicit("stall_after")
+        && let Some(v) = daemon.stall_after.clone()
+    {
+        args.stall_after = Some(v);
+    }
     if let Some(correlation) = daemon.correlation {
         if !explicit("suppress")
             && let Some(v) = correlation.suppress
@@ -1931,6 +1974,31 @@ fn apply_daemon_config(
             && let Some(v) = correlation.max_group_entries
         {
             args.max_group_entries = Some(v);
+        }
+        if !explicit("absence_max_lag")
+            && let Some(v) = correlation.absence_max_lag
+        {
+            args.absence_max_lag = v;
+        }
+        if !explicit("absence_retract")
+            && let Some(v) = correlation.absence_retract
+        {
+            args.absence_retract = Some(v);
+        }
+        if !explicit("reorder_window")
+            && let Some(v) = correlation.reorder_window
+        {
+            args.reorder_window = v;
+        }
+        if !explicit("max_reorder_events")
+            && let Some(v) = correlation.max_reorder_events
+        {
+            args.max_reorder_events = v;
+        }
+        if !explicit("maintenance")
+            && let Some(v) = correlation.maintenance
+        {
+            args.maintenance = Some(v);
         }
         if !explicit("max_future_skew")
             && let Some(v) = correlation.max_future_skew
@@ -2352,6 +2420,12 @@ fn run_daemon(
     max_correlation_events: usize,
     max_state_entries: usize,
     max_absence_entries: usize,
+    absence_max_lag: String,
+    absence_retract: Option<String>,
+    reorder_window: String,
+    max_reorder_events: usize,
+    stall_after: Option<String>,
+    maintenance: Option<PathBuf>,
     max_group_entries: Option<usize>,
     max_future_skew: String,
     tenancy: daemon::tenancy::TenancySettings,
@@ -2498,6 +2572,10 @@ fn run_daemon(
         &max_future_skew,
         timestamp_fields,
         &timestamp_fallback,
+        &absence_max_lag,
+        absence_retract.as_deref(),
+        &reorder_window,
+        max_reorder_events,
     );
 
     let addr = daemon::listen::ListenAddr::parse(&api_addr).unwrap_or_else(|e| {
@@ -2588,6 +2666,15 @@ fn run_daemon(
         pipelines,
         pipeline_paths: file_pipeline_paths,
         corr_config,
+        stall_after: stall_after.as_deref().map(|value| {
+            rsigma_parser::Timespan::parse(value)
+                .map(|ts| std::time::Duration::from_secs(ts.seconds))
+                .unwrap_or_else(|e| {
+                    eprintln!("Invalid --stall-after duration '{value}': {e}");
+                    process::exit(exit_code::CONFIG_ERROR);
+                })
+        }),
+        maintenance,
         tenancy,
         input_tenant,
         nats_tenants,

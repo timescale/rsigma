@@ -297,6 +297,10 @@ pub struct DaemonConfig {
     pub pipelines: Vec<Pipeline>,
     pub pipeline_paths: Vec<PathBuf>,
     pub corr_config: CorrelationConfig,
+    /// Input stall limit, when configured.
+    pub stall_after: Option<Duration>,
+    /// Static maintenance window file, when configured.
+    pub maintenance: Option<PathBuf>,
     /// Logical multi-tenancy settings.
     pub tenancy: super::tenancy::TenancySettings,
     /// Tenant bound to the single selected pull source.
@@ -957,6 +961,31 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     let processor = Arc::new(LogProcessor::new(engine, metrics.clone()));
     processor.set_tenant_allowlist(config.tenancy.metrics_tenant_allowlist.clone());
+    if let Some(path) = config.maintenance.as_deref() {
+        let file = crate::maintenance_file::load_maintenance_file(path).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(crate::exit_code::CONFIG_ERROR);
+        });
+        processor.set_static_maintenance_windows(file.windows);
+    }
+    if let Some(limit) = config.stall_after {
+        processor.set_stall_after(Some(limit));
+        let mut watched = Vec::new();
+        if !config.tenancy.enabled {
+            watched.push(None);
+        }
+        if let Some(tenant) = &config.input_tenant {
+            watched.push(Some(tenant.clone()));
+        }
+        processor.set_watched_tenants(watched);
+    }
+    if config.state_restore_mode != StateRestoreMode::ForceClear
+        && let Some(store) = state_store.as_ref()
+        && let Ok(Some(json)) = store.load_input_stalls().await
+        && let Ok(records) = serde_json::from_str::<Vec<rsigma_runtime::StallRecord>>(&json)
+    {
+        processor.restore_stalls(records);
+    }
     for tenant in &config.tenancy.metrics_tenant_allowlist {
         metrics.register_tenant(tenant.as_str());
     }
@@ -1989,6 +2018,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // certificate / key so a single `POST /api/v1/reload`, SIGHUP, or file-watcher
     // event rotates every hot-reloadable component in one debounced pass.
     let reload_processor = processor.clone();
+    let reload_maintenance_path = config.maintenance.clone();
     let reload_metrics = metrics.clone();
     let reload_health = health.clone();
     let reload_enrichment_swap = enrichment_swap.clone();
@@ -2178,14 +2208,27 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     }
                     Ok(stats)
                 }
-                _ => match &reload_source_requests {
-                    Some(requests) => {
-                        let reloaded = reload_processor.rebuild_from_sources();
-                        requests.request_all();
-                        reloaded
+                _ => {
+                    if let Some(path) = reload_maintenance_path.as_deref() {
+                        match crate::maintenance_file::load_maintenance_file(path) {
+                            Ok(file) => {
+                                reload_processor.set_static_maintenance_windows(file.windows);
+                            }
+                            Err(error) => tracing::warn!(
+                                error = %error,
+                                "Maintenance file reload failed; keeping the previous windows"
+                            ),
+                        }
                     }
-                    None => reload_processor.reload_rules(),
-                },
+                    match &reload_source_requests {
+                        Some(requests) => {
+                            let reloaded = reload_processor.rebuild_from_sources();
+                            requests.request_all();
+                            reloaded
+                        }
+                        None => reload_processor.reload_rules(),
+                    }
+                }
             };
             match reloaded {
                 Ok(stats) => {
@@ -2468,6 +2511,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     if let Some(ref store) = state_store {
         let save_store = store.clone();
         let save_sources = state_sources.clone();
+        let save_processor = processor.clone();
         let save_interval_secs = config.state_save_interval;
         let save_audit = audit_for_save.clone();
         tokio::spawn(async move {
@@ -2477,6 +2521,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             loop {
                 interval.tick().await;
                 let cut = save_sources.capture();
+                if let Ok(json) = serde_json::to_string(&save_processor.stalls()) {
+                    let _ = save_store.save_input_stalls(&json).await;
+                }
                 let window_count = cut.correlation.as_ref().map_or(0, |s| s.windows.len());
                 let save_start = std::time::Instant::now();
                 match save_store.save_all(&cut).await {
@@ -2741,7 +2788,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             };
             let processor = tick_processor.clone();
             let Ok(results) = tokio::task::spawn_blocking(move || {
-                if processor.has_absence_correlations() {
+                if processor.has_absence_correlations() || processor.has_stall_watch() {
                     processor.advance_idle()
                 } else {
                     Vec::new()
@@ -3836,6 +3883,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let state_save_failed = match &state_store {
         Some(store) => {
             let cut = state_sources.capture();
+            if let Ok(json) = serde_json::to_string(&processor.stalls()) {
+                let _ = store.save_input_stalls(&json).await;
+            }
             match store.save_all(&cut).await {
                 Ok(_) => {
                     match cut.position {
