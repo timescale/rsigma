@@ -541,3 +541,9 @@ Infrastructure findings (`yaml_parse_error`, `not_a_mapping`, `file_read_error`,
 - [`rule lint` CLI reference](../cli/rule/lint.md) for every flag.
 - [Sigma specification (v2.1.0)](https://github.com/SigmaHQ/sigma-specification/tree/0c857d07da0e71eaaab2d667b3cce6f2c8469578/specification) for the underlying constraints these rules enforce.
 - [`crates/rsigma-parser/src/lint`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-parser/src/lint) for the implementation.
+
+## Absence attributes
+
+{{ added "unreleased" }}
+
+`invalid_absence_max_lag` and `invalid_absence_retract` are errors for a value that is not a duration. `absence_attribute_without_absence` warns that `rsigma.absence_max_lag` or `rsigma.absence_retract` has no effect on a correlation that is not an absence correlation. Each is reported at the winning spelling, top-level or under `custom_attributes`.

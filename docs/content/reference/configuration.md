@@ -463,3 +463,9 @@ Every config carries `version: 1` at the top level. The loader currently accepts
 - [`rsigma config validate`](../cli/config/validate.md) for layered loading with diagnostics.
 - [Environment Variables](environment-variables.md) for the legacy single-underscore names and the precedence with CLI flags.
 - [Exit codes](exit-codes.md) for the `CONFIG_ERROR` (3) contract used by every config command.
+
+## Absence, reorder, stall, and maintenance
+
+{{ added "unreleased" }}
+
+`daemon.correlation.absence_max_lag`, `absence_retract`, `reorder_window`, `max_reorder_events`, and `maintenance`; `daemon.stall_after`; and `daemon.tenancy.quotas.maintenance` mirror the flags. All are off by default.

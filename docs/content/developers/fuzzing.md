@@ -165,3 +165,9 @@ Any workflow run in the repository can upload an artifact with that name, includ
 - [Testing](testing.md) for the conventional test tiers.
 - [Security Hardening](../reference/security.md) for the input-size and depth caps that the fuzz harnesses verify cannot be exceeded.
 - The cargo-fuzz book: <https://rust-fuzz.github.io/book/cargo-fuzz.html>.
+
+## Correlation reorder and maintenance
+
+{{ added "unreleased" }}
+
+`fuzz_correlation_reorder` checks held counts, the cap, finalize draining, and snapshot round trips. `fuzz_maintenance_request` fuzzes window validation, cron expressions, zones, and overlap. `fuzz_correlation_absence` gains source, window, and retraction operations.

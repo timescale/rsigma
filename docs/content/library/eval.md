@@ -291,3 +291,9 @@ Processing pipelines that fail to parse or validate, or that fail while being ap
 - [Custom Attributes](../reference/custom-attributes.md) for the `rsigma.*` namespace this crate consumes.
 - [`rsigma-eval` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md) for the full API surface.
 - [docs.rs/rsigma-eval](https://docs.rs/rsigma-eval).
+
+## Absence and reorder API
+
+{{ added "unreleased" }}
+
+`SourceKey` and `LogSourceKey` identify a rule's log source; `AbsenceStatus` carries a status result; `FiredRecord` and `CancelledRecord` are the retraction ledgers; `MaintenanceWindow`, `MaintenanceSchedule`, `MaintenanceOrigin`, and `MaintenanceError` describe maintenance windows. `CorrelationEngine` gains `source_clocks`, `watermark`, `reorder_held`, `set_maintenance_windows`, `add_maintenance_window`, `remove_maintenance_window`, `maintenance_windows`, and `take_correlation_counters`. `CorrelationConfig` gains `absence_max_lag`, `absence_retract`, `reorder_window`, and `max_reorder_events`. Snapshot version 4 persists the new state; older versions import with defaults.

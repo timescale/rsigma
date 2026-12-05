@@ -127,13 +127,9 @@ impl MaintenanceSchedule {
                 break;
             }
             let mut end = start.saturating_add(duration);
-            if let Some(bound) = series_start
-                && start < bound
-            {
-                if bound > hi {
-                    cursor = next + chrono::Duration::seconds(1);
-                    continue;
-                }
+            if series_start.is_some_and(|bound| start < bound && bound > hi) {
+                cursor = next + chrono::Duration::seconds(1);
+                continue;
             }
             if let Some(bound) = series_end
                 && end > bound

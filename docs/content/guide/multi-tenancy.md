@@ -193,3 +193,9 @@ Three families report tenancy: `rsigma_tenant_rejected_total`, `rsigma_tenant_qu
 ## Running with `--config`
 
 Tenancy settings, tokens, `nats_tenants`, and ruleset tenant bindings are read at startup and are not hot-reloadable. Run the daemon with `engine daemon --config <PATH>`; an explicit config replaces discovery, so no project layer is loaded and the project-layer refusal cannot trigger.
+
+## Maintenance quota
+
+{{ added "unreleased" }}
+
+API maintenance windows are bounded per tenant by `daemon.tenancy.quotas.maintenance`, next to `silences`. A tenant token binds the window it creates to its own tenant; a token that can see every tenant must name one. Static windows from the maintenance file apply to every tenant unless the file sets one.

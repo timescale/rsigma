@@ -331,30 +331,28 @@ impl AlertPipeline {
                         rsigma_eval::AbsenceStatus::Retracted | rsigma_eval::AbsenceStatus::Resumed
                     )
                 });
-            if resolving {
-                if let Some(absence) = dedup::AbsenceKey::of(&result) {
-                    let status = result
-                        .as_correlation()
-                        .and_then(|body| body.absence.as_ref())
-                        .and_then(|absence| absence.status);
-                    let reason = if status == Some(rsigma_eval::AbsenceStatus::Retracted) {
-                        "retraction"
-                    } else {
-                        "resume"
-                    };
-                    if self.dedup.is_some()
-                        && let Some(summary) = state.dedup.resolve_absence(&absence, reason, now)
-                    {
-                        state.resolved_dedup.push(summary);
-                        metrics.on_alert_retraction_resolution("dedup", 1);
-                    }
-                    if let Some(gcfg) = self.group.as_ref() {
-                        for emission in state.incidents.retract(&absence, now, gcfg) {
-                            state
-                                .resolved_incidents
-                                .push((emission.result, emission.links));
-                            metrics.on_alert_retraction_resolution("incident", 1);
-                        }
+            if resolving && let Some(absence) = dedup::AbsenceKey::of(&result) {
+                let status = result
+                    .as_correlation()
+                    .and_then(|body| body.absence.as_ref())
+                    .and_then(|absence| absence.status);
+                let reason = if status == Some(rsigma_eval::AbsenceStatus::Retracted) {
+                    "retraction"
+                } else {
+                    "resume"
+                };
+                if self.dedup.is_some()
+                    && let Some(summary) = state.dedup.resolve_absence(&absence, reason, now)
+                {
+                    state.resolved_dedup.push(summary);
+                    metrics.on_alert_retraction_resolution("dedup", 1);
+                }
+                if let Some(gcfg) = self.group.as_ref() {
+                    for emission in state.incidents.retract(&absence, now, gcfg) {
+                        state
+                            .resolved_incidents
+                            .push((emission.result, emission.links));
+                        metrics.on_alert_retraction_resolution("incident", 1);
                     }
                 }
             }

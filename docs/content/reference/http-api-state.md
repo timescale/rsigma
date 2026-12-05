@@ -423,3 +423,9 @@ In ruleset mode the response carries a `rulesets` array and omits `rules_path`:
 - [Alert Pipeline](../guide/alert-pipeline.md) for incidents and silences.
 - [Risk-Based Alerting](../guide/risk-based-alerting.md) for the risk accumulator.
 - [Triage Feedback Loop](../guide/triage-feedback.md) for dispositions.
+
+## Maintenance windows
+
+{{ added "unreleased" }}
+
+`GET /api/v1/maintenance` returns `{ "windows": [...], "count": N }`; each window carries `id`, `tenant`, `rules`, `group`, `starts_at`, `ends_at`, `schedule`, `comment`, `created_by`, and `origin`. `POST /api/v1/maintenance` accepts the same fields with RFC 3339 times and returns `201` with the id; `DELETE /api/v1/maintenance/{id}` returns `200` or `404`. API windows persist in the correlation snapshot; static windows are replaced on reload.

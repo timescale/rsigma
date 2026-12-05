@@ -244,3 +244,9 @@ This is output only. RSigma does not deserialize OCSF findings, does not bless a
 - [Streaming Detection](streaming-detection.md) for the sink and delivery model the format rides on.
 - [Schema Routing](schema-routing.md) for recognizing OCSF events on the input side.
 - [`rsigma engine daemon`](../cli/engine/daemon.md) for the full sink-spec grammar.
+
+## Absence status
+
+{{ added "unreleased" }}
+
+A retracted or resumed absence result maps to a Detection Finding with the Close activity and Resolved status; a stalled result maps to Create and New. `unmapped.absence.status` carries the status. A retracted incident maps like a resolved incident.

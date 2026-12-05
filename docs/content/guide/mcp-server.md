@@ -258,3 +258,9 @@ The `--http`, `--lint-config`, `--rules-dir`, `--allow-unconfined-paths`, `--all
 - [Rule Conversion](rule-conversion.md) for what `convert_rules` produces.
 - [`rsigma rule reverse`](../cli/rule/reverse.md) for the CLI sibling of `reverse_convert`.
 - [Feature Flags](../reference/feature-flags.md) for the `mcp` feature.
+
+## Maintenance windows
+
+{{ added "unreleased" }}
+
+With `--daemon-url`, `list_maintenance_windows` reads `GET /api/v1/maintenance`. With `--allow-operate-writes`, `create_maintenance_window` posts a window with rules or a group, RFC 3339 bounds, and an optional schedule. Deletion stays an HTTP API operation, as for silences.

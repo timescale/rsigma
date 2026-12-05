@@ -656,3 +656,15 @@ End of input is held open, but a read error is not: the daemon marks itself not 
 - [Observability](../../guide/observability.md) for the RUST_LOG targets, tracing spans, and metric alerting recipes.
 - [`engine eval`](eval.md) for the one-shot evaluation counterpart.
 - [`engine status`](status.md), [`engine tap`](tap.md), [`engine tail`](tail.md), and [`engine incidents export`](incidents-export.md) for client commands against a running daemon.
+
+## Absence and maintenance settings
+
+{{ added "unreleased" }}
+
+- `--absence-max-lag <DURATION>` / `correlation.absence_max_lag`
+- `--absence-retract <DURATION>` / `correlation.absence_retract`
+- `--reorder-window <DURATION>` / `correlation.reorder_window`
+- `--max-reorder-events <N>` / `correlation.max_reorder_events`
+- `--stall-after <DURATION>` / `daemon.stall_after` watches tenant input and emits one stall result per silent tenant.
+- `--maintenance <PATH>` / `correlation.maintenance` loads static windows and is re-read on rule reload.
+- `daemon.tenancy.quotas.maintenance` bounds API maintenance windows per tenant.

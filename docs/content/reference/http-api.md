@@ -331,3 +331,9 @@ See [OTLP Integration](../guide/otlp-integration.md) for full agent recipes (Gra
 - [Dynamic Sources](dynamic-sources.md) for the declarations exposed by `/api/v1/sources`.
 - [Dynamic Pipelines](dynamic-pipelines.md) and [Enrichers](../guide/enrichers.md#using-dynamic-sources-with-lookup-enrichers) for the two consumers.
 - [Security: TLS termination for the API listener](security.md#tls-termination-for-the-api-listener) for the optional `daemon-tls` build feature and the `--tls-*` flag set.
+
+## Maintenance windows
+
+{{ added "unreleased" }}
+
+`GET /api/v1/maintenance` lists windows, `POST /api/v1/maintenance` creates one, and `DELETE /api/v1/maintenance/{id}` removes one. `maintenance:read` is covered by `*:read`; `maintenance:write` is in the `operator` role. The body is at most 64 KiB, `ends_at` is required and at most `max_maintenance_duration` after now, at least one rule or group pair is required, and `rules`, group pairs, strings, and the comment are bounded. At most `max_maintenance_windows` API windows exist, and a tenant is bounded by `daemon.tenancy.quotas.maintenance`. Creation returns `409` when no absence correlation is loaded. Writes are audited.

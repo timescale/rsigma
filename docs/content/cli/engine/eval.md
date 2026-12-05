@@ -289,3 +289,13 @@ rsigma engine eval -r rules/ --suppress 5m --action reset \
 - [Schema Routing](../../guide/schema-routing.md) and [Logsource-Aware Evaluation](../../guide/logsource-routing.md) for the routing flags above.
 - [`rule backtest`](../rule/backtest.md) for per-rule corpus assertions and CI reports.
 - [`engine daemon`](daemon.md) for the long-running streaming counterpart.
+
+## Absence and reorder flags
+
+{{ added "unreleased" }}
+
+- `--absence-max-lag <DURATION>` holds an absence deadline while its negated source lags (default `0s`).
+- `--absence-retract <DURATION>` lets a late negated hit retract a fired alert for that horizon (default off).
+- `--reorder-window <DURATION>` holds correlation input until a bounded event-time watermark passes it (default `0s`).
+- `--max-reorder-events <N>` caps held events per tenant (default `100000`).
+- `--maintenance <PATH>` loads static maintenance windows from a file.

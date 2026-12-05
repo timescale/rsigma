@@ -293,3 +293,9 @@ With the `stix-source` feature, `DefaultSourceResolver::prepare_taxii` builds th
 - [Dynamic Pipelines](../reference/dynamic-pipelines.md) for pipeline binding.
 - [`rsigma-runtime` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-runtime/README.md).
 - [docs.rs/rsigma-runtime](https://docs.rs/rsigma-runtime).
+
+## Input watch, maintenance, and retractions
+
+{{ added "unreleased" }}
+
+`LogProcessor` gains `set_stall_after`, `set_watched_tenants`, `stalls`, `restore_stalls`, and the maintenance methods `set_maintenance_windows`, `set_static_maintenance_windows`, `add_maintenance_window`, `remove_maintenance_window`, and `maintenance_windows`. `MetricsHook` gains the absence, maintenance, reorder, stall, retraction, and risk-retraction hooks. `AlertPipelineState::take_resolved` returns the summaries a retraction or resume resolved. Risk state persists an absence ledger so subtraction survives a restart.

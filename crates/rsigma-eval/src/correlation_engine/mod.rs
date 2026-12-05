@@ -87,6 +87,10 @@ const DEFAULT_ABSENCE_GROUP_ENTRIES: usize = 1_000;
 /// evictions.
 const ABSENCE_CAP_WARN_SECS: i64 = 60;
 
+/// Per-tenant source-gate deadlines by interned negated source set.
+type SourceDeadlineIndex =
+    HashMap<Option<TenantId>, HashMap<SourceSetId, BTreeSet<(i64, GroupKey, usize)>>>;
+
 /// Window entries dropped by the per-group entry cap, counted for metrics
 /// and logged at most once per [`ABSENCE_CAP_WARN_SECS`] of event time.
 #[derive(Debug, Default)]
@@ -277,8 +281,7 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     /// Per-tenant source-gate deadlines, keyed by interned negated source set
     /// and `(fire_at, group, correlation index)`. Entries exist only for
     /// correlations with a non-zero max lag and an available source gate.
-    source_deadlines:
-        HashMap<Option<TenantId>, HashMap<SourceSetId, BTreeSet<(i64, GroupKey, usize)>>>,
+    source_deadlines: SourceDeadlineIndex,
     /// Each source-gated group's source set and `fire_at`, for removal without
     /// a scan.
     source_index: HashMap<StateKey, (SourceSetId, i64)>,
@@ -3437,18 +3440,13 @@ impl<L> CorrelationEngine<L> {
             let Some(minimum) = self.source_gate_clock_for_set(set_id, tenant) else {
                 continue;
             };
-            loop {
-                let Some((fire_at, group, corr_idx)) = self
-                    .source_deadlines
-                    .get(&tenant_key)
-                    .and_then(|sets| sets.get(&set_id))
-                    .and_then(|set| set.iter().next().cloned())
-                else {
-                    break;
-                };
-                if fire_at >= minimum {
-                    break;
-                }
+            while let Some((_fire_at, group, corr_idx)) = self
+                .source_deadlines
+                .get(&tenant_key)
+                .and_then(|sets| sets.get(&set_id))
+                .and_then(|set| set.iter().next().cloned())
+                .filter(|(fire_at, _, _)| *fire_at < minimum)
+            {
                 let key = StateKey {
                     tenant: tenant_key.clone(),
                     corr_idx,
@@ -4972,7 +4970,7 @@ impl<L> CorrelationEngine<L> {
             _ => false,
         });
         let has_v4 = self.source_clocks.values().any(|clocks| !clocks.is_empty())
-            || self.reorder.values().any(|state| state.len() > 0)
+            || !self.reorder.is_empty()
             || !maintenance.is_empty()
             || has_retraction_state;
         let has_absence = self

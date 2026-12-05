@@ -70,6 +70,8 @@ async fn main() -> anyhow::Result<()> {
 | `get_rule_quality` | Fetch the per-rule quality view. |
 | `list_silences` | List operator silences. |
 | `create_silence` | Create a TTL-bounded silence (`--allow-operate-writes`). |
+| `list_maintenance_windows` | List maintenance windows. |
+| `create_maintenance_window` | Create a maintenance window (`--allow-operate-writes`). |
 | `post_disposition` | Record an analyst verdict (`--allow-operate-writes`). |
 
 Engineer-cycle tools always register. Operate-cycle tools appear in `tools/list` only when a daemon URL is configured; the two mutating tools also require `--allow-operate-writes`. Every Engineer tool accepts inline content (`yaml`/`condition`/`events`) xor a file `path` (the five rule-loading tools also accept a named `ruleset`) and returns structured JSON. Stdout is reserved for the MCP transport; diagnostics go to stderr.

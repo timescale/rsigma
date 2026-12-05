@@ -607,3 +607,9 @@ RSigma assumes a trusted operator providing rules, pipelines, and source declara
 - [Prometheus metrics: dynamic sources](metrics.md#dynamic-sources-14-metrics) for observability of limit hits.
 - [`rsigma_runtime::sources`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-runtime/src/sources) for the implementation of the resource limits.
 - [`rsigma-eval` README: constants and limits](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#constants-and-limits) for the engine-side enforcement.
+
+## Maintenance API
+
+{{ added "unreleased" }}
+
+The maintenance API is bounded like silences: a 64 KiB body, at most 32 rules and 32 group pairs, 256-byte strings, a 4096-byte comment, at most `max_maintenance_windows` API windows, and a per-tenant `maintenance` quota. `maintenance:read` is covered by `*:read`, and `maintenance:write` is in the `operator` role.

@@ -368,3 +368,13 @@ webhooks:
 - [NATS Streaming](nats-streaming.md): durable at-least-once output alongside webhooks
 - [Alert Pipeline](alert-pipeline.md): silence, inhibit, dedup, and grouping before sinks
 - [Metrics](../reference/metrics.md): `rsigma_webhook_*` and shared `rsigma_sink_*` series
+
+## Absence status
+
+{{ added "unreleased" }}
+
+Templates gain `${correlation.absence.status}`, `${correlation.absence.missing}`, `${correlation.absence.window_start}`, and `${correlation.absence.deadline}`. The status is `fired` for a correlation without a status; the other three are empty for non-absence correlations. They are rejected in `kind: detection` templates like the other correlation variables.
+
+`scope.absence_status` accepts `fired`, `retracted`, `stalled`, and `resumed`; unset means all, and `fired` matches every result without a status, including non-absence correlations. An unknown value is rejected at startup with a field-scoped error.
+
+To resolve a PagerDuty incident when an absence alert is retracted, add a second webhook with `scope: { absence_status: [retracted, resumed] }` and a resolve body. The dedup resolved summary also carries `dedup_resolved_by`.

@@ -198,3 +198,15 @@ The `custom_attributes:` mapping is namespace-aware: only `rsigma.*` and `postgr
 - [Processing Pipelines: custom attributes](../guide/processing-pipelines.md#custom-attributes-rsigma-and-postgres) for setting these via `set_custom_attribute` instead of writing them per rule.
 - [Rule Conversion: custom table per rule](../guide/rule-conversion.md#custom-table-per-rule) for the PostgreSQL routing flow.
 - [`rsigma-eval` README: custom attributes](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#custom-attributes-rsigma) for the library API.
+
+### `rsigma.absence_max_lag`
+
+{{ added "unreleased" }}
+
+How long an absence deadline may be held while its negated source lags, e.g. `10m`. Default `0s`, which keeps today's behavior. An unparseable value on an absence correlation is a compile error; on another correlation it is ignored and flagged by lint.
+
+### `rsigma.absence_retract`
+
+{{ added "unreleased" }}
+
+How long after its deadline a fired absence alert can be retracted by a late negated hit, e.g. `1h`. Unset disables retraction.

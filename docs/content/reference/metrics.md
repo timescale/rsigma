@@ -392,3 +392,17 @@ groups:
 - [Performance Tuning](../guide/performance-tuning.md) for which metric to watch when sizing `--buffer-size`, `--batch-size`, or correlation `max_state_entries`.
 - [Streaming Detection](../guide/streaming-detection.md#http-api) for how the `/metrics` endpoint fits into the broader daemon API.
 - [`daemon/metrics` source](https://github.com/timescale/rsigma/blob/main/crates/rsigma-cli/src/daemon/metrics.rs) for the registry implementation.
+
+## Absence, maintenance, and reorder
+
+{{ added "unreleased" }}
+
+- `rsigma_correlation_absence_held_total`: overdue obligations held for catch-up.
+- `rsigma_correlation_absence_retracted_total` and `rsigma_correlation_absence_restored_total`: retractions emitted and obligations restored.
+- `rsigma_correlation_maintenance_total{kind}`: `obligation_dropped`, `deadman_extended`, `correlation_suppressed`.
+- `rsigma_correlation_maintenance_windows{origin}`: `static`, `api`.
+- `rsigma_correlation_absence_source_lag_seconds{source}`: largest tenant clock minus source clock, labeled `product/category/service`.
+- `rsigma_correlation_reorder_held`, `rsigma_correlation_reorder_late_total`, `rsigma_correlation_reorder_forced_total`.
+- `rsigma_input_stalls_total` and `rsigma_input_stalled_tenants`.
+- `rsigma_alert_retraction_resolutions_total{target}`: `dedup`, `incident`.
+- `rsigma_risk_retractions_total`.

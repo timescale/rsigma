@@ -260,3 +260,9 @@ The first lines of `/metrics` should be `# HELP rsigma_...` blocks (Prometheus t
 - [Prometheus metrics reference](../reference/metrics.md) for the full {{ rsigma.metrics.names }}-metric catalog.
 - [HTTP API reference](../reference/http-api.md) for every endpoint exposed alongside `/metrics`.
 - [`tracing` filter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives) for the exact `RUST_LOG` directive grammar.
+
+## Absence stalls and retractions
+
+{{ added "unreleased" }}
+
+Alert on `rsigma_input_stalled_tenants > 0` to catch a tenant whose input stopped, and on `rsigma_correlation_absence_source_lag_seconds` to see a lagging log source. `rsigma_correlation_absence_retracted_total` and `rsigma_alert_retraction_resolutions_total` show late negated hits withdrawing alerts.

@@ -5632,7 +5632,7 @@ struct MaintenanceScheduleRequest {
     timezone: Option<String>,
 }
 
-/// `GET /api/v1/maintenance` — maintenance windows.
+/// `GET /api/v1/maintenance` lists maintenance windows.
 async fn list_maintenance(
     State(state): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
@@ -5656,7 +5656,7 @@ async fn list_maintenance(
     Json(serde_json::json!({ "windows": windows, "count": count })).into_response()
 }
 
-/// `POST /api/v1/maintenance` — create a window.
+/// `POST /api/v1/maintenance` creates a window.
 async fn create_maintenance(
     State(state): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
@@ -5835,7 +5835,7 @@ async fn create_maintenance(
     super::audit::with_audit_target(response, target.as_ref())
 }
 
-/// `DELETE /api/v1/maintenance/{id}` — remove a window.
+/// `DELETE /api/v1/maintenance/{id}` removes a window.
 async fn delete_maintenance(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,

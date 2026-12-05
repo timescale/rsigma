@@ -276,3 +276,11 @@ See [`engine incidents export`](../cli/engine/incidents-export.md) and [HTTP API
 - [Webhooks](webhooks.md) for templated detection delivery (incidents are not sent to webhook sinks).
 - [Prometheus metrics reference](../reference/metrics.md) for the full alert-pipeline metric set.
 - [HTTP API reference](../reference/http-api.md) for `/api/v1/silences`, `/api/v1/incidents`, and incident bundles.
+
+## Resolving results
+
+{{ added "unreleased" }}
+
+A result whose `absence.status` is `retracted` or `resumed` resolves the alert it came from. Before scope, inhibition, and silencing, the pipeline looks up its absence key `(tenant, rule identity, group key, window_start, deadline)` in the dedup store. If an active alert is backed by that key, the key is removed from the alert's live set; when no absence key remains, the alert is removed and its resolved summary is emitted at once with `enrichments.dedup_resolved_by` set to `retraction` or `resume`. The resolving result then goes through scope, inhibition as a target only, and silencing, skips dedup folding and grouping, and reaches the sinks. Incidents shrink by the retracted contribution, recompute their level, report on the next interval, and resolve with `trigger: retracted` when empty. Incidents otherwise resolve on their timeout, because one incident can hold several rules.
+
+The selector `correlation.absence.status` resolves to the status for status results, to `fired` for every other correlation, and is absent for detections. It is available to silences, inhibition, dedup fingerprints, group-by, and risk objects.

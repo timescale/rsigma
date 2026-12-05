@@ -149,3 +149,9 @@ A request carrying an `Origin` header must name one of the accepted hosts over `
 
 - [MCP server guide](../../guide/mcp-server.md) for the full workflow, tool reference, and client setup.
 - [Feature Flags](../../reference/feature-flags.md) for the `mcp` feature.
+
+## Maintenance tools
+
+{{ added "unreleased" }}
+
+`list_maintenance_windows` needs `--daemon-url`; `create_maintenance_window` also needs `--allow-operate-writes`.

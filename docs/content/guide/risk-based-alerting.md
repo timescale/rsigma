@@ -131,3 +131,9 @@ The risk layer and the [alert pipeline](alert-pipeline.md) are siblings built on
 - [Alert Pipeline](alert-pipeline.md) for the stage that runs after risk.
 - [Prometheus metrics reference](../reference/metrics.md) for the full risk metric set.
 - [HTTP API reference](../reference/http-api.md) for `GET /api/v1/risk`.
+
+## Retraction
+
+{{ added "unreleased" }}
+
+Status results never add risk. A fired absence result is scored as usual, and the layer keeps a ledger from its absence key to the contributions it made. A retraction subtracts them: the slice score and count decrease, the sample is dropped, the rule's source is removed when no contribution of that rule remains, and tactics are recomputed. When risk events are on, one negative event per entity carries `risk_score` and `retracted: true`. An entity that had a risk incident in its current window and falls below every threshold is emitted again with `trigger: retracted` and the reduced score, and can cross again later.

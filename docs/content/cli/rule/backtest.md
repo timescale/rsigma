@@ -127,3 +127,9 @@ rsigma rule backtest -r rules/ --corpus samples/ --output-format json | jq '.rul
 - [`engine eval`](../engine/eval.md) for one-shot evaluation; backtest is the corpus-replay test harness built on top of it.
 - [Configuration](../../reference/configuration.md) for the `backtest` config section.
 - [Exit Codes reference](../../reference/exit-codes.md) for the canonical table.
+
+## Absence attributes
+
+{{ added "unreleased" }}
+
+`rule backtest` reads the rule attributes only: `rsigma.absence_grace`, `rsigma.absence_max_lag`, and `rsigma.absence_retract` apply as they do under `engine eval`. The engine-level flags do not.

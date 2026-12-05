@@ -4,6 +4,24 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Correlations tolerate late and delayed events
+
+Absence and deadman correlations can now wait for a lagging negated log source, hold overdue obligations through a backlog, retract an alert a late negated hit would have cancelled, and honor one-off or recurring maintenance windows. Correlation input can be reordered within a bounded event-time window. The daemon can watch tenant input, stop an absence clock at a stall limit, and emit one stall result plus a resume result. Retractions propagate to parent correlations, resolve dedup alerts, shrink or resolve incidents, and subtract risk. All of these are off by default; with no new attribute, flag, key, or window, results and snapshots behave as in 0.29.0, apart from the new always-registered metric families and the absent-by-default `absence.status` field.
+
+`rsigma.absence_max_lag` and `--absence-max-lag` hold a deadline for up to that long while its negated source lags; source clocks move on matches or from the extracted event logsource. `rsigma.absence_retract` and `--absence-retract` enable retraction for a horizon. `--reorder-window` and `--max-reorder-events` order correlation input; detections still emit at once. `--stall-after` watches every tenant, stops its absence clock at the limit, and emits one `Input stalled` result with `absence.status: stalled`, then a `resumed` result on the next batch. `--maintenance` and the daemon API manage one-off and recurring windows: a due obligation overlapping a window is dropped, a deadman is re-armed past it, and every other correlation type is suppressed while its window keeps counting. The daemon API adds `GET`, `POST`, and `DELETE /api/v1/maintenance` with `maintenance:read` and `maintenance:write`; MCP adds `list_maintenance_windows` and `create_maintenance_window`. New metrics cover held, retracted, and restored obligations, maintenance outcomes and windows, source lag, reorder state, input stalls, alert retraction resolutions, and risk retractions. Snapshot version 4 persists source clocks, reorder state, retraction ledgers, and API windows. Recurring schedules use the new optional `maintenance-schedules` feature (`croner`, `chrono-tz`), enabled by the CLI.
+
+**Breaking changes:**
+
+- `AbsenceDetail.status` is a new field; a struct literal adds `status: None`.
+- `CorrelationConfig` gains `absence_max_lag`, `absence_retract`, `reorder_window`, and `max_reorder_events`; a struct literal adds them or ends with `..Default::default()`.
+- `AbsenceCounters` gains `held`, `retracted`, `restored`, `maintenance_dropped`, and `maintenance_extended`.
+- `WindowState::Absence` gains `fired` and `cancelled_by_child`, and `Obligation` gains `held_from`; struct literals and exhaustive patterns must include them.
+- `TenantStateSnapshot` gains `source_clocks` and `reorder`; `CorrelationSnapshot` gains `maintenance`.
+- `IncidentResult` gains `retracted_count`, and `RiskEvent` gains `retracted`.
+- The webhook `ScopeConfig` in `rsigma-runtime` gains `absence_status`.
+- Snapshot version 4 cannot be read by 0.29.x; a downgrade starts fresh.
+
+
 ### Dynamic sources reload without a restart (#880)
 
 The daemon now re-reads `--source` files on a file change, `SIGHUP`, `POST /api/v1/reload`, and `rsigma config reload`. Added, changed, and removed sources are applied together with the rule rebuild, or rejected as a whole: a file that cannot be read, a duplicate ID, a missing TAXII credential, a required source that fails to resolve, a pipeline that still uses a removed source, or a removed source a `lookup` enricher still reads keeps the previous sources, cached values, TAXII cursors, and rules running, logs the error, and increments `rsigma_source_reloads_total{result="error"}`. Rule edits in the same reload still apply. Write the sources file before the pipeline, or write both in one change. A changed source is re-fetched and its tasks restart. Removed sources are dropped from the cache and their metric series are removed. `rsigma_source_reloads_total{result="success"}` counts applied changes; unchanged declarations count nothing.

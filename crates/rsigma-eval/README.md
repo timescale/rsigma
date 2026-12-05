@@ -805,3 +805,7 @@ cargo bench --bench correlation
 MIT License.
 
 [rsigma]: https://github.com/timescale/rsigma
+
+## Late and delayed events
+
+Absence correlations can hold a deadline while a negated log source lags (`rsigma.absence_max_lag`), hold overdue obligations through a backlog, retract fired alerts (`rsigma.absence_retract`), honor maintenance windows, and reorder correlation input within a bounded event-time window. `SourceKey` and `LogSourceKey` identify a rule's log source; `MaintenanceWindow`, `MaintenanceSchedule`, and `AbsenceStatus` describe the new results. Snapshot version 4 persists the new state.

@@ -139,6 +139,15 @@ All three modes have the same per-event cost (the window decision is O(1)), so c
 
 ## Absence correlations in the daemon
 
+With `--stall-after` / `daemon.stall_after`, the daemon watches every tenant that delivered a batch, every configured tenant, and the untenanted bucket. A watched tenant with no input for that long stalls once: the tick emits one result with `rule_id: rsigma-input-stalled`, level `high`, and `absence.status: stalled`, and the absence clock stops at the limit. The first batch after a stall queues a `resumed` result for the next tick. Stall state is saved in the `rsigma_input_stall` table with `--state-db`, so a restart does not emit a second stall result. Choose a limit below the smallest `timespan` plus grace of the deadman rules, so a whole-tenant silence produces one stall result instead of one alert per entity. {{ added "unreleased" }}
+
+Stall results count in `rsigma_input_stalls_total`, and `rsigma_input_stalled_tenants` is a gauge. Alert on it with:
+
+```promql
+expr: rsigma_input_stalled_tenants > 0
+for: 5m
+```
+
 Absence correlations, including deadman alerts, fire from a per-tenant event-time clock. The daemon keeps one clock per tenant, advanced by the event timestamps it sees. While input is idle, a one-second tick advances each tenant with absence state by the elapsed real time, so a host that stops sending heartbeats alerts after its deadline even when no further events arrive. A tenant whose events all used the wall-clock fallback is advanced to the wall clock. Batches whose events are no newer than the clock, such as a stuck source replaying old records, neither restart that advance nor move a wall-clock tenant back to event time. {{ added "0.29.0" }} Idle advance cannot tell a silent host from a stalled pipeline, so a stall longer than a rule's `timespan` plus grace fires its pending obligations and armed deadmen; see [Late and delayed events](correlations.md#late-and-delayed-events) for how lag, stalls, and maintenance play out. {{ added "0.29.0" }}
 
 A streaming daemon never finalizes, including on a shutdown signal: pending obligations wait for their deadline on the clock. A stdin batch run that reads to end of input without `--state-db` finalizes pending obligations the way `engine eval` does, and armed deadmen stay armed. Any other end of input, such as a lost connection or a failed stdin read, leaves them pending. With `--state-db`, pending obligations, armed deadmen, and tenant clocks persist across runs, which covers the documented cron-style `--input stdin --state-db` workflow. Restoring state and hot-reloading reset the idle reference to now, so downtime does not count and a restart does not cause an alert storm.

@@ -166,3 +166,7 @@ let expanded_pipeline = TemplateExpander::expand_with_sources(&pipeline, &resolv
 ## License
 
 MIT
+
+## Input watch and retractions
+
+The daemon can watch tenant input and emit one stall result per silent tenant (`set_stall_after`), manage maintenance windows (`set_maintenance_windows` and the API-backed methods), and resolve dedup alerts, shrink incidents, and subtract risk on retraction. `AlertPipelineState::take_resolved` returns the summaries resolved during a process call.
