@@ -1038,8 +1038,12 @@ pub fn sliding_cutoff(state: &WindowState, ts: i64, timespan_secs: u64) -> i64 {
 /// Start of the tumbling bucket that contains `ts`, aligned to epoch.
 ///
 /// Uses `rem_euclid` so negative timestamps align to the bucket below them
-/// rather than toward zero.
+/// rather than toward zero. A timespan that is not positive gives every
+/// timestamp its own bucket.
 pub(crate) fn bucket_start(ts: i64, timespan: i64) -> i64 {
+    if timespan <= 0 {
+        return ts;
+    }
     ts - ts.rem_euclid(timespan)
 }
 

@@ -1,0 +1,28 @@
+title: Base
+id: chain-base
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Child
+id: chain-child
+correlation:
+    type: event_count
+    rules: [chain-base]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 2
+---
+title: Parent
+id: chain-parent
+correlation:
+    type: event_count
+    rules: [chain-child]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 2

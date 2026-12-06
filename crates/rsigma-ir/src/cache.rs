@@ -28,12 +28,12 @@ pub const HIR_SCHEMA_VERSION: u32 = 4;
 /// CBOR containers, so this admits every tree [`MAX_HIR_DEPTH`] does, and it
 /// still bounds custom attribute values, which have no depth limit of their
 /// own.
-const CBOR_RECURSION_LIMIT: usize = 3 * MAX_HIR_DEPTH + 16;
+pub(crate) const CBOR_RECURSION_LIMIT: usize = 3 * MAX_HIR_DEPTH + 16;
 
 /// Stack the rules are decoded on. Decoding recurses once per CBOR container,
 /// up to [`CBOR_RECURSION_LIMIT`] deep, and an unoptimized build needs more
 /// stack for that than a 2 MiB thread has.
-const DECODE_STACK_SIZE: usize = 16 * 1024 * 1024;
+pub(crate) const DECODE_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Header prefixed to a serialized HIR blob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

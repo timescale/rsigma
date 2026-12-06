@@ -17,14 +17,15 @@
 //! value and is rejected.
 
 use rsigma_parser::{
-    ConditionExpr, Detection, DetectionItem, Detections, FieldSpec, Modifier, SigmaRule,
-    SigmaString, SigmaValue, SpecialChar, StringPart,
+    ConditionExpr, CorrelationCondition, CorrelationRule, CorrelationType, Detection,
+    DetectionItem, Detections, FieldSpec, Modifier, SigmaRule, SigmaString, SigmaValue,
+    SpecialChar, StringPart, Timespan, WindowMode,
 };
 
 use crate::error::IrError;
 use crate::{
-    IrCondition, IrDetection, IrDetectionItem, IrEncoding, IrExpandPart, IrMatcher, IrNumber,
-    IrPattern, IrPatternPart, IrRule, IrStrOp, IrTimePart, NumericLiteral,
+    IrCondition, IrCorrelation, IrDetection, IrDetectionItem, IrEncoding, IrExpandPart, IrMatcher,
+    IrNumber, IrPattern, IrPatternPart, IrRule, IrStrOp, IrTimePart, NumericLiteral,
 };
 
 type Result<T> = std::result::Result<T, IrError>;
@@ -86,8 +87,8 @@ pub fn raise_rule(rule: &IrRule, opts: &RaiseOptions) -> Result<SigmaRule> {
     let custom_attributes = if opts.include_custom_attributes {
         meta.custom_attributes
             .iter()
-            .map(|(k, v)| (k.clone(), json_to_yaml(v)))
-            .collect()
+            .map(|(k, v)| Ok((k.clone(), json_to_yaml(k, v)?)))
+            .collect::<Result<_>>()?
     } else {
         std::collections::HashMap::new()
     };
@@ -440,11 +441,174 @@ fn expand_source(template: &[IrExpandPart]) -> String {
 }
 
 /// Convert a `serde_json::Value` (how the HIR stores custom attributes) back
-/// into a `yaml_serde::Value`. JSON is valid YAML, so re-parsing its text yields
-/// the equivalent value without depending on the yaml_serde constructor surface.
-fn json_to_yaml(value: &serde_json::Value) -> yaml_serde::Value {
-    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
-    yaml_serde::from_str(&text).unwrap_or(yaml_serde::Value::Null)
+/// into a `yaml_serde::Value`, for the attribute named `key`.
+///
+/// Serializing into the YAML value, rather than re-parsing JSON text as YAML,
+/// keeps values nested deeper than the YAML parser's recursion limit.
+fn json_to_yaml(key: &str, value: &serde_json::Value) -> Result<yaml_serde::Value> {
+    yaml_serde::to_value(value)
+        .map_err(|error| IrError::CustomAttribute(key.to_string(), error.to_string()))
+}
+
+/// Raise an [`IrCorrelation`] back to a [`CorrelationRule`].
+///
+/// Recomputes `timespan` and, when present, `gap` from their original strings
+/// and rejects a document whose count, unit, or seconds disagree. Like the
+/// parser, it rejects a zero timespan, a threshold condition without
+/// predicates, a `value_*` correlation without a field, and an extended
+/// condition identifier that is not in `rules`, with the parser's messages.
+/// `rsigma.window` and `rsigma.gap` custom attributes resolve exactly as they
+/// do after a pipeline; then a session window must have a gap and any other
+/// window must not.
+pub fn raise_correlation(
+    correlation: &IrCorrelation,
+    opts: &RaiseOptions,
+) -> Result<CorrelationRule> {
+    let timespan = Timespan::parse(&correlation.timespan.original)?;
+    if timespan.count != correlation.timespan.count
+        || timespan.unit != correlation.timespan.unit
+        || timespan.seconds != correlation.timespan.seconds
+    {
+        return Err(IrError::Parser(
+            rsigma_parser::SigmaParserError::InvalidCorrelation(format!(
+                "timespan '{}' does not match its count, unit, and seconds",
+                correlation.timespan.original
+            )),
+        ));
+    }
+    if timespan.seconds == 0 {
+        return Err(invalid_correlation(
+            "Correlation timeframe must be greater than zero".into(),
+        ));
+    }
+    if let CorrelationCondition::Threshold {
+        predicates, field, ..
+    } = &correlation.condition
+    {
+        if predicates.is_empty() {
+            return Err(invalid_correlation(
+                "Correlation condition must have an operator (lt, lte, gt, gte, eq, neq)".into(),
+            ));
+        }
+        let needs_field = matches!(
+            correlation.correlation_type,
+            CorrelationType::ValueCount
+                | CorrelationType::ValueSum
+                | CorrelationType::ValueAvg
+                | CorrelationType::ValuePercentile
+                | CorrelationType::ValueMedian
+        );
+        if needs_field && field.as_ref().is_none_or(Vec::is_empty) {
+            return Err(invalid_correlation(format!(
+                "{} correlation condition requires 'field'",
+                correlation.correlation_type.as_str()
+            )));
+        }
+    }
+    let gap = match &correlation.gap {
+        Some(gap) => {
+            let parsed = Timespan::parse(&gap.original)?;
+            if parsed.count != gap.count || parsed.unit != gap.unit || parsed.seconds != gap.seconds
+            {
+                return Err(IrError::Parser(
+                    rsigma_parser::SigmaParserError::InvalidCorrelation(format!(
+                        "gap '{}' does not match its count, unit, and seconds",
+                        gap.original
+                    )),
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    if let CorrelationCondition::Extended(expression) = &correlation.condition {
+        for identifier in condition_identifiers(expression) {
+            if !correlation.rules.iter().any(|rule| rule == identifier) {
+                return Err(IrError::Parser(
+                    rsigma_parser::SigmaParserError::InvalidCorrelation(format!(
+                        "condition references '{identifier}', which is not in correlation.rules"
+                    )),
+                ));
+            }
+        }
+    }
+
+    let metadata = &correlation.metadata;
+    let custom_attributes = if opts.include_custom_attributes {
+        metadata
+            .custom_attributes
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), json_to_yaml(key, value)?)))
+            .collect::<Result<_>>()?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut rule = CorrelationRule {
+        title: metadata.title.clone(),
+        sigma_version: correlation.sigma_version,
+        id: metadata.id.clone(),
+        name: metadata.name.clone(),
+        status: metadata.status,
+        description: metadata.description.clone(),
+        author: metadata.author.clone(),
+        date: metadata.date.clone(),
+        modified: metadata.modified.clone(),
+        related: metadata.related.clone(),
+        references: metadata.references.clone(),
+        taxonomy: metadata.taxonomy.clone(),
+        license: metadata.license.clone(),
+        tags: metadata.tags.clone(),
+        fields: metadata.fields.clone(),
+        falsepositives: metadata.falsepositives.clone(),
+        level: metadata.level,
+        scope: metadata.scope.clone(),
+        correlation_type: correlation.correlation_type,
+        rules: correlation.rules.clone(),
+        group_by: correlation.group_by.clone(),
+        timespan,
+        window: correlation.window,
+        gap,
+        condition: correlation.condition.clone(),
+        aliases: correlation.aliases.clone(),
+        generate: correlation.generate,
+        custom_attributes,
+    };
+    rule.apply_window_attributes()?;
+    if rule.window == WindowMode::Session && rule.gap.is_none() {
+        return Err(IrError::Parser(
+            rsigma_parser::SigmaParserError::InvalidCorrelation(
+                "window: session requires a gap (gap: or rsigma.gap:, e.g. 5m)".into(),
+            ),
+        ));
+    }
+    if rule.window != WindowMode::Session && rule.gap.is_some() {
+        return Err(IrError::Parser(
+            rsigma_parser::SigmaParserError::InvalidCorrelation(format!(
+                "'gap' is only valid with window: session, not window: {}",
+                rule.window.as_str()
+            )),
+        ));
+    }
+    Ok(rule)
+}
+
+fn invalid_correlation(message: String) -> IrError {
+    IrError::Parser(rsigma_parser::SigmaParserError::InvalidCorrelation(message))
+}
+
+/// Collect the identifiers of an extended correlation condition, iteratively.
+fn condition_identifiers(expression: &ConditionExpr) -> Vec<&str> {
+    let mut identifiers = Vec::new();
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        match node {
+            ConditionExpr::And(args) | ConditionExpr::Or(args) => stack.extend(args),
+            ConditionExpr::Not(arg) => stack.push(arg),
+            ConditionExpr::Identifier(identifier) => identifiers.push(identifier.as_str()),
+            ConditionExpr::Selector { .. } => {}
+        }
+    }
+    identifiers
 }
 
 #[cfg(test)]
@@ -537,5 +701,270 @@ mod tests {
         let reparsed = parse_sigma_yaml(&emitted).expect("emitted YAML parses");
         let relowered = lower_rule(&reparsed.rules[0], &LowerOptions::default()).unwrap();
         assert_eq!(hir, relowered, "HIR changed across emit:\n{emitted}");
+    }
+}
+
+#[cfg(test)]
+mod correlation_tests {
+    use super::*;
+    use crate::hir::{IrCorrelation, IrRuleMetadata};
+    use rsigma_parser::{
+        ConditionOperator, CorrelationCondition, CorrelationType, FieldAlias, Quantifier,
+        SelectorPattern, Timespan, WindowMode,
+    };
+    use std::collections::HashMap;
+
+    fn metadata(title: &str) -> IrRuleMetadata {
+        IrRuleMetadata {
+            title: title.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn threshold(gte: u64) -> CorrelationCondition {
+        CorrelationCondition::Threshold {
+            predicates: vec![(ConditionOperator::Gte, gte)],
+            field: None,
+            percentile: None,
+        }
+    }
+
+    fn correlation(title: &str) -> IrCorrelation {
+        IrCorrelation {
+            metadata: metadata(title),
+            sigma_version: None,
+            correlation_type: CorrelationType::EventCount,
+            rules: vec!["base".to_string()],
+            group_by: vec!["User".to_string()],
+            timespan: Timespan::parse("5m").unwrap(),
+            window: WindowMode::Sliding,
+            gap: None,
+            condition: threshold(2),
+            aliases: Vec::new(),
+            generate: false,
+        }
+    }
+
+    #[test]
+    fn raise_correlation_rejects_timespan_mismatch() {
+        let mut correlation = correlation("Timespan");
+        correlation.timespan.seconds = 60;
+        let error = raise_correlation(&correlation, &RaiseOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("timespan '5m' does not match"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn raise_correlation_rejects_gap_mismatch() {
+        let mut correlation = correlation("Gap");
+        correlation.window = WindowMode::Session;
+        let mut gap = Timespan::parse("1m").unwrap();
+        gap.seconds = 30;
+        correlation.gap = Some(gap);
+        let error = raise_correlation(&correlation, &RaiseOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("gap '1m' does not match"), "{message}");
+    }
+
+    #[test]
+    fn raise_correlation_rejects_unknown_extended_reference() {
+        let mut correlation = correlation("Extended");
+        correlation.correlation_type = CorrelationType::Temporal;
+        correlation.condition = CorrelationCondition::Extended(ConditionExpr::And(vec![
+            ConditionExpr::Identifier("base".to_string()),
+            ConditionExpr::Identifier("missing".to_string()),
+        ]));
+        let error = raise_correlation(&correlation, &RaiseOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("condition references 'missing', which is not in correlation.rules"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn raise_correlation_allows_selector_in_extended_condition() {
+        let mut correlation = correlation("Selector");
+        correlation.correlation_type = CorrelationType::Temporal;
+        correlation.rules = vec!["base".to_string()];
+        correlation.condition = CorrelationCondition::Extended(ConditionExpr::Selector {
+            quantifier: Quantifier::Any,
+            pattern: SelectorPattern::Pattern("base*".to_string()),
+        });
+        let raised = raise_correlation(&correlation, &RaiseOptions::default()).unwrap();
+        assert_eq!(raised.correlation_type, CorrelationType::Temporal);
+    }
+
+    #[test]
+    fn raise_correlation_resolves_window_attributes() {
+        let mut correlation = correlation("Window");
+        correlation
+            .metadata
+            .custom_attributes
+            .insert("rsigma.window".to_string(), serde_json::json!("session"));
+        correlation
+            .metadata
+            .custom_attributes
+            .insert("rsigma.gap".to_string(), serde_json::json!("2m"));
+        let raised = raise_correlation(&correlation, &RaiseOptions::default()).unwrap();
+        assert_eq!(raised.window, WindowMode::Session);
+        assert_eq!(raised.gap.as_ref().unwrap().seconds, 120);
+    }
+
+    #[test]
+    fn raise_correlation_rejects_session_without_gap() {
+        let mut correlation = correlation("Session");
+        correlation.window = WindowMode::Session;
+        let error = raise_correlation(&correlation, &RaiseOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("window: session requires a gap (gap: or rsigma.gap:, e.g. 5m)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn raise_correlation_rejects_gap_without_session() {
+        let mut correlation = correlation("GapWithoutSession");
+        correlation.gap = Some(Timespan::parse("1m").unwrap());
+        let error = raise_correlation(&correlation, &RaiseOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("'gap' is only valid with window: session, not window: sliding"),
+            "{message}"
+        );
+    }
+
+    fn rejection(correlation: &IrCorrelation) -> String {
+        raise_correlation(correlation, &RaiseOptions::default())
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn raise_correlation_rejects_zero_timespan() {
+        let mut correlation = correlation("Zero");
+        correlation.timespan = Timespan::parse("0s").unwrap();
+        let message = rejection(&correlation);
+        assert!(
+            message.contains("Correlation timeframe must be greater than zero"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn raise_correlation_rejects_threshold_without_predicates() {
+        let mut correlation = correlation("Predicates");
+        correlation.condition = CorrelationCondition::Threshold {
+            predicates: Vec::new(),
+            field: None,
+            percentile: None,
+        };
+        let message = rejection(&correlation);
+        assert!(
+            message.contains(
+                "Correlation condition must have an operator (lt, lte, gt, gte, eq, neq)"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn raise_correlation_rejects_value_correlation_without_field() {
+        for field in [None, Some(Vec::new())] {
+            let mut correlation = correlation("Field");
+            correlation.correlation_type = CorrelationType::ValueCount;
+            correlation.condition = CorrelationCondition::Threshold {
+                predicates: vec![(ConditionOperator::Gte, 2)],
+                field,
+                percentile: None,
+            };
+            let message = rejection(&correlation);
+            assert!(
+                message.contains("value_count correlation condition requires 'field'"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn raise_correlation_lets_attributes_turn_a_gap_into_a_session() {
+        let mut correlation = correlation("Attribute session");
+        correlation.gap = Some(Timespan::parse("2m").unwrap());
+        correlation
+            .metadata
+            .custom_attributes
+            .insert("rsigma.window".to_string(), serde_json::json!("session"));
+        let raised = raise_correlation(&correlation, &RaiseOptions::default()).unwrap();
+        assert_eq!(raised.window, WindowMode::Session);
+        assert_eq!(raised.gap.as_ref().unwrap().seconds, 120);
+    }
+
+    #[test]
+    fn raise_keeps_custom_attributes_deeper_than_the_yaml_parser_reads() {
+        let mut value = serde_json::json!("leaf");
+        for _ in 0..200 {
+            value = serde_json::json!({ "next": value });
+        }
+        let mut correlation = correlation("Deep attribute");
+        correlation
+            .metadata
+            .custom_attributes
+            .insert("deep".to_string(), value.clone());
+        let raised = raise_correlation(&correlation, &RaiseOptions::default()).unwrap();
+        let relowered = crate::lower::lower_correlation(&raised).unwrap();
+        assert_eq!(relowered.metadata.custom_attributes["deep"], value);
+    }
+
+    #[test]
+    fn raise_correlation_round_trips() {
+        let mut cases = Vec::new();
+        for correlation_type in [
+            CorrelationType::EventCount,
+            CorrelationType::ValueCount,
+            CorrelationType::Temporal,
+            CorrelationType::TemporalOrdered,
+            CorrelationType::ValueSum,
+            CorrelationType::ValueAvg,
+            CorrelationType::ValuePercentile,
+            CorrelationType::ValueMedian,
+        ] {
+            let mut correlation = correlation("Round trip");
+            correlation.correlation_type = correlation_type;
+            if correlation_type != CorrelationType::EventCount {
+                correlation.condition = CorrelationCondition::Threshold {
+                    predicates: vec![(ConditionOperator::Gte, 2)],
+                    field: Some(vec!["User".to_string()]),
+                    percentile: None,
+                };
+            }
+            cases.push(correlation);
+        }
+        let mut extended = correlation("Extended");
+        extended.correlation_type = CorrelationType::Temporal;
+        extended.rules = vec!["a".to_string(), "b".to_string()];
+        extended.condition = CorrelationCondition::Extended(ConditionExpr::And(vec![
+            ConditionExpr::Identifier("a".to_string()),
+            ConditionExpr::Identifier("b".to_string()),
+        ]));
+        extended.aliases = vec![FieldAlias {
+            alias: "user".to_string(),
+            mapping: HashMap::from([("a".to_string(), "User".to_string())]),
+        }];
+        cases.push(extended);
+
+        let mut session = correlation("Session");
+        session.window = WindowMode::Session;
+        session.gap = Some(Timespan::parse("1m").unwrap());
+        cases.push(session);
+
+        for correlation in cases {
+            let raised = raise_correlation(&correlation, &RaiseOptions::default()).unwrap();
+            let relowered = crate::lower::lower_correlation(&raised).unwrap();
+            assert_eq!(relowered, correlation);
+        }
     }
 }

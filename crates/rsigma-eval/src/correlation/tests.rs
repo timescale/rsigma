@@ -1344,6 +1344,14 @@ fn test_compile_correlation_with_custom_attributes() {
 // =========================================================================
 
 #[test]
+fn test_bucket_start_aligns_and_survives_a_zero_timespan() {
+    assert_eq!(bucket_start(12, 10), 10);
+    assert_eq!(bucket_start(-1, 10), -10);
+    assert_eq!(bucket_start(12, 0), 12);
+    assert_eq!(bucket_start(12, -5), 12);
+}
+
+#[test]
 fn test_apply_window_open_sliding_evicts() {
     let mut state = WindowState::new_for(CorrelationType::EventCount);
     state.push_event_count(0);

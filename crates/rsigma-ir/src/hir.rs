@@ -33,6 +33,7 @@ use serde_json::Value;
 
 /// Top-level detection rule in the intermediate representation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IrRule {
     pub metadata: IrRuleMetadata,
     pub logsource: LogSource,
@@ -51,6 +52,7 @@ pub struct IrRule {
 /// Superset of `rsigma_eval::result::RuleHeader` plus the rest of the Sigma
 /// rule metadata convert and offline tools need.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IrRuleMetadata {
     pub title: String,
     pub id: Option<String>,
@@ -80,10 +82,11 @@ pub struct IrRuleMetadata {
 // IrDetection
 // =============================================================================
 
-/// Detection definition — semantic shape, independent of compiled matchers.
+/// Detection definition: the semantic shape, independent of compiled matchers.
 ///
 /// Deserializing rejects a tree deeper than [`MAX_HIR_DEPTH`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrDetection {
     AllOf(Vec<IrDetectionItem>),
     AnyOf(#[serde(deserialize_with = "nested")] Vec<IrDetection>),
@@ -109,6 +112,7 @@ pub enum IrDetection {
 // =============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IrDetectionItem {
     pub field: Option<String>,
     pub matcher: IrMatcher,
@@ -124,6 +128,7 @@ pub struct IrDetectionItem {
 /// The comparison is decided here rather than re-derived from modifiers by
 /// each consumer. `Exact` is full-value equality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrStrOp {
     Exact,
     Contains,
@@ -139,15 +144,17 @@ pub enum IrStrOp {
 /// time; convert renders the wildcards into backend-native tokens. Neither
 /// transform happens during lowering, so the pattern round-trips exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrPatternPart {
     Literal(String),
-    /// `*` — matches any run of characters.
+    /// `*`, which matches any run of characters.
     WildcardMulti,
-    /// `?` — matches any single character.
+    /// `?`, which matches any single character.
     WildcardSingle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IrPattern {
     pub parts: Vec<IrPatternPart>,
 }
@@ -185,6 +192,7 @@ impl IrPattern {
 /// Kept explicit rather than pre-expanded so consumers can either replay the
 /// transform (eval) or reject it as inexpressible (convert backends).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrEncoding {
     Wide,
     Utf16,
@@ -199,6 +207,7 @@ pub enum IrEncoding {
 ///
 /// Deserializing rejects a tree deeper than [`MAX_HIR_DEPTH`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrMatcher {
     /// Structured string match (equality/substring/prefix/suffix) over a
     /// wildcard-aware, original-case [`IrPattern`].
@@ -269,6 +278,7 @@ pub enum IrMatcher {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrExpandPart {
     Literal(String),
     /// `%name%` placeholder.
@@ -277,6 +287,7 @@ pub enum IrExpandPart {
 
 /// Mirrors `rsigma_eval::matcher::TimePart`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrTimePart {
     Minute,
     Hour,
@@ -292,6 +303,7 @@ pub enum IrTimePart {
 
 /// Numeric literal or deferred source reference.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrNumber {
     Literal(NumericLiteral),
     DynamicSourceRef {
@@ -305,6 +317,7 @@ pub enum IrNumber {
 /// A rule integer stays an `i64` so values above 2^53, which an `f64` cannot
 /// represent, match, compare, and render exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum NumericLiteral {
     Integer(i64),
     Float(f64),
@@ -356,6 +369,7 @@ impl From<f64> for NumericLiteral {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrExtractExpr {
     Jq(String),
     JsonPath(String),
@@ -376,6 +390,7 @@ pub enum IrExtractExpr {
 ///
 /// Deserializing rejects a tree deeper than [`MAX_HIR_DEPTH`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum IrCondition {
     Detection(String),
     And(#[serde(deserialize_with = "nested")] Vec<IrCondition>),
@@ -417,6 +432,7 @@ where
 /// Correlation rule shape. Field set mirrors [`rsigma_parser::CorrelationRule`]
 /// (no logsource on correlations).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IrCorrelation {
     pub metadata: IrRuleMetadata,
     pub sigma_version: Option<u32>,
@@ -436,6 +452,7 @@ pub struct IrCorrelation {
 // =============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IrFilter {
     pub metadata: IrRuleMetadata,
     pub sigma_version: Option<u32>,

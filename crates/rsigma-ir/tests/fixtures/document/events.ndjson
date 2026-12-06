@@ -1,0 +1,13 @@
+{"EventID":4625,"User":"admin","Ip":"10.0.0.1","product":"windows","Image":"C:\\whoami.exe","CommandLine":"WhoAmI /all","Parent":"explorer.exe","Count":10}
+{"EventID":4625,"User":"admin","Ip":"10.0.0.2","product":"windows"}
+{"EventID":4625,"User":"admin","Ip":"10.0.0.3","product":"windows"}
+{"EventID":4625,"User":"admin","Ip":"10.0.0.4","product":"windows"}
+{"EventID":1,"User":"bob","product":"windows"}
+{"EventID":2,"User":"bob","product":"windows"}
+{"EventID":3,"User":"bob","product":"windows"}
+{"EventID":4624,"User":"carol","product":"windows"}
+{"EventID":4624,"User":"carol","product":"windows"}
+{"Action":"a","User":"dave","product":"windows"}
+{"Action":"b","User":"dave","product":"windows"}
+{"CommandLine":"powershell -c whoami","product":"windows"}
+{"connections":[{"ip":"10.1.2.3"}],"product":"windows"}

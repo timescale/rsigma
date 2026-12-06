@@ -227,6 +227,7 @@ impl fmt::Display for SigmaValue {
 
 /// Unit of time for a [`Timespan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum TimespanUnit {
     Second,
     Minute,
@@ -256,6 +257,7 @@ impl fmt::Display for TimespanUnit {
 ///
 /// Reference: pySigma correlations.py SigmaCorrelationTimespan
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Timespan {
     pub count: u64,
     pub unit: TimespanUnit,

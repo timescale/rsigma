@@ -13,3 +13,5 @@ crates/rsigma-parser/tests/fixtures/ruleset/** text eol=lf
 crates/rsigma-parser/tests/fixtures/reader/** text eol=lf
 # The CRLF seed must stay CRLF so the fuzzer exercises line-ending handling.
 fuzz/corpus/fuzz_rule_fmt/crlf.yml -text
+crates/rsigma-ir/schema/** text eol=lf
+crates/rsigma-ir/tests/fixtures/** text eol=lf

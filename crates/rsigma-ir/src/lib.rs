@@ -47,6 +47,7 @@
 //!   [`lower::LowerOptions::permissive_placeholders`] is enabled.
 
 pub mod cache;
+pub mod document;
 pub mod encoding;
 pub mod error;
 pub mod hir;
@@ -55,6 +56,10 @@ pub mod optimize;
 pub mod raise;
 
 pub use cache::{CacheError, HIR_SCHEMA_VERSION, HirCacheHeader, decode_rules, encode_rules};
+pub use document::{
+    DocumentError, IR_DOCUMENT_FORMAT, IrDocument, RULE_FILE_READER, decode_document_json,
+    decode_document_stream, encode_document_json, parse_rules_file, parse_rules_text,
+};
 pub use error::IrError;
 pub use hir::*;
 pub use lower::{LowerOptions, lower_conditions, lower_rule};
@@ -62,4 +67,4 @@ pub use optimize::{
     CseReport, RepeatedItem, common_subexpressions, eliminate_dead_detections, flatten_condition,
     optimize_rule,
 };
-pub use raise::{RaiseOptions, ir_pattern_to_sigma, raise_rule};
+pub use raise::{RaiseOptions, ir_pattern_to_sigma, raise_correlation, raise_rule};
