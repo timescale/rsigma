@@ -316,11 +316,6 @@ impl AlertPipeline {
                     kept_uids.push(finding_uid.unwrap_or_default());
                 }
             };
-            if !self.scope.matches(&result) {
-                keep(result, finding_uid);
-                continue;
-            }
-
             let resolving = result
                 .as_correlation()
                 .and_then(|body| body.absence.as_ref())
@@ -342,19 +337,24 @@ impl AlertPipeline {
                     "resume"
                 };
                 if self.dedup.is_some()
-                    && let Some(summary) = state.dedup.resolve_absence(&absence, reason, now)
+                    && let Some(summary) = state.dedup.resolve_absence(&absence, reason)
                 {
                     state.resolved_dedup.push(summary);
                     metrics.on_alert_retraction_resolution("dedup", 1);
                 }
                 if let Some(gcfg) = self.group.as_ref() {
-                    for emission in state.incidents.retract(&absence, now, gcfg) {
+                    for emission in state.incidents.retract(&absence, gcfg) {
                         state
                             .resolved_incidents
                             .push((emission.result, emission.links));
                         metrics.on_alert_retraction_resolution("incident", 1);
                     }
                 }
+            }
+
+            if !self.scope.matches(&result) {
+                keep(result, finding_uid);
+                continue;
             }
 
             // Inhibition: an inhibited target is dropped before it can become a
@@ -2494,6 +2494,54 @@ mod tests {
     }
 
     #[test]
+    fn a_retraction_resolves_an_alert_a_reload_moved_out_of_scope() {
+        let before = pipeline(
+            "scope:\n  levels: [high]\ndedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        before.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+
+        let after = pipeline(
+            "scope:\n  levels: [critical]\ndedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n",
+        );
+        let kept = after.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(st.dedup.len(), 0);
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_retraction_from_another_ruleset_leaves_the_alert_active() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let in_ruleset = |name: &str, status| {
+            let mut result = absence("alice", status, 100, 160);
+            result.header.ruleset = Some(Arc::from(name));
+            result
+        };
+        p.process(vec![in_ruleset("prod", None)], &mut st, 0, &NoopMetrics);
+        p.process(
+            vec![in_ruleset("staging", Some(AbsenceStatus::Retracted))],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+    }
+
+    #[test]
     fn a_retraction_with_no_active_alert_passes_through() {
         let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
         let mut st = AlertPipelineState::default();
@@ -2554,6 +2602,37 @@ mod tests {
         assert_eq!(resolved.incidents[0].trigger, "retracted");
         assert_eq!(resolved.incidents[0].state, "resolved");
         assert_eq!(resolved.incidents[0].retracted_count, 1);
+        let again = st.take_resolved();
+        assert!(again.incidents.is_empty() && again.finding_links.is_empty());
+    }
+
+    #[test]
+    fn absence_ledgers_survive_a_json_snapshot_round_trip() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\ngroup:\n  by: [rule]\n  group_wait: 0s\n  group_interval: 0s\n",
+        );
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        let json = serde_json::to_string(&p.snapshot(&st)).expect("the snapshot serializes");
+        let snap: AlertPipelineSnapshot = serde_json::from_str(&json).unwrap();
+
+        let mut restored = AlertPipelineState::default();
+        assert!(p.restore(&mut restored, snap, 5, false));
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut restored,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = restored.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1, "the dedup ledger survived");
+        assert_eq!(resolved.incidents.len(), 1, "the incident ledger survived");
+        assert_eq!(resolved.incidents[0].trigger, "retracted");
     }
 
     #[test]

@@ -163,7 +163,7 @@ pub(crate) struct DaemonArgs {
     pub max_absence_entries: usize,
 
     /// How long an absence deadline may be held while its negated source lags
-    /// (e.g. 10m). 0s keeps today's behavior.
+    /// (e.g. 10m). 0s never holds a deadline.
     #[arg(long = "absence-max-lag", default_value = "0s")]
     pub absence_max_lag: String,
 
@@ -176,7 +176,7 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "reorder-window", default_value = "0s")]
     pub reorder_window: String,
 
-    /// Maximum correlation events held per tenant for reordering.
+    /// Maximum correlation events held for reordering, across all tenants.
     #[arg(long = "max-reorder-events", default_value_t = 100_000)]
     pub max_reorder_events: usize,
 
@@ -2667,12 +2667,19 @@ fn run_daemon(
         pipeline_paths: file_pipeline_paths,
         corr_config,
         stall_after: stall_after.as_deref().map(|value| {
-            rsigma_parser::Timespan::parse(value)
-                .map(|ts| std::time::Duration::from_secs(ts.seconds))
-                .unwrap_or_else(|e| {
+            match rsigma_parser::Timespan::parse(value) {
+                Ok(ts) if ts.seconds > 0 => std::time::Duration::from_secs(ts.seconds),
+                Ok(_) => {
+                    eprintln!(
+                        "Invalid --stall-after duration '{value}': must be greater than zero"
+                    );
+                    process::exit(exit_code::CONFIG_ERROR);
+                }
+                Err(e) => {
                     eprintln!("Invalid --stall-after duration '{value}': {e}");
                     process::exit(exit_code::CONFIG_ERROR);
-                })
+                }
+            }
         }),
         maintenance,
         tenancy,
@@ -3152,6 +3159,52 @@ mod tests {
         let base = partial("daemon:\n  correlation:\n    max_absence_entries: 5\n");
         apply_daemon_config(&mut args, &matches, base);
         assert_eq!(args.max_absence_entries, 5);
+    }
+
+    #[test]
+    fn late_event_keys_flag_beats_config_file() {
+        let base = || {
+            partial(
+                "daemon:\n  stall_after: 2m\n  correlation:\n    absence_max_lag: 5m\n    absence_retract: 1h\n    reorder_window: 30s\n    max_reorder_events: 500\n    maintenance: /file/maintenance.yml\n",
+            )
+        };
+        let (mut args, matches) = parse(&["daemon"]);
+        apply_daemon_config(&mut args, &matches, base());
+        assert_eq!(args.stall_after.as_deref(), Some("2m"));
+        assert_eq!(args.absence_max_lag, "5m");
+        assert_eq!(args.absence_retract.as_deref(), Some("1h"));
+        assert_eq!(args.reorder_window, "30s");
+        assert_eq!(args.max_reorder_events, 500);
+        assert_eq!(
+            args.maintenance.as_deref(),
+            Some(Path::new("/file/maintenance.yml"))
+        );
+
+        let (mut args, matches) = parse(&[
+            "daemon",
+            "--stall-after",
+            "10s",
+            "--absence-max-lag",
+            "1m",
+            "--absence-retract",
+            "5m",
+            "--reorder-window",
+            "2s",
+            "--max-reorder-events",
+            "7",
+            "--maintenance",
+            "/cli/maintenance.yml",
+        ]);
+        apply_daemon_config(&mut args, &matches, base());
+        assert_eq!(args.stall_after.as_deref(), Some("10s"));
+        assert_eq!(args.absence_max_lag, "1m");
+        assert_eq!(args.absence_retract.as_deref(), Some("5m"));
+        assert_eq!(args.reorder_window, "2s");
+        assert_eq!(args.max_reorder_events, 7);
+        assert_eq!(
+            args.maintenance.as_deref(),
+            Some(Path::new("/cli/maintenance.yml"))
+        );
     }
 
     #[test]

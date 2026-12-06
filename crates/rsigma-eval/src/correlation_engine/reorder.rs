@@ -20,7 +20,7 @@ pub(crate) struct HeldEvent {
     pub(crate) identities: Vec<RuleIdentity>,
     /// Router field map, so a released routed event is re-wrapped exactly as
     /// it was when it arrived.
-    pub(crate) mapping: Option<HashMap<String, Vec<String>>>,
+    pub(crate) mapping: Option<std::sync::Arc<HashMap<String, Vec<String>>>>,
     /// The event logsource the router resolved, when it had an extractor.
     pub(crate) logsource: Option<LogSource>,
 }

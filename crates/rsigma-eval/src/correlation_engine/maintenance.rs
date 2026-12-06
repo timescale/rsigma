@@ -29,6 +29,16 @@ pub enum MaintenanceOrigin {
     Api,
 }
 
+/// Count windows by origin, as `(static, api)`.
+pub(crate) fn origin_counts<'a>(
+    windows: impl Iterator<Item = &'a MaintenanceWindow>,
+) -> (usize, usize) {
+    windows.fold((0, 0), |(stat, api), window| match window.origin {
+        MaintenanceOrigin::Static => (stat + 1, api),
+        MaintenanceOrigin::Api => (stat, api + 1),
+    })
+}
+
 /// A recurring maintenance schedule: a cron expression in a time zone, with a
 /// duration per occurrence.
 ///
@@ -54,7 +64,7 @@ pub struct MaintenanceSchedule {
 }
 
 impl MaintenanceSchedule {
-    /// Validate the cron expression, duration, time zone, and density.
+    /// Validate the cron expression, duration, and time zone.
     pub fn validate(&self) -> Result<(), MaintenanceError> {
         check_len(&self.cron, "cron")?;
         if let Some(timezone) = &self.timezone {
@@ -65,40 +75,23 @@ impl MaintenanceSchedule {
         }
         #[cfg(not(feature = "maintenance-schedules"))]
         {
-            return Err(MaintenanceError::SchedulesDisabled);
+            Err(MaintenanceError::SchedulesDisabled)
         }
         #[cfg(feature = "maintenance-schedules")]
         {
             use std::str::FromStr;
 
-            let cron = croner::Cron::from_str(&self.cron)
+            croner::Cron::from_str(&self.cron)
                 .map_err(|_| MaintenanceError::InvalidCron(self.cron.clone()))?;
-            let tz: chrono_tz::Tz =
-                self.timezone
-                    .as_deref()
-                    .unwrap_or("UTC")
-                    .parse()
-                    .map_err(|_| {
-                        MaintenanceError::InvalidTimezone(self.timezone.clone().unwrap_or_default())
-                    })?;
-            let mut cursor = chrono::Utc::now().with_timezone(&tz);
-            let mut previous: Option<i64> = None;
-            let mut minimum_gap = i64::MAX;
-            for _ in 0..10_000 {
-                let Ok(next) = cron.find_next_occurrence(&cursor, true) else {
-                    break;
-                };
-                if let Some(previous) = previous {
-                    minimum_gap = minimum_gap.min(next.timestamp() - previous);
-                }
-                previous = Some(next.timestamp());
-                cursor = next + chrono::Duration::seconds(1);
-            }
-            if minimum_gap > 0 && (self.duration_secs as i64) / minimum_gap > 10_000 {
-                return Err(MaintenanceError::TooDense);
-            }
+            self.timezone
+                .as_deref()
+                .unwrap_or("UTC")
+                .parse::<chrono_tz::Tz>()
+                .map_err(|_| {
+                    MaintenanceError::InvalidTimezone(self.timezone.clone().unwrap_or_default())
+                })?;
+            Ok(())
         }
-        Ok(())
     }
 
     /// The latest occurrence overlapping `[lo, hi]`, clamped to the series
@@ -116,36 +109,19 @@ impl MaintenanceSchedule {
 
         let cron = croner::Cron::from_str(&self.cron).ok()?;
         let tz: chrono_tz::Tz = self.timezone.as_deref().unwrap_or("UTC").parse().ok()?;
-        let duration = self.duration_secs as i64;
-        let from = lo.saturating_sub(duration);
-        let mut cursor = tz.timestamp_opt(from, 0).single()?;
-        let mut latest: Option<(i64, i64)> = None;
-        for _ in 0..10_000 {
-            let next = cron.find_next_occurrence(&cursor, true).ok()?;
-            let start = next.timestamp();
-            if start > hi {
-                break;
-            }
-            let mut end = start.saturating_add(duration);
-            if series_start.is_some_and(|bound| start < bound && bound > hi) {
-                cursor = next + chrono::Duration::seconds(1);
-                continue;
-            }
-            if let Some(bound) = series_end
-                && end > bound
-            {
-                end = bound;
-            }
-            let start = series_start.map_or(start, |bound| start.max(bound));
-            if start <= hi && end >= lo && start <= end {
-                latest = match latest {
-                    Some((_, previous_end)) if previous_end >= end => latest,
-                    _ => Some((start, end)),
-                };
-            }
-            cursor = next + chrono::Duration::seconds(1);
-        }
-        latest
+        // Occurrences share one duration, so the one starting last at or
+        // before `min(hi, series_end)` ends last; when it misses the
+        // interval, every earlier occurrence misses it too.
+        let cutoff = series_end.map_or(hi, |bound| hi.min(bound));
+        let cursor = tz.timestamp_opt(cutoff, 0).single()?;
+        let start = cron
+            .find_previous_occurrence(&cursor, true)
+            .ok()?
+            .timestamp();
+        let end = start.saturating_add(self.duration_secs as i64);
+        let end = series_end.map_or(end, |bound| end.min(bound));
+        let start = series_start.map_or(start, |bound| start.max(bound));
+        (start <= hi && end >= lo && start <= end).then_some((start, end))
     }
 
     /// Without the feature a schedule never reaches the firing path because
@@ -183,7 +159,7 @@ impl MaintenanceSchedule {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintenanceWindow {
-    /// Stable identifier, unique across origins.
+    /// Stable identifier, unique per tenant across origins.
     pub id: String,
     /// Tenant the window applies to. `None` applies to every tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,9 +226,11 @@ impl MaintenanceWindow {
             check_len(created_by, "created_by")?;
         }
         match (self.starts_at, self.ends_at) {
-            (Some(start), Some(end)) if start < end => {}
-            (Some(_), Some(_)) => return Err(MaintenanceError::InvalidBounds),
-            (None, None) if self.schedule.is_some() => {}
+            (Some(start), Some(end)) if start >= end => {
+                return Err(MaintenanceError::InvalidBounds);
+            }
+            (Some(_), Some(_)) => {}
+            _ if self.schedule.is_some() => {}
             _ => return Err(MaintenanceError::MissingBounds),
         }
         if let Some(schedule) = &self.schedule {
@@ -261,7 +239,9 @@ impl MaintenanceWindow {
         Ok(())
     }
 
-    /// Whether the window matches a correlation and its group.
+    /// Whether the window matches a correlation and its group: one of its
+    /// `rules` names the correlation and every `group` pair is in the group
+    /// key. An empty `rules` or `group` matches anything.
     ///
     /// `identity` is the correlation's id, name, and title; `group` is the
     /// resolved group-key fields.
@@ -271,19 +251,19 @@ impl MaintenanceWindow {
         identity: &[&str],
         group: &[(String, String)],
     ) -> bool {
-        if self.tenant.as_ref() != tenant {
+        if self.tenant.is_some() && self.tenant.as_ref() != tenant {
             return false;
         }
-        let rules_match = self
-            .rules
-            .iter()
-            .any(|rule| identity.iter().any(|key| key == rule));
-        let group_match = !self.group.is_empty()
+        let rules_match = self.rules.is_empty()
+            || self
+                .rules
+                .iter()
+                .any(|rule| identity.iter().any(|key| key == rule));
+        rules_match
             && self
                 .group
                 .iter()
-                .all(|(field, value)| group.iter().any(|(f, v)| f == field && v == value));
-        rules_match || group_match
+                .all(|(field, value)| group.iter().any(|(f, v)| f == field && v == value))
     }
 
     /// The window's inclusive occurrence, when it is a one-off window.
@@ -354,9 +334,12 @@ pub enum MaintenanceError {
     /// The window's end is not after its start.
     #[error("a maintenance window's ends_at must be after its starts_at")]
     InvalidBounds,
-    /// A window with this id already exists.
+    /// A window with this id already exists for the window's tenant.
     #[error("a maintenance window with id '{0}' already exists")]
     DuplicateId(String),
+    /// No correlation rule is loaded, so the window would have no effect.
+    #[error("no correlation rule is loaded, so a maintenance window has no effect")]
+    NoCorrelations,
     /// A schedule was given but the `maintenance-schedules` feature is off.
     #[error("maintenance schedules need the 'maintenance-schedules' feature")]
     SchedulesDisabled,
@@ -369,16 +352,6 @@ pub enum MaintenanceError {
     /// The schedule's duration is zero.
     #[error("a maintenance schedule needs a positive duration")]
     ZeroDuration,
-    /// The schedule has too many occurrences for its duration.
-    #[error("a maintenance schedule is too dense for its duration")]
-    TooDense,
-}
-
-/// Parse an RFC 3339 timestamp into epoch seconds.
-pub fn parse_rfc3339(value: &str) -> Result<i64, MaintenanceError> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|time| time.timestamp())
-        .map_err(|_| MaintenanceError::InvalidBounds)
 }
 
 #[cfg(test)]
@@ -415,14 +388,56 @@ mod tests {
     }
 
     #[test]
-    fn matching_uses_rule_identity_and_exact_group_fields() {
+    fn matching_needs_the_rule_and_every_group_pair() {
+        let db01 = [("host.id".to_string(), "db-01".to_string())];
+        let db02 = [("host.id".to_string(), "db-02".to_string())];
         let mut w = window();
         assert!(w.matches(None, &["rule"], &[]));
+        assert!(w.matches(None, &["rule"], &db02));
         assert!(!w.matches(None, &["other"], &[]));
-        w.group = vec![("host.id".into(), "db-01".into())];
-        assert!(w.matches(None, &["other"], &[("host.id".into(), "db-01".into())]));
-        assert!(!w.matches(None, &["other"], &[("host.id".into(), "db-02".into())]));
+        w.group = db01.to_vec();
+        assert!(w.matches(None, &["rule"], &db01));
+        assert!(!w.matches(None, &["rule"], &db02));
+        assert!(!w.matches(None, &["rule"], &[]));
+        assert!(!w.matches(None, &["other"], &db01));
+        w.rules.clear();
+        assert!(w.matches(None, &["other"], &db01));
+        assert!(!w.matches(None, &["other"], &db02));
     }
+
+    #[test]
+    fn an_untenanted_window_applies_to_every_tenant() {
+        let acme = TenantId::new("acme").unwrap();
+        let other = TenantId::new("other").unwrap();
+        let mut w = window();
+        assert!(w.matches(Some(&acme), &["rule"], &[]));
+        assert!(w.matches(None, &["rule"], &[]));
+        w.tenant = Some(acme.clone());
+        assert!(w.matches(Some(&acme), &["rule"], &[]));
+        assert!(!w.matches(Some(&other), &["rule"], &[]));
+        assert!(!w.matches(None, &["rule"], &[]));
+    }
+
+    #[test]
+    fn a_recurring_window_may_set_one_series_bound() {
+        let mut w = window();
+        w.schedule = Some(MaintenanceSchedule {
+            cron: "0 1 * * *".into(),
+            duration_secs: 3_600,
+            timezone: None,
+        });
+        w.starts_at = None;
+        #[cfg(feature = "maintenance-schedules")]
+        assert_eq!(w.validate(), Ok(()));
+        #[cfg(not(feature = "maintenance-schedules"))]
+        assert_eq!(w.validate(), Err(MaintenanceError::SchedulesDisabled));
+        w.schedule = None;
+        assert_eq!(w.validate(), Err(MaintenanceError::MissingBounds));
+    }
+
+    /// 2025-12-06 01:00 UTC.
+    #[cfg(feature = "maintenance-schedules")]
+    const DAY_0100: i64 = 1_764_982_800;
 
     #[cfg(feature = "maintenance-schedules")]
     fn schedule(cron: &str, duration_secs: u64, timezone: Option<&str>) -> MaintenanceSchedule {
@@ -469,20 +484,58 @@ mod tests {
     fn a_six_field_schedule_is_accepted() {
         let six = schedule("0 0 1 * * SUN", 3_600, Some("UTC"));
         assert!(six.validate().is_ok());
-        assert!(
-            six.overlap(1_765_000_000, 1_765_100_000, None, None)
-                .is_some()
+        assert_eq!(
+            six.overlap(DAY_0100 + 3_600, DAY_0100 + 2 * 86_400, None, None),
+            Some((DAY_0100 + 86_400, DAY_0100 + 86_400 + 3_600)),
+            "the next occurrence is Sunday 01:00:00"
+        );
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn a_wide_interval_returns_the_last_occurrence() {
+        let minutely = schedule("* * * * *", 30, Some("UTC"));
+        let hi = DAY_0100 + 30 * 86_400;
+        assert_eq!(
+            minutely.overlap(DAY_0100, hi, None, None),
+            Some((hi, hi + 30))
+        );
+    }
+
+    #[cfg(feature = "maintenance-schedules")]
+    #[test]
+    fn a_series_end_between_occurrences_keeps_the_last_one_inside() {
+        let daily = schedule("0 1 * * *", 3_600, Some("UTC"));
+        let series_end = DAY_0100 + 2 * 86_400 + 1_800;
+        assert_eq!(
+            daily.overlap(DAY_0100, DAY_0100 + 10 * 86_400, None, Some(series_end)),
+            Some((DAY_0100 + 2 * 86_400, series_end))
         );
     }
 
     #[cfg(feature = "maintenance-schedules")]
     #[test]
     fn series_bounds_limit_the_occurrences() {
-        let bounded = schedule("0 1 * * *", 3_600, Some("UTC"));
-        // A series that starts after the first candidate occurrence.
+        let daily = schedule("0 1 * * *", 3_600, Some("UTC"));
+        let at = DAY_0100 + 1_800;
         assert_eq!(
-            bounded.overlap(1_765_000_000, 1_765_000_000, Some(1_765_000_001), None),
-            None
+            daily.overlap(at, at, None, None),
+            Some((DAY_0100, DAY_0100 + 3_600))
+        );
+        assert_eq!(
+            daily.overlap(at, at, Some(DAY_0100 + 86_400), None),
+            None,
+            "the series starts the next day"
+        );
+        assert_eq!(
+            daily.overlap(at, at, None, Some(DAY_0100 + 900)),
+            None,
+            "the series ends before the instant"
+        );
+        assert_eq!(
+            daily.overlap(at, at, None, Some(DAY_0100 + 2_700)),
+            Some((DAY_0100, DAY_0100 + 2_700)),
+            "the series end clips the occurrence"
         );
     }
 
@@ -490,18 +543,12 @@ mod tests {
     #[test]
     fn an_overlapping_series_returns_the_latest_end() {
         let daily = schedule("0 1 * * *", 30 * 3_600, Some("UTC"));
-        let (start, end) = daily
-            .overlap(1_765_000_000, 1_765_200_000, None, None)
-            .expect("an occurrence overlaps");
-        assert!(end - start <= 30 * 3_600);
-        assert!(end > start);
-    }
-
-    #[cfg(feature = "maintenance-schedules")]
-    #[test]
-    fn a_too_dense_schedule_is_rejected() {
-        let dense = schedule("* * * * * *", 20_000, Some("UTC"));
-        assert_eq!(dense.validate(), Err(MaintenanceError::TooDense));
+        let at = DAY_0100 + 1_800;
+        assert_eq!(
+            daily.overlap(at, at, None, None),
+            Some((DAY_0100, DAY_0100 + 30 * 3_600)),
+            "yesterday's occurrence also covers the instant, but today's ends later"
+        );
     }
 
     #[cfg(not(feature = "maintenance-schedules"))]

@@ -318,6 +318,8 @@ pub trait MetricsHook: Send + Sync {
     /// Report the largest `tenant clock - source clock` for `source`, labeled
     /// `product/category/service`.
     fn set_correlation_absence_source_lag(&self, _source: &str, _seconds: f64) {}
+    /// Drop the source lag for a `source` no longer tracked.
+    fn remove_correlation_absence_source_lag(&self, _source: &str) {}
     /// Report the number of correlation events held for reordering.
     fn set_correlation_reorder_held(&self, _count: u64) {}
     /// `count` events were behind the reorder watermark and applied at once.

@@ -45,23 +45,34 @@ pub struct DedupConfig {
     pub max_active_alerts: usize,
 }
 
-/// Identity of one absence alert: tenant, rule, group key, and window.
+/// Identity of one absence alert: tenant, ruleset, rule, group key, and
+/// window. Opaque outside the crate: it is only compared and persisted.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AbsenceKey {
     tenant: Option<TenantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ruleset: Option<String>,
     rule: String,
     group_key: Vec<(String, String)>,
     window_start: i64,
     deadline: i64,
 }
 
+/// Most absence alerts one dedup alert or incident tracks for retraction.
+pub(crate) const MAX_ABSENCE_KEYS: usize = 256;
+
 impl AbsenceKey {
+    pub(crate) fn deadline(&self) -> i64 {
+        self.deadline
+    }
+
     /// Build the key of an absence or stall result.
     pub(crate) fn of(result: &rsigma_eval::EvaluationResult) -> Option<Self> {
         let body = result.as_correlation()?;
         let absence = body.absence.as_ref()?;
         Some(AbsenceKey {
             tenant: result.header.tenant_id.clone(),
+            ruleset: result.header.ruleset.as_deref().map(str::to_string),
             rule: result
                 .header
                 .rule_id
@@ -104,6 +115,33 @@ pub(crate) struct ActiveAlert {
     /// it.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     absence_keys: HashSet<AbsenceKey>,
+    /// Set once a key was dropped to stay within [`MAX_ABSENCE_KEYS`]: an
+    /// untracked absence alert still backs this one, so retractions no
+    /// longer resolve it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    absence_overflow: bool,
+}
+
+impl ActiveAlert {
+    /// Drop the keys with the oldest deadlines beyond [`MAX_ABSENCE_KEYS`],
+    /// returning them.
+    fn bound_absence_keys(&mut self) -> Vec<AbsenceKey> {
+        let mut dropped = Vec::new();
+        while self.absence_keys.len() > MAX_ABSENCE_KEYS {
+            let Some(oldest) = self
+                .absence_keys
+                .iter()
+                .min_by_key(|key| key.deadline)
+                .cloned()
+            else {
+                break;
+            };
+            self.absence_keys.remove(&oldest);
+            self.absence_overflow = true;
+            dropped.push(oldest);
+        }
+        dropped
+    }
 }
 
 /// One persisted active alert. Snapshots before version 3 hold bare
@@ -183,13 +221,12 @@ impl DedupStore {
         &mut self,
         absence: &AbsenceKey,
         reason: &'static str,
-        _now: i64,
     ) -> Option<Value> {
         let key = self.absence_index.remove(absence)?;
         let empty = match self.alerts.get_mut(&key) {
             Some(alert) => {
                 alert.absence_keys.remove(absence);
-                alert.absence_keys.is_empty()
+                alert.absence_keys.is_empty() && !alert.absence_overflow
             }
             None => true,
         };
@@ -213,9 +250,18 @@ impl DedupStore {
                 alert.fire_count += 1;
                 alert.last_seen = now;
                 if let Some(absence) = absence {
-                    self.absence_index
-                        .insert(absence.clone(), Arc::new(key.clone()));
+                    let holder = Arc::new(key.clone());
+                    self.absence_index.insert(absence.clone(), holder);
                     alert.absence_keys.insert(absence);
+                    for dropped in alert.bound_absence_keys() {
+                        if self
+                            .absence_index
+                            .get(&dropped)
+                            .is_some_and(|held| **held == *key)
+                        {
+                            self.absence_index.remove(&dropped);
+                        }
+                    }
                 }
                 true
             }
@@ -253,6 +299,7 @@ impl DedupStore {
                 fields,
                 tenant,
                 absence_keys: absence.into_iter().collect(),
+                absence_overflow: false,
             },
         );
     }
@@ -291,8 +338,9 @@ impl DedupStore {
         out
     }
 
-    fn insert_alert(&mut self, key: Arc<IdentityKey>, alert: ActiveAlert) {
+    fn insert_alert(&mut self, key: Arc<IdentityKey>, mut alert: ActiveAlert) {
         self.remove_alert(&key);
+        alert.bound_absence_keys();
         self.fingerprints
             .insert(alert.fingerprint.clone(), key.clone());
         self.tenant_fingerprints
@@ -770,5 +818,64 @@ mod tests {
             store.fold(&key, 11, None),
             "a live fire folds into the restored alert"
         );
+    }
+
+    fn absence_key(window_start: i64) -> AbsenceKey {
+        AbsenceKey {
+            tenant: None,
+            ruleset: None,
+            rule: "deadman".to_string(),
+            group_key: vec![("Host".to_string(), "h1".to_string())],
+            window_start,
+            deadline: window_start + 60,
+        }
+    }
+
+    #[test]
+    fn an_alert_backed_by_too_many_absence_alerts_stops_resolving_by_retraction() {
+        let c = cfg(0, 100_000);
+        let mut store = DedupStore::default();
+        let key = open(&mut store, &c, &result("10.0.0.1"), 0);
+        for i in 0..=MAX_ABSENCE_KEYS as i64 {
+            assert!(store.fold(&key, i, Some(absence_key(i * 100))));
+        }
+        assert_eq!(store.absence_index.len(), MAX_ABSENCE_KEYS);
+        assert!(
+            store
+                .resolve_absence(&absence_key(0), "retraction")
+                .is_none(),
+            "the oldest key was dropped"
+        );
+        for i in 1..=MAX_ABSENCE_KEYS as i64 {
+            assert!(
+                store
+                    .resolve_absence(&absence_key(i * 100), "retraction")
+                    .is_none()
+            );
+        }
+        assert!(store.absence_index.is_empty());
+        assert!(
+            store.contains(&key),
+            "an untracked absence alert still backs it"
+        );
+    }
+
+    #[test]
+    fn an_alert_resolves_once_its_last_absence_alert_is_retracted() {
+        let c = cfg(0, 100_000);
+        let mut store = DedupStore::default();
+        let key = open(&mut store, &c, &result("10.0.0.1"), 0);
+        store.fold(&key, 1, Some(absence_key(0)));
+        store.fold(&key, 2, Some(absence_key(100)));
+        assert!(
+            store
+                .resolve_absence(&absence_key(0), "retraction")
+                .is_none()
+        );
+        let summary = store
+            .resolve_absence(&absence_key(100), "retraction")
+            .expect("resolved");
+        assert_eq!(summary["enrichments"]["dedup_resolved_by"], "retraction");
+        assert!(!store.contains(&key));
     }
 }

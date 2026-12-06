@@ -146,7 +146,7 @@ pub use io::{
 };
 pub use metrics::{MetricsHook, NoopMetrics};
 pub use processor::{
-    BatchProcessOutcome, EventFilter, InputWatch, LogProcessor, StallRecord, detection_threads,
+    BatchProcessOutcome, EventFilter, LogProcessor, StallRecord, detection_threads,
     init_detection_pool,
 };
 pub use risk::{

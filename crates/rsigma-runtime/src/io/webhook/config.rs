@@ -537,6 +537,12 @@ fn build_one(
         .as_ref()
         .map(|s| s.absence_status.clone())
         .unwrap_or_default();
+    if kind == WebhookKind::Detection && !absence_status.is_empty() {
+        return Err(WebhookConfigError::Scope {
+            webhook_id: cfg.id.clone(),
+            message: "scope.absence_status filters correlation results; a kind: detection webhook has none".to_string(),
+        });
+    }
     for status in &absence_status {
         if !matches!(
             status.as_str(),
@@ -1609,5 +1615,22 @@ webhooks:
             .err()
             .expect("unknown absence status is rejected");
         assert!(error.to_string().contains("absence_status"), "{error}");
+    }
+
+    #[test]
+    fn an_absence_status_on_a_detection_webhook_is_rejected() {
+        let yaml = r#"
+webhooks:
+  - id: hook
+    kind: detection
+    url: https://example.test/hook
+    scope:
+      absence_status: [fired]
+"#;
+        let file: WebhooksFile = yaml_serde::from_str(yaml).unwrap();
+        let error = build_webhooks(file, Arc::new(crate::NoopMetrics))
+            .err()
+            .expect("absence status on a detection webhook is rejected");
+        assert!(error.to_string().contains("kind: detection"), "{error}");
     }
 }

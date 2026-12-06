@@ -1357,5 +1357,29 @@ mod tests {
             absence.status = None;
         }
         assert_eq!(render_correlation_path("absence.status", &fired), "fired");
+
+        for (status, name) in [
+            (AbsenceStatus::Stalled, "stalled"),
+            (AbsenceStatus::Resumed, "resumed"),
+        ] {
+            let mut notice = result.clone();
+            if let ResultBody::Correlation(body) = &mut notice.body
+                && let Some(absence) = body.absence.as_mut()
+            {
+                absence.status = Some(status);
+            }
+            assert_eq!(render_correlation_path("absence.status", &notice), name);
+        }
+
+        for path in ["status", "missing", "window_start", "deadline"] {
+            let text = format!("${{correlation.absence.{path}}}");
+            assert!(
+                validate_template_namespace(&text, EnricherKind::Detection, "e", "url").is_err(),
+                "{text} is refused on a detection enricher"
+            );
+            assert!(
+                validate_template_namespace(&text, EnricherKind::Correlation, "e", "url").is_ok()
+            );
+        }
     }
 }

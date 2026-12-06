@@ -228,7 +228,7 @@ pub struct CorrelationConfig {
     /// whose negated source lags is held for up to this long.
     ///
     /// Can be overridden per-correlation via `rsigma.absence_max_lag`.
-    /// Default: 0, which keeps today's behavior.
+    /// Default: 0, which fires a due deadline without waiting for a source.
     pub absence_max_lag: u64,
 
     /// Default retraction horizon, in seconds, for absence correlations. A
@@ -236,19 +236,20 @@ pub struct CorrelationConfig {
     /// long after its deadline.
     ///
     /// Can be overridden per-correlation via `rsigma.absence_retract`.
-    /// Default: `None`, which keeps today's behavior.
+    /// Default: `None`, which never retracts.
     pub absence_retract: Option<u64>,
 
     /// Event-time reorder window, in seconds. Correlation input is held until
     /// the tenant watermark passes it, so a bounded amount of out-of-order
     /// input is applied in event-time order. Detections are emitted at once.
     ///
-    /// Default: 0, which keeps today's immediate application.
+    /// Default: 0, which applies correlation input as it arrives.
     pub reorder_window: u64,
 
-    /// Maximum number of held correlation events per tenant. At the cap the
-    /// oldest held event is released early and the watermark moves to its
-    /// timestamp.
+    /// Maximum number of correlation events held for reordering, across every
+    /// tenant. At the cap the incoming event's tenant releases its oldest held
+    /// event early and moves its watermark to that timestamp, or applies the
+    /// event at once when it holds none.
     ///
     /// Default: 100_000.
     pub max_reorder_events: usize,
@@ -436,8 +437,8 @@ pub struct AbsenceCounters {
     /// Pending groups dropped to make room under the global absence cap for
     /// a group that fires sooner.
     pub evicted_global_cap: u64,
-    /// Negated hits that arrived after their obligation fired, and late
-    /// deadman heartbeats.
+    /// Negated hits that arrived after their obligation fired, and deadman
+    /// heartbeats that were late or retracted an alert.
     pub late_negatives: u64,
     /// Overdue obligations held for their sources to catch up.
     pub held: u64,
@@ -454,6 +455,7 @@ pub struct AbsenceCounters {
 /// Counters for every correlation outcome, drained by
 /// [`crate::CorrelationEngine::take_correlation_counters`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CorrelationCounters {
     /// Alerts suppressed by a matching maintenance window.
     pub maintenance_suppressed: u64,
@@ -536,7 +538,7 @@ pub struct ImportStats {
     pub discarded_tenanted: usize,
     /// Window-state entries discarded because every retained timestamp was
     /// more than [`CorrelationConfig::max_future_skew`] ahead of the wall
-    /// clock.
+    /// clock, plus held reorder events discarded for the same reason.
     pub discarded_future: usize,
 }
 

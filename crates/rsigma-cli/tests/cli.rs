@@ -34,6 +34,7 @@ mod cli_daemon_incident_bundle;
 mod cli_daemon_listener_guard;
 mod cli_daemon_listener_policy;
 mod cli_daemon_logsource_routing;
+mod cli_daemon_maintenance;
 mod cli_daemon_nats;
 mod cli_daemon_otlp;
 mod cli_daemon_risk;

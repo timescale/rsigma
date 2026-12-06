@@ -277,3 +277,45 @@ fn batch_processing_matches_per_event_processing() {
     };
     assert_eq!(render(actual), render(expected));
 }
+
+#[test]
+fn batch_processing_matches_per_event_processing_with_retraction() {
+    let events = [
+        json!({"EventType": "login", "User": "alice", "@timestamp": 1000}),
+        json!({"EventType": "login", "User": "bob", "@timestamp": 1400}),
+        json!({"EventType": "mfa", "User": "alice", "@timestamp": 1100}),
+    ];
+    let config = CorrelationConfig {
+        absence_retract: Some(3600),
+        ..CorrelationConfig::default()
+    };
+    let render = |results: &[rsigma_eval::EvaluationResult]| -> Vec<String> {
+        results
+            .iter()
+            .map(|result| serde_json::to_string(result).unwrap())
+            .collect()
+    };
+
+    let mut per_event = corr_engine_with_config(LOGIN_WITHOUT_MFA, config.clone());
+    let expected: Vec<Vec<String>> = events
+        .iter()
+        .map(|event| render(&per_event.process_event(&rsigma_eval::JsonEvent::borrow(event))))
+        .collect();
+    assert!(
+        expected[2]
+            .iter()
+            .any(|line| line.contains("\"retracted\"")),
+        "the late MFA retracts Alice's alert: {expected:?}"
+    );
+
+    let borrowed: Vec<rsigma_eval::JsonEvent> =
+        events.iter().map(rsigma_eval::JsonEvent::borrow).collect();
+    let refs: Vec<&rsigma_eval::JsonEvent> = borrowed.iter().collect();
+    let mut batch = corr_engine_with_config(LOGIN_WITHOUT_MFA, config);
+    let actual: Vec<Vec<String>> = batch
+        .process_batch(&refs)
+        .iter()
+        .map(|results| render(results))
+        .collect();
+    assert_eq!(actual, expected);
+}

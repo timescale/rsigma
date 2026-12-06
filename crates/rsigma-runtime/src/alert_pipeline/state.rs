@@ -34,18 +34,13 @@ pub struct AlertPipelineState {
 impl AlertPipelineState {
     /// Take the summaries resolved by the last process call.
     pub fn take_resolved(&mut self) -> super::TickOutput {
+        let (incidents, finding_links) = std::mem::take(&mut self.resolved_incidents)
+            .into_iter()
+            .unzip();
         super::TickOutput {
             dedup_lines: std::mem::take(&mut self.resolved_dedup),
-            incidents: self
-                .resolved_incidents
-                .iter()
-                .map(|(incident, _)| incident.clone())
-                .collect(),
-            finding_links: self
-                .resolved_incidents
-                .iter()
-                .map(|(_, links)| links.clone())
-                .collect(),
+            incidents,
+            finding_links,
         }
     }
 

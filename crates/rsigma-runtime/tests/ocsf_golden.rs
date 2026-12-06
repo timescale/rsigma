@@ -497,6 +497,29 @@ fn risk_incident_carries_score_and_entity() {
     });
 }
 
+/// A retraction that takes the entity back under its thresholds closes the
+/// risk incident in both classes.
+#[test]
+fn a_retracted_risk_incident_is_a_close_finding() {
+    let incident = RiskIncidentResult {
+        trigger: "retracted",
+        score: 60,
+        ..risk_incident()
+    };
+    check_both_versions("risk_incident_retracted", |opts| {
+        risk_incident_finding_with_opts(&incident, &FixedSource::new(), opts)
+    });
+    check_both_versions("risk_incident_retracted_2005", |opts| {
+        risk_incident_finding_2005_with_opts(
+            &incident,
+            &rsigma_runtime::FindingLinks::default(),
+            &FixedSource::new(),
+            opts.with_incident_finding("soc").unwrap(),
+        )
+        .expect("assignee group")
+    });
+}
+
 /// The default entry points mint a distinct `metadata.uid` per finding, so a
 /// consumer can deduplicate a replayed batch.
 #[test]
@@ -768,6 +791,27 @@ fn risk_event_is_a_create_finding() {
         retracted: false,
     };
     check_both_versions("risk_event", |opts| {
+        risk_event_finding_with_opts(&event, &FixedSource::new(), opts)
+    });
+}
+
+#[test]
+fn a_retraction_risk_event_is_a_close_finding() {
+    let event = RiskEvent {
+        risk_event: true,
+        timestamp: 1234,
+        rule: "login-without-mfa".to_string(),
+        rule_title: "Login without MFA".to_string(),
+        level: Some("high".to_string()),
+        risk_score: -25,
+        risk_object: rsigma_runtime::RiskObject {
+            object_type: "user".to_string(),
+            value: "alice".to_string(),
+        },
+        tenant_id: None,
+        retracted: true,
+    };
+    check_both_versions("risk_event_retracted", |opts| {
         risk_event_finding_with_opts(&event, &FixedSource::new(), opts)
     });
 }

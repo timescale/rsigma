@@ -133,9 +133,11 @@ pub use correlation::{
 pub use correlation_engine::{
     AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationCounters, CorrelationEngine,
     CorrelationEventMode, CorrelationInfo, CorrelationSnapshot, CorrelationStateSnapshot,
-    DEFAULT_MAX_FUTURE_SKEW_SECS, DEFAULT_MAX_GROUP_ENTRIES, GroupKeyPart, GroupStateInfo,
-    ImportStats, MaintenanceError, MaintenanceOrigin, MaintenanceSchedule, MaintenanceWindow,
-    ProcessResult, TenantStateSnapshot, TimestampFallback,
+    DEFAULT_MAX_FUTURE_SKEW_SECS, DEFAULT_MAX_GROUP_ENTRIES, DEFAULT_MAX_MAINTENANCE_DURATION,
+    DEFAULT_MAX_MAINTENANCE_WINDOWS, GroupKeyPart, GroupStateInfo, ImportStats,
+    MAX_MAINTENANCE_REQUEST_BYTES, MaintenanceError, MaintenanceFile, MaintenanceOrigin,
+    MaintenanceRequest, MaintenanceRequestError, MaintenanceSchedule, MaintenanceWindow,
+    ProcessResult, TenantStateSnapshot, TimestampFallback, parse_maintenance_file,
 };
 pub use engine::{Engine, MAX_FILTERS_PER_RULE, apply_filters};
 pub use error::{EvalError, Result};

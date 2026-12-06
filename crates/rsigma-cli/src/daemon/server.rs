@@ -282,7 +282,7 @@ struct AppState {
     /// Indicator push API for `type: watchlist` sources.
     watchlists: super::watchlist_api::WatchlistApi,
     /// Limits for API maintenance windows.
-    maintenance_limits: MaintenanceLimits,
+    maintenance_limits: Arc<ArcSwap<MaintenanceLimits>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,6 +290,20 @@ struct MaintenanceLimits {
     max_duration: Option<Duration>,
     max_windows: usize,
     max_per_tenant: Option<usize>,
+}
+
+impl MaintenanceLimits {
+    fn new(file: Option<&crate::maintenance_file::MaintenanceFile>, quota: Option<usize>) -> Self {
+        Self {
+            max_duration: file.map_or(Some(rsigma_eval::DEFAULT_MAX_MAINTENANCE_DURATION), |f| {
+                f.max_duration
+            }),
+            max_windows: file.map_or(rsigma_eval::DEFAULT_MAX_MAINTENANCE_WINDOWS, |f| {
+                f.max_windows
+            }),
+            max_per_tenant: quota,
+        }
+    }
 }
 
 impl axum::extract::FromRef<AppState> for super::watchlist_api::WatchlistApi {
@@ -970,13 +984,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     let processor = Arc::new(LogProcessor::new(engine, metrics.clone()));
     processor.set_tenant_allowlist(config.tenancy.metrics_tenant_allowlist.clone());
-    if let Some(path) = config.maintenance.as_deref() {
-        let file = crate::maintenance_file::load_maintenance_file(path).unwrap_or_else(|e| {
+    let maintenance_file = config.maintenance.as_deref().map(|path| {
+        crate::maintenance_file::load_maintenance_file(path).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(crate::exit_code::CONFIG_ERROR);
-        });
-        processor.set_static_maintenance_windows(file.windows);
+        })
+    });
+    if let Some(file) = &maintenance_file {
+        processor.set_static_maintenance_windows(file.windows.clone());
     }
+    let maintenance_limits = Arc::new(ArcSwap::from_pointee(MaintenanceLimits::new(
+        maintenance_file.as_ref(),
+        config.tenancy.quotas.maintenance,
+    )));
     if let Some(limit) = config.stall_after {
         processor.set_stall_after(Some(limit));
         let mut watched = Vec::new();
@@ -986,6 +1006,17 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         if let Some(tenant) = &config.input_tenant {
             watched.push(Some(tenant.clone()));
         }
+        watched.extend(
+            config
+                .nats_tenants
+                .iter()
+                .map(|binding| Some(binding.tenant.clone())),
+        );
+        if let Some(auth) = &config.api_auth {
+            watched.extend(auth.bound_tenants().into_iter().map(Some));
+        }
+        watched.sort();
+        watched.dedup();
         processor.set_watched_tenants(watched);
     }
     if config.state_restore_mode != StateRestoreMode::ForceClear
@@ -1818,20 +1849,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         disposition_state,
         audit: audit_log,
         watchlists: watchlists.clone(),
-        maintenance_limits: {
-            let file = config
-                .maintenance
-                .as_deref()
-                .and_then(|path| crate::maintenance_file::load_maintenance_file(path).ok());
-            MaintenanceLimits {
-                max_duration: file
-                    .as_ref()
-                    .and_then(|f| f.max_duration)
-                    .or(Some(Duration::from_secs(720 * 3600))),
-                max_windows: file.as_ref().and_then(|f| f.max_windows).unwrap_or(1000),
-                max_per_tenant: config.tenancy.quotas.maintenance,
-            }
-        },
+        maintenance_limits: maintenance_limits.clone(),
     };
 
     let silence_routes =
@@ -1854,7 +1872,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         .route("/api/v1/risk", get(list_risk_entities))
         .route(
             "/api/v1/maintenance",
-            get(list_maintenance).post(create_maintenance),
+            get(list_maintenance).post(create_maintenance).layer(
+                axum::extract::DefaultBodyLimit::max(rsigma_eval::MAX_MAINTENANCE_REQUEST_BYTES),
+            ),
         )
         .route("/api/v1/maintenance/{id}", delete(delete_maintenance))
         .route("/api/v1/silences", silence_routes)
@@ -2047,6 +2067,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // event rotates every hot-reloadable component in one debounced pass.
     let reload_processor = processor.clone();
     let reload_maintenance_path = config.maintenance.clone();
+    let reload_maintenance_limits = maintenance_limits.clone();
+    let reload_maintenance_quota = config.tenancy.quotas.maintenance;
     let reload_metrics = metrics.clone();
     let reload_health = health.clone();
     let reload_enrichment_swap = enrichment_swap.clone();
@@ -2211,6 +2233,23 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
             }
 
+            // Stage the maintenance file for whichever rebuild follows; a
+            // failed rebuild leaves the running engine's windows unchanged.
+            if let Some(path) = reload_maintenance_path.as_deref() {
+                match crate::maintenance_file::load_maintenance_file(path) {
+                    Ok(file) => {
+                        reload_maintenance_limits.store(Arc::new(MaintenanceLimits::new(
+                            Some(&file),
+                            reload_maintenance_quota,
+                        )));
+                        reload_processor.stage_static_maintenance_windows(file.windows);
+                    }
+                    Err(error) => tracing::warn!(
+                        error = %error,
+                        "Maintenance file reload failed; keeping the previous windows"
+                    ),
+                }
+            }
             // Apply a changed source declaration first. A rejected change
             // keeps the running sources, and the rules-only path below still
             // applies rule edits against them.
@@ -2236,27 +2275,14 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     }
                     Ok(stats)
                 }
-                _ => {
-                    if let Some(path) = reload_maintenance_path.as_deref() {
-                        match crate::maintenance_file::load_maintenance_file(path) {
-                            Ok(file) => {
-                                reload_processor.set_static_maintenance_windows(file.windows);
-                            }
-                            Err(error) => tracing::warn!(
-                                error = %error,
-                                "Maintenance file reload failed; keeping the previous windows"
-                            ),
-                        }
+                _ => match &reload_source_requests {
+                    Some(requests) => {
+                        let reloaded = reload_processor.rebuild_from_sources();
+                        requests.request_all();
+                        reloaded
                     }
-                    match &reload_source_requests {
-                        Some(requests) => {
-                            let reloaded = reload_processor.rebuild_from_sources();
-                            requests.request_all();
-                            reloaded
-                        }
-                        None => reload_processor.reload_rules(),
-                    }
-                }
+                    None => reload_processor.reload_rules(),
+                },
             };
             match reloaded {
                 Ok(stats) => {
@@ -2816,7 +2842,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             };
             let processor = tick_processor.clone();
             let Ok(results) = tokio::task::spawn_blocking(move || {
-                if processor.has_absence_correlations() || processor.has_stall_watch() {
+                if processor.advances_when_idle() || processor.has_stall_watch() {
                     processor.advance_idle()
                 } else {
                     Vec::new()
@@ -5600,38 +5626,6 @@ async fn list_dispositions(
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MaintenanceRequest {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    tenant: Option<String>,
-    #[serde(default)]
-    rules: Vec<String>,
-    #[serde(default)]
-    group: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    starts_at: Option<String>,
-    #[serde(default)]
-    ends_at: Option<String>,
-    #[serde(default)]
-    schedule: Option<MaintenanceScheduleRequest>,
-    #[serde(default)]
-    comment: Option<String>,
-    #[serde(default)]
-    created_by: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MaintenanceScheduleRequest {
-    cron: String,
-    duration: String,
-    #[serde(default)]
-    timezone: Option<String>,
-}
-
 /// `GET /api/v1/maintenance` lists maintenance windows.
 async fn list_maintenance(
     State(state): State<AppState>,
@@ -5650,10 +5644,73 @@ async fn list_maintenance(
         .processor
         .maintenance_windows()
         .into_iter()
-        .filter(|window| window.tenant.is_none() || window.tenant == tenant)
+        .filter(|window| tenant.is_none() || window.tenant.is_none() || window.tenant == tenant)
         .collect();
     let count = windows.len();
     Json(serde_json::json!({ "windows": windows, "count": count })).into_response()
+}
+
+/// Why the processor refused an API maintenance window.
+enum MaintenanceRejection {
+    Request(rsigma_eval::MaintenanceRequestError),
+    Invalid(rsigma_eval::MaintenanceError),
+    WindowLimit(usize),
+    TenantQuota(usize),
+}
+
+impl From<rsigma_eval::MaintenanceError> for MaintenanceRejection {
+    fn from(error: rsigma_eval::MaintenanceError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl IntoResponse for MaintenanceRejection {
+    fn into_response(self) -> Response {
+        use rsigma_eval::MaintenanceError;
+        let (status, body) = match self {
+            Self::Request(error @ rsigma_eval::MaintenanceRequestError::TooLarge) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Self::Request(rsigma_eval::MaintenanceRequestError::Invalid { error, hint }) => {
+                let mut body = serde_json::json!({ "error": error });
+                if let Some(hint) = hint {
+                    body["hint"] = hint.into();
+                }
+                (StatusCode::BAD_REQUEST, body)
+            }
+            Self::Invalid(error @ MaintenanceError::DuplicateId(_)) => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Self::Invalid(error @ MaintenanceError::NoCorrelations) => (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": error.to_string(),
+                    "hint": "maintenance windows apply to correlation rules",
+                }),
+            ),
+            Self::Invalid(error) => (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Self::WindowLimit(max) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "error": format!("maintenance window limit reached ({max})"),
+                    "hint": "raise max_maintenance_windows in the maintenance file",
+                }),
+            ),
+            Self::TenantQuota(quota) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "error": format!("this tenant's maintenance quota is reached ({quota})"),
+                    "hint": "raise daemon.tenancy.quotas.maintenance",
+                }),
+            ),
+        };
+        (status, Json(body)).into_response()
+    }
 }
 
 /// `POST /api/v1/maintenance` creates a window.
@@ -5662,34 +5719,20 @@ async fn create_maintenance(
     identity: Option<Extension<AuthIdentity>>,
     body: String,
 ) -> Response {
-    if body.len() > 65_536 {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({ "error": "maintenance request exceeds 65536 bytes" })),
-        )
+    if body.len() > rsigma_eval::MAX_MAINTENANCE_REQUEST_BYTES {
+        return MaintenanceRejection::Request(rsigma_eval::MaintenanceRequestError::TooLarge)
             .into_response();
     }
-    if !state.processor.has_absence_correlations() {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": "no absence correlation is loaded, so this window would have no effect",
-                "hint": "maintenance windows require an absence correlation",
-            })),
-        )
+    if state.processor.stats().correlation_rules == 0 {
+        return MaintenanceRejection::Invalid(rsigma_eval::MaintenanceError::NoCorrelations)
             .into_response();
     }
-    let mut request: MaintenanceRequest = match serde_json::from_str(&body) {
+    let limits = state.maintenance_limits.load_full();
+    let mut request = match rsigma_eval::MaintenanceRequest::parse(&body) {
         Ok(request) => request,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("invalid maintenance JSON: {e}") })),
-            )
-                .into_response();
-        }
+        Err(error) => return MaintenanceRejection::Request(error).into_response(),
     };
-    let body_tenant = request.tenant.take();
+    let body_tenant = request.take_tenant();
     let tenant = match super::tenancy::write_tenant(
         state.tenancy_enabled,
         identity.as_ref().map(|e| &e.0),
@@ -5699,155 +5742,98 @@ async fn create_maintenance(
         Err(response) => return response,
     };
     let now = chrono::Utc::now().timestamp();
-    let starts_at = match request.starts_at.as_deref() {
-        Some(value) => match rsigma_eval::correlation_engine::parse_rfc3339(value) {
-            Ok(ts) => ts,
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("invalid starts_at '{value}'") })),
-                )
-                    .into_response();
-            }
-        },
-        None => now,
-    };
-    let Some(ends_at_value) = request.ends_at.as_deref() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "ends_at is required" })),
+    let window = match request.into_window(tenant, now, limits.max_duration, || {
+        format!(
+            "api-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(now)
         )
-            .into_response();
+    }) {
+        Ok(window) => window,
+        Err(error) => return MaintenanceRejection::Request(error).into_response(),
     };
-    let ends_at = match rsigma_eval::correlation_engine::parse_rfc3339(ends_at_value) {
-        Ok(ts) => ts,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("invalid ends_at '{ends_at_value}'") })),
-            )
-                .into_response();
-        }
-    };
-    if let Some(max) = state.maintenance_limits.max_duration
-        && ends_at.saturating_sub(now) > max.as_secs() as i64
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": format!("ends_at is more than {} seconds from now", max.as_secs()),
-                "hint": "raise max_maintenance_duration in the maintenance file",
-            })),
-        )
-            .into_response();
-    }
-    let schedule = match request.schedule {
-        Some(schedule) => {
-            let duration = match rsigma_parser::Timespan::parse(&schedule.duration) {
-                Ok(ts) => ts.seconds,
-                Err(error) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("invalid schedule duration '{}': {error}", schedule.duration)
-                        })),
-                    )
-                        .into_response();
-                }
-            };
-            Some(rsigma_eval::MaintenanceSchedule {
-                cron: schedule.cron,
-                duration_secs: duration,
-                timezone: schedule.timezone,
-            })
-        }
-        None => None,
-    };
-    let window = rsigma_eval::MaintenanceWindow {
-        id: request.id.unwrap_or_else(|| {
-            format!(
-                "api-{}",
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(now)
-            )
-        }),
-        tenant,
-        rules: request.rules,
-        group: request.group.into_iter().collect(),
-        starts_at: Some(starts_at),
-        ends_at: Some(ends_at),
-        schedule,
-        comment: request.comment,
-        created_by: request.created_by,
-        origin: rsigma_eval::MaintenanceOrigin::Api,
-    };
-    if window.id.len() > 256 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "id exceeds 256 bytes" })),
-        )
-            .into_response();
-    }
-    let existing: Vec<_> = state
-        .processor
-        .maintenance_windows()
-        .into_iter()
-        .filter(|w| w.origin == rsigma_eval::MaintenanceOrigin::Api)
-        .collect();
-    if existing.len() >= state.maintenance_limits.max_windows {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": format!("maintenance window limit reached ({})", state.maintenance_limits.max_windows)
-            })),
-        )
-            .into_response();
-    }
-    if let Some(quota) = state.maintenance_limits.max_per_tenant {
-        let for_tenant = existing
-            .iter()
-            .filter(|w| w.tenant == window.tenant)
-            .count();
-        if for_tenant >= quota {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "error": format!("this tenant's maintenance quota is reached ({quota})"),
-                    "hint": "raise daemon.tenancy.quotas.maintenance",
-                })),
-            )
-                .into_response();
-        }
-    }
     let id = window.id.clone();
     let target = window.tenant.clone();
-    let response = match state.processor.add_maintenance_window(window) {
+    let admit = |loaded: &[rsigma_eval::MaintenanceWindow]| {
+        let api = || {
+            loaded
+                .iter()
+                .filter(|w| w.origin == rsigma_eval::MaintenanceOrigin::Api)
+        };
+        if api().count() >= limits.max_windows {
+            return Err(MaintenanceRejection::WindowLimit(limits.max_windows));
+        }
+        if let Some(quota) = limits.max_per_tenant
+            && api().filter(|w| w.tenant == target).count() >= quota
+        {
+            return Err(MaintenanceRejection::TenantQuota(quota));
+        }
+        Ok(())
+    };
+    let response = match state.processor.add_maintenance_window(window, admit) {
         Ok(()) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "status": "created", "id": id })),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": error.to_string() })),
-        )
-            .into_response(),
+        Err(rejection) => rejection.into_response(),
     };
     super::audit::with_audit_target(response, target.as_ref())
 }
 
-/// `DELETE /api/v1/maintenance/{id}` removes a window.
+/// `DELETE /api/v1/maintenance/{id}` removes an API window in the caller's
+/// tenant scope. Static windows belong to the maintenance file.
 async fn delete_maintenance(
     State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    Query(query): Query<super::tenancy::TenantQuery>,
 ) -> Response {
-    if state.processor.remove_maintenance_window(&id) {
-        Json(serde_json::json!({ "status": "deleted", "id": id })).into_response()
-    } else {
-        (
+    let tenant = match read_tenant(
+        &state,
+        identity.as_ref().map(|e| &e.0),
+        query.tenant.as_deref(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(response) => return response,
+    };
+    let owners: Vec<Option<rsigma_eval::TenantId>> = state
+        .processor
+        .maintenance_windows()
+        .into_iter()
+        .filter(|window| {
+            window.id == id
+                && window.origin == rsigma_eval::MaintenanceOrigin::Api
+                && (tenant.is_none() || window.tenant == tenant)
+        })
+        .map(|window| window.tenant)
+        .collect();
+    if owners.len() > 1 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("several tenants have a maintenance window with id '{id}'"),
+                "hint": "name one with ?tenant=<id>",
+                "id": id,
+            })),
+        )
+            .into_response();
+    }
+    match owners.into_iter().next() {
+        Some(owner)
+            if state
+                .processor
+                .remove_maintenance_window(owner.as_ref(), &id) =>
+        {
+            super::audit::with_audit_target(
+                Json(serde_json::json!({ "status": "deleted", "id": id })).into_response(),
+                owner.as_ref(),
+            )
+        }
+        _ => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("no maintenance window with id '{id}'") })),
         )
-            .into_response()
+            .into_response(),
     }
 }
 

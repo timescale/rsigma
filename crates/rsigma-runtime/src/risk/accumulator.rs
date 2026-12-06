@@ -429,53 +429,84 @@ impl Entity {
         self.add_slice(c.ts, c.score, 1);
     }
 
-    /// Remove one matching contribution from the aggregates and samples.
+    /// Remove one contribution from the aggregates, and its sample when one
+    /// was kept. Returns false when the contribution already left the window.
+    ///
+    /// A tactic or source keeps only its newest time, so one that the
+    /// contribution may have been the newest evidence for is recomputed from
+    /// the remaining samples when they still hold every contribution in the
+    /// window. Otherwise an older trimmed contribution may carry it, and it
+    /// stays until it ages out.
     fn subtract(&mut self, c: &Contribution) -> bool {
-        let Some((seq, _)) = self
+        let index = self.slices.partition_point(|slice| slice.ts < c.ts);
+        let Some(slice) = self.slices.get_mut(index) else {
+            return false;
+        };
+        if slice.ts != c.ts || slice.count == 0 {
+            return false;
+        }
+        let complete = self.samples.len() as u64 == self.count;
+        slice.score = slice.score.wrapping_sub(c.score);
+        slice.count -= 1;
+        if slice.count == 0 {
+            self.slices.remove(index);
+        }
+        self.score = self.score.wrapping_sub(c.score);
+        self.count -= 1;
+
+        let sample = self
             .samples
             .by_seq
             .iter()
             .find(|(_, sample)| {
                 sample.ts == c.ts && sample.score == c.score && sample.rule == c.rule
             })
-            .map(|(seq, sample)| (*seq, sample.clone()))
-        else {
-            return false;
-        };
-        self.samples.by_seq.remove(&seq);
-        self.samples.by_score.remove(&(c.score, seq));
-        let index = self.slices.partition_point(|slice| slice.ts < c.ts);
-        if let Some(slice) = self.slices.get_mut(index)
-            && slice.ts == c.ts
-        {
-            slice.score = slice.score.saturating_sub(c.score);
-            slice.count = slice.count.saturating_sub(1);
-            if slice.count == 0 {
-                self.slices.remove(index);
-            }
+            .map(|(seq, _)| *seq);
+        if let Some(seq) = sample {
+            self.samples.by_seq.remove(&seq);
+            self.samples.by_score.remove(&(c.score, seq));
         }
-        self.score = self.score.saturating_sub(c.score);
-        self.count = self.count.saturating_sub(1);
-        let remaining: Vec<Contribution> = self.samples.by_seq.values().cloned().collect();
-        self.tactic_last = [None; tactics::COUNT];
-        self.tactic_seen = [0; tactics::COUNT];
-        self.sources.clear();
-        self.source_expiry.clear();
-        for (order, sample) in remaining.iter().enumerate() {
-            let seq = order as u64 + 1;
-            self.touch_source(&sample.rule, sample.ts, seq);
-            let mut touched = [false; tactics::COUNT];
-            for slug in &sample.tactics {
-                if let Some(t) = tactics::index(slug)
-                    && !touched[t]
-                {
-                    touched[t] = true;
-                    self.touch_tactic(t, sample.ts, seq);
+        if !complete {
+            return true;
+        }
+
+        let mut touched = [false; tactics::COUNT];
+        for slug in &c.tactics {
+            let Some(t) = tactics::index(slug) else {
+                continue;
+            };
+            if std::mem::replace(&mut touched[t], true) || self.tactic_last[t] != Some(c.ts) {
+                continue;
+            }
+            self.tactic_last[t] = self
+                .samples
+                .iter()
+                .filter(|sample| sample.tactics.iter().any(|s| tactics::index(s) == Some(t)))
+                .map(|sample| sample.ts)
+                .max();
+        }
+        if self
+            .sources
+            .get(c.rule.as_str())
+            .is_some_and(|source| source.last == c.ts)
+        {
+            let last = self
+                .samples
+                .iter()
+                .filter(|sample| sample.rule == c.rule)
+                .map(|sample| sample.ts)
+                .max();
+            match last {
+                Some(last) => {
+                    if let Some(source) = self.sources.get_mut(c.rule.as_str()) {
+                        source.last = last;
+                    }
+                }
+                None => {
+                    self.sources.remove(c.rule.as_str());
                 }
             }
         }
-        self.seq = remaining.len() as u64;
-        self.scheduled = None;
         true
     }
 
@@ -1096,7 +1127,6 @@ impl RiskState {
         &mut self,
         cfg: &IncidentConfig,
         key: &crate::alert_pipeline::AbsenceKey,
-        now: i64,
     ) -> (
         Vec<LedgerEntry>,
         Vec<(RiskIncidentResult, crate::FindingLinks)>,
@@ -1115,10 +1145,11 @@ impl RiskState {
             let Some(entity) = self.entities.get_mut(&id) else {
                 continue;
             };
+            let samples_before = entity.samples.len();
             if !entity.subtract(&entry.contribution) {
                 continue;
             }
-            entity.last_seen = entity.last_seen.max(now);
+            self.samples = self.samples - samples_before + entity.samples.len();
             rerank(&mut self.ranks, self.thresholds, entity);
             if !affected.iter().any(|(seen, ..)| *seen == id) {
                 affected.push((
@@ -1159,7 +1190,33 @@ impl RiskState {
     /// out at `now`, returning the number removed (for eviction accounting).
     pub fn tick(&mut self, cfg: &IncidentConfig, now: i64) -> usize {
         self.sync(cfg);
-        self.advance(cfg.cutoff(now), None)
+        let cutoff = cfg.cutoff(now);
+        let aged = self.advance(cutoff, None);
+        self.prune_absence_ledger(cutoff);
+        aged
+    }
+
+    /// Drop ledger entries whose contribution left the window or whose
+    /// entity is gone; a retraction has nothing left to subtract for them.
+    fn prune_absence_ledger(&mut self, cutoff: i64) {
+        if self.absence_ledger.is_empty() {
+            return;
+        }
+        let mut ledger = std::mem::take(&mut self.absence_ledger);
+        ledger.retain(|_, entries| {
+            entries.retain(|entry| {
+                entry.contribution.ts > cutoff
+                    && self
+                        .find_id(
+                            entry.tenant.as_ref(),
+                            &entry.entity_type,
+                            &entry.entity_value,
+                        )
+                        .is_some()
+            });
+            !entries.is_empty()
+        });
+        self.absence_ledger = ledger;
     }
 
     /// Capture the accumulator into a versioned persistence snapshot.
@@ -1322,6 +1379,7 @@ impl RiskState {
             }
         }
         let trim = self.enforce_caps(cfg);
+        self.prune_absence_ledger(cutoff);
         let trimmed = trim.tenant + trim.global;
         if trimmed > 0 {
             tracing::warn!(
@@ -2027,7 +2085,8 @@ mod tests {
             skips,
             RiskSnapshotSkips {
                 entities: 1,
-                contributions: 0
+                contributions: 0,
+                ledger: 0,
             }
         );
         let mut fresh = RiskState::default();
@@ -2063,7 +2122,8 @@ mod tests {
             skips,
             RiskSnapshotSkips {
                 entities: 0,
-                contributions: 1
+                contributions: 1,
+                ledger: 0,
             }
         );
         let c = cfg(Some(1_000), None);

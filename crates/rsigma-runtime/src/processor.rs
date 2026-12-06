@@ -116,10 +116,9 @@ struct IdleRef {
     /// what idle ticks advanced it to. A batch that leaves the clock at or
     /// below it carried no newer event time, so the reference stays.
     clock_seen: i64,
-    /// Whether the tenant's input is stalled.
-    stalled: bool,
-    /// The clock the idle advance stopped at, when it hit the limit.
-    frozen_at: i64,
+    /// Taken while the tenant's input was stalled, so the idle advance has no
+    /// budget left until the next batch replaces the reference.
+    frozen: bool,
 }
 
 impl IdleRef {
@@ -130,16 +129,24 @@ impl IdleRef {
             wall,
             wall_base,
             clock_seen: base_secs,
-            stalled: false,
-            frozen_at: base_secs,
+            frozen: false,
         }
     }
+
+    fn frozen(mut self, frozen: bool) -> Self {
+        self.frozen = frozen;
+        self
+    }
 }
+
+/// Most tenants the input watch tracks. Past it, the watch of an unconfigured
+/// tenant is dropped: the one stalled longest, else the one silent longest.
+const MAX_INPUT_WATCHES: usize = 10_000;
 
 /// One tenant's input watch: when it last delivered a batch and whether its
 /// input is stalled.
 #[derive(Debug, Clone)]
-pub struct InputWatch {
+pub(crate) struct InputWatch {
     last_batch: Instant,
     last_clock: Option<i64>,
     last_wall: i64,
@@ -204,6 +211,8 @@ pub struct LogProcessor {
     watched_tenants: Mutex<Vec<Option<rsigma_eval::TenantId>>>,
     /// Per-tenant input watch.
     input_watch: Mutex<HashMap<Option<rsigma_eval::TenantId>, InputWatch>>,
+    /// Source labels the last source-lag report set.
+    source_lag_labels: Mutex<std::collections::HashSet<String>>,
     /// Resume notices queued by a batch for a stalled tenant, emitted by the
     /// next tick.
     pending_notices: Mutex<Vec<EvaluationResult>>,
@@ -242,6 +251,7 @@ impl LogProcessor {
             stall_after: Mutex::new(None),
             watched_tenants: Mutex::new(Vec::new()),
             input_watch: Mutex::new(HashMap::new()),
+            source_lag_labels: Mutex::new(std::collections::HashSet::new()),
             pending_notices: Mutex::new(Vec::new()),
             static_maintenance: Mutex::new(Vec::new()),
             retired_budget_exceeded: std::sync::atomic::AtomicU64::new(0),
@@ -260,6 +270,8 @@ impl LogProcessor {
         *self.stall_after.lock() = limit;
         if limit.is_some() {
             self.initialize_watches();
+        } else {
+            self.input_watch.lock().clear();
         }
     }
 
@@ -294,11 +306,18 @@ impl LogProcessor {
 
     /// Restore stall records from a previous run, so a restart does not emit a
     /// second stall result.
+    /// Records are dropped when no stall limit is set, since nothing watches
+    /// for the input to resume.
     pub fn restore_stalls(&self, records: Vec<StallRecord>) {
+        if self.stall_after.lock().is_none() {
+            return;
+        }
         let now = idle_now();
         let wall = Utc::now().timestamp();
+        let mut tenants = Vec::with_capacity(records.len());
         let mut watch = self.input_watch.lock();
         for record in records {
+            tenants.push(record.tenant.clone());
             watch.insert(
                 record.tenant.clone(),
                 InputWatch {
@@ -309,6 +328,24 @@ impl LogProcessor {
                 },
             );
         }
+        self.bound_watches(&mut watch);
+        drop(watch);
+        let mut idle = self.idle.lock();
+        for tenant in tenants {
+            if let Some(reference) = idle.get_mut(&tenant) {
+                reference.frozen = true;
+            }
+        }
+    }
+
+    /// The tenants whose input is currently stalled.
+    fn stalled_tenants(&self) -> std::collections::HashSet<Option<TenantId>> {
+        self.input_watch
+            .lock()
+            .iter()
+            .filter(|(_, watch)| watch.stalled.is_some())
+            .map(|(tenant, _)| tenant.clone())
+            .collect()
     }
 
     /// Update the input watch for every tenant a batch carried, and queue a
@@ -323,7 +360,7 @@ impl LogProcessor {
         let mut notices = self.pending_notices.lock();
         let mut seen = std::collections::HashSet::new();
         for tenant in tenants {
-            if !seen.insert(tenant.clone()) {
+            if !seen.insert(tenant) {
                 continue;
             }
             let clock = engine.clock(tenant.as_ref());
@@ -334,11 +371,10 @@ impl LogProcessor {
                 stalled: None,
             });
             if let Some(stall) = entry.stalled.take() {
-                let deadline = clock.unwrap_or(wall);
                 notices.push(stall_notice(
                     tenant.clone(),
                     stall.window_start,
-                    deadline,
+                    stall.deadline,
                     limit.as_secs(),
                     AbsenceStatus::Resumed,
                 ));
@@ -346,6 +382,37 @@ impl LogProcessor {
             entry.last_batch = now;
             entry.last_clock = clock;
             entry.last_wall = wall;
+        }
+        drop(notices);
+        self.bound_watches(&mut watch);
+    }
+
+    /// Drop unconfigured tenants' watches past [`MAX_INPUT_WATCHES`], the
+    /// longest stalled first, then the longest silent.
+    fn bound_watches(&self, watch: &mut HashMap<Option<TenantId>, InputWatch>) {
+        if watch.len() <= MAX_INPUT_WATCHES {
+            return;
+        }
+        let configured = self.watched_tenants.lock();
+        let mut candidates: Vec<(bool, i64, Instant, Option<TenantId>)> = watch
+            .iter()
+            .filter(|(tenant, _)| !configured.contains(tenant))
+            .map(|(tenant, entry)| {
+                (
+                    entry.stalled.is_none(),
+                    entry.stalled.as_ref().map_or(0, |s| s.stalled_since),
+                    entry.last_batch,
+                    tenant.clone(),
+                )
+            })
+            .collect();
+        let excess = (watch.len() - MAX_INPUT_WATCHES).min(candidates.len());
+        if excess == 0 {
+            return;
+        }
+        candidates.select_nth_unstable_by_key(excess - 1, |c| (c.0, c.1, c.2));
+        for (_, _, _, tenant) in candidates.into_iter().take(excess) {
+            watch.remove(&tenant);
         }
     }
 
@@ -442,6 +509,13 @@ impl LogProcessor {
         self.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows);
     }
 
+    /// Remember static maintenance windows without applying them. The next
+    /// successful reload applies them to its new engine; a failed reload
+    /// leaves the running engine's windows unchanged.
+    pub fn stage_static_maintenance_windows(&self, windows: Vec<rsigma_eval::MaintenanceWindow>) {
+        *self.static_maintenance.lock() = windows;
+    }
+
     /// Replace every maintenance window of `origin` in the current engine.
     pub fn set_maintenance_windows(
         &self,
@@ -449,25 +523,45 @@ impl LogProcessor {
         windows: Vec<rsigma_eval::MaintenanceWindow>,
     ) {
         let _order_guard = self.processing_order.lock();
-        self.engine
-            .load()
-            .write()
-            .set_maintenance_windows(origin, windows);
+        let engine = self.engine.load();
+        let mut engine = engine.write();
+        engine.set_maintenance_windows(origin, windows);
+        self.report_maintenance_windows(&engine);
     }
 
-    /// Add one maintenance window to the current engine.
-    pub fn add_maintenance_window(
+    /// Add one maintenance window to the current engine. `admit` sees the
+    /// loaded windows under the same lock as the insert, so a limit it checks
+    /// holds against concurrent adds.
+    pub fn add_maintenance_window<E: From<rsigma_eval::MaintenanceError>>(
         &self,
         window: rsigma_eval::MaintenanceWindow,
-    ) -> Result<(), rsigma_eval::MaintenanceError> {
+        admit: impl FnOnce(&[rsigma_eval::MaintenanceWindow]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let _order_guard = self.processing_order.lock();
-        self.engine.load().write().add_maintenance_window(window)
+        let engine = self.engine.load();
+        let mut engine = engine.write();
+        admit(&engine.maintenance_windows())?;
+        engine.add_maintenance_window(window)?;
+        self.report_maintenance_windows(&engine);
+        Ok(())
     }
 
-    /// Remove the window with `id` from the current engine.
-    pub fn remove_maintenance_window(&self, id: &str) -> bool {
+    /// Remove `tenant`'s window with `id` from the current engine.
+    pub fn remove_maintenance_window(&self, tenant: Option<&TenantId>, id: &str) -> bool {
         let _order_guard = self.processing_order.lock();
-        self.engine.load().write().remove_maintenance_window(id)
+        let engine = self.engine.load();
+        let mut engine = engine.write();
+        let removed = engine.remove_maintenance_window(tenant, id);
+        self.report_maintenance_windows(&engine);
+        removed
+    }
+
+    fn report_maintenance_windows(&self, engine: &RuntimeEngine) {
+        let (static_windows, api_windows) = engine.maintenance_window_counts();
+        self.metrics
+            .set_correlation_maintenance_windows("static", static_windows as u64);
+        self.metrics
+            .set_correlation_maintenance_windows("api", api_windows as u64);
     }
 
     /// Every maintenance window in the current engine.
@@ -492,9 +586,16 @@ impl LogProcessor {
         self.engine.load().read().has_absence_correlations()
     }
 
+    /// Whether idle time moves the current engine: it has an absence
+    /// correlation or a reorder window, so a periodic
+    /// [`advance_idle`](Self::advance_idle) is needed.
+    pub fn advances_when_idle(&self) -> bool {
+        self.engine.load().read().advances_when_idle()
+    }
+
     /// Record the idle reference for each tenant a batch carried.
     fn refresh_idle(&self, engine: &RuntimeEngine, tenants: &[Option<TenantId>]) {
-        if !engine.has_absence_correlations() {
+        if !engine.advances_when_idle() {
             return;
         }
         let wall = Utc::now().timestamp();
@@ -505,20 +606,17 @@ impl LogProcessor {
             if !refreshed.insert(tenant) {
                 continue;
             }
-            let clock = engine.clock(tenant.as_ref());
+            let clock = engine.idle_clock(tenant.as_ref());
             let follows_wall = clock.is_none() || engine.follows_wall_clock(tenant.as_ref());
-            match (idle.get(tenant), clock) {
-                (Some(reference), _) if reference.wall && follows_wall => continue,
-                // Events at or behind the time the reference already reached
-                // neither restart it nor move a wall reference to event time.
-                (Some(reference), Some(clock))
-                    if !follows_wall
-                        && clock <= reference.clock_seen
-                        && (!reference.wall || clock <= wall) =>
-                {
-                    continue;
-                }
-                _ => {}
+            // Events at or behind the time the reference already reached
+            // neither restart it nor move a wall reference to event time.
+            if let (Some(reference), Some(clock)) = (idle.get_mut(tenant), clock)
+                && !follows_wall
+                && clock <= reference.clock_seen
+                && (!reference.wall || clock <= wall)
+            {
+                reference.frozen = false;
+                continue;
             }
             idle.insert(
                 tenant.clone(),
@@ -527,22 +625,26 @@ impl LogProcessor {
         }
     }
 
-    /// Reset every idle reference to now, so downtime does not count.
+    /// Reset every idle reference to now, so downtime does not count. A
+    /// stalled tenant's reference stays frozen, so a reload or restart during
+    /// the stall does not move its clock.
     fn reset_idle(&self, engine: &RuntimeEngine) {
         let wall = Utc::now().timestamp();
         let now = idle_now();
+        let stalled = self.stalled_tenants();
         let mut idle = self.idle.lock();
         let previous = std::mem::take(&mut *idle);
-        for tenant in engine.absence_tenants() {
-            let clock = engine.clock(tenant.as_ref());
+        for tenant in engine.idle_tenants() {
+            let clock = engine.idle_clock(tenant.as_ref());
             let follows_wall = clock.is_none()
                 || engine.follows_wall_clock(tenant.as_ref())
                 || previous
                     .get(&tenant)
                     .is_some_and(|reference| reference.wall);
+            let frozen = stalled.contains(&tenant);
             idle.insert(
                 tenant,
-                IdleRef::new(clock.unwrap_or(wall), now, follows_wall, wall),
+                IdleRef::new(clock.unwrap_or(wall), now, follows_wall, wall).frozen(frozen),
             );
         }
     }
@@ -559,6 +661,32 @@ impl LogProcessor {
 
     /// Report absence metrics after a batch, a tick, or finalize. Results
     /// produced outside a batch also count toward the match counters.
+    /// Report each tracked source's lag and drop the gauges of sources no
+    /// longer tracked. Runs on the tick, not per batch.
+    fn report_source_lag(&self, engine: &RuntimeEngine) {
+        let mut source_lag: HashMap<String, f64> = HashMap::new();
+        for (tenant, clock) in engine.clocks() {
+            for (source, source_clock) in engine.source_clocks(tenant.as_ref()) {
+                let lag = clock.saturating_sub(source_clock).max(0) as f64;
+                let entry = source_lag.entry(source.to_string()).or_insert(0.0);
+                *entry = entry.max(lag);
+            }
+        }
+        let mut reported = self.source_lag_labels.lock();
+        for stale in reported
+            .iter()
+            .filter(|label| !source_lag.contains_key(*label))
+        {
+            self.metrics.remove_correlation_absence_source_lag(stale);
+        }
+        reported.clear();
+        for (source, lag) in source_lag {
+            self.metrics
+                .set_correlation_absence_source_lag(&source, lag);
+            reported.insert(source);
+        }
+    }
+
     fn report_correlation_metrics(&self, engine: &mut RuntimeEngine, extra: &[EvaluationResult]) {
         self.metrics
             .set_correlation_absence_pending(engine.absence_pending() as u64);
@@ -626,32 +754,8 @@ impl LogProcessor {
         }
         self.metrics
             .set_correlation_reorder_held(engine.reorder_held() as u64);
-        let mut static_windows = 0u64;
-        let mut api_windows = 0u64;
-        for window in engine.maintenance_windows() {
-            match window.origin {
-                rsigma_eval::MaintenanceOrigin::Static => static_windows += 1,
-                rsigma_eval::MaintenanceOrigin::Api => api_windows += 1,
-            }
-        }
-        self.metrics
-            .set_correlation_maintenance_windows("static", static_windows);
-        self.metrics
-            .set_correlation_maintenance_windows("api", api_windows);
+        self.report_maintenance_windows(engine);
 
-        let mut source_lag: HashMap<String, f64> = HashMap::new();
-        for (tenant, clock) in engine.clocks() {
-            for (source, source_clock) in engine.source_clocks(tenant.as_ref()) {
-                let lag = clock.saturating_sub(source_clock).max(0) as f64;
-                let label = source.to_string();
-                let entry = source_lag.entry(label).or_insert(0.0);
-                *entry = entry.max(lag);
-            }
-        }
-        for (source, lag) in source_lag {
-            self.metrics
-                .set_correlation_absence_source_lag(&source, lag);
-        }
         if !extra.is_empty() {
             let correlations = extra
                 .iter()
@@ -683,8 +787,9 @@ impl LogProcessor {
         }
     }
 
-    /// Advance every tenant with absence state by the real time since its last
-    /// batch, firing deadlines that pass.
+    /// Advance every tenant with absence state or held events by the real
+    /// time since its last batch, firing deadlines that pass and releasing
+    /// held events the watermark passes.
     pub fn advance_idle(&self) -> Vec<EvaluationResult> {
         self.advance_idle_at(idle_now(), Utc::now().timestamp())
     }
@@ -740,12 +845,18 @@ impl LogProcessor {
                 ));
                 stalls += 1;
             }
+            self.bound_watches(&mut watch);
         }
 
-        let tenants = engine.absence_tenants();
+        let tenants = engine.idle_tenants();
+        let stalled = if limit.is_some() {
+            self.stalled_tenants()
+        } else {
+            Default::default()
+        };
         let mut idle = self.idle.lock();
         for tenant in tenants {
-            let clock = engine.clock(tenant.as_ref());
+            let clock = engine.idle_clock(tenant.as_ref());
             let reference = idle.entry(tenant.clone()).or_insert_with(|| {
                 IdleRef::new(
                     clock.unwrap_or(wall_secs),
@@ -753,9 +864,12 @@ impl LogProcessor {
                     clock.is_none() || engine.follows_wall_clock(tenant.as_ref()),
                     wall_secs,
                 )
+                .frozen(stalled.contains(&tenant))
             });
             let elapsed = now.saturating_duration_since(reference.at).as_secs() as i64;
-            let target = if reference.wall {
+            let target = if reference.frozen {
+                reference.base_secs
+            } else if reference.wall {
                 match limit {
                     Some(limit) => {
                         wall_secs.min(reference.wall_base.saturating_add(limit.as_secs() as i64))
@@ -771,11 +885,11 @@ impl LogProcessor {
                 }
             };
             results.extend(engine.advance_clock(tenant.as_ref(), target));
-            let advanced = engine.clock(tenant.as_ref()).unwrap_or(target);
+            let advanced = engine.idle_clock(tenant.as_ref()).unwrap_or(target);
             reference.clock_seen = reference.clock_seen.max(advanced);
-            reference.frozen_at = advanced;
-            reference.stalled =
-                limit.is_some_and(|limit| now.saturating_duration_since(reference.at) >= limit);
+            if stalled.contains(&tenant) {
+                reference.frozen = true;
+            }
         }
         drop(idle);
         if stalls > 0 {
@@ -789,6 +903,7 @@ impl LogProcessor {
                 .count() as u64,
         );
         self.report_correlation_metrics(&mut engine, &results);
+        self.report_source_lag(&engine);
         results
     }
 
@@ -799,6 +914,7 @@ impl LogProcessor {
         let mut engine = engine_guard.write();
         let results = engine.finalize();
         self.report_correlation_metrics(&mut engine, &results);
+        self.report_source_lag(&engine);
         results
     }
 
@@ -1541,6 +1657,7 @@ impl LogProcessor {
                 "Incompatible correlation snapshot version during reload, starting fresh"
             );
         }
+        self.report_maintenance_windows(&new_engine);
         self.swap_engine(new_engine);
     }
 
@@ -3738,6 +3855,8 @@ correlation:
         stalls: std::sync::atomic::AtomicU64,
         stalled_tenants: std::sync::atomic::AtomicU64,
         tenant_matches: Mutex<Vec<String>>,
+        source_lag: Mutex<HashMap<String, f64>>,
+        api_windows: std::sync::atomic::AtomicU64,
     }
 
     impl crate::metrics::MetricsHook for CollectingMetrics {
@@ -3755,6 +3874,12 @@ correlation:
         fn on_output_queue_depth_change(&self, _delta: i64) {}
         fn observe_pipeline_latency(&self, _seconds: f64) {}
         fn set_correlation_state_entries(&self, _count: u64) {}
+        fn set_correlation_maintenance_windows(&self, origin: &'static str, count: u64) {
+            if origin == "api" {
+                self.api_windows
+                    .store(count, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         fn set_correlation_absence_pending(&self, count: u64) {
             self.pending
                 .store(count, std::sync::atomic::Ordering::SeqCst);
@@ -3783,6 +3908,77 @@ correlation:
         fn on_tenant_match(&self, tenant: &str) {
             self.tenant_matches.lock().push(tenant.to_string());
         }
+        fn set_correlation_absence_source_lag(&self, source: &str, seconds: f64) {
+            self.source_lag.lock().insert(source.to_string(), seconds);
+        }
+        fn remove_correlation_absence_source_lag(&self, source: &str) {
+            self.source_lag.lock().remove(source);
+        }
+    }
+
+    const SOURCE_LAG_RULES: &str = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    product: okta
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+id: login-without-mfa
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: login-rule and not mfa-rule
+rsigma.absence_max_lag: 10m
+"#;
+
+    #[test]
+    fn source_lag_is_reported_on_the_tick_and_dropped_once_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("test.yml");
+        std::fs::write(&rule_path, SOURCE_LAG_RULES).unwrap();
+        let mut engine = RuntimeEngine::new(
+            rule_path.clone(),
+            vec![],
+            CorrelationConfig::default(),
+            false,
+        );
+        engine.load_rules().unwrap();
+        let metrics = Arc::new(CollectingMetrics::default());
+        let proc = LogProcessor::new(engine, Arc::clone(&metrics) as Arc<dyn MetricsHook>);
+
+        let batch = vec![
+            r#"{"@timestamp": 1000, "EventType": "mfa", "User": "bob"}"#.to_string(),
+            r#"{"@timestamp": 1030, "EventType": "login", "User": "alice"}"#.to_string(),
+        ];
+        proc.process_batch_with_format(&batch, &InputFormat::Json, None);
+        assert!(
+            metrics.source_lag.lock().is_empty(),
+            "batches skip the report"
+        );
+
+        proc.advance_idle_at(idle_now(), 1_030);
+        assert_eq!(metrics.source_lag.lock().get("okta/auth/"), Some(&30.0));
+
+        std::fs::write(&rule_path, ABSENCE_RULES).unwrap();
+        proc.reload_rules().unwrap();
+        proc.advance_idle_at(idle_now(), 1_030);
+        assert!(metrics.source_lag.lock().is_empty());
     }
 
     fn make_processor_with_metrics(
@@ -3796,6 +3992,67 @@ correlation:
         engine.load_rules().unwrap();
         std::mem::forget(dir);
         LogProcessor::new(engine, metrics)
+    }
+
+    fn api_window(id: &str) -> rsigma_eval::MaintenanceWindow {
+        rsigma_eval::MaintenanceWindow {
+            id: id.into(),
+            tenant: None,
+            rules: vec!["Login without MFA".into()],
+            group: Vec::new(),
+            starts_at: Some(0),
+            ends_at: Some(10),
+            schedule: None,
+            comment: None,
+            created_by: None,
+            origin: rsigma_eval::MaintenanceOrigin::Api,
+        }
+    }
+
+    #[test]
+    fn maintenance_writes_admit_under_the_lock_and_update_the_gauge() {
+        #[derive(Debug, PartialEq)]
+        enum Refused {
+            Full,
+            Invalid(rsigma_eval::MaintenanceError),
+        }
+        impl From<rsigma_eval::MaintenanceError> for Refused {
+            fn from(error: rsigma_eval::MaintenanceError) -> Self {
+                Self::Invalid(error)
+            }
+        }
+        let gauge = |metrics: &CollectingMetrics| {
+            metrics
+                .api_windows
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let metrics = Arc::new(CollectingMetrics::default());
+        let proc = make_processor_with_metrics(ABSENCE_RULES, metrics.clone());
+        let at_most_one = |loaded: &[rsigma_eval::MaintenanceWindow]| {
+            if loaded.is_empty() {
+                Ok(())
+            } else {
+                Err(Refused::Full)
+            }
+        };
+        proc.add_maintenance_window(api_window("a"), at_most_one)
+            .unwrap();
+        assert_eq!(gauge(&metrics), 1);
+        assert_eq!(
+            proc.add_maintenance_window(api_window("b"), at_most_one),
+            Err(Refused::Full)
+        );
+        assert_eq!(proc.maintenance_windows().len(), 1);
+        assert!(proc.remove_maintenance_window(None, "a"));
+        assert_eq!(gauge(&metrics), 0);
+
+        let detection = make_processor(DETECTION_ONLY);
+        assert_eq!(
+            detection.add_maintenance_window(api_window("a"), |_| Ok::<(), Refused>(())),
+            Err(Refused::Invalid(
+                rsigma_eval::MaintenanceError::NoCorrelations
+            ))
+        );
     }
 
     fn login_batch(ts: i64) -> Vec<String> {
@@ -4128,6 +4385,20 @@ correlation:
         proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
         let resumed = proc.advance_idle_at(now + std::time::Duration::from_secs(12), 1_001);
         assert_eq!(is_stall(&resumed, AbsenceStatus::Resumed), 1);
+        let window = |results: &[EvaluationResult]| {
+            let absence = results[0]
+                .as_correlation()
+                .unwrap()
+                .absence
+                .clone()
+                .unwrap();
+            (absence.window_start, absence.deadline)
+        };
+        assert_eq!(
+            window(&resumed),
+            window(&stalled),
+            "the resume carries the stall's window, so it resolves the stall alert"
+        );
     }
 
     #[test]
@@ -4149,19 +4420,20 @@ correlation:
         proc.set_stall_after(Some(std::time::Duration::from_secs(10)));
         proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
         let now = idle_now();
-        let late = proc.advance_idle_at(now + std::time::Duration::from_secs(60), 1_060);
+        let late = proc.advance_idle_at(now + std::time::Duration::from_secs(61), 1_061);
         assert!(
             !late
                 .iter()
                 .any(|r| r.header.rule_title == "Login without MFA"),
             "the clock stopped at 1010, before the 1060 deadline"
         );
-        let later = proc.advance_idle_at(now + std::time::Duration::from_secs(61), 1_061);
+        let later = proc.advance_idle_at(now + std::time::Duration::from_secs(120), 1_120);
         assert!(
             !later
                 .iter()
                 .any(|r| r.header.rule_title == "Login without MFA")
         );
+        assert_eq!(proc.engine_snapshot().read().clock(None), Some(1010));
     }
 
     #[test]
@@ -4175,6 +4447,74 @@ correlation:
         let fired = proc.advance_idle_at(now + std::time::Duration::from_secs(60), 1_060);
         assert!(!fired.iter().any(|r| r.header.rule_title == "Stopped"));
         assert_eq!(is_stall(&fired, AbsenceStatus::Stalled), 1);
+    }
+
+    #[test]
+    fn a_reload_during_a_stall_grants_no_idle_time() {
+        let proc = make_processor(DEADMAN_RULES);
+        proc.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        let heartbeat =
+            vec![r#"{"@timestamp": 1000, "EventType": "heartbeat", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&heartbeat, &InputFormat::Json, None);
+        let now = idle_now();
+        let stalled = proc.advance_idle_at(now + std::time::Duration::from_secs(60), 1_060);
+        assert_eq!(is_stall(&stalled, AbsenceStatus::Stalled), 1);
+
+        proc.reload_rules().unwrap();
+        let after = proc.advance_idle_at(now + std::time::Duration::from_secs(120), 1_120);
+        assert!(!after.iter().any(|r| r.header.rule_title == "Stopped"));
+        assert_eq!(proc.engine_snapshot().read().clock(None), Some(1010));
+    }
+
+    #[test]
+    fn a_reload_before_the_stall_cannot_stretch_the_clock_past_the_limit() {
+        let proc = make_processor(DEADMAN_RULES);
+        proc.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        let heartbeat =
+            vec![r#"{"@timestamp": 1000, "EventType": "heartbeat", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&heartbeat, &InputFormat::Json, None);
+        let now = idle_now();
+        proc.advance_idle_at(now + std::time::Duration::from_secs(5), 1_005);
+        IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::from_secs(5)));
+        proc.reload_rules().unwrap();
+        IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::ZERO));
+
+        let stalled = proc.advance_idle_at(now + std::time::Duration::from_secs(10), 1_010);
+        assert_eq!(is_stall(&stalled, AbsenceStatus::Stalled), 1);
+        proc.advance_idle_at(now + std::time::Duration::from_secs(60), 1_060);
+        let clock = proc.engine_snapshot().read().clock(None).unwrap();
+        assert!(clock <= 1010, "the clock passed the stall limit: {clock}");
+    }
+
+    #[test]
+    fn a_restart_during_a_stall_grants_no_idle_time() {
+        let proc = make_processor(DEADMAN_RULES);
+        proc.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        let heartbeat =
+            vec![r#"{"@timestamp": 1000, "EventType": "heartbeat", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&heartbeat, &InputFormat::Json, None);
+        let now = idle_now();
+        proc.advance_idle_at(now + std::time::Duration::from_secs(60), 1_060);
+        let state = proc.export_state().unwrap();
+        let stalls = proc.stalls();
+
+        let restarted = make_processor(DEADMAN_RULES);
+        restarted.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        restarted.restore_stalls(stalls);
+        assert!(restarted.import_state(&state));
+        let now = idle_now();
+        let after = restarted.advance_idle_at(now + std::time::Duration::from_secs(60), 1_120);
+        assert!(!after.iter().any(|r| r.header.rule_title == "Stopped"));
+        assert_eq!(restarted.engine_snapshot().read().clock(None), Some(1010));
+
+        let resumed =
+            vec![r#"{"@timestamp": 1011, "EventType": "other", "User": "bob"}"#.to_string()];
+        restarted.process_batch_with_format(&resumed, &InputFormat::Json, None);
+        let fired = restarted.advance_idle_at(now + std::time::Duration::from_secs(80), 1_140);
+        assert!(
+            fired.iter().any(|r| r.header.rule_title == "Stopped"),
+            "input resumed, so the clock moves again and the overdue deadman fires"
+        );
     }
 
     #[test]
@@ -4200,15 +4540,23 @@ correlation:
         let stale =
             vec![r#"{"@timestamp": 1000, "EventType": "other", "User": "bob"}"#.to_string()];
         let mut stalled = 0;
-        for second in 1..=60 {
+        let mut fired = 0;
+        for second in 1..=120 {
             IDLE_CLOCK_SHIFT.with(|s| {
                 s.set(std::time::Duration::from_secs(second));
             });
             proc.process_batch_with_format(&stale, &InputFormat::Json, None);
-            stalled += is_stall(&proc.advance_idle(), AbsenceStatus::Stalled);
+            let results = proc.advance_idle();
+            stalled += is_stall(&results, AbsenceStatus::Stalled);
+            fired += results
+                .iter()
+                .filter(|r| r.header.rule_title == "Login without MFA")
+                .count();
         }
         IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::ZERO));
         assert_eq!(stalled, 0);
+        assert_eq!(fired, 0, "stale input never moves the clock past the cap");
+        assert_eq!(proc.engine_snapshot().read().clock(None), Some(1010));
     }
 
     #[test]
@@ -4220,9 +4568,123 @@ correlation:
         let first = proc.advance_idle_at(now + std::time::Duration::from_secs(11), 1_000);
         assert_eq!(is_stall(&first, AbsenceStatus::Stalled), 1);
         let records = proc.stalls();
-        proc.restore_stalls(records);
-        let second = proc.advance_idle_at(now + std::time::Duration::from_secs(20), 1_009);
+
+        let restarted = make_processor(DETECTION_ONLY);
+        restarted.set_watched_tenants(vec![None]);
+        restarted.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        restarted.restore_stalls(records);
+        let now = idle_now();
+        let second = restarted.advance_idle_at(now + std::time::Duration::from_secs(20), 1_009);
         assert_eq!(is_stall(&second, AbsenceStatus::Stalled), 0);
+    }
+
+    #[test]
+    fn a_wall_clock_tenant_advances_up_to_the_limit_past_its_last_batch() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        let untimed = vec![r#"{"EventType": "login", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&untimed, &InputFormat::Json, None);
+        if let Some(reference) = proc.idle.lock().get_mut(&None) {
+            reference.wall_base -= 100;
+        }
+        proc.process_batch_with_format(&untimed, &InputFormat::Json, None);
+        let wall = Utc::now().timestamp();
+        proc.advance_idle_at(idle_now(), wall + 5);
+        let clock = proc.engine_snapshot().read().clock(None).unwrap();
+        assert!(
+            clock >= wall + 5,
+            "the second batch restarts the wall reference: {clock} < {}",
+            wall + 5
+        );
+    }
+
+    #[test]
+    fn restored_stalls_are_dropped_without_a_stall_limit() {
+        let proc = make_processor(DETECTION_ONLY);
+        proc.restore_stalls(vec![StallRecord {
+            tenant: None,
+            window_start: 1000,
+            deadline: 1010,
+            stalled_since: 1010,
+        }]);
+        assert!(proc.stalls().is_empty());
+    }
+
+    #[test]
+    fn the_input_watch_drops_unconfigured_tenants_past_its_cap() {
+        let proc = make_processor(DETECTION_ONLY);
+        let keep = Some(TenantId::new("keep").unwrap());
+        let old = Some(TenantId::new("old").unwrap());
+        proc.set_watched_tenants(vec![keep.clone()]);
+        proc.set_stall_after(Some(std::time::Duration::from_secs(10)));
+        let engine_guard = proc.engine_snapshot();
+        proc.note_batch(&engine_guard.read(), std::slice::from_ref(&old));
+        let now = idle_now();
+        proc.advance_idle_at(now + std::time::Duration::from_secs(11), 1_000);
+        assert_eq!(proc.stalls().len(), 2);
+
+        let fresh: Vec<Option<TenantId>> = (0..MAX_INPUT_WATCHES)
+            .map(|i| Some(TenantId::new(&format!("t{i}")).unwrap()))
+            .collect();
+        proc.note_batch(&engine_guard.read(), &fresh);
+        let watch = proc.input_watch.lock();
+        assert_eq!(watch.len(), MAX_INPUT_WATCHES);
+        assert!(
+            watch.contains_key(&keep),
+            "a configured tenant is never dropped"
+        );
+        assert!(!watch.contains_key(&old), "the longest stalled goes first");
+    }
+
+    const REORDERED_COUNT: &str = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: Any login
+correlation:
+    type: event_count
+    rules: [login-rule]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        gte: 1
+"#;
+
+    #[test]
+    fn idle_time_releases_held_events_without_absence_correlations() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("test.yml");
+        std::fs::write(&rule_path, REORDERED_COUNT).unwrap();
+        let config = CorrelationConfig {
+            reorder_window: 10,
+            ..CorrelationConfig::default()
+        };
+        let mut engine = RuntimeEngine::new(rule_path, vec![], config, false);
+        engine.load_rules().unwrap();
+        let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+        assert!(proc.advances_when_idle());
+
+        let outcome = proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        assert!(
+            !outcome
+                .iter()
+                .flatten()
+                .any(|r| r.header.rule_title == "Any login")
+        );
+        assert_eq!(proc.engine_snapshot().read().reorder_held(), 1);
+
+        let now = idle_now();
+        let early = proc.advance_idle_at(now + std::time::Duration::from_secs(5), 1_005);
+        assert!(early.is_empty());
+        let released = proc.advance_idle_at(now + std::time::Duration::from_secs(11), 1_011);
+        assert!(released.iter().any(|r| r.header.rule_title == "Any login"));
+        assert_eq!(proc.engine_snapshot().read().reorder_held(), 0);
     }
 
     #[test]

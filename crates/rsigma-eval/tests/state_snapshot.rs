@@ -1243,9 +1243,11 @@ fn api_maintenance_windows_survive_and_static_ones_do_not() {
 #[test]
 fn held_events_survive_and_release_in_order_after_import() {
     let config = CorrelationConfig {
-        reorder_window: 10,
+        reorder_window: 100,
         ..CorrelationConfig::default()
     };
+    // Only 10, 40, 70 in order form one session; applied as they arrive, 70
+    // opens a session of its own.
     let yaml = r#"
 title: A
 id: a
@@ -1256,28 +1258,36 @@ detection:
         Action: a
     condition: selection
 ---
-title: Two
+title: Three in a session
 correlation:
     type: event_count
     rules: [a]
     group-by: [User]
-    timespan: 60s
+    window: session
+    gap: 30s
+    timespan: 3600s
     condition:
-        gte: 2
+        gte: 3
 "#;
     let mut engine = corr_engine_with_config(yaml, config.clone());
-    for ts in [20, 10] {
+    for ts in [10, 70, 40] {
         let value = json!({"Action": "a", "User": "alice"});
         engine.process_event_at(&JsonEvent::borrow(&value), ts);
     }
-    assert_eq!(engine.reorder_held(), 1);
+    assert_eq!(engine.reorder_held(), 3);
 
     let snapshot = engine.export_state();
     assert_eq!(snapshot.version, 4);
+    let exported = serde_json::to_value(&snapshot).unwrap();
     let mut restored = corr_engine_with_config(yaml, config);
     assert!(restored.import_state(snapshot));
-    assert_eq!(restored.reorder_held(), 1);
-    let results = restored.advance_clock(None, 20);
+    assert_eq!(restored.reorder_held(), 3);
+    assert_eq!(
+        serde_json::to_value(restored.export_state()).unwrap(),
+        exported,
+        "held events keep their arrival sequence"
+    );
+    let results = restored.advance_clock(None, 200);
     assert_eq!(results.correlations().count(), 1);
     assert_eq!(restored.reorder_held(), 0);
 }

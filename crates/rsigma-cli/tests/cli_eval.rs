@@ -1333,3 +1333,275 @@ fn eval_refuses_an_absence_cap_above_the_state_cap() {
             "max_absence_entries (1001) must not be larger than max_state_entries (1000)",
         ));
 }
+
+fn eval_stdin_with(rules: &str, events: &str, extra: &[&str]) -> String {
+    let rule = temp_file(".yml", rules);
+    let mut args = vec![
+        "engine",
+        "eval",
+        "--rules",
+        rule.path().to_str().unwrap(),
+        "--output-format",
+        "ndjson",
+    ];
+    args.extend_from_slice(extra);
+    let output = rsigma()
+        .args(&args)
+        .write_stdin(events)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn eval_late_negated_event_retracts_the_fired_alert() {
+    let events = r#"{"EventType": "login", "User": "alice", "@timestamp": 1000}
+{"EventType": "login", "User": "bob", "@timestamp": 2000}
+{"EventType": "mfa", "User": "alice", "@timestamp": 1100}
+"#;
+    let without = eval_stdin_with(ABSENCE_RULES, events, &[]);
+    assert!(!without.contains("\"status\":\"retracted\""), "{without}");
+
+    let output = eval_stdin_with(ABSENCE_RULES, events, &["--absence-retract", "1h"]);
+    let retractions: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("\"status\":\"retracted\""))
+        .collect();
+    assert_eq!(retractions.len(), 1, "{output}");
+    assert!(retractions[0].contains("\"alice\""), "{output}");
+    assert!(retractions[0].contains("\"deadline\":1300"), "{output}");
+}
+
+const SPLIT_SOURCE_ABSENCE_RULES: &str = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    product: idp
+    category: mfa
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and not mfa-rule
+"#;
+
+#[test]
+fn eval_max_lag_holds_a_backlog_obligation_until_its_source_catches_up() {
+    // The MFA source lags the login source: alice's login arrives after the
+    // clock passed her deadline, and her MFA follows later in the backlog.
+    // Without a max lag, the late login fires at once.
+    let events = r#"{"EventType": "login", "User": "bob", "@timestamp": 5000}
+{"EventType": "login", "User": "alice", "@timestamp": 1000}
+{"EventType": "mfa", "User": "alice", "@timestamp": 1030}
+{"EventType": "mfa", "User": "bob", "@timestamp": 5010}
+"#;
+    let immediate = eval_stdin_with(SPLIT_SOURCE_ABSENCE_RULES, events, &[]);
+    assert!(immediate.contains("\"alice\""), "{immediate}");
+
+    let args = ["--absence-max-lag", "2h"];
+    let held = eval_stdin_with(SPLIT_SOURCE_ABSENCE_RULES, events, &args);
+    assert!(!held.contains("Login without MFA"), "{held}");
+    let again = eval_stdin_with(SPLIT_SOURCE_ABSENCE_RULES, events, &args);
+    assert_eq!(held, again, "max lag output must be deterministic");
+}
+
+#[test]
+fn eval_reorder_window_orders_a_shuffled_absence_file() {
+    // Alice's MFA is delivered after a later event moved the clock past her
+    // deadline, so without reordering her login fires first.
+    let events = r#"{"EventType": "login", "User": "alice", "@timestamp": 1000}
+{"EventType": "login", "User": "bob", "@timestamp": 1320}
+{"EventType": "mfa", "User": "alice", "@timestamp": 1100}
+{"EventType": "mfa", "User": "bob", "@timestamp": 1330}
+"#;
+    let immediate = eval_stdin_with(ABSENCE_RULES, events, &[]);
+    assert!(immediate.contains("\"alice\""), "{immediate}");
+
+    let reordered = eval_stdin_with(ABSENCE_RULES, events, &["--reorder-window", "10m"]);
+    assert!(!reordered.contains("Login without MFA"), "{reordered}");
+}
+
+#[test]
+fn eval_rejects_an_invalid_reorder_window() {
+    let rule = temp_file(".yml", ABSENCE_RULES);
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--reorder-window",
+            "soon",
+        ])
+        .write_stdin("{}\n")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains(
+            "Invalid --reorder-window duration",
+        ));
+}
+
+const THRESHOLD_RULES: &str = r#"
+title: Failure
+id: failure-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: failure
+    condition: selection
+---
+title: Many failures
+correlation:
+    type: event_count
+    rules: [failure-rule]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 2
+"#;
+
+#[test]
+fn eval_maintenance_file_applies_past_windows_in_a_replay() {
+    let maintenance = temp_file(
+        ".yml",
+        r#"
+windows:
+  - id: login-maintenance
+    rules: ["Login without MFA"]
+    group:
+      User: alice
+    starts_at: 1970-01-01T00:10:00Z
+    ends_at: 1970-01-01T00:30:00Z
+  - id: heartbeat-maintenance
+    group:
+      Host: h1
+    starts_at: 1970-01-01T00:20:00Z
+    ends_at: 1970-01-01T00:23:20Z
+  - id: failures-maintenance
+    rules: ["Many failures"]
+    starts_at: 1970-01-01T00:00:00Z
+    ends_at: 1970-01-01T01:00:00Z
+"#,
+    );
+    let path = maintenance.path().to_str().unwrap();
+
+    let login = r#"{"EventType": "login", "User": "alice", "@timestamp": 1000}
+"#;
+    assert!(eval_stdin_with(ABSENCE_RULES, login, &[]).contains("Login without MFA"));
+    let dropped = eval_stdin_with(ABSENCE_RULES, login, &["--maintenance", path]);
+    assert!(!dropped.contains("Login without MFA"), "{dropped}");
+    // The window names alice, so bob's obligation of the same rule still fires.
+    let logins = r#"{"EventType": "login", "User": "alice", "@timestamp": 1000}
+{"EventType": "login", "User": "bob", "@timestamp": 1000}
+"#;
+    let only_bob = eval_stdin_with(ABSENCE_RULES, logins, &["--maintenance", path]);
+    assert!(only_bob.contains("\"bob\""), "{only_bob}");
+    assert!(!only_bob.contains("\"alice\""), "{only_bob}");
+
+    // h1's deadline (1600) overlaps the window ending at 1400, so it is
+    // re-armed to 1400 + 600 = 2000, which the clock (1900) has not passed.
+    let heartbeats = r#"{"EventType": "heartbeat", "Host": "h1", "@timestamp": 1000}
+{"EventType": "heartbeat", "Host": "h2", "@timestamp": 1900}
+"#;
+    assert!(eval_stdin_with(DEADMAN_RULES, heartbeats, &[]).contains("\"h1\""));
+    let extended = eval_stdin_with(DEADMAN_RULES, heartbeats, &["--maintenance", path]);
+    assert!(!extended.contains("\"h1\""), "{extended}");
+
+    let failures = r#"{"EventType": "failure", "User": "carol", "@timestamp": 100}
+{"EventType": "failure", "User": "carol", "@timestamp": 110}
+"#;
+    assert!(eval_stdin_with(THRESHOLD_RULES, failures, &[]).contains("Many failures"));
+    let suppressed = eval_stdin_with(THRESHOLD_RULES, failures, &["--maintenance", path]);
+    assert!(!suppressed.contains("Many failures"), "{suppressed}");
+}
+
+#[test]
+fn eval_maintenance_file_applies_a_recurring_window() {
+    // Every day from 00:10 to 00:30 UTC.
+    let maintenance = temp_file(
+        ".yml",
+        r#"
+windows:
+  - id: nightly
+    rules: ["Login without MFA"]
+    schedule:
+      cron: "10 0 * * *"
+      duration: 20m
+      timezone: UTC
+"#,
+    );
+    let path = maintenance.path().to_str().unwrap();
+    // 1000 is 00:16:40 on day 0; 87400 is 00:16:40 on day 1; 50000 is midday.
+    let inside = r#"{"EventType": "login", "User": "alice", "@timestamp": 87400}
+"#;
+    let outside = r#"{"EventType": "login", "User": "alice", "@timestamp": 50000}
+"#;
+    let dropped = eval_stdin_with(ABSENCE_RULES, inside, &["--maintenance", path]);
+    assert!(!dropped.contains("Login without MFA"), "{dropped}");
+    let fired = eval_stdin_with(ABSENCE_RULES, outside, &["--maintenance", path]);
+    assert!(fired.contains("Login without MFA"), "{fired}");
+}
+
+#[test]
+fn eval_rejects_a_maintenance_file_with_unknown_keys() {
+    let rule = temp_file(".yml", ABSENCE_RULES);
+    let maintenance = temp_file(
+        ".yml",
+        "windows:\n  - id: w\n    rules: [x]\n    starts_at: 2026-01-01T00:00:00Z\n    ends_at: 2026-01-02T00:00:00Z\n    color: red\n",
+    );
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--maintenance",
+            maintenance.path().to_str().unwrap(),
+        ])
+        .write_stdin("{}\n")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("unknown field `color`"));
+}
+
+#[test]
+fn eval_rejects_a_maintenance_window_without_a_selector() {
+    let rule = temp_file(".yml", ABSENCE_RULES);
+    let maintenance = temp_file(
+        ".yml",
+        "windows:\n  - id: w\n    starts_at: 2026-01-01T00:00:00Z\n    ends_at: 2026-01-02T00:00:00Z\n",
+    );
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--maintenance",
+            maintenance.path().to_str().unwrap(),
+        ])
+        .write_stdin("{}\n")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("invalid maintenance window 'w'"));
+}

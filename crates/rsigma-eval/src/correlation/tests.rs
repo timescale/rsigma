@@ -1826,3 +1826,71 @@ fn test_temporal_ordered_repeated_rule_can_reuse_a_hit() {
     ));
     assert!(check_temporal_ordered(&[], &rule_hits));
 }
+
+fn fired(s_min: i64, s_max: i64, hits: Vec<i64>) -> FiredRecord {
+    FiredRecord {
+        key: s_max,
+        s_min,
+        s_max,
+        window_start: s_min,
+        cancel_lo: s_min,
+        deadline: s_max + 60,
+        deadman: false,
+        hits,
+    }
+}
+
+#[test]
+fn withdrawing_a_hit_retracts_only_records_left_without_one() {
+    let mut state = WindowState::new_absence();
+    state.push_positive_hit(160, "child");
+    state.push_positive_hit(165, "child");
+    state.record_fired(fired(160, 165, vec![160, 165]), 10);
+    state.record_fired(fired(160, 160, vec![160]), 10);
+    state.record_fired(fired(150, 170, vec![150, 170]), 10);
+
+    assert!(state.remove_hit("child", 160, None));
+    let retracted = state.retract_fired_at("child", 160);
+    assert_eq!(
+        retracted,
+        vec![fired(160, 160, vec![160])],
+        "a record still covered by the hit at 165, or that never used 160, stays"
+    );
+}
+
+#[test]
+fn withdrawing_a_hit_keeps_an_obligation_another_hit_satisfies() {
+    let mut state = WindowState::new_absence();
+    state.push_positive_hit(160, "child");
+    state.push_positive_hit(165, "child");
+    let obligation = |s_min, s_max| Obligation {
+        key: s_max,
+        s_min,
+        s_max,
+        cancel_lo: s_min,
+        deadline: s_max + 60,
+        positives: 1,
+        held_from: None,
+    };
+    state.push_obligation(obligation(160, 165));
+    state.push_obligation(obligation(158, 160));
+
+    assert!(state.remove_hit("child", 160, None));
+    let taken = state.take_obligations_at("child", 160);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].s_max, 160);
+}
+
+#[test]
+fn a_numeric_hit_is_withdrawn_by_its_value() {
+    let mut state = WindowState::new_for(CorrelationType::ValueSum);
+    state.push_numeric(100, 2.0);
+    state.push_numeric(100, 5.0);
+    assert!(state.remove_hit("child", 100, Some("5")));
+    match state {
+        WindowState::NumericAgg { entries } => {
+            assert_eq!(entries.into_iter().collect::<Vec<_>>(), vec![(100, 2.0)]);
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+}

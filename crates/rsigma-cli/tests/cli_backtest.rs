@@ -689,3 +689,96 @@ level: high
         .success()
         .stdout(predicate::str::contains("Login without MFA"));
 }
+
+const LAGGING_MFA_RULES: &str = r#"
+title: Login
+id: 00000000-0000-0000-0000-0000000000c1
+status: test
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: 00000000-0000-0000-0000-0000000000c2
+status: test
+logsource:
+    category: mfa
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+id: 00000000-0000-0000-0000-0000000000c3
+correlation:
+    type: temporal_ordered
+    rules:
+        - 00000000-0000-0000-0000-0000000000c1
+        - 00000000-0000-0000-0000-0000000000c2
+    group-by:
+        - User
+    timespan: 5m
+    condition: 00000000-0000-0000-0000-0000000000c1 and not 00000000-0000-0000-0000-0000000000c2
+level: high
+"#;
+
+#[test]
+fn backtest_honors_absence_max_lag_like_engine_eval() {
+    // Bob's login moves the clock past alice's deadline while the MFA source
+    // still lags, and alice's MFA arrives after it.
+    let corpus = temp_file(
+        ".ndjson",
+        r#"{"EventType": "mfa", "User": "carol", "@timestamp": "2025-01-01T00:00:00Z"}
+{"EventType": "login", "User": "alice", "@timestamp": "2025-01-01T00:00:01Z"}
+{"EventType": "login", "User": "bob", "@timestamp": "2025-01-01T00:06:40Z"}
+{"EventType": "mfa", "User": "alice", "@timestamp": "2025-01-01T00:01:40Z"}
+"#,
+    );
+    let corpus_path = corpus.path().to_str().unwrap();
+    let mut counts = Vec::new();
+    for attribute in ["", "rsigma.absence_max_lag: 10m\n"] {
+        let rules = temp_file(".yml", &format!("{LAGGING_MFA_RULES}{attribute}"));
+        let rules_path = rules.path().to_str().unwrap();
+        let eval = rsigma()
+            .args(["engine", "eval", "-r", rules_path, "--no-stats"])
+            .pipe_stdin(corpus.path())
+            .unwrap()
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let fires = String::from_utf8(eval)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("\"Login without MFA\""))
+            .count();
+        let exp = temp_file(
+            ".yml",
+            &format!(
+                "expectations:\n  - rule: 00000000-0000-0000-0000-0000000000c3\n    exactly: {fires}\n"
+            ),
+        );
+        rsigma()
+            .args([
+                "rule",
+                "backtest",
+                "--rules",
+                rules_path,
+                "--corpus",
+                corpus_path,
+            ])
+            .args(["--expectations", exp.path().to_str().unwrap()])
+            .assert()
+            .success();
+        counts.push(fires);
+    }
+    assert_eq!(
+        counts,
+        [2, 1],
+        "the max lag holds alice's deadline for her MFA"
+    );
+}

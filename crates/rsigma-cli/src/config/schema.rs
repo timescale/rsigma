@@ -800,7 +800,7 @@ pub(crate) struct CorrelationPartial {
     /// Event-time reorder window for correlation input (e.g. `30s`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reorder_window: Option<String>,
-    /// Maximum correlation events held per tenant for reordering.
+    /// Maximum correlation events held for reordering, across all tenants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_reorder_events: Option<usize>,
     /// Maintenance window file (`windows:` plus API limits).

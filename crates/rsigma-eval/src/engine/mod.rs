@@ -1003,7 +1003,6 @@ impl<L> Engine<L> {
         event_logsource: &LogSource,
     ) -> Vec<EvaluationResult> {
         self.evaluate_pruned_identified(event, event_logsource)
-            .0
             .into_iter()
             .map(|identified| identified.result)
             .collect()
@@ -1013,11 +1012,8 @@ impl<L> Engine<L> {
         &self,
         event: &E,
         event_logsource: &LogSource,
-    ) -> (Vec<IdentifiedEvaluation>, Option<LogSource>) {
-        (
-            self.evaluate_identified_inner(event, Some(event_logsource)),
-            Some(event_logsource.clone()),
-        )
+    ) -> Vec<IdentifiedEvaluation> {
+        self.evaluate_identified_inner(event, Some(event_logsource))
     }
 
     fn evaluate_identified_inner<E: Event>(

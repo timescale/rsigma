@@ -193,14 +193,24 @@ fn absence(status: Option<AbsenceStatus>) -> EvaluationResult {
     }
 }
 
+/// The fired alert is enriched and its retraction is not: resolution follows
+/// the absence key, not the fingerprint.
 #[test]
 fn a_dedup_summary_resolved_by_retraction_carries_the_reason() {
-    let pipeline =
-        parse_alert_pipeline_config("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n")
-            .unwrap();
+    let pipeline = parse_alert_pipeline_config(
+        "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+    )
+    .unwrap();
     let mut st = AlertPipelineState::default();
     let m = NoopMetrics;
-    let _ = pipeline.process(vec![absence(None)], &mut st, 1_000, &m);
+    let mut fired = absence(None);
+    fired.header.enrichments = Some(
+        serde_json::json!({"geo": {"country": "NL"}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let _ = pipeline.process(vec![fired], &mut st, 1_000, &m);
     let kept = pipeline.process(
         vec![absence(Some(AbsenceStatus::Retracted))],
         &mut st,
@@ -210,9 +220,31 @@ fn a_dedup_summary_resolved_by_retraction_carries_the_reason() {
     assert_eq!(kept.len(), 1);
     let resolved = st.take_resolved();
     assert_eq!(resolved.dedup_lines.len(), 1);
-    let line = &resolved.dedup_lines[0];
-    assert_eq!(line["enrichments"]["dedup_state"], "resolved");
-    assert_eq!(line["enrichments"]["dedup_resolved_by"], "retraction");
+    assert_eq!(
+        resolved.dedup_lines[0],
+        serde_json::json!({
+            "rule_title": "Login without MFA",
+            "rule_id": "login-without-mfa",
+            "level": "high",
+            "tags": [],
+            "enrichments": {
+                "geo": {"country": "NL"},
+                "dedup_state": "resolved",
+                "dedup_resolved_by": "retraction",
+                "dedup_fingerprint": "caa2819c7a21c506cde4aebd2ca1854d",
+                "dedup_fire_count": 1,
+                "dedup_first_seen": 1000,
+                "dedup_last_seen": 1000,
+                "dedup_fields": {"rule": "login-without-mfa", "enrichment.geo.country": "NL"}
+            },
+            "correlation_type": "temporal_ordered",
+            "group_key": [["User", "alice"]],
+            "aggregated_value": 0.0,
+            "timespan_secs": 60,
+            "absence": {"missing": ["mfa"], "window_start": 100, "deadline": 160}
+        })
+    );
+    assert!(st.dedup.is_empty());
 }
 
 #[test]
@@ -232,10 +264,20 @@ fn a_retracted_incident_reports_its_withdrawn_contribution() {
     );
     let resolved = st.take_resolved();
     assert_eq!(resolved.incidents.len(), 1);
-    let incident = &resolved.incidents[0];
-    assert_eq!(incident.state, "resolved");
-    assert_eq!(incident.trigger, "retracted");
-    assert_eq!(incident.result_count, 0);
-    assert_eq!(incident.retracted_count, 1);
-    assert_eq!(incident.rule_counts.len(), 0);
+    let value = serde_json::to_value(&resolved.incidents[0]).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "incident_id": "b275d1bee8fb677bc4f88fce5101ba0b",
+            "state": "resolved",
+            "trigger": "retracted",
+            "first_seen": 1000,
+            "last_seen": 1000,
+            "result_count": 0,
+            "retracted_count": 1,
+            "rule_counts": {},
+            "group_by": {"rule": "login-without-mfa"},
+            "refs": []
+        })
+    );
 }

@@ -170,7 +170,7 @@ impl DistinctValues {
     /// Remove the value held at exactly `ts`. Returns whether it was present.
     ///
     /// Rebuilds the structure, so it is meant for the rare retraction path.
-    pub fn remove(&mut self, ts: i64, value: &str) -> bool {
+    pub(crate) fn remove(&mut self, ts: i64, value: &str) -> bool {
         let entries: Vec<(i64, String)> = self
             .iter()
             .map(|(entry_ts, entry)| (entry_ts, entry.to_string()))

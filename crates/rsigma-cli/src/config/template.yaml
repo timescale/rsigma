@@ -46,6 +46,9 @@ daemon:
   # alert_pipeline: /etc/rsigma/alert-pipeline.yml
   # Risk-based alerting config file (annotation + per-entity risk incidents).
   # risk: /etc/rsigma/risk.yml
+  # Stall a watched tenant that delivers no input for this long, which
+  # freezes its absence deadlines instead of firing them.
+  # stall_after: 5m
 
   api:
     # Bind address for health, metrics, and the HTTP/OTLP API. A non-loopback
@@ -198,7 +201,7 @@ daemon:
     # absence_retract: 1h
     # Event-time reorder window for correlation input; 0s applies at once.
     reorder_window: 0s
-    # Maximum correlation events held per tenant for reordering.
+    # Maximum correlation events held for reordering, across all tenants.
     max_reorder_events: 100000
     # Maintenance window file (`windows:` plus API limits).
     # maintenance: /etc/rsigma/maintenance.yml

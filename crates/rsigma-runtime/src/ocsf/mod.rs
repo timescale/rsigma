@@ -629,10 +629,11 @@ pub fn risk_incident_finding_with_opts(
 
     // A risk incident has no rule level: its severity is the accumulated score
     // crossing a configured threshold, which OCSF carries as `risk_score`.
+    let (activity, status) = risk_incident_lifecycle(incident.trigger);
     let mut finding = base_finding(
         src,
-        Activity::Create,
-        Status::New,
+        activity,
+        status,
         0,
         incident.window_end * 1000,
         &title,
@@ -884,11 +885,12 @@ pub fn risk_incident_finding_2005_with_opts(
     );
 
     // As in the class-2004 mapping, a risk incident has no rule level.
+    let (activity, status) = risk_incident_lifecycle(incident.trigger);
     let mut finding = base_finding_of(
         FindingClass::Incident,
         src,
-        Activity::Create,
-        Status::New,
+        activity,
+        status,
         0,
         incident.window_end * 1000,
         &title,
@@ -1090,11 +1092,18 @@ pub fn risk_event_finding_with_opts(
     let mut unmapped = Map::new();
     unmapped.insert("risk_event".to_string(), json!(true));
     unmapped.insert("timestamp".to_string(), json!(event.timestamp));
+    // A retraction subtracts the contribution an earlier risk event added.
+    let (activity, status) = if event.retracted {
+        unmapped.insert("retracted".to_string(), json!(true));
+        (Activity::Close, Status::Resolved)
+    } else {
+        (Activity::Create, Status::New)
+    };
 
     let mut finding = base_finding(
         src,
-        Activity::Create,
-        Status::New,
+        activity,
+        status,
         severity_from_name(event.level.as_deref()),
         time_ms,
         title,
@@ -1502,10 +1511,20 @@ fn incident_title(incident: &IncidentResult) -> String {
     }
 }
 
+/// A risk incident opens when its entity crosses a threshold and closes when
+/// a retraction takes the entity back under every threshold.
+fn risk_incident_lifecycle(trigger: &str) -> (Activity, Status) {
+    match trigger {
+        "retracted" => (Activity::Close, Status::Resolved),
+        _ => (Activity::Create, Status::New),
+    }
+}
+
 /// A title for a risk incident, whose identity is its entity and what crossed.
 fn risk_incident_title(incident: &RiskIncidentResult) -> String {
     let crossed = match incident.trigger {
         "tactic_count" => "tactic-count threshold crossed",
+        "retracted" => "risk threshold no longer crossed",
         _ => "risk threshold crossed",
     };
     format!(

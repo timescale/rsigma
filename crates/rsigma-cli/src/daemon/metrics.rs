@@ -209,11 +209,13 @@ impl Metrics {
         }
     }
 
-    /// Count the risk snapshot entities and samples that could not be read.
+    /// Count the risk snapshot entities, samples, and ledger entries that
+    /// could not be read.
     pub fn record_risk_restore_skips(&self, skips: &rsigma_runtime::RiskSnapshotSkips) {
         for (kind, count) in [
             ("risk_entity", skips.entities),
             ("risk_sample", skips.contributions),
+            ("risk_ledger", skips.ledger),
         ] {
             self.state_restore_skipped_total
                 .with_label_values(&[kind])
@@ -320,7 +322,7 @@ impl Metrics {
         .unwrap();
         let correlation_absence_late_negatives_total = IntCounter::with_opts(Opts::new(
             "rsigma_correlation_absence_late_negatives_total",
-            "Negated hits that arrived after their obligation fired, and late deadman heartbeats",
+            "Negated hits that arrived after their obligation fired, and deadman heartbeats that were late or retracted an alert",
         ))
         .unwrap();
         let correlation_absence_held_total = IntCounter::with_opts(Opts::new(
@@ -1895,7 +1897,7 @@ impl Metrics {
             &["kind"],
         )
         .unwrap();
-        for kind in ["risk_entity", "risk_sample"] {
+        for kind in ["risk_entity", "risk_sample", "risk_ledger"] {
             state_restore_skipped_total
                 .with_label_values(&[kind])
                 .inc_by(0);
@@ -2611,6 +2613,12 @@ impl MetricsHook for Metrics {
         self.correlation_absence_source_lag_seconds
             .with_label_values(&[source])
             .set(seconds);
+    }
+
+    fn remove_correlation_absence_source_lag(&self, source: &str) {
+        let _ = self
+            .correlation_absence_source_lag_seconds
+            .remove_label_values(&[source]);
     }
 
     fn set_correlation_reorder_held(&self, count: u64) {
@@ -3542,8 +3550,31 @@ mod tests {
             "rsigma_correlation_absence_refused_total",
             "rsigma_correlation_absence_evicted_total",
             "rsigma_correlation_absence_late_negatives_total",
+            "rsigma_correlation_absence_held_total",
+            "rsigma_correlation_absence_retracted_total",
+            "rsigma_correlation_absence_restored_total",
+            "rsigma_correlation_maintenance_total",
+            "rsigma_correlation_maintenance_windows",
+            "rsigma_correlation_reorder_held",
+            "rsigma_correlation_reorder_late_total",
+            "rsigma_correlation_reorder_forced_total",
+            "rsigma_input_stalls_total",
+            "rsigma_input_stalled_tenants",
+            "rsigma_alert_retraction_resolutions_total",
+            "rsigma_risk_retractions_total",
         ] {
             assert!(output.contains(family), "missing {family}");
+        }
+        for label in [
+            r#"kind="obligation_dropped""#,
+            r#"kind="deadman_extended""#,
+            r#"kind="correlation_suppressed""#,
+            r#"origin="static""#,
+            r#"origin="api""#,
+            r#"target="dedup""#,
+            r#"target="incident""#,
+        ] {
+            assert!(output.contains(label), "missing {label}");
         }
         for reason in ["global_cap", "tenant_quota", "group_cap"] {
             assert!(

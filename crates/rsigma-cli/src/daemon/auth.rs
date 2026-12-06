@@ -204,6 +204,9 @@ pub(crate) fn tenancy_class(method: &Method, path: &str) -> TenancyClass {
         (&Method::GET, "/api/v1/incidents" | "/api/v1/incidents/{id}") => TenantScoped,
         (&Method::GET, "/api/v1/incidents/{id}/bundle") => TenantScoped,
         (&Method::GET, "/api/v1/risk") => TenantScoped,
+        (&Method::GET, "/api/v1/maintenance") => TenantScoped,
+        (&Method::POST, "/api/v1/maintenance") => TenantScoped,
+        (&Method::DELETE, "/api/v1/maintenance/{id}") => TenantScoped,
         (&Method::GET, "/api/v1/silences") => TenantScoped,
         (&Method::POST, "/api/v1/silences") => TenantScoped,
         (&Method::DELETE, "/api/v1/silences/{id}") => TenantScoped,
@@ -370,6 +373,18 @@ pub struct ApiAuth {
 }
 
 impl ApiAuth {
+    /// Every tenant some token is bound to, deduplicated.
+    pub fn bound_tenants(&self) -> Vec<rsigma_eval::TenantId> {
+        let mut tenants: Vec<_> = self
+            .tokens
+            .iter()
+            .filter_map(|token| token.tenant.clone())
+            .collect();
+        tenants.sort();
+        tenants.dedup();
+        tenants
+    }
+
     /// Build and validate the auth table. A secret of a token bound to a tenant
     /// (or to every tenant) must be at least [`MIN_TOKEN_BYTES`] long. `roles` are the operator-defined
     /// roles (merged over the built-ins, which they may not redefine);
@@ -832,6 +847,9 @@ mod tests {
             (Method::GET, "/api/v1/silences"),
             (Method::POST, "/api/v1/silences"),
             (Method::DELETE, "/api/v1/silences/{id}"),
+            (Method::GET, "/api/v1/maintenance"),
+            (Method::POST, "/api/v1/maintenance"),
+            (Method::DELETE, "/api/v1/maintenance/{id}"),
             (Method::GET, "/api/v1/dispositions"),
             (Method::POST, "/api/v1/dispositions"),
             (Method::POST, "/api/v1/reload"),
@@ -905,6 +923,21 @@ mod tests {
             (
                 Method::DELETE,
                 "/api/v1/silences/{id}",
+                TenancyClass::TenantScoped,
+            ),
+            (
+                Method::GET,
+                "/api/v1/maintenance",
+                TenancyClass::TenantScoped,
+            ),
+            (
+                Method::POST,
+                "/api/v1/maintenance",
+                TenancyClass::TenantScoped,
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/maintenance/{id}",
                 TenancyClass::TenantScoped,
             ),
             (

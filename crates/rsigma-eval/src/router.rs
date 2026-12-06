@@ -346,11 +346,11 @@ impl<L> RouteCtx<'_, L> {
         match self.extractor {
             Some(ex) => {
                 let ls = resolve_event_logsource(ex, classified.implied, event);
-                let mut detections = self.engines[set].evaluate_pruned_identified(event, &ls).0;
+                let mut detections = self.engines[set].evaluate_pruned_identified(event, &ls);
                 if let Some(fallback) = fallback
                     && !fallback.covers(ls.product.as_deref())
                 {
-                    detections.extend(fallback.engine().evaluate_pruned_identified(event, &ls).0);
+                    detections.extend(fallback.engine().evaluate_pruned_identified(event, &ls));
                 }
                 (detections, Some(ls))
             }
@@ -399,7 +399,7 @@ pub struct SchemaRouter<L = LogSourceExtractor> {
     /// One detection engine per pipeline-set (index = set index).
     engines: Vec<Engine>,
     /// `Sigma -> event field` map per pipeline-set, for correlation group-by.
-    field_maps: Vec<HashMap<String, Vec<String>>>,
+    field_maps: Vec<Arc<HashMap<String, Vec<String>>>>,
     /// Shared correlation store; `None` when there are no correlation rules.
     correlation: Option<CorrelationEngine>,
     /// Event-logsource extractor for conflict-based pruning; `None` disables
@@ -564,7 +564,7 @@ impl<L> SchemaRouter<L> {
             }
             engines.push(engine);
             fallbacks.push(fallback);
-            field_maps.push(collect_field_map(set));
+            field_maps.push(Arc::new(collect_field_map(set)));
         }
 
         // The shared correlation store is Sigma-native (no pipeline): group-by
@@ -1041,6 +1041,19 @@ impl<L> SchemaRouter<L> {
         self.correlation.as_ref().map_or(0, |c| c.reorder_held())
     }
 
+    /// Tenants with correlation events held for reordering in the shared
+    /// store.
+    pub fn reorder_tenants(&self) -> Vec<Option<crate::tenant::TenantId>> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.reorder_tenants())
+    }
+
+    /// Whether the shared store holds correlation input for reordering.
+    pub fn reorders(&self) -> bool {
+        self.correlation.as_ref().is_some_and(|c| c.reorders())
+    }
+
     /// Replace every window of `origin` in the shared store.
     pub fn set_maintenance_windows(
         &mut self,
@@ -1061,16 +1074,16 @@ impl<L> SchemaRouter<L> {
             Some(correlation) => correlation.add_maintenance_window(window),
             None => {
                 window.validate()?;
-                Ok(())
+                Err(crate::MaintenanceError::NoCorrelations)
             }
         }
     }
 
-    /// Remove the window with `id` from the shared store.
-    pub fn remove_maintenance_window(&mut self, id: &str) -> bool {
+    /// Remove `tenant`'s window with `id` from the shared store.
+    pub fn remove_maintenance_window(&mut self, tenant: Option<&TenantId>, id: &str) -> bool {
         self.correlation
             .as_mut()
-            .is_some_and(|c| c.remove_maintenance_window(id))
+            .is_some_and(|c| c.remove_maintenance_window(tenant, id))
     }
 
     /// Every maintenance window in the shared store.
@@ -1078,6 +1091,19 @@ impl<L> SchemaRouter<L> {
         self.correlation
             .as_ref()
             .map_or_else(Vec::new, |c| c.maintenance_windows())
+    }
+
+    /// The shared store's maintenance windows, borrowed.
+    pub(crate) fn maintenance_slice(&self) -> &[crate::MaintenanceWindow] {
+        self.correlation
+            .as_ref()
+            .map_or(&[], |c| c.maintenance_slice())
+    }
+
+    /// How many maintenance windows came from config and from the API, as
+    /// `(static, api)`.
+    pub fn maintenance_window_counts(&self) -> (usize, usize) {
+        crate::correlation_engine::origin_counts(self.maintenance_slice().iter())
     }
 
     /// Import previously exported correlation state into the shared store.
@@ -1190,7 +1216,7 @@ impl<L> SchemaRouter<L> {
                         detections,
                         tenant_at(tenants, index),
                         logsource.as_ref(),
-                        Some(field_maps[set].clone()),
+                        Some(&field_maps[set]),
                     )
                 }
             })
@@ -1217,9 +1243,9 @@ impl<L> SchemaRouter<L> {
         let ctx = self.route_ctx();
         let classified = ctx.classify(event);
         let decision = self.plan.decide(classified.schema.as_deref());
-        let detections = match decision {
-            RouteDecision::Evaluate { set, .. } => ctx.evaluate(set, &classified, event).0,
-            RouteDecision::Drop | RouteDecision::Error => Vec::new(),
+        let (detections, logsource) = match decision {
+            RouteDecision::Evaluate { set, .. } => ctx.evaluate(set, &classified, event),
+            RouteDecision::Drop | RouteDecision::Error => (Vec::new(), None),
         };
         let schema = classified.schema;
         match decision {
@@ -1234,9 +1260,6 @@ impl<L> SchemaRouter<L> {
                 outcome: RouteOutcome::Errored,
             },
             RouteDecision::Evaluate { set, unknown } => {
-                let logsource = ctx
-                    .extractor
-                    .map(|ex| resolve_event_logsource(ex, classified.implied, event));
                 let results = match &mut self.correlation {
                     Some(ce) => {
                         let mapped = MappedEvent::new(event, &self.field_maps[set]);
@@ -1245,7 +1268,7 @@ impl<L> SchemaRouter<L> {
                             detections,
                             tenant,
                             logsource.as_ref(),
-                            Some(self.field_maps[set].clone()),
+                            Some(&self.field_maps[set]),
                         )
                     }
                     None => detections
@@ -1981,7 +2004,7 @@ rsigma.absence_max_lag: 10m
         };
         router.add_maintenance_window(window).unwrap();
         assert_eq!(router.maintenance_windows().len(), 1);
-        assert!(router.remove_maintenance_window("w"));
+        assert!(router.remove_maintenance_window(None, "w"));
         assert!(router.maintenance_windows().is_empty());
         assert_eq!(router.reorder_held(), 0);
         assert!(router.source_clocks(None).is_empty());

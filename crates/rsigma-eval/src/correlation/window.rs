@@ -514,7 +514,7 @@ impl WindowState {
 
     /// Record a fired absence alert for possible retraction, dropping the
     /// oldest records past `cap`.
-    pub fn record_fired(&mut self, record: FiredRecord, cap: usize) {
+    pub(crate) fn record_fired(&mut self, record: FiredRecord, cap: usize) {
         if let WindowState::Absence { fired, .. } = self {
             fired.push_back(record);
             let cap = cap.max(1);
@@ -526,10 +526,18 @@ impl WindowState {
 
     /// Remove and return every fired record a hit at `ts` retracts: an
     /// obligation record whose inclusive interval contains it, or a deadman
-    /// record whose half-open heartbeat interval contains it.
-    pub fn retract_fired(&mut self, ts: i64, deadman: bool) -> Vec<FiredRecord> {
+    /// record whose half-open heartbeat interval contains it. Records whose
+    /// deadline is before `deadline_cutoff` are past their horizon: they are
+    /// dropped and never retracted.
+    pub(crate) fn retract_fired(
+        &mut self,
+        ts: i64,
+        deadman: bool,
+        deadline_cutoff: i64,
+    ) -> Vec<FiredRecord> {
         let mut retracted = Vec::new();
         if let WindowState::Absence { fired, .. } = self {
+            fired.retain(|record| record.deadline >= deadline_cutoff);
             let mut index = 0;
             while index < fired.len() {
                 let matches = match fired.get(index) {
@@ -555,7 +563,7 @@ impl WindowState {
     }
 
     /// Drop every fired record whose deadline is before `deadline_cutoff`.
-    pub fn expire_fired(&mut self, deadline_cutoff: i64) {
+    pub(crate) fn expire_fired(&mut self, deadline_cutoff: i64) {
         if let WindowState::Absence { fired, .. } = self {
             fired.retain(|record| record.deadline >= deadline_cutoff);
         }
@@ -571,7 +579,7 @@ impl WindowState {
 
     /// Keep a cancellation a chained child caused, dropping the oldest past
     /// `cap`.
-    pub fn record_cancelled(&mut self, record: CancelledRecord, cap: usize) {
+    pub(crate) fn record_cancelled(&mut self, record: CancelledRecord, cap: usize) {
         if let WindowState::Absence {
             cancelled_by_child, ..
         } = self
@@ -586,7 +594,7 @@ impl WindowState {
 
     /// Remove and return the cancellations a child alert at `alert_ts`
     /// caused.
-    pub fn take_cancelled(&mut self, child_idx: usize, alert_ts: i64) -> Vec<Obligation> {
+    pub(crate) fn take_cancelled(&mut self, child_idx: usize, alert_ts: i64) -> Vec<Obligation> {
         let mut restored = Vec::new();
         if let WindowState::Absence {
             cancelled_by_child, ..
@@ -610,7 +618,7 @@ impl WindowState {
     }
 
     /// Drop cancellations whose child can no longer retract.
-    pub fn expire_cancelled(&mut self, child_idx: usize, cutoff: i64) {
+    pub(crate) fn expire_cancelled(&mut self, child_idx: usize, cutoff: i64) {
         if let WindowState::Absence {
             cancelled_by_child, ..
         } = self
@@ -622,7 +630,7 @@ impl WindowState {
 
     /// Remove one `event_count` timestamp, one temporal hit, one value_count
     /// value, or one numeric entry, matching what a chained child added.
-    pub fn remove_hit(&mut self, rule_ref: &str, ts: i64, value: Option<&str>) -> bool {
+    pub(crate) fn remove_hit(&mut self, rule_ref: &str, ts: i64, value: Option<&str>) -> bool {
         match self {
             WindowState::EventCount { timestamps } => remove_one(timestamps, |&t| t == ts),
             WindowState::ValueCount(values) => value.is_some_and(|value| values.remove(ts, value)),
@@ -636,7 +644,12 @@ impl WindowState {
                 }
                 removed
             }
-            WindowState::NumericAgg { entries } => remove_one(entries, |(t, _)| *t == ts),
+            WindowState::NumericAgg { entries } => {
+                match value.and_then(|v| v.parse::<f64>().ok()) {
+                    Some(value) => remove_one(entries, |(t, v)| *t == ts && *v == value),
+                    None => remove_one(entries, |(t, _)| *t == ts),
+                }
+            }
             WindowState::Absence { positive_hits, .. } => {
                 let Some(hits) = positive_hits.get_mut(rule_ref) else {
                     return false;
@@ -651,15 +664,25 @@ impl WindowState {
     }
 
     /// Remove every pending obligation whose satisfying interval contains
-    /// `ts`, returning them.
-    pub fn take_obligations_at(&mut self, ts: i64) -> Vec<Obligation> {
+    /// `ts` and holds no other `rule_ref` hit, returning them. Call after
+    /// removing the hit at `ts`.
+    pub(crate) fn take_obligations_at(&mut self, rule_ref: &str, ts: i64) -> Vec<Obligation> {
         let mut removed = Vec::new();
-        if let WindowState::Absence { obligations, .. } = self {
+        if let WindowState::Absence {
+            obligations,
+            positive_hits,
+            ..
+        } = self
+        {
+            let hits = positive_hits.get(rule_ref);
+            let still_hit = |lo: i64, hi: i64| {
+                hits.is_some_and(|hits| hits.iter().any(|&t| t >= lo && t <= hi))
+            };
             let mut index = 0;
             while index < obligations.len() {
-                let matches = obligations
-                    .get(index)
-                    .is_some_and(|o| ts >= o.s_min && ts <= o.s_max);
+                let matches = obligations.get(index).is_some_and(|o| {
+                    ts >= o.s_min && ts <= o.s_max && !still_hit(o.s_min, o.s_max)
+                });
                 if matches {
                     if let Some(obligation) = obligations.remove(index) {
                         removed.push(obligation);
@@ -672,15 +695,29 @@ impl WindowState {
         removed
     }
 
-    /// Remove every fired record whose satisfying interval contains `ts`.
-    pub fn retract_fired_at(&mut self, ts: i64) -> Vec<FiredRecord> {
+    /// Remove every fired record that used the hit at `ts` and holds no other
+    /// `rule_ref` hit in its satisfying interval. Call after removing the hit
+    /// at `ts`.
+    pub(crate) fn retract_fired_at(&mut self, rule_ref: &str, ts: i64) -> Vec<FiredRecord> {
         let mut removed = Vec::new();
-        if let WindowState::Absence { fired, .. } = self {
+        if let WindowState::Absence {
+            fired,
+            positive_hits,
+            ..
+        } = self
+        {
+            let hits = positive_hits.get(rule_ref);
+            let still_hit = |lo: i64, hi: i64| {
+                hits.is_some_and(|hits| hits.iter().any(|&t| t >= lo && t <= hi))
+            };
             let mut index = 0;
             while index < fired.len() {
-                let matches = fired
-                    .get(index)
-                    .is_some_and(|record| ts >= record.s_min && ts <= record.s_max);
+                let matches = fired.get(index).is_some_and(|record| {
+                    ts >= record.s_min
+                        && ts <= record.s_max
+                        && (record.hits.is_empty() || record.hits.contains(&ts))
+                        && !still_hit(record.s_min, record.s_max)
+                });
                 if matches {
                     if let Some(record) = fired.remove(index) {
                         removed.push(record);

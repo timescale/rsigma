@@ -169,7 +169,7 @@ pub(crate) struct EvalArgs {
     pub max_absence_entries: usize,
 
     /// How long an absence deadline may be held while its negated source lags
-    /// (e.g. 10m). 0s keeps today's behavior. Equivalent to
+    /// (e.g. 10m). 0s never holds a deadline. Equivalent to
     /// `rsigma.absence_max_lag`.
     #[arg(long = "absence-max-lag", default_value = "0s")]
     pub absence_max_lag: String,
@@ -185,7 +185,7 @@ pub(crate) struct EvalArgs {
     #[arg(long = "reorder-window", default_value = "0s")]
     pub reorder_window: String,
 
-    /// Maximum correlation events held per tenant for reordering.
+    /// Maximum correlation events held for reordering, across all tenants.
     #[arg(long = "max-reorder-events", default_value_t = 100_000, value_parser = clap::value_parser!(usize))]
     pub max_reorder_events: usize,
 
@@ -669,6 +669,10 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
     }
 
     let has_correlations = !collection.correlations.is_empty();
+    let maintenance = load_maintenance_windows(maintenance.as_deref());
+    if maintenance.is_some() && !has_correlations {
+        eprintln!("warning: --maintenance applies to correlation rules, and none are loaded");
+    }
 
     if dump_correlation_state && (schema_routing || !has_correlations) {
         eprintln!(
@@ -821,6 +825,9 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             schema_partition_rules,
         );
         engine_options.apply_to_router(&mut router);
+        if let Some(windows) = &maintenance {
+            router.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
+        }
         engine_options.report_runtime_placeholders(&router.rules_with_runtime_placeholders());
         let had_matches = cmd_eval_routed(
             event_source,
@@ -855,7 +862,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             syslog_strip_bom,
             observe_ref,
             dump_correlation_state,
-            maintenance.as_deref(),
+            maintenance,
         )
     } else {
         cmd_eval_detection_only(
@@ -940,6 +947,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         event_logsource,
         dump_correlation_state,
     } = args;
+    let maintenance = load_maintenance_windows(maintenance.as_deref());
 
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
@@ -1126,6 +1134,9 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             schema_partition_rules,
         );
         engine_options.apply_to_router(&mut router);
+        if let Some(windows) = &maintenance {
+            router.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
+        }
         let field_set = RuleFieldSet::collect(&collection, &[], true);
         observe_field_set.extend(field_set.clone());
         units.push(RulesetUnit {
@@ -1163,15 +1174,10 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                     eprintln!("Error compiling rules for ruleset '{name}': {e}");
                     process::exit(exit_code::RULE_ERROR);
                 }
-                if let Some(path) = maintenance.as_deref() {
-                    let file =
-                        crate::maintenance_file::load_maintenance_file(path).unwrap_or_else(|e| {
-                            eprintln!("{e}");
-                            process::exit(exit_code::CONFIG_ERROR);
-                        });
+                if let Some(windows) = &maintenance {
                     engine.set_maintenance_windows(
                         rsigma_eval::MaintenanceOrigin::Static,
-                        file.windows,
+                        windows.clone(),
                     );
                 }
                 UnitEngine::Correlation(Box::new(engine))
@@ -1752,6 +1758,20 @@ impl EngineOptions {
     }
 }
 
+/// Load and validate `--maintenance`, exiting on a bad file.
+fn load_maintenance_windows(
+    path: Option<&std::path::Path>,
+) -> Option<Vec<rsigma_eval::MaintenanceWindow>> {
+    path.map(|path| {
+        crate::maintenance_file::load_maintenance_file(path)
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(crate::exit_code::CONFIG_ERROR);
+            })
+            .windows
+    })
+}
+
 /// Evaluation with correlations (stateful). Returns `true` if any match fired.
 #[allow(clippy::too_many_arguments)]
 fn cmd_eval_with_correlations(
@@ -1768,7 +1788,7 @@ fn cmd_eval_with_correlations(
     syslog_strip_bom: bool,
     observe: Option<&ObserveContext>,
     dump_correlation_state: bool,
-    maintenance: Option<&std::path::Path>,
+    maintenance: Option<Vec<rsigma_eval::MaintenanceWindow>>,
 ) -> bool {
     let mut engine = CorrelationEngine::new(config);
     options.apply_to_correlation(&mut engine);
@@ -1779,12 +1799,8 @@ fn cmd_eval_with_correlations(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
-    if let Some(path) = maintenance {
-        let file = crate::maintenance_file::load_maintenance_file(path).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            process::exit(crate::exit_code::CONFIG_ERROR);
-        });
-        engine.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, file.windows);
+    if let Some(windows) = maintenance {
+        engine.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows);
     }
     options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
