@@ -9574,3 +9574,124 @@ rsigma.absence_retract: 1d
         "the direct retraction and {MAX_CHAIN_DEPTH} parent hops"
     );
 }
+
+#[test]
+fn unclamped_future_events_keep_their_timestamps() {
+    let yaml = r#"
+title: Base Rule
+id: future-base
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+level: low
+---
+title: Future Correlation
+id: future-corr
+correlation:
+    type: event_count
+    rules:
+        - future-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        clamp_future_timestamps: false,
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    });
+    engine.add_collection(&collection).unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let mut fired_refs = None;
+    for i in 0..3 {
+        let ts = now + 3600 + i;
+        let v = json!({"CommandLine": "whoami", "User": "admin"});
+        let event = JsonEvent::borrow(&v);
+        let result = engine.process_event_at(&event, ts);
+        if result.correlation_count() == 1 {
+            fired_refs = Some(
+                result
+                    .correlations()
+                    .next()
+                    .unwrap()
+                    .as_correlation()
+                    .unwrap()
+                    .event_refs
+                    .clone()
+                    .expect("refs mode keeps event references"),
+            );
+        }
+    }
+
+    let refs = fired_refs.expect("correlation must fire on the future events");
+    let timestamps: Vec<i64> = refs.iter().map(|r| r.timestamp).collect();
+    assert_eq!(timestamps, vec![now + 3600, now + 3601, now + 3602]);
+    assert_eq!(engine.future_skipped(), 0);
+}
+
+#[test]
+fn unclamped_import_keeps_future_windows() {
+    let yaml = r#"
+title: Base Rule
+id: future-import-base
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+level: low
+---
+title: Future Import Correlation
+id: future-import-corr
+correlation:
+    type: event_count
+    rules:
+        - future-import-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let config = CorrelationConfig {
+        clamp_future_timestamps: false,
+        ..Default::default()
+    };
+    let mut source = CorrelationEngine::new(config.clone());
+    source.add_collection(&collection).unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    for i in 0..2 {
+        let v = json!({"CommandLine": "whoami", "User": "admin"});
+        let event = JsonEvent::borrow(&v);
+        source.process_event_at(&event, now + 3600 + i);
+    }
+    assert_eq!(source.state_count(), 1);
+
+    let snapshot = source.export_state();
+    let mut restored = CorrelationEngine::new(config);
+    restored.add_collection(&collection).unwrap();
+    let stats = restored
+        .import_state_detailed(snapshot)
+        .expect("snapshot imports");
+    assert_eq!(stats.discarded_future, 0);
+    assert_eq!(stats.restored, 1);
+    assert_eq!(restored.state_count(), 1);
+
+    let v = json!({"CommandLine": "whoami", "User": "admin"});
+    let event = JsonEvent::borrow(&v);
+    let result = restored.process_event_at(&event, now + 3602);
+    assert_eq!(result.correlation_count(), 1);
+    assert_eq!(restored.future_skipped(), 0);
+}

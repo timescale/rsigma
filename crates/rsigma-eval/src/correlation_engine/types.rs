@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::correlation::EventBuffer;
 use crate::correlation::{EventRefBuffer, GroupKey, WindowState};
@@ -17,7 +17,7 @@ use super::maintenance::MaintenanceWindow;
 ///
 /// This is an engine-level default that can be overridden per-correlation
 /// via the `rsigma.action` custom attribute set in processing pipelines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrelationAction {
     /// Keep window state as-is after firing (current / default behavior).
@@ -46,7 +46,7 @@ impl std::str::FromStr for CorrelationAction {
 ///
 /// Can be overridden per-correlation via the `rsigma.correlation_event_mode`
 /// custom attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrelationEventMode {
     /// Don't include events (default). Zero memory overhead.
@@ -92,7 +92,8 @@ pub const DEFAULT_MAX_FUTURE_SKEW_SECS: u64 = 300;
 pub const DEFAULT_MAX_GROUP_ENTRIES: usize = 10_000;
 
 /// Behavior when no timestamp field is found or parseable in an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimestampFallback {
     /// Use wall-clock time (`Utc::now()`). Good for real-time streaming.
     #[default]
@@ -108,7 +109,8 @@ pub enum TimestampFallback {
 /// Provides engine-level defaults that mirror pySigma backend optional arguments.
 /// Per-correlation overrides can be set via `SetCustomAttribute` pipeline
 /// transformations using the `rsigma.*` attribute namespace.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct CorrelationConfig {
     /// Field names to try for timestamp extraction, in order of priority.
     ///
@@ -222,7 +224,20 @@ pub struct CorrelationConfig {
     /// smaller lead is clock skew, so the timestamp is clamped to the wall
     /// clock. Either way no window, session, or suppression is anchored in
     /// the future. Default: 300.
+    ///
+    /// Ignored when [`Self::clamp_future_timestamps`] is `false`.
     pub max_future_skew: u64,
+
+    /// Whether to bound event timestamps by the wall clock.
+    ///
+    /// When `false`, [`crate::CorrelationEngine::process_event_at`] and
+    /// [`crate::CorrelationEngine::import_state_detailed`] keep every caller
+    /// timestamp as given, so a host that supplies its own clock can replay
+    /// events from any time without skipping or clamping them.
+    /// [`Self::max_future_skew`] then has no effect and
+    /// [`crate::CorrelationEngine::future_skipped`] stays zero. Default:
+    /// `true`, which is the behavior of a live stream.
+    pub clamp_future_timestamps: bool,
 
     /// Default maximum lag, in seconds, for absence correlations. A deadline
     /// whose negated source lags is held for up to this long.
@@ -311,6 +326,7 @@ impl Default for CorrelationConfig {
             max_absence_entries: 100_000,
             require_tenant: false,
             max_future_skew: DEFAULT_MAX_FUTURE_SKEW_SECS,
+            clamp_future_timestamps: true,
             absence_max_lag: 0,
             absence_retract: None,
             reorder_window: 0,
@@ -580,4 +596,85 @@ impl CorrelationSnapshot {
 
 fn default_snapshot_version() -> u32 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trips_through_json() {
+        let config = CorrelationConfig {
+            timestamp_fields: vec!["ts".to_string()],
+            timestamp_fallback: TimestampFallback::Skip,
+            action_on_match: CorrelationAction::Reset,
+            correlation_event_mode: CorrelationEventMode::Refs,
+            clamp_future_timestamps: false,
+            max_future_skew: 60,
+            suppress: Some(30),
+            max_group_entries: Some(5),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let back: CorrelationConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.timestamp_fields, config.timestamp_fields);
+        assert_eq!(back.timestamp_fallback, config.timestamp_fallback);
+        assert_eq!(back.action_on_match, config.action_on_match);
+        assert_eq!(back.correlation_event_mode, config.correlation_event_mode);
+        assert!(!back.clamp_future_timestamps);
+        assert_eq!(back.max_future_skew, 60);
+        assert_eq!(back.suppress, Some(30));
+        assert_eq!(back.max_group_entries, Some(5));
+    }
+
+    #[test]
+    fn partial_config_fills_defaults() {
+        let config: CorrelationConfig = serde_json::from_str(r#"{"max_future_skew": 10}"#).unwrap();
+        let default = CorrelationConfig::default();
+        assert_eq!(config.max_future_skew, 10);
+        assert_eq!(config.timestamp_fields, default.timestamp_fields);
+        assert_eq!(config.timestamp_fallback, default.timestamp_fallback);
+        assert_eq!(config.max_state_entries, default.max_state_entries);
+        assert!(config.clamp_future_timestamps);
+    }
+
+    #[test]
+    fn unknown_config_key_is_rejected() {
+        let error = serde_json::from_str::<CorrelationConfig>(r#"{"max_futur_skew": 10}"#)
+            .expect_err("unknown key must be rejected");
+        assert!(error.to_string().contains("unknown field"));
+        assert!(error.to_string().contains("max_futur_skew"));
+    }
+
+    #[test]
+    fn config_enums_deserialize_from_serialized_names() {
+        assert_eq!(
+            serde_json::to_string(&CorrelationAction::Reset).unwrap(),
+            r#""reset""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CorrelationAction>(r#""reset""#).unwrap(),
+            CorrelationAction::Reset
+        );
+        assert_eq!(
+            serde_json::to_string(&CorrelationEventMode::Refs).unwrap(),
+            r#""refs""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CorrelationEventMode>(r#""refs""#).unwrap(),
+            CorrelationEventMode::Refs
+        );
+        assert_eq!(
+            serde_json::to_string(&TimestampFallback::Skip).unwrap(),
+            r#""skip""#
+        );
+        assert_eq!(
+            serde_json::from_str::<TimestampFallback>(r#""wall_clock""#).unwrap(),
+            TimestampFallback::WallClock
+        );
+        assert_eq!(
+            serde_json::from_str::<TimestampFallback>(r#""skip""#).unwrap(),
+            TimestampFallback::Skip
+        );
+    }
 }

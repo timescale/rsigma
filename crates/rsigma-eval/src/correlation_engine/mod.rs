@@ -1143,7 +1143,10 @@ impl<L> CorrelationEngine<L> {
     ///
     /// The timestamp is clamped to `[0, i64::MAX / 2]` to prevent overflow
     /// when adding timespan durations internally, then bounded by the wall
-    /// clock as described on [`CorrelationConfig::max_future_skew`].
+    /// clock as described on [`CorrelationConfig::max_future_skew`]. With
+    /// [`CorrelationConfig::clamp_future_timestamps`] disabled, only the
+    /// overflow clamp applies, so a timestamp in the future is not moved back
+    /// to the wall clock.
     pub fn process_event_at<E: Event>(&mut self, event: &E, timestamp_secs: i64) -> ProcessResult
     where
         L: ExtractLogSource<E>,
@@ -1684,7 +1687,13 @@ impl<L> CorrelationEngine<L> {
     /// `max_future_skew` ahead, the wall clock when it is ahead by less, and
     /// `ts` otherwise. A skip is counted only when the event would have fed a
     /// correlation.
+    ///
+    /// Returns `ts` unchanged without moving the wall clock or counting a skip
+    /// when [`CorrelationConfig::clamp_future_timestamps`] is `false`.
     fn bound_by_wall_clock(&mut self, ts: i64, identities: &[RuleIdentity]) -> Option<i64> {
+        if !self.config.clamp_future_timestamps {
+            return Some(ts);
+        }
         if ts <= self.wall_clock {
             return Some(ts);
         }
@@ -5264,10 +5273,16 @@ impl<L> CorrelationEngine<L> {
         let id_to_idx = self.build_id_to_index_map();
         let require_tenant = self.config.require_tenant;
         let mut stats = ImportStats::default();
-        // Restored timestamps get the same wall-clock bound as live events.
-        self.wall_clock = self.wall_clock.max(Utc::now().timestamp());
-        let clamp_to = self.wall_clock;
-        let drop_after = clamp_to.saturating_add(skew_secs(self.config.max_future_skew));
+        // Restored timestamps get the same wall-clock bound as live events,
+        // unless the caller supplies its own clock.
+        let (clamp_to, drop_after) = if self.config.clamp_future_timestamps {
+            self.wall_clock = self.wall_clock.max(Utc::now().timestamp());
+            let clamp_to = self.wall_clock;
+            let drop_after = clamp_to.saturating_add(skew_secs(self.config.max_future_skew));
+            (clamp_to, drop_after)
+        } else {
+            (i64::MAX, i64::MAX)
+        };
 
         let mut tenant_states = std::mem::take(&mut snapshot.tenants);
         // The version 1 top-level maps are the untenanted bucket.
