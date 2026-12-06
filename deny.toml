@@ -44,6 +44,13 @@ confidence-threshold = 0.8
 crate = "ar_archive_writer"
 allow = ["Apache-2.0 WITH LLVM-exception"]
 
+# target-lexicon is a build dependency of pyo3-build-config, used only to
+# resolve the Python target triple. The LLVM exception adds a permission to
+# Apache-2.0 without restricting it.
+[[licenses.exceptions]]
+crate = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]
+
 [bans]
 multiple-versions = "warn"
 # Refuse wildcard dependencies. `version = "*"` in a workspace member
