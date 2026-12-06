@@ -251,6 +251,9 @@ enum RuleCommands {
     /// Parse a single Sigma YAML file and print the AST as JSON
     Parse(ParseArgs),
 
+    /// Lower rules to an rsigma IR document (JSON)
+    Lower(commands::LowerArgs),
+
     /// Parse a Sigma rule file, or all rules in a directory (recursive), and report results
     Validate(ValidateArgs),
 
@@ -489,6 +492,7 @@ fn dispatch_engine(cmd: EngineCommands, matches: &ArgMatches, ctx: output::Outpu
 fn dispatch_rule(cmd: RuleCommands, matches: &ArgMatches, ctx: output::OutputCtx) {
     match cmd {
         RuleCommands::Parse(args) => commands::cmd_parse(args, ctx),
+        RuleCommands::Lower(args) => commands::cmd_lower(args, ctx),
         RuleCommands::Validate(args) => commands::cmd_validate(args, ctx),
         RuleCommands::Lint(args) => run_lint(args, ctx),
         RuleCommands::Fmt(args) => {

@@ -89,6 +89,7 @@ mod cli_project_remote_inputs;
 mod cli_project_write_paths;
 mod cli_reverse;
 mod cli_rule_loading_limits;
+mod cli_rule_lower;
 mod cli_ruleset;
 mod cli_ruleset_wiring;
 mod cli_runtime_placeholders;

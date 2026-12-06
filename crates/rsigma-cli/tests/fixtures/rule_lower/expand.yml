@@ -1,0 +1,7 @@
+title: Expand
+logsource:
+    product: windows
+detection:
+    selection:
+        Path|expand: 'C:\Users\%user%\x'
+    condition: selection

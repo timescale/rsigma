@@ -1,0 +1,19 @@
+title: Whoami filtered
+name: whoami_filtered
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        Image|endswith: '\whoami.exe'
+    condition: selection
+---
+title: Exclude admins
+logsource:
+    category: process_creation
+    product: windows
+filter:
+    rules: [whoami_filtered]
+    selection:
+        User: admin
+    condition: not selection

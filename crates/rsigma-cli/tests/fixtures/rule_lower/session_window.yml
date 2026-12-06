@@ -1,0 +1,20 @@
+title: Session base
+id: session-base
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 4624
+    condition: selection
+---
+title: Session
+id: session-corr
+correlation:
+    type: event_count
+    rules: [session-base]
+    group-by: [User]
+    timespan: 10m
+    window: session
+    gap: 1m
+    condition:
+        gte: 2

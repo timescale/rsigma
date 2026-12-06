@@ -1,0 +1,26 @@
+title: Rule A
+id: ext-a
+logsource:
+    product: windows
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Rule B
+id: ext-b
+logsource:
+    product: windows
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Extended temporal
+id: ext-corr
+correlation:
+    type: temporal
+    rules: [ext-a, ext-b]
+    group-by: [User]
+    timespan: 5m
+    condition: ext-a and ext-b

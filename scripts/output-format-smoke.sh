@@ -236,6 +236,8 @@ check "discover json" '"candidates"' engine discover-schemas -e @"$EVENTS" --out
 note "rule parse / condition / stdin"
 check "parse json" '"title"' rule parse "$RULE" --output-format json
 check "parse table warn" 'not supported by `rule parse`' rule parse "$RULE" --output-format table
+check "lower json" '"rsigma-ir"' rule lower "$RULE" --output-format json
+check "lower table warn" 'not supported by `rule lower`' rule lower "$RULE" --output-format table
 check "condition ndjson" '\{' rule condition 'selection' --output-format ndjson
 set +e
 stdin_out=$("$RSIGMA" rule stdin --output-format json <"$RULE" 2>"$TMP/err.txt")
