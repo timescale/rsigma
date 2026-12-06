@@ -31,6 +31,25 @@ pub fn builtin_names() -> &'static [&'static str] {
     &["ecs_windows", "ecs_linux", "fibratus_windows", "sysmon"]
 }
 
+/// Return the YAML source of a builtin pipeline, or `None` when `name` is not a
+/// known builtin.
+///
+/// # Examples
+///
+/// ```
+/// use rsigma_eval::pipeline::builtin::builtin_yaml;
+///
+/// let yaml = builtin_yaml("sysmon").unwrap();
+/// assert!(yaml.contains("name: sysmon"));
+/// assert!(builtin_yaml("nonexistent").is_none());
+/// ```
+pub fn builtin_yaml(name: &str) -> Option<&'static str> {
+    BUILTIN_PIPELINES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, yaml)| *yaml)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +175,28 @@ mod tests {
                 pair[1]
             );
         }
+    }
+
+    #[test]
+    fn builtin_yaml_matches_resolve_builtin() {
+        for name in builtin_names() {
+            let yaml = builtin_yaml(name).unwrap();
+            let parsed = parse_pipeline(yaml).unwrap();
+            let resolved = resolve_builtin(name).unwrap().unwrap();
+            assert_eq!(parsed.name, resolved.name);
+            assert_eq!(parsed.transformations.len(), resolved.transformations.len());
+        }
+    }
+
+    #[test]
+    fn builtin_yaml_unknown_is_none() {
+        assert!(builtin_yaml("nonexistent").is_none());
+        assert!(builtin_yaml("").is_none());
+    }
+
+    #[test]
+    fn builtin_names_match_table_order() {
+        let table_names: Vec<&str> = BUILTIN_PIPELINES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(builtin_names(), table_names.as_slice());
     }
 }
