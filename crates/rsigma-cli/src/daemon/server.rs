@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
+
+use super::DaemonExit;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -312,7 +314,23 @@ impl axum::extract::FromRef<AppState> for super::watchlist_api::WatchlistApi {
     }
 }
 
-#[derive(Clone)]
+/// How the daemon learns to shut down.
+#[allow(dead_code)] // External is wired by `embed::start`.
+pub enum ShutdownSource {
+    /// Install SIGINT/SIGTERM handlers.
+    Signals,
+    /// Wait for the host to signal shutdown.
+    External(tokio::sync::oneshot::Receiver<()>),
+}
+
+/// The running daemon's reload handle and bound API address, sent once it is
+/// ready.
+#[allow(dead_code)] // Read by `embed::start`.
+pub struct DaemonReady {
+    pub reload: tokio::sync::mpsc::Sender<()>,
+    pub api_addr: Option<std::net::SocketAddr>,
+}
+
 pub struct DaemonConfig {
     pub rules_path: PathBuf,
     pub rulesets: Vec<rsigma_runtime::RulesetBinding>,
@@ -337,6 +355,14 @@ pub struct DaemonConfig {
     pub api_addr: super::listen::ListenAddr,
     /// Host validation, connection limits, and timeouts for the API listener.
     pub api_listener: ApiListenerSettings,
+    /// Spawned tasks send a fatal failure here so the host can report it.
+    pub fatal: Option<tokio::sync::mpsc::Sender<DaemonExit>>,
+    /// The receiving end of `fatal`, for `run_daemon` to select on.
+    pub fatal_rx: Option<tokio::sync::mpsc::Receiver<DaemonExit>>,
+    /// How the daemon learns to shut down.
+    pub shutdown: ShutdownSource,
+    /// Sent once the engine has loaded and the API listener is bound.
+    pub ready: Option<tokio::sync::oneshot::Sender<DaemonReady>>,
     pub event_filter: Arc<EventFilter>,
     pub state_db: Option<PathBuf>,
     pub state_save_interval: u64,
@@ -689,7 +715,7 @@ fn enrichment_fields_of(
         .unwrap_or_default()
 }
 
-pub async fn run_daemon(config: DaemonConfig) -> i32 {
+pub async fn run_daemon(mut config: DaemonConfig) -> Result<(), DaemonExit> {
     let batch = config.runs_batch();
     let metrics = Arc::new(Metrics::new());
     let health = HealthState::new();
@@ -727,14 +753,20 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         Arc::new(std::sync::RwLock::new(RiskState::default()));
 
     // Open SQLite state store if configured
-    let state_store = config.state_db.as_ref().map(|path| {
-        let store = SqliteStateStore::open(path).unwrap_or_else(|e| {
-            tracing::error!(error = %e, path = %path.display(), "Failed to open state database");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        });
-        tracing::info!(path = %path.display(), "State database opened");
-        Arc::new(store)
-    });
+    let state_store = match config.state_db.as_ref() {
+        Some(path) => {
+            let store = SqliteStateStore::open(path).map_err(|e| {
+                tracing::error!(error = %e, path = %path.display(), "Failed to open state database");
+                DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to open state database: {e}"),
+                )
+            })?;
+            tracing::info!(path = %path.display(), "State database opened");
+            Some(Arc::new(store))
+        }
+        None => None,
+    };
 
     let mut engine = if config.rulesets.is_empty() {
         RuntimeEngine::new(
@@ -772,7 +804,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             config.schema_config.as_deref(),
             config.on_unknown.as_deref(),
             config.schema_partition_rules,
-        )));
+        )?));
         tracing::info!("Schema routing enabled");
     }
 
@@ -791,7 +823,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 eprintln!("Error in logsource routing options: {e}");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Error in logsource routing options: {e}"),
+                ));
             }
         }
     }
@@ -860,7 +895,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         if let Err(err) = instrumented.prepare_taxii(&declared_sources) {
             tracing::error!(error = %err, "Failed to prepare TAXII sources");
             eprintln!("Error preparing TAXII sources: {err}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            return Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Error preparing TAXII sources: {err}"),
+            ));
         }
         let instrumented = Arc::new(instrumented);
         source_resolver_val = Some(instrumented.clone());
@@ -881,7 +919,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         // Resolve dynamic sources at startup (blocks on required sources)
         if let Err(e) = engine.resolve_dynamic_pipelines().await {
             tracing::error!(error = %e, "Failed to resolve required dynamic sources at startup");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            return Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Failed to resolve required dynamic sources at startup: {e}"),
+            ));
         }
 
         // Resolve external (registry-only) sources at startup
@@ -907,7 +948,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to resolve required external sources at startup");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to resolve required external sources at startup: {e}"),
+                    ));
                 }
             }
         }
@@ -984,12 +1028,15 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     let processor = Arc::new(LogProcessor::new(engine, metrics.clone()));
     processor.set_tenant_allowlist(config.tenancy.metrics_tenant_allowlist.clone());
-    let maintenance_file = config.maintenance.as_deref().map(|path| {
-        crate::maintenance_file::load_maintenance_file(path).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        })
-    });
+    let maintenance_file = match config.maintenance.as_deref() {
+        Some(path) => Some(
+            crate::maintenance_file::load_maintenance_file(path).map_err(|e| {
+                eprintln!("{e}");
+                DaemonExit::new(crate::exit_code::CONFIG_ERROR, e)
+            })?,
+        ),
+        None => None,
+    };
     if let Some(file) = &maintenance_file {
         processor.set_static_maintenance_windows(file.windows.clone());
     }
@@ -1068,7 +1115,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             } else {
                 crate::exit_code::CONFIG_ERROR
             };
-            std::process::exit(code);
+            return Err(DaemonExit::new(code, "cannot load rules"));
         }
     }
 
@@ -1214,30 +1261,36 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // cleanly because no I/O has started yet.
     let initial_source_cache = source_resolver_val.as_ref().map(|r| r.arc_cache());
     #[cfg(feature = "stix-enrich")]
-    let stix_fs_store: Option<std::sync::Arc<rstix::store::FsStore>> = config
+    let stix_fs_store: Option<std::sync::Arc<rstix::store::FsStore>> = match config
         .stix_store_path
         .as_ref()
-        .map(|path| {
-            let parse_options = rstix::model::ParseOptions::default()
-                .allow_custom(config.stix_store_allow_custom);
+    {
+        Some(path) => {
+            let parse_options =
+                rstix::model::ParseOptions::default().allow_custom(config.stix_store_allow_custom);
             match rstix::store::FsStore::open_with_parse_options(path, parse_options) {
-            Ok(store) => {
-                let report = store.load_report();
-                warn_skipped_stix_files(&report);
-                tracing::info!(
-                    path = %path.display(),
-                    versions = report.versions_loaded,
-                    skipped = report.skipped.len(),
-                    "STIX store opened for enrichment"
-                );
-                std::sync::Arc::new(store)
+                Ok(store) => {
+                    let report = store.load_report();
+                    warn_skipped_stix_files(&report);
+                    tracing::info!(
+                        path = %path.display(),
+                        versions = report.versions_loaded,
+                        skipped = report.skipped.len(),
+                        "STIX store opened for enrichment"
+                    );
+                    Some(std::sync::Arc::new(store))
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, path = %path.display(), "Failed to open STIX store");
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to open STIX store: {e}"),
+                    ));
+                }
             }
-            Err(e) => {
-                tracing::error!(error = %e, path = %path.display(), "Failed to open STIX store");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            }
-            }
-        });
+        }
+        None => None,
+    };
     let mut startup_enricher_lookups = std::collections::BTreeMap::new();
     if let Some(path) = config.enrichers_path.as_ref() {
         match super::enrichment::load_enrichers_file(path).and_then(|file| {
@@ -1276,7 +1329,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to build enrichment pipeline");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to build enrichment pipeline: {e}"),
+                ));
             }
         }
     }
@@ -1370,18 +1426,27 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     && let Some(err) = pipeline.capture_incompatibility()
                 {
                     tracing::error!(error = %err, "Capture requires a compatible group_by alert pipeline");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Capture requires a compatible group_by alert pipeline: {err}"),
+                    ));
                 }
                 alert_pipeline_swap.store(Arc::new(Some(Arc::new(pipeline))));
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to build alert pipeline");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to build alert pipeline: {e}"),
+                ));
             }
         }
     } else if config.capture.enabled {
         tracing::error!("Capture requires --alert-pipeline with group.mode: group_by");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            "Capture requires --alert-pipeline with group.mode: group_by",
+        ));
     }
 
     let capture_ring: Option<Arc<std::sync::Mutex<CaptureRing>>> =
@@ -1414,7 +1479,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 Ok(spool) => Some(spool),
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to initialize capture spool");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to initialize capture spool: {e}"),
+                    ));
                 }
             }
         }
@@ -1491,7 +1559,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to build risk layer");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to build risk layer: {e}"),
+                ));
             }
         }
     }
@@ -1747,7 +1818,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         path = %src_path.display(),
                         "Failed to load disposition source"
                     );
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to load disposition source: {e}"),
+                    ));
                 }
             }
         }
@@ -1765,7 +1839,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             .expect("audit enabled without state db");
         let sink = if let Some(ref spec) = config.audit.sink {
             let spec = super::audit::audit_sink_spec(spec);
-            let (sink, _on_full) = build_sink(&spec, config.pretty, SinkRole::Audit, &config).await;
+            let (sink, _on_full) =
+                build_sink(&spec, config.pretty, SinkRole::Audit, &config).await?;
             Some(sink)
         } else {
             None
@@ -1959,12 +2034,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let mut _uds_guard: Option<rsigma_runtime::UnixSocketGuard> = None;
     let (bound, actual_addr) = match &config.api_addr {
         ListenAddr::Tcp(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::error!(addr = %addr, error = %e, "Failed to bind API server");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
-                });
+            let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                tracing::error!(addr = %addr, error = %e, "Failed to bind API server");
+                DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to bind API server at {addr}: {e}"),
+                )
+            })?;
             let actual = listener
                 .local_addr()
                 .map(|a| a.to_string())
@@ -1975,10 +2051,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         ListenAddr::Unix(path) => {
             let (listener, guard) = rsigma_runtime::bind_unix_listener(path)
                 .await
-                .unwrap_or_else(|e| {
+                .map_err(|e| {
                     tracing::error!(path = %path.display(), error = %e, "Failed to bind API server unix socket");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
-                });
+                    DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to bind API server unix socket '{}': {e}", path.display()),
+                    )
+                })?;
             _uds_guard = Some(guard);
             (
                 BoundListener::Unix(listener),
@@ -1998,19 +2077,25 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // before any client can observe the daemon as ready. The same streams
     // are moved into the serve task below, so a signal delivered during the
     // remaining setup is coalesced and still triggers a clean drain.
-    let shutdown_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-            let sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-            Box::pin(shutdown_signal(sigint, sigterm))
-        }
-        #[cfg(not(unix))]
-        {
-            Box::pin(shutdown_signal())
-        }
-    };
+    let shutdown_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        match std::mem::replace(&mut config.shutdown, ShutdownSource::Signals) {
+            ShutdownSource::External(receiver) => Box::pin(async move {
+                let _ = receiver.await;
+            }),
+            ShutdownSource::Signals => {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+                    let sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+                    Box::pin(shutdown_signal(sigint, sigterm))
+                }
+                #[cfg(not(unix))]
+                {
+                    Box::pin(shutdown_signal())
+                }
+            }
+        };
 
     #[cfg(feature = "daemon-otlp")]
     let otlp_routes = {
@@ -2054,6 +2139,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         tracing::info!(addr = %actual_addr, "API server listening (HTTPS)");
     } else {
         tracing::info!(addr = %actual_addr, "API server listening");
+    }
+    if let Some(ready) = config.ready.take() {
+        let _ = ready.send(DaemonReady {
+            reload: reload_tx.clone(),
+            api_addr: actual_addr.parse().ok(),
+        });
     }
 
     // Spawn SIGHUP listener (Unix-only; routes the signal into the
@@ -2674,7 +2765,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             tenant = binding.tenant.as_str(),
                             "Failed to connect tenant-bound NATS source"
                         );
-                        std::process::exit(crate::exit_code::CONFIG_ERROR);
+                        return Err(DaemonExit::new(
+                            crate::exit_code::CONFIG_ERROR,
+                            format!("Failed to connect tenant-bound NATS source: {e}"),
+                        ));
                     }
                 }
             }
@@ -2727,7 +2821,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         url = %rsigma_runtime::egress::display_url(&url),
                         "Failed to connect NATS source"
                     );
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to connect NATS source: {e}"),
+                    ));
                 }
             }
         }
@@ -2758,7 +2855,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, path = path, "Failed to bind unix socket source");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to bind unix socket source: {e}"),
+                    ));
                 }
             }
         }
@@ -2767,14 +2867,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 input = other,
                 "Unsupported input source (supported: stdin, http, nats://, unix://)"
             );
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            return Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!(
+                    "Unsupported input source '{other}' (supported: stdin, http, nats://, unix://)"
+                ),
+            ));
         }
     };
 
     // Build optional DLQ sink from --dlq flag
     let (dlq_tx, mut dlq_rx) = mpsc::channel::<DlqEntry>(buffer_size);
     let dlq_sink = if let Some(ref dlq_spec) = config.dlq {
-        let (sink, _) = build_sink(dlq_spec, false, SinkRole::Dlq, &config).await;
+        let (sink, _) = build_sink(dlq_spec, false, SinkRole::Dlq, &config).await?;
         tracing::info!(dlq = dlq_spec, "Dead-letter queue enabled");
         Some(sink)
     } else {
@@ -3267,7 +3372,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     };
     let mut leaves: Vec<(Sink, OnFull, DeliveryConfig)> = Vec::new();
     for spec in &output_specs {
-        let (sink, on_full) = build_sink(spec, pretty, SinkRole::Findings, &config).await;
+        let (sink, on_full) = build_sink(spec, pretty, SinkRole::Findings, &config).await?;
         for leaf in sink.into_leaves() {
             let leaf = match leaf {
                 #[cfg(feature = "daemon-otlp")]
@@ -3294,7 +3399,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to load webhooks");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to load webhooks: {e}"),
+                ));
             }
         }
     }
@@ -3828,10 +3936,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         },
                         config.api_listener.tls_handshake_timeout,
                     )
-                    .unwrap_or_else(|e| {
+                    .map_err(|e| {
                         tracing::error!(error = %e, "Failed to start the TLS listener");
-                        std::process::exit(crate::exit_code::CONFIG_ERROR);
-                    });
+                        DaemonExit::new(
+                            crate::exit_code::CONFIG_ERROR,
+                            format!("Failed to start the TLS listener: {e}"),
+                        )
+                    })?;
                     tokio::spawn(rsigma_runtime::http_server::serve(
                         tls_listener,
                         unified_app,
@@ -3869,7 +3980,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     };
 
     let mut task_failed = false;
+    let _fatal = config.fatal.take();
+    let mut fatal_rx = config.fatal_rx.take();
     let shutdown_triggered = tokio::select! {
+        exit = async {
+            match fatal_rx.as_mut() {
+                Some(receiver) => receiver.recv().await,
+                None => std::future::pending::<Option<DaemonExit>>().await,
+            }
+        } => {
+            return Err(exit.unwrap_or_else(|| {
+                DaemonExit::new(crate::exit_code::RUNTIME_ERROR, "a daemon task failed")
+            }));
+        }
         _ = &mut serve_handle => true,
         failed = async {
             let engine = batch::task_failed("engine", engine_handle.await);
@@ -3967,9 +4090,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let input_read_error = stdin_status.as_ref().is_some_and(StdinReadStatus::failed);
     if !batch {
         if input_read_error {
-            return crate::exit_code::RUNTIME_ERROR;
+            return Err(DaemonExit::new(
+                crate::exit_code::RUNTIME_ERROR,
+                "the input read failed",
+            ));
         }
-        return crate::exit_code::SUCCESS;
+        return Ok(());
     }
 
     let failures = batch::BatchFailures {
@@ -3989,7 +4115,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             "Batch run did not complete cleanly"
         );
     }
-    failures.exit_code()
+    let code = failures.exit_code();
+    if code == crate::exit_code::SUCCESS {
+        Ok(())
+    } else {
+        Err(DaemonExit::new(code, "batch run did not complete cleanly"))
+    }
 }
 
 /// The live state the periodic and shutdown savers persist.
@@ -4219,8 +4350,12 @@ struct ResolvedSinkFormat {
 /// which carry no incidents. Unlike the `on_full` warn-and-default path, an
 /// unusable parameter is a startup config error, so a daemon never silently
 /// emits a format the operator did not ask for.
-fn resolve_sink_format(params: &[(&str, &str)], base: &str, role: SinkRole) -> ResolvedSinkFormat {
-    let format = format_from_params(params, base, role);
+fn resolve_sink_format(
+    params: &[(&str, &str)],
+    base: &str,
+    role: SinkRole,
+) -> Result<ResolvedSinkFormat, DaemonExit> {
+    let format = format_from_params(params, base, role)?;
     if base.starts_with("otlp")
         && params
             .iter()
@@ -4230,10 +4365,13 @@ fn resolve_sink_format(params: &[(&str, &str)], base: &str, role: SinkRole) -> R
             spec = base,
             "ocsf_incident_class= and ocsf_assignee_group= are not supported on OTLP sinks"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            "ocsf_incident_class= and ocsf_assignee_group= are not supported on OTLP sinks",
+        ));
     }
-    let ocsf = ocsf_options_from_params(params, base, role, format);
-    ResolvedSinkFormat { format, ocsf }
+    let ocsf = ocsf_options_from_params(params, base, role, format)?;
+    Ok(ResolvedSinkFormat { format, ocsf })
 }
 
 fn ocsf_options_from_params(
@@ -4241,14 +4379,14 @@ fn ocsf_options_from_params(
     base: &str,
     role: SinkRole,
     format: SinkFormat,
-) -> rsigma_runtime::ocsf::OcsfOptions {
+) -> Result<rsigma_runtime::ocsf::OcsfOptions, DaemonExit> {
     use rsigma_runtime::ocsf::{OcsfIncidentClass, OcsfOptions, OcsfVersion};
-    let version: Option<OcsfVersion> = ocsf_param(params, "ocsf_version", base, role, format);
+    let version: Option<OcsfVersion> = ocsf_param(params, "ocsf_version", base, role, format)?;
     let incident_class: Option<OcsfIncidentClass> =
-        ocsf_param(params, "ocsf_incident_class", base, role, format);
+        ocsf_param(params, "ocsf_incident_class", base, role, format)?;
     let version = version.unwrap_or_default();
     let class = incident_class.unwrap_or_default();
-    let group = ocsf_raw_param(params, "ocsf_assignee_group", base, role, format);
+    let group = ocsf_raw_param(params, "ocsf_assignee_group", base, role, format)?;
     match class {
         OcsfIncidentClass::IncidentFinding => {
             let Some(group) = group else {
@@ -4256,13 +4394,19 @@ fn ocsf_options_from_params(
                     spec = base,
                     "ocsf_incident_class=2005 requires ocsf_assignee_group=<name>"
                 );
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    "ocsf_incident_class=2005 requires ocsf_assignee_group=<name>",
+                ));
             };
             match OcsfOptions::new(version).with_incident_finding(group) {
-                Ok(opts) => opts,
+                Ok(opts) => Ok(opts),
                 Err(_) => {
                     tracing::error!(spec = base, "ocsf_assignee_group= must not be empty");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        "ocsf_assignee_group= must not be empty",
+                    ))
                 }
             }
         }
@@ -4272,13 +4416,19 @@ fn ocsf_options_from_params(
                     spec = base,
                     "ocsf_assignee_group= is only valid with ocsf_incident_class=2005"
                 );
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    "ocsf_assignee_group= is only valid with ocsf_incident_class=2005",
+                ));
             }
-            OcsfOptions::new(version)
+            Ok(OcsfOptions::new(version))
         }
         _ => {
             tracing::error!(spec = base, "unsupported OCSF incident class");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                "unsupported OCSF incident class",
+            ))
         }
     }
 }
@@ -4290,15 +4440,20 @@ fn ocsf_raw_param<'a>(
     base: &str,
     role: SinkRole,
     format: SinkFormat,
-) -> Option<&'a str> {
+) -> Result<Option<&'a str>, DaemonExit> {
     let mut values = params
         .iter()
         .filter(|(k, _)| *k == key)
         .map(|(_, value)| *value);
-    let value = values.next()?;
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
     if values.next().is_some() {
         tracing::error!(spec = base, "{key}= may be specified only once");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= may be specified only once"),
+        ));
     }
     if format != SinkFormat::Ocsf {
         tracing::error!(
@@ -4306,9 +4461,12 @@ fn ocsf_raw_param<'a>(
             channel = role.label(),
             "{key}= is only valid with format=ocsf"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= is only valid with format=ocsf"),
+        ));
     }
-    Some(value)
+    Ok(Some(value))
 }
 
 /// Parse one optional OCSF sink parameter, exiting when it repeats, appears
@@ -4319,15 +4477,20 @@ fn ocsf_param<T: std::str::FromStr<Err = String>>(
     base: &str,
     role: SinkRole,
     format: SinkFormat,
-) -> Option<T> {
+) -> Result<Option<T>, DaemonExit> {
     let mut values = params
         .iter()
         .filter(|(k, _)| *k == key)
         .map(|(_, value)| *value);
-    let value = values.next()?;
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
     if values.next().is_some() {
         tracing::error!(spec = base, "{key}= may be specified only once");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= may be specified only once"),
+        ));
     }
     if format != SinkFormat::Ocsf {
         tracing::error!(
@@ -4335,25 +4498,38 @@ fn ocsf_param<T: std::str::FromStr<Err = String>>(
             channel = role.label(),
             "{key}= is only valid with format=ocsf"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= is only valid with format=ocsf"),
+        ));
     }
-    Some(value.parse().unwrap_or_else(|e: String| {
+    value.parse().map(Some).map_err(|e: String| {
         tracing::error!(spec = base, value, error = %e, "Invalid {key}");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
-    }))
+        DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("Invalid {key}: {e}"),
+        )
+    })
 }
 
-fn format_from_params(params: &[(&str, &str)], base: &str, role: SinkRole) -> SinkFormat {
+fn format_from_params(
+    params: &[(&str, &str)],
+    base: &str,
+    role: SinkRole,
+) -> Result<SinkFormat, DaemonExit> {
     let mut formats = params
         .iter()
         .filter(|(key, _)| *key == "format")
         .map(|(_, value)| *value);
     let Some(value) = formats.next() else {
-        return SinkFormat::default();
+        return Ok(SinkFormat::default());
     };
     if formats.next().is_some() {
         tracing::error!(spec = base, "format= may be specified only once");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            "format= may be specified only once",
+        ));
     }
 
     if role != SinkRole::Findings {
@@ -4362,18 +4538,24 @@ fn format_from_params(params: &[(&str, &str)], base: &str, role: SinkRole) -> Si
             channel = role.label(),
             "format= is only supported on findings sinks"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            "format= is only supported on findings sinks",
+        ));
     }
 
     match value {
-        "ndjson" => SinkFormat::Ndjson,
-        "ocsf" => SinkFormat::Ocsf,
+        "ndjson" => Ok(SinkFormat::Ndjson),
+        "ocsf" => Ok(SinkFormat::Ocsf),
         other => {
             tracing::error!(
                 value = other,
                 "Unknown sink format (supported: ndjson, ocsf)"
             );
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Unknown sink format '{other}' (supported: ndjson, ocsf)"),
+            ))
         }
     }
 }
@@ -4399,24 +4581,32 @@ fn on_full_from_params(params: &[(&str, &str)]) -> OnFull {
 /// `client_key`, and `tls_domain` query parameters on an `otlps`/`otlphttps`
 /// sink URL. A read failure is a fatal config error.
 #[cfg(feature = "daemon-otlp")]
-fn build_otlp_tls(params: &[(&str, &str)]) -> rsigma_runtime::OtlpClientTls {
-    let read_pem = |key: &str| -> Option<Vec<u8>> {
-        params.iter().find(|(k, _)| *k == key).map(|(_, path)| {
-            std::fs::read(path).unwrap_or_else(|e| {
-                tracing::error!(key, path, error = %e, "Failed to read OTLP TLS material");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            })
+fn build_otlp_tls(params: &[(&str, &str)]) -> Result<rsigma_runtime::OtlpClientTls, DaemonExit> {
+    let read_pem = |key: &str| -> Result<Option<Vec<u8>>, DaemonExit> {
+        let Some(path) = params
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, path)| *path)
+        else {
+            return Ok(None);
+        };
+        std::fs::read(path).map(Some).map_err(|e| {
+            tracing::error!(key, path, error = %e, "Failed to read OTLP TLS material");
+            DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Failed to read OTLP TLS material '{path}': {e}"),
+            )
         })
     };
-    rsigma_runtime::OtlpClientTls {
-        ca_pem: read_pem("ca"),
-        client_cert_pem: read_pem("client_cert"),
-        client_key_pem: read_pem("client_key"),
+    Ok(rsigma_runtime::OtlpClientTls {
+        ca_pem: read_pem("ca")?,
+        client_cert_pem: read_pem("client_cert")?,
+        client_key_pem: read_pem("client_key")?,
         domain: params
             .iter()
             .find(|(k, _)| *k == "tls_domain")
             .map(|(_, v)| v.to_string()),
-    }
+    })
 }
 
 /// Parse the per-attempt export deadline from a `timeout` query parameter on
@@ -4446,20 +4636,29 @@ fn otlp_timeout_from_params(
 
 /// Build a single Sink from an output spec string, plus its full-queue policy.
 /// Parse the `tenant=` query parameter on a sink spec.
-fn tenant_filter_from_params(params: &[(&str, &str)]) -> Option<TenantId> {
-    let value = params
+fn tenant_filter_from_params(params: &[(&str, &str)]) -> Result<Option<TenantId>, DaemonExit> {
+    let Some(value) = params
         .iter()
         .find(|(key, _)| *key == "tenant")
-        .map(|(_, value)| *value)?;
+        .map(|(_, value)| *value)
+    else {
+        return Ok(None);
+    };
     if value.is_empty() {
         eprintln!("error: sink 'tenant=' needs a tenant id");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            "sink 'tenant=' needs a tenant id",
+        ));
     }
     match TenantId::new(value) {
-        Ok(tenant) => Some(tenant),
+        Ok(tenant) => Ok(Some(tenant)),
         Err(error) => {
             eprintln!("error: sink tenant=: {error}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!("sink tenant=: {error}"),
+            ))
         }
     }
 }
@@ -4495,31 +4694,39 @@ fn check_tenant_routing(base: &str, params: &[(&str, &str)], role: SinkRole) -> 
 }
 
 /// Split a file path around a whole-component `{tenant}` token.
-fn tenant_file_template(path: &str) -> Option<(String, String)> {
-    let start = path.find("{tenant}")?;
+fn tenant_file_template(path: &str) -> Result<Option<(String, String)>, DaemonExit> {
+    let Some(start) = path.find("{tenant}") else {
+        return Ok(None);
+    };
     let end = start + "{tenant}".len();
     let before_ok = start == 0 || path.as_bytes().get(start - 1) == Some(&b'/');
     let after_ok = end == path.len() || path.as_bytes().get(end) == Some(&b'/');
     if !before_ok || !after_ok {
         eprintln!("error: file sink path '{path}' must use '{{tenant}}' as a whole path component");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("file sink path '{path}' must use '{{tenant}}' as a whole path component"),
+        ));
     }
-    Some((path[..start].to_string(), path[end..].to_string()))
+    Ok(Some((path[..start].to_string(), path[end..].to_string())))
 }
 
 /// Parse `?max_open=` for a per-tenant file sink (default 64).
-fn max_open_from_params(params: &[(&str, &str)]) -> usize {
+fn max_open_from_params(params: &[(&str, &str)]) -> Result<usize, DaemonExit> {
     match params
         .iter()
         .find(|(key, _)| *key == "max_open")
         .map(|(_, value)| *value)
     {
-        None => 64,
+        None => Ok(64),
         Some(value) => match value.parse::<usize>() {
-            Ok(n) if n > 0 => n,
+            Ok(n) if n > 0 => Ok(n),
             _ => {
                 eprintln!("error: sink 'max_open=' must be a positive integer");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    "sink 'max_open=' must be a positive integer",
+                ))
             }
         },
     }
@@ -4530,20 +4737,20 @@ async fn build_sink(
     pretty: bool,
     role: SinkRole,
     #[cfg_attr(not(feature = "daemon-nats"), allow(unused))] config: &DaemonConfig,
-) -> (Sink, OnFull) {
+) -> Result<(Sink, OnFull), DaemonExit> {
     let (base, params) = split_query(spec);
     if let Err(message) = check_tenant_routing(base, &params, role) {
         eprintln!("error: {message}");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(crate::exit_code::CONFIG_ERROR, message));
     }
     let on_full = on_full_from_params(&params);
-    let resolved = resolve_sink_format(&params, base, role);
+    let resolved = resolve_sink_format(&params, base, role)?;
     let format = resolved.format;
     let ocsf = resolved.ocsf;
-    let tenant_filter = tenant_filter_from_params(&params);
+    let tenant_filter = tenant_filter_from_params(&params)?;
 
     if base == "stdout" || base == "stdout://" {
-        return (
+        return Ok((
             Sink::Stdout(
                 StdoutSink::new(pretty)
                     .with_format(format)
@@ -4551,16 +4758,16 @@ async fn build_sink(
                     .with_tenant_filter(tenant_filter),
             ),
             on_full,
-        );
+        ));
     }
 
     if let Some(path) = base.strip_prefix("file://") {
-        if let Some((before, after)) = tenant_file_template(path) {
-            let max_open = max_open_from_params(&params);
+        if let Some((before, after)) = tenant_file_template(path)? {
+            let max_open = max_open_from_params(&params)?;
             return match FileSink::open_template(before, after, max_open) {
                 Ok(file_sink) => {
                     tracing::info!(path = %path, max_open, "Per-tenant file sink opened");
-                    (
+                    Ok((
                         Sink::File(
                             file_sink
                                 .with_format(format)
@@ -4568,11 +4775,14 @@ async fn build_sink(
                                 .with_tenant_filter(tenant_filter),
                         ),
                         on_full,
-                    )
+                    ))
                 }
                 Err(e) => {
                     tracing::error!(path, error = %e, "Failed to build per-tenant file sink");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to build per-tenant file sink: {e}"),
+                    ))
                 }
             };
         }
@@ -4580,7 +4790,7 @@ async fn build_sink(
         return match FileSink::open(path) {
             Ok(file_sink) => {
                 tracing::info!(path = %path.display(), "File sink opened");
-                (
+                Ok((
                     Sink::File(
                         file_sink
                             .with_format(format)
@@ -4588,11 +4798,14 @@ async fn build_sink(
                             .with_tenant_filter(tenant_filter),
                     ),
                     on_full,
-                )
+                ))
             }
             Err(e) => {
                 tracing::error!(path = %path.display(), error = %e, "Failed to open file sink");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to open file sink: {e}"),
+                ))
             }
         };
     }
@@ -4609,7 +4822,7 @@ async fn build_sink(
                     subject = subject,
                     "NATS sink started"
                 );
-                (
+                Ok((
                     Sink::Nats(Box::new(
                         nats_sink
                             .with_format(format)
@@ -4617,7 +4830,7 @@ async fn build_sink(
                             .with_tenant_filter(tenant_filter),
                     )),
                     on_full,
-                )
+                ))
             }
             Err(e) => {
                 tracing::error!(
@@ -4625,7 +4838,10 @@ async fn build_sink(
                     url = %rsigma_runtime::egress::display_url(&url),
                     "Failed to connect NATS sink"
                 );
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to connect NATS sink: {e}"),
+                ))
             }
         };
     }
@@ -4655,11 +4871,15 @@ async fn build_sink(
             let gzip = params
                 .iter()
                 .any(|(k, v)| *k == "compression" && *v == "gzip");
-            let tls = tls_enabled.then(|| build_otlp_tls(&params));
-            let timeout = otlp_timeout_from_params(&params).unwrap_or_else(|e| {
+            let tls = if tls_enabled {
+                Some(build_otlp_tls(&params)?)
+            } else {
+                None
+            };
+            let timeout = otlp_timeout_from_params(&params).map_err(|e| {
                 tracing::error!(spec = base, error = %e, "Invalid OTLP sink timeout");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            });
+                DaemonExit::new(crate::exit_code::CONFIG_ERROR, e)
+            })?;
             return match rsigma_runtime::OtlpSink::new(protocol, endpoint, gzip, tls) {
                 Ok(sink) => {
                     let sink = sink
@@ -4679,11 +4899,14 @@ async fn build_sink(
                         format = format.as_str(),
                         "OTLP sink started"
                     );
-                    (Sink::Otlp(Box::new(sink)), on_full)
+                    Ok((Sink::Otlp(Box::new(sink)), on_full))
                 }
                 Err(e) => {
                     tracing::error!(endpoint, error = %e, "Failed to build OTLP sink");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    Err(DaemonExit::new(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to build OTLP sink: {e}"),
+                    ))
                 }
             };
         }
@@ -4694,7 +4917,7 @@ async fn build_sink(
         return match rsigma_runtime::UnixSocketSink::connect(std::path::Path::new(path)).await {
             Ok(unix_sink) => {
                 tracing::info!(path, "Unix socket sink started");
-                (
+                Ok((
                     Sink::Unix(Box::new(
                         unix_sink
                             .with_format(format)
@@ -4702,11 +4925,14 @@ async fn build_sink(
                             .with_tenant_filter(tenant_filter),
                     )),
                     on_full,
-                )
+                ))
             }
             Err(e) => {
                 tracing::error!(path, error = %e, "Failed to connect unix socket sink");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to connect unix socket sink: {e}"),
+                ))
             }
         };
     }
@@ -4715,7 +4941,12 @@ async fn build_sink(
         output = base,
         "Unsupported output sink (supported: stdout, file://<path>, nats://, otlp://, otlphttp://, unix://)"
     );
-    std::process::exit(crate::exit_code::CONFIG_ERROR);
+    Err(DaemonExit::new(
+        crate::exit_code::CONFIG_ERROR,
+        format!(
+            "Unsupported output sink '{base}' (supported: stdout, file://<path>, nats://, otlp://, otlphttp://, unix://)"
+        ),
+    ))
 }
 
 /// The connection the source control subject listens on: the server of a
@@ -6271,17 +6502,22 @@ impl FieldsQuery {
 }
 
 /// Parse the `--on-unknown` policy string, exiting on an invalid value.
-fn parse_on_unknown_policy(s: &str) -> OnUnknown {
+fn parse_on_unknown_policy(s: &str) -> Result<OnUnknown, DaemonExit> {
     match s.to_ascii_lowercase().as_str() {
-        "warn" => OnUnknown::Warn,
-        "drop" => OnUnknown::Drop,
-        "passthrough" => OnUnknown::Passthrough,
-        "error" => OnUnknown::Error,
+        "warn" => Ok(OnUnknown::Warn),
+        "drop" => Ok(OnUnknown::Drop),
+        "passthrough" => Ok(OnUnknown::Passthrough),
+        "error" => Ok(OnUnknown::Error),
         other => {
             eprintln!(
                 "Invalid --on-unknown policy '{other}' (expected warn, drop, passthrough, or error)"
             );
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!(
+                    "Invalid --on-unknown policy '{other}' (expected warn, drop, passthrough, or error)"
+                ),
+            ))
         }
     }
 }
@@ -6302,13 +6538,16 @@ fn build_routing_spec(
     schema_config: Option<&Path>,
     on_unknown_override: Option<&str>,
     partition_rules: bool,
-) -> RoutingSpec {
+) -> Result<RoutingSpec, DaemonExit> {
     let (signatures, routing) = match schema_config {
         Some(path) => match load_schema_config(path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("Error loading schema config: {e}");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Error loading schema config: {e}"),
+                ));
             }
         },
         None => (Vec::new(), None),
@@ -6322,7 +6561,7 @@ fn build_routing_spec(
 
     let mut routing = routing.unwrap_or_default();
     if let Some(policy) = on_unknown_override {
-        routing.on_unknown = parse_on_unknown_policy(policy);
+        routing.on_unknown = parse_on_unknown_policy(policy)?;
     }
     if routing.bindings.is_empty() {
         tracing::warn!(
@@ -6340,12 +6579,12 @@ fn build_routing_spec(
         })
         .collect();
 
-    RoutingSpec {
+    Ok(RoutingSpec {
         classifier,
         plan,
         pipeline_sets,
         partition_rules,
-    }
+    })
 }
 
 fn observation_disabled_response() -> Response {

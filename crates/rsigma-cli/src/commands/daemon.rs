@@ -12,6 +12,7 @@ use clap::{ArgMatches, Args};
 
 use crate::config;
 use crate::daemon;
+use crate::daemon::daemon_fail;
 use crate::exit_code;
 use rsigma_eval::{SchemaClassifier, load_schema_config, resolve_builtin_pipeline};
 use rsigma_runtime::{PipelineRef, RulesetBinding};
@@ -889,18 +890,45 @@ impl NatsConnectArgs {
 }
 
 /// Entry point for `rsigma engine daemon` (and the deprecated `rsigma daemon`).
-pub(crate) fn cmd_daemon(
+pub(crate) fn cmd_daemon(args: DaemonArgs, matches: &ArgMatches, ctx: crate::output::OutputCtx) {
+    daemon::install_exit_panic_hook();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_daemon_blocking(args, matches, ctx)
+    }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(exit)) => {
+            if !exit.message.is_empty() {
+                eprintln!("{}", exit.message);
+            }
+            process::exit(exit.code);
+        }
+        Err(payload) => {
+            if let Some(exit) = payload.downcast_ref::<daemon::DaemonExit>() {
+                if !exit.message.is_empty() {
+                    eprintln!("{}", exit.message);
+                }
+                process::exit(exit.code);
+            }
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+/// Build the daemon configuration and run it, returning a failure instead of
+/// exiting the process.
+pub(crate) fn run_daemon_blocking(
     mut args: DaemonArgs,
     matches: &ArgMatches,
     ctx: crate::output::OutputCtx,
-) {
+) -> Result<(), daemon::DaemonExit> {
     if ctx.explicit_format {
         ctx.warn_unsupported("engine daemon", "configured sink wire format");
     }
     let base = config::load_and_merge(args.config.as_deref());
     if args.dry_run {
         config::print_dry_run("daemon", &base);
-        return;
+        return Ok(());
     }
     config::refuse_skipped_operator_config(
         args.config.as_deref(),
@@ -925,7 +953,7 @@ pub(crate) fn cmd_daemon(
             Ok(values) => values,
             Err(message) => {
                 eprintln!("error: {message}");
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             }
         };
     let project_layer_loaded = config::load_layered(args.config.as_deref())
@@ -962,7 +990,7 @@ pub(crate) fn cmd_daemon(
         api_token_env_used,
     ) {
         eprintln!("error: {message}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
 
     let DaemonArgs {
@@ -1105,7 +1133,7 @@ pub(crate) fn cmd_daemon(
     let rules_path = if rulesets.is_empty() {
         rules_opt.unwrap_or_else(|| {
             eprintln!("error: no rules path; set --rules, --ruleset, daemon.rules, or daemon.rulesets in the config file");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         })
     } else {
         rules_opt.unwrap_or_default()
@@ -1118,7 +1146,7 @@ pub(crate) fn cmd_daemon(
         let t = time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|e| {
                 eprintln!("Invalid --replay-from-time '{ts}': {e}");
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             });
         rsigma_runtime::ReplayPolicy::FromTime(t)
     } else if replay_from_latest {
@@ -1135,7 +1163,7 @@ pub(crate) fn cmd_daemon(
             &mut nats_tenants,
         ) {
             eprintln!("error: {message}");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
         nats_tenants
     };
@@ -1145,7 +1173,7 @@ pub(crate) fn cmd_daemon(
         "stream" => daemon::server::StdinMode::Stream,
         other => {
             eprintln!("Invalid daemon.input.stdin_mode '{other}': expected batch or stream");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
     };
 
@@ -1170,12 +1198,12 @@ pub(crate) fn cmd_daemon(
 
     if let Err(e) = check_queue_sizes(buffer_size, batch_size, batch_max) {
         eprintln!("{e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     #[cfg(feature = "daemon-otlp")]
     if otlp_max_records == 0 {
         eprintln!("Invalid daemon.input.otlp_max_records 0: must be at least 1");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     let threads = daemon::server::ThreadSizing {
         worker_threads,
@@ -1184,7 +1212,7 @@ pub(crate) fn cmd_daemon(
     };
     if let Err(e) = check_thread_sizing(&threads) {
         eprintln!("{e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     // A batch cannot contain more events than the source queue can hold.
     let batch_size = effective_batch_size(batch_size, buffer_size);
@@ -1299,7 +1327,7 @@ pub(crate) fn cmd_daemon(
         allow_unauthenticated,
         #[cfg(feature = "daemon-tls")]
         tls_args,
-    );
+    )
 }
 
 /// Resolve the effective API audit-trail settings from the merged config.
@@ -1323,7 +1351,7 @@ fn resolve_audit_settings(
     let explicitly_enabled = partial.and_then(|a| a.enabled).unwrap_or(false);
     if explicitly_enabled && !has_state_db {
         eprintln!("daemon.api.audit requires --state-db (or daemon.state.db in the config file)");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
 
     let enabled = has_state_db && partial.and_then(|a| a.enabled).unwrap_or(true);
@@ -1335,7 +1363,7 @@ fn resolve_audit_settings(
         .unwrap_or_else(|| DEFAULT_MAX_AGE.to_string());
     let max_age = humantime::parse_duration(&max_age_str).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.api.audit.max_age '{max_age_str}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     let max_body_bytes = partial
         .and_then(|a| a.max_body_bytes)
@@ -1350,11 +1378,11 @@ fn resolve_audit_settings(
         .unwrap_or_else(|| DEFAULT_RATE_LIMIT_PER.to_string());
     let per = humantime::parse_duration(&per_str).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.api.audit.rate_limit.per '{per_str}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     if requests > 0 && per.is_zero() {
         eprintln!("daemon.api.audit.rate_limit.per must be greater than zero");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     let rate_limit = (requests > 0).then_some(AuditRateLimit { requests, per });
 
@@ -1389,7 +1417,7 @@ fn resolve_auth_settings(
             "--api-token-env cannot be combined with a daemon.api.auth config block; \
              configure tokens in one place"
         );
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
 
     let (roles, tokens, anonymous) = if let Some(var) = api_token_env {
@@ -1417,11 +1445,11 @@ fn resolve_auth_settings(
             .map(|t| {
                 let name = t.name.unwrap_or_else(|| {
                     eprintln!("daemon.api.auth: token missing 'name'");
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 });
                 let token_env = t.token_env.unwrap_or_else(|| {
                     eprintln!("daemon.api.auth: token '{name}' missing 'token_env'");
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 });
                 let tenant = t
                     .tenant
@@ -1432,7 +1460,7 @@ fn resolve_auth_settings(
                     Ok(tenant) => tenant,
                     Err(error) => {
                         eprintln!("daemon.api.auth: token '{name}': {error}");
-                        process::exit(exit_code::CONFIG_ERROR);
+                        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                     }
                 };
                 TokenSpec {
@@ -1451,7 +1479,7 @@ fn resolve_auth_settings(
                 "daemon.api.auth declares no tokens and no anonymous_permissions; every \
                  endpoint except /healthz and /readyz would be unreachable"
             );
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
         (roles, tokens, anonymous)
     };
@@ -1460,7 +1488,7 @@ fn resolve_auth_settings(
         Ok(auth) => Some(auth),
         Err(e) => {
             eprintln!("daemon.api.auth: {e}");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
     }
 }
@@ -1513,7 +1541,7 @@ fn resolve_tap_settings(
         .unwrap_or_else(|| config::defaults::TAP_MAX_DURATION.to_string());
     let max_duration = humantime::parse_duration(&max_duration_str).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.tap.max_duration '{max_duration_str}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     daemon::server::TapSettings {
         enabled,
@@ -1546,14 +1574,14 @@ fn resolve_disposition_settings(
         .unwrap_or_else(|| config::defaults::DISPOSITIONS_WINDOW.to_string());
     let window = humantime::parse_duration(&window_str).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.dispositions.window '{window_str}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     let numerator_str = d
         .and_then(|d| d.numerator.clone())
         .unwrap_or_else(|| config::defaults::DISPOSITIONS_NUMERATOR.to_string());
     let numerator = rsigma_runtime::Numerator::parse(&numerator_str).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.dispositions.numerator: {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     let min_sample = d
         .and_then(|d| d.min_sample)
@@ -1563,7 +1591,7 @@ fn resolve_disposition_settings(
         .unwrap_or(config::defaults::DISPOSITIONS_MAX_RULES);
     if max_rules == 0 {
         eprintln!("daemon.dispositions.max_rules must be greater than zero");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     let max_rules_total = d
         .and_then(|d| d.max_rules_total)
@@ -1572,7 +1600,7 @@ fn resolve_disposition_settings(
         eprintln!(
             "daemon.dispositions.max_rules_total ({max_rules_total}) must be at least daemon.dispositions.max_rules ({max_rules})"
         );
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
 
     daemon::server::DispositionSettings {
@@ -1600,7 +1628,7 @@ fn resolve_watchlist_archive_max_age(base: &config::RsigmaConfigPartial) -> std:
         .unwrap_or_else(|| config::defaults::WATCHLIST_ARCHIVE_MAX_AGE.to_string());
     humantime::parse_duration(&configured).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.state.watchlist_archive_max_age '{configured}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     })
 }
 
@@ -1622,7 +1650,7 @@ fn resolve_capture_settings(
         .unwrap_or_else(|| config::defaults::CAPTURE_TTL.to_string());
     let ttl = humantime::parse_duration(&ttl_str).unwrap_or_else(|e| {
         eprintln!("Invalid daemon.capture.ttl '{ttl_str}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     let ring = rsigma_runtime::CaptureConfig {
         max_captured_incidents: c
@@ -1644,7 +1672,7 @@ fn resolve_capture_settings(
     };
     if let Err(e) = ring.validate() {
         eprintln!("{e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     let max_spool_bytes = c
         .and_then(|c| c.max_spool_bytes)
@@ -1654,17 +1682,17 @@ fn resolve_capture_settings(
         .unwrap_or(config::defaults::CAPTURE_SPOOL_QUEUE_CAPACITY);
     if enabled && spool_dir.is_none() {
         eprintln!("daemon.capture.enabled requires daemon.capture.spool_dir");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     if enabled && !dispositions_enabled {
         eprintln!("daemon.capture.enabled requires daemon.dispositions.enabled");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     if max_spool_bytes == 0 || spool_queue_capacity == 0 {
         eprintln!(
             "daemon.capture.max_spool_bytes and spool_queue_capacity must be greater than zero"
         );
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     daemon::server::CaptureSettings {
         enabled,
@@ -1706,7 +1734,7 @@ fn apply_daemon_config(
         .is_some_and(|entries| !entries.is_empty());
     if !cli_rules && !cli_rulesets && daemon.rules.is_some() && config_list {
         eprintln!("error: set either daemon.rules or daemon.rulesets, not both");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     if !cli_rules
         && !cli_rulesets
@@ -2105,7 +2133,7 @@ fn apply_daemon_config(
         {
             if v == 0 {
                 eprintln!("runtime_placeholder_budget must be at least 1");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                daemon_fail(crate::exit_code::CONFIG_ERROR, "daemon configuration error");
             }
             args.runtime_placeholder_budget = v;
         }
@@ -2224,7 +2252,7 @@ fn config_ruleset_tenants(
                 Ok(tenant) => parsed.push(tenant),
                 Err(error) => {
                     eprintln!("error: ruleset '{name}': {error}");
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
             }
         }
@@ -2280,7 +2308,7 @@ fn build_ruleset_bindings(
                         "error: ruleset '{name}' has unknown keys: {}",
                         unknown.keys().cloned().collect::<Vec<_>>().join(", ")
                     );
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
                 let when = when.unwrap_or(crate::config::WhenPartial {
                     schemas: Vec::new(),
@@ -2291,7 +2319,7 @@ fn build_ruleset_bindings(
                         "error: ruleset '{name}' has unknown `when` keys: {}",
                         when.unknown.keys().cloned().collect::<Vec<_>>().join(", ")
                     );
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
                 let tenants = tenants.unwrap_or_default();
                 let mut parsed = Vec::with_capacity(tenants.len());
@@ -2300,7 +2328,7 @@ fn build_ruleset_bindings(
                         Ok(tenant) => parsed.push(tenant),
                         Err(error) => {
                             eprintln!("error: ruleset '{name}': {error}");
-                            process::exit(exit_code::CONFIG_ERROR);
+                            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                         }
                     }
                 }
@@ -2309,14 +2337,14 @@ fn build_ruleset_bindings(
         };
         if !seen.insert(name.clone()) {
             eprintln!("error: duplicate ruleset name '{name}'");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
         let Some(spec) = specs.get(&name) else {
             eprintln!(
                 "error: unknown ruleset '{name}'; defined rulesets: {}",
                 specs.keys().cloned().collect::<Vec<_>>().join(", ")
             );
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         };
         any_when |= !when_schemas.is_empty();
 
@@ -2335,7 +2363,7 @@ fn build_ruleset_bindings(
                     Ok(pipeline) => pipelines.push(PipelineRef::Builtin(pipeline)),
                     Err(error) => {
                         eprintln!("error: builtin pipeline '{name}': {error}");
-                        process::exit(exit_code::CONFIG_ERROR);
+                        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                     }
                 }
             } else {
@@ -2348,13 +2376,13 @@ fn build_ruleset_bindings(
                 // allowed
             } else {
                 eprintln!("error: ruleset '{name}' cannot use `when` with --schema-routing");
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             }
             if !spec.pipelines.is_empty() {
                 eprintln!(
                     "error: ruleset '{name}' has pipelines, which conflict with --schema-routing"
                 );
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             }
         }
 
@@ -2369,7 +2397,7 @@ fn build_ruleset_bindings(
 
     if schema_routing && bindings.len() != 1 {
         eprintln!("error: --schema-routing supports exactly one --ruleset");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
 
     let classifier = if any_when {
@@ -2378,7 +2406,7 @@ fn build_ruleset_bindings(
                 Ok(value) => value,
                 Err(error) => {
                     eprintln!("Error loading schema config: {error}");
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
             },
             None => (Vec::new(), None),
@@ -2489,7 +2517,7 @@ fn run_daemon(
     allow_plaintext: bool,
     allow_unauthenticated: bool,
     #[cfg(feature = "daemon-tls")] tls_args: TlsCliArgs,
-) {
+) -> Result<(), daemon::DaemonExit> {
     use rsigma_eval::resolve_builtin_pipeline;
 
     // Install the process-wide HTTP egress policy *before* any source
@@ -2504,7 +2532,7 @@ fn run_daemon(
         "permissive" => rsigma_runtime::EgressPolicy::permissive(),
         other => {
             eprintln!("Invalid --egress-policy '{other}'; expected default | strict | permissive");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
     };
     let _ = rsigma_runtime::set_default_egress_policy(egress);
@@ -2513,7 +2541,7 @@ fn run_daemon(
             Ok(policy) => policy,
             Err(error) => {
                 eprintln!("{error}");
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             }
         };
 
@@ -2580,7 +2608,7 @@ fn run_daemon(
 
     let addr = daemon::listen::ListenAddr::parse(&api_addr).unwrap_or_else(|e| {
         eprintln!("Invalid API address '{api_addr}': {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
 
     #[cfg(feature = "daemon-tls")]
@@ -2618,7 +2646,7 @@ fn run_daemon(
     )
     .unwrap_or_else(|e| {
         eprintln!("{e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
 
     #[cfg(feature = "daemon-nats")]
@@ -2636,7 +2664,7 @@ fn run_daemon(
     )
     .unwrap_or_else(|e| {
         eprintln!("Error loading external sources: {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
 
     // Source declarations come exclusively from external `--source` files;
@@ -2646,7 +2674,7 @@ fn run_daemon(
         rsigma_runtime::sources::registry::DaemonSourceRegistry::from_external(external_sources)
             .unwrap_or_else(|e| {
                 eprintln!("Source ID collision: {e}");
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             });
 
     // `value_parser` (and the config schema) restrict this to off/summary/full.
@@ -2673,11 +2701,11 @@ fn run_daemon(
                     eprintln!(
                         "Invalid --stall-after duration '{value}': must be greater than zero"
                     );
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
                 Err(e) => {
                     eprintln!("Invalid --stall-after duration '{value}': {e}");
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
             }
         }),
@@ -2751,6 +2779,10 @@ fn run_daemon(
         capture,
         api_auth,
         audit,
+        fatal: None,
+        fatal_rx: None,
+        shutdown: daemon::server::ShutdownSource::Signals,
+        ready: None,
         #[cfg(feature = "daemon-tls")]
         tls_state,
     };
@@ -2759,24 +2791,28 @@ fn run_daemon(
         && let Err(e) = rsigma_runtime::init_detection_pool(n)
     {
         eprintln!("Failed to build the detection thread pool: {e}");
-        process::exit(exit_code::CONFIG_ERROR);
+        return Err(daemon::DaemonExit::new(
+            exit_code::CONFIG_ERROR,
+            format!("Failed to build the detection thread pool: {e}"),
+        ));
     }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if let Some(n) = threads.worker_threads {
         builder.worker_threads(n);
     }
-    let rt = builder.enable_all().build().unwrap_or_else(|e| {
+    let rt = builder.enable_all().build().map_err(|e| {
         eprintln!("Failed to create Tokio runtime: {e}");
-        process::exit(exit_code::CONFIG_ERROR);
-    });
+        daemon::DaemonExit::new(
+            exit_code::CONFIG_ERROR,
+            format!("Failed to create Tokio runtime: {e}"),
+        )
+    })?;
 
-    let code = rt.block_on(daemon::run_daemon(config));
+    let result = rt.block_on(daemon::run_daemon(config));
     // Dropping the runtime closes the state database, which folds its
     // write-ahead log back into the file.
     drop(rt);
-    if code != exit_code::SUCCESS {
-        process::exit(code);
-    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -2815,7 +2851,7 @@ pub(crate) fn parse_input_format(
             eprintln!("  (with logfmt feature): logfmt");
             #[cfg(feature = "cef")]
             eprintln!("  (with cef feature): cef");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
     }
 }
@@ -2851,11 +2887,11 @@ fn enforce_listener_policy(
         && let Err(msg) = enforce_plaintext_policy(tcp_addr, allow_plaintext)
     {
         eprintln!("{msg}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     if let Err(msg) = enforce_auth_policy(tcp_addr, security.authenticated, allow_unauthenticated) {
         eprintln!("{msg}");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
     if !security.authenticated && !tcp_addr.ip().is_loopback() {
         tracing::warn!(
@@ -2964,7 +3000,7 @@ fn build_tls_state(
                     "--tls-cert/--tls-key cannot be combined with a unix:// API address; \
                      a unix socket is secured by filesystem permissions, not TLS"
                 );
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             }
             return None;
         }
@@ -2974,13 +3010,13 @@ fn build_tls_state(
         (Some(cert), Some(key)) => {
             let min_version: TlsMinVersion = args.min_version.parse().unwrap_or_else(|e| {
                 eprintln!("{e}");
-                process::exit(exit_code::CONFIG_ERROR);
+                daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
             });
             let kx_policy =
                 crate::tls_policy::TlsKxPolicy::parse("--tls-kx-policy", &args.kx_policy)
                     .unwrap_or_else(|e| {
                         eprintln!("{e}");
-                        process::exit(exit_code::CONFIG_ERROR);
+                        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                     });
             let cli_cfg = TlsCliConfig {
                 cert_path: cert.clone(),
@@ -2994,7 +3030,7 @@ fn build_tls_state(
                 Ok(state) => Some(state),
                 Err(e) => {
                     eprintln!("Failed to initialize TLS: {e}");
-                    process::exit(exit_code::CONFIG_ERROR);
+                    daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
                 }
             }
         }
@@ -3003,7 +3039,7 @@ fn build_tls_state(
             // clap's `requires` should make this unreachable, but guard
             // anyway in case the validator is bypassed (e.g. tests).
             eprintln!("--tls-cert and --tls-key must be supplied together");
-            process::exit(exit_code::CONFIG_ERROR);
+            daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
         }
     }
 }
@@ -3068,22 +3104,22 @@ fn parse_tz_offset(s: &str) -> i32 {
         (-1i32, rest)
     } else {
         eprintln!("Invalid timezone offset: '{s}' (expected +HH:MM or -HH:MM)");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     };
 
     let parts: Vec<&str> = rest.split(':').collect();
     if parts.len() != 2 {
         eprintln!("Invalid timezone offset: '{s}' (expected +HH:MM or -HH:MM)");
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     }
 
     let hours: i32 = parts[0].parse().unwrap_or_else(|_| {
         eprintln!("Invalid timezone offset hours: '{}'", parts[0]);
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
     let minutes: i32 = parts[1].parse().unwrap_or_else(|_| {
         eprintln!("Invalid timezone offset minutes: '{}'", parts[1]);
-        process::exit(exit_code::CONFIG_ERROR);
+        daemon_fail(exit_code::CONFIG_ERROR, "daemon configuration error");
     });
 
     sign * (hours * 3600 + minutes * 60)

@@ -12,6 +12,14 @@ homepage.workspace = true
 # below, so the suite compiles and links once instead of once per file.
 autotests = false
 
+[lib]
+name = "rsigma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsigma"
+path = "src/main.rs"
+
 [[test]]
 name = "cli"
 path = "tests/cli.rs"

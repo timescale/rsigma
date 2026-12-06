@@ -76,7 +76,12 @@ pub(crate) fn exit_unrestorable(store: &'static str, reason: &str) -> ! {
         reason,
         "Stored state cannot be restored; pass --clear-state to start fresh"
     );
-    std::process::exit(exit_code::CONFIG_ERROR);
+    super::daemon_fail(
+        exit_code::CONFIG_ERROR,
+        format!(
+            "stored state in {store} cannot be restored: {reason}; pass --clear-state to start fresh"
+        ),
+    );
 }
 
 /// Log a pipeline task that did not finish normally, and report whether it
