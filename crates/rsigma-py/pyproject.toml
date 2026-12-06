@@ -24,6 +24,12 @@ dev = [
   "ruff==0.17.6",
 ]
 
+[tool.pytest.ini_options]
+markers = [
+  "cli: needs the rsigma binary through RSIGMA_BIN",
+  "engine: needs the rsigma bindings",
+]
+
 [tool.maturin]
 module-name = "rsigma._rsigma"
 python-source = "python"

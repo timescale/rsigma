@@ -10,6 +10,7 @@ import rsigma
 RULE = "title: T\nlogsource:\n    category: process_creation\n    product: windows\ndetection:\n    selection:\n        Image|endswith: '\\whoami.exe'\n    condition: selection\n"
 
 
+@pytest.mark.cli
 def test_lower_matches_cli(rsigma_bin):
     with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as handle:
         handle.write(RULE)

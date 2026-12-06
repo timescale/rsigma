@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "rsigma-cli"
+dynamic = ["version"]
+description = "The rsigma command-line tool: parse, lint, evaluate, correlate, and convert Sigma rules"
+requires-python = ">=3.9"
+license = "MIT"
+readme = "README.md"
+
+[project.urls]
+Homepage = "https://github.com/timescale/rsigma"
+Documentation = "https://rsigma.io"
+
+[tool.maturin]
+bindings = "bin"
+# Every feature of the rsigma crate, like the release binaries (`cargo build --all-features`).
+features = [
+  "cef",
+  "daachorse-index",
+  "daemon",
+  "daemon-nats",
+  "daemon-otlp",
+  "daemon-tls",
+  "dns-enrich",
+  "evtx",
+  "hunt-postgres",
+  "logfmt",
+  "mcp",
+  "mmdb-enrich",
+  "mmdb-mmap",
+  "ocsf",
+  "stix-draft",
+  "stix-enrich",
+  "stix-source",
+  "taxii-sync",
+]

@@ -62,6 +62,8 @@ def test_correlation_matches_cli_goldens():
     assert sorted_keys(actual) == golden("correlation.ndjson", "correlation.yml", "correlation_events.ndjson")
 
 
+@pytest.mark.cli
+@pytest.mark.skipif("daemon" not in rsigma.__features__, reason="needs the daemon feature")
 def test_daemon_matches_cli_daemon(rsigma_bin):
     cli = subprocess.run(
         [
