@@ -103,7 +103,7 @@ Each in-scope result is reduced to a **fingerprint**: the tenant, the rule ident
 - re-emits a still-active alert every `repeat_interval`, carrying the accumulated fire count (set `repeat_interval: 0` for pure suppression with no re-emits), and
 - emits a final `resolved` record once `resolve_timeout` elapses with no further fires, and evicts the alert.
 
-Re-emit and resolved records are ordinary NDJSON results carrying a `dedup_state` key (`repeat` or `resolved`) in their `enrichments`, so they ride the existing sink path and wire shape. They also carry `dedup_fingerprint`, `dedup_fire_count`, `dedup_first_seen`, `dedup_last_seen`, and the resolved `dedup_fields` values.
+Re-emit and resolved records are ordinary NDJSON results carrying a `dedup_state` key (`repeat` or `resolved`) in their `enrichments`, so they ride the existing sink path and wire shape. They also carry `dedup_fingerprint`, `dedup_fire_count`, `dedup_first_seen`, `dedup_last_seen`, and the resolved `dedup_fields` values. A `resolved` record that a retraction or resume produced also carries `dedup_resolved_by` (`retraction` or `resume`); see [Retractions and resumes](#retractions-and-resumes). {{ added "unreleased" }}
 
 ### Configuration
 
@@ -146,6 +146,7 @@ The fingerprint is built from selectors over the `EvaluationResult` namespace:
 | `match.<field>` | a matched field value (detection results only) |
 | `enrichment.<path>` | a dotted path into `enrichments` (so [enrichers](enrichers.md) can supply fingerprint fields) |
 | `correlation.group_key.<field>` | a group-by value (correlation results only) |
+| `correlation.absence.status` | `retracted`, `stalled`, or `resumed` on an absence status result, and `fired` on every other correlation result; resolves to nothing for a detection {{ added "unreleased" }} |
 
 A selector that resolves to nothing is kept apart from every resolved value, including JSON `null`. A malformed selector rejects the daemon at startup with an error naming the offending selector.
 
@@ -178,6 +179,7 @@ The dedup stage exposes (see [Metrics](../reference/metrics.md)):
 - `rsigma_alert_pipeline_cap_refused_total{store}`: results that could not open a new alert or incident because the global cap was full. {{ added "0.29.0" }}
 - `rsigma_alert_identity_incomplete_total{stage}`: results whose dedup (`dedup`), `group_by` (`group`), `entity_graph` (`entity_graph`), inhibition `equal` (`inhibit`), silence matcher (`silence`), or risk-object (`risk`) selectors read the field of a skipped or shed enricher. {{ added "0.29.0" }}
 - `rsigma_dedup_summaries_emitted_total`: `repeat` plus `resolved` records emitted.
+- `rsigma_alert_retraction_resolutions_total{target}`: dedup alerts (`dedup`) and incidents (`incident`) resolved by a retraction or resume. {{ added "unreleased" }}
 - `rsigma_alert_pipeline_duration_seconds`: stage duration.
 
 ### Relationship to `rsigma.suppress`
@@ -242,7 +244,7 @@ A result that would open a new incident while `max_open_incidents` is full passe
 
 ### Wire shape
 
-An `IncidentResult` is one flat NDJSON object, disambiguated downstream by the presence of an `incident_id` key. It carries the `state` (`open`/`resolved`), the `trigger` (`group_wait`/`group_interval`/`repeat`/`resolved`), the window bounds, the `max_level`, the `result_count`, per-rule `rule_counts`, the `group_by` key (group_by mode) or `entities` map (entity_graph mode), and the `refs` or `results`. Incidents are delivered to stdout, file, NATS, and unix sinks; with `nats_subject` set, incidents publish to that dedicated subject instead of the detection stream. OTLP and webhook sinks do not receive incidents. The subject must be literal: no `*` or `>` token, no empty token, and no whitespace. When a NATS sink publishes to the server the daemon reads its input from, it may not overlap the input subject either, so incidents are never read back as events. `{tenant}` counts as any one token for that check. A project config file cannot select the alert-pipeline file; pass it with `--alert-pipeline`, `--config`, or the user or system config. {{ added "0.29.0" }}
+An `IncidentResult` is one flat NDJSON object, disambiguated downstream by the presence of an `incident_id` key. It carries the `state` (`open`/`resolved`), the `trigger` (`group_wait`/`group_interval`/`repeat`/`resolved`, or `retracted`), the window bounds, the `max_level`, the `result_count`, per-rule `rule_counts`, the `retracted_count` of contributions withdrawn by retractions and resumes (omitted when zero), the `group_by` key (group_by mode) or `entities` map (entity_graph mode), and the `refs` or `results`. Incidents are delivered to stdout, file, NATS, and unix sinks; with `nats_subject` set, incidents publish to that dedicated subject instead of the detection stream. OTLP and webhook sinks do not receive incidents. The subject must be literal: no `*` or `>` token, no empty token, and no whitespace. When a NATS sink publishes to the server the daemon reads its input from, it may not overlap the input subject either, so incidents are never read back as events. `{tenant}` counts as any one token for that check. A project config file cannot select the alert-pipeline file; pass it with `--alert-pipeline`, `--config`, or the user or system config. {{ added "0.29.0" }}
 
 Open incidents are also readable at `GET /api/v1/incidents`, and one at a time at `GET /api/v1/incidents/{id}`.
 
@@ -267,6 +269,21 @@ See [`engine incidents export`](../cli/engine/incidents-export.md) and [HTTP API
 - `rsigma_incident_results_total`: total incident records emitted.
 - `rsigma_incident_overmerge_total{guard}`: entity-graph guard hits (`stop_value`/`cardinality_ceiling`).
 
+## Retractions and resumes
+
+{{ added "unreleased" }}
+
+An absence correlation can withdraw an alert it fired. A late negated hit produces a result with `absence.status: retracted` inside the retraction window (`--absence-retract`, or `rsigma.absence_retract` per correlation), and a tenant whose input resumes after a stall produces one with `absence.status: resumed` (see [Correlations](correlations.md)). Each carries the absence key of the alert it withdraws: the tenant, the ruleset, the rule identity, the group key, `window_start`, and `deadline`.
+
+Such a result resolves what it withdraws before it goes through scope:
+
+- **Dedup.** When an active alert is backed by that absence key, the key is removed from the alert. Once no absence key backs it, the alert is evicted and its `resolved` record is emitted at once with `dedup_resolved_by` set to `retraction` or `resume`, instead of waiting for `resolve_timeout`. An alert keeps at most 256 absence keys; once it drops one to stay within that bound, retractions no longer resolve it and it resolves on `resolve_timeout`.
+- **Grouping.** Each open incident that holds the contribution loses it: `result_count`, `rule_counts`, and the level counts shrink, `max_level` is recomputed, the stored reference or result is withdrawn, and `retracted_count` goes up. The incident is reported again on the usual `group_interval` schedule. An incident left with no results resolves at once with state `resolved` and trigger `retracted`; one that still holds other results resolves on its timeout. An incident tracks at most 256 absence contributions, and older ones stay counted.
+
+The resolving result then goes through scope (an out-of-scope result passes through), inhibition as a target only (it never becomes an inhibition source), and silencing. It is never folded by dedup or added to an incident, `strip_event` applies to it, and it reaches the sinks. A `stalled` result is an ordinary result: it dedups, groups, and opens an alert that its `resumed` result later resolves.
+
+The `correlation.absence.status` selector routes or mutes these results in silences, inhibition rules, fingerprints, and group keys.
+
 ## See also
 
 - [Verdict-Driven Corpora](verdict-to-corpus.md) for capturing admitted `group_by` detections after a disposition.
@@ -276,11 +293,3 @@ See [`engine incidents export`](../cli/engine/incidents-export.md) and [HTTP API
 - [Webhooks](webhooks.md) for templated detection delivery (incidents are not sent to webhook sinks).
 - [Prometheus metrics reference](../reference/metrics.md) for the full alert-pipeline metric set.
 - [HTTP API reference](../reference/http-api.md) for `/api/v1/silences`, `/api/v1/incidents`, and incident bundles.
-
-## Resolving results
-
-{{ added "unreleased" }}
-
-A result whose `absence.status` is `retracted` or `resumed` resolves the alert it came from. Before scope, inhibition, and silencing, the pipeline looks up its absence key `(tenant, rule identity, group key, window_start, deadline)` in the dedup store. If an active alert is backed by that key, the key is removed from the alert's live set; when no absence key remains, the alert is removed and its resolved summary is emitted at once with `enrichments.dedup_resolved_by` set to `retraction` or `resume`. The resolving result then goes through scope, inhibition as a target only, and silencing, skips dedup folding and grouping, and reaches the sinks. Incidents shrink by the retracted contribution, recompute their level, report on the next interval, and resolve with `trigger: retracted` when empty. Incidents otherwise resolve on their timeout, because one incident can hold several rules.
-
-The selector `correlation.absence.status` resolves to the status for status results, to `fired` for every other correlation, and is absent for detections. It is available to silences, inhibition, dedup fingerprints, group-by, and risk objects.

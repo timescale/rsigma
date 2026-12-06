@@ -297,13 +297,123 @@ Remove a silence by id. Returns `200` when removed, `404` when no such silence e
 curl -sS -X DELETE http://127.0.0.1:9090/api/v1/silences/0b6c...
 ```
 
+## Maintenance windows
+
+{{ added "unreleased" }}
+
+Maintenance windows suppress correlation alerts during planned work. Static windows come from the [maintenance file](configuration.md#maintenance-file) (`--maintenance`); API windows are created here, persist in the correlation snapshot (and so in `--state-db`), and survive reloads, which replace only the static windows. The routes need `maintenance:read` and `maintenance:write` when API authentication is enabled; the built-in `operator` role has both. Creates and deletes are recorded in the [audit trail](#audit-trail). See [Correlation Rules](../guide/correlations.md#late-and-delayed-events) for what a window does to each correlation type.
+
+### `GET /api/v1/maintenance`
+
+List static and API windows. With tenancy enabled, a tenant token sees its tenant's windows and the windows that apply to every tenant; an `all_tenants` token sees every window and can narrow the list with `?tenant=<id>`.
+
+```bash
+curl -sS http://127.0.0.1:9090/api/v1/maintenance
+```
+
+```json
+{
+  "count": 2,
+  "windows": [
+    {
+      "id": "db-01-patching",
+      "rules": ["Host stopped sending heartbeats"],
+      "group": [["host.id", "db-01"]],
+      "starts_at": 1797040800,
+      "ends_at": 1797048000,
+      "comment": "monthly patching",
+      "created_by": "ops",
+      "origin": "static"
+    },
+    {
+      "id": "sunday-reindex",
+      "tenant": "acme",
+      "rules": ["search-heartbeat-missing"],
+      "starts_at": 1796551200,
+      "ends_at": 1798934400,
+      "schedule": { "cron": "0 1 * * SUN", "duration_secs": 10800, "timezone": "Europe/Berlin" },
+      "created_by": "rsigma-mcp",
+      "origin": "api"
+    }
+  ]
+}
+```
+
+The response shape differs from the request body: `starts_at` and `ends_at` are Unix seconds, `group` is an array of `[field, value]` pairs, a schedule reports `duration_secs`, and `origin` is `static` or `api`. Fields that are unset are left out. A recurring window's `starts_at` and `ends_at` bound its series.
+
+### `POST /api/v1/maintenance`
+
+Create an API window. The body is a JSON object; unknown fields are rejected.
+
+| Field | Description |
+|---|---|
+| `id` | Optional, at most 256 bytes. Defaults to `api-<nanoseconds>`. |
+| `tenant` | Tenant the window applies to (see below). |
+| `rules` | Correlation ids, names, or titles, at most 32. |
+| `group` | Object of group-by field to exact value, at most 32 pairs. |
+| `starts_at` | RFC 3339. Defaults to the time of the request. |
+| `ends_at` | RFC 3339. Required; at most `max_maintenance_duration` after the time of the request. |
+| `schedule` | Optional `{cron, duration, timezone}`: a cron expression, a duration string such as `3h` (at most `max_maintenance_duration`), and an IANA time zone (default UTC). `starts_at` and `ends_at` then bound the series. |
+| `comment` | Free text, at most 4096 bytes. |
+| `created_by` | At most 256 bytes. |
+
+At least one of `rules` and `group` must be set. A window matches a correlation when one of its `rules` names it and every `group` pair is in the alert's group key; an empty `rules` matches every correlation and an empty `group` every group.
+
+```bash
+curl -sS -X POST http://127.0.0.1:9090/api/v1/maintenance \
+  -d '{"id":"db-02-reboot","rules":["Host stopped sending heartbeats"],"group":{"host.id":"db-02"},"ends_at":"2026-12-06T12:00:00Z","comment":"kernel update"}'
+```
+
+```json
+{ "status": "created", "id": "db-02-reboot" }
+```
+
+With tenancy enabled, ids are unique per tenant across static and API windows, so tenants can reuse each other's ids. A tenant token creates windows in its own tenant, and a `tenant` naming another one returns `403`. An `all_tenants` token must send `tenant`, or the request returns `400`. With tenancy off, `tenant` is ignored.
+
+| Status | Meaning |
+|---|---|
+| `201` | Created. The body carries the window's `id`. |
+| `400` | Malformed JSON, an unknown field, a missing or unparsable `ends_at`, `ends_at` not after `starts_at`, a field over its size limit, no `rules` and no `group`, a bad cron expression or time zone, or a bound exceeded. |
+| `409` | No correlation rule of any type is loaded, so the window would have no effect, or a window with the same `id` already exists for the tenant. |
+| `413` | The body is over 64 KiB. |
+| `429` | The daemon holds `max_maintenance_windows` API windows, or the tenant holds `daemon.tenancy.quotas.maintenance`. |
+
+The `400`, `409`, `413`, and `429` responses from the window checks are JSON with an `error` string, and some with a `hint`. An `ends_at` or schedule `duration` past `max_maintenance_duration` (default `720h`) returns:
+
+```json
+{ "error": "ends_at is more than 2592000 seconds from now", "hint": "raise max_maintenance_duration in the maintenance file" }
+```
+
+Setting `max_maintenance_duration: 0` in the maintenance file lifts both bounds. The other errors look like these:
+
+```json
+{ "error": "no correlation rule is loaded, so a maintenance window has no effect", "hint": "maintenance windows apply to correlation rules" }
+{ "error": "a maintenance window with id 'db-02-reboot' already exists" }
+{ "error": "maintenance window limit reached (1000)", "hint": "raise max_maintenance_windows in the maintenance file" }
+{ "error": "this tenant's maintenance quota is reached (100)", "hint": "raise daemon.tenancy.quotas.maintenance" }
+```
+
+### `DELETE /api/v1/maintenance/{id}`
+
+Remove an API window in the caller's tenant scope. Returns `200` with `{"status": "deleted", "id": "<id>"}`, or `404` when no API window in scope has the id. Static windows cannot be deleted here, and return `404`; remove them from the maintenance file and reload.
+
+With tenancy enabled, a tenant token removes only its own tenant's windows. An `all_tenants` token may name the tenant with `?tenant=<id>`; without it, an id that several tenants use returns `409` and nothing is removed:
+
+```json
+{ "error": "several tenants have a maintenance window with id 'db-02-reboot'", "hint": "name one with ?tenant=<id>", "id": "db-02-reboot" }
+```
+
+```bash
+curl -sS -X DELETE 'http://127.0.0.1:9090/api/v1/maintenance/db-02-reboot?tenant=acme'
+```
+
 ## Audit trail
 
 Append-only log of control-plane mutations (silences, dispositions, reload, source cache invalidation, field/schema observer resets). Enabled automatically when the daemon is started with `--state-db`; disable or tune retention with the `daemon.api.audit` config block. Data-plane ingest (`POST /api/v1/events`, OTLP) is never recorded. Each entry stores the HTTP method, matched route pattern, bearer token name (when authentication is enabled), response status, Unix timestamp, and an optional SHA-256 hex digest of the request body. The body itself is never stored. A request whose body exceeds `max_body_bytes` (default 64 KiB), whether declared via `Content-Length` or streamed, is rejected with `413` before the handler runs, and the rejected attempt is itself recorded (with a `null` digest).
 
 Auth denials (`401`/`403`) are tracked separately via `rsigma_api_auth_failures_total`, not in this log.
 
-With tenancy enabled, each entry also stores `tenant`: the token's tenant, or, for an `all_tenants` token, the tenant that its silence create, silence delete, or disposition write affected. A tenant token reads only its tenant's entries, so it also sees writes made on its behalf; an `all_tenants` token can narrow a read with `?tenant=<id>`. {{ added "0.28.0" }} An `all_tenants` write is recorded under its target tenant only when the operator configured that tenant (in a token, `daemon.input.tenant`, `nats_tenants`, or ruleset binding); a write aimed at any other tenant id is recorded with no `tenant`, so only `all_tenants` tokens read it. {{ added "0.29.0" }}
+With tenancy enabled, each entry also stores `tenant`: the token's tenant, or, for an `all_tenants` token, the tenant that its silence create, silence delete, or disposition write affected. A tenant token reads only its tenant's entries, so it also sees writes made on its behalf; an `all_tenants` token can narrow a read with `?tenant=<id>`. {{ added "0.28.0" }} An `all_tenants` write is recorded under its target tenant only when the operator configured that tenant (in a token, `daemon.input.tenant`, `nats_tenants`, or ruleset binding); a write aimed at any other tenant id is recorded with no `tenant`, so only `all_tenants` tokens read it. {{ added "0.29.0" }} Maintenance window creates and deletes are recorded under the window's tenant in the same way. {{ added "unreleased" }}
 
 ### `GET /api/v1/audit`
 
@@ -423,9 +533,3 @@ In ruleset mode the response carries a `rulesets` array and omits `rules_path`:
 - [Alert Pipeline](../guide/alert-pipeline.md) for incidents and silences.
 - [Risk-Based Alerting](../guide/risk-based-alerting.md) for the risk accumulator.
 - [Triage Feedback Loop](../guide/triage-feedback.md) for dispositions.
-
-## Maintenance windows
-
-{{ added "unreleased" }}
-
-`GET /api/v1/maintenance` returns `{ "windows": [...], "count": N }`; each window carries `id`, `tenant`, `rules`, `group`, `starts_at`, `ends_at`, `schedule`, `comment`, `created_by`, and `origin`. `POST /api/v1/maintenance` accepts the same fields with RFC 3339 times and returns `201` with the id; `DELETE /api/v1/maintenance/{id}` returns `200` or `404`. API windows persist in the correlation snapshot; static windows are replaced on reload.

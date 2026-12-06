@@ -48,6 +48,7 @@ daemon:
       incidents: 2000
       risk_entities: 10000
       silences: 100
+      maintenance: 100
       inhibition_sources: 1000
       stream_sessions: 1
     metrics_tenant_allowlist: [tenant-a]
@@ -129,6 +130,8 @@ The daemon's `nats_tenants` entries then name those exact subjects. The entries 
 
 Every stateful key includes the tenant: correlation windows, dedup fingerprints, incident ids and entity join keys, inhibition sources, silences, risk entities, disposition buckets, and capture bundles. Rulesets can be bound to tenants, so a tenant's ruleset sees only that tenant's events. API reads are scoped to the token's tenant. Each `nats_tenants` stream keeps its own saved position, and a restart restores or clears each tenant's correlation state against its own stream (see [Replay with one stream per tenant](nats-streaming.md#replay-with-one-stream-per-tenant)).
 
+Maintenance windows created through the API belong to one tenant and mute only that tenant's correlations, and window ids are unique per tenant. A window in the maintenance file applies to every tenant unless it sets `tenant`. {{ added "unreleased" }}
+
 ## What is not isolated
 
 Tenants share one process, CPU, memory, and the operator-global enrichment caches: dynamic sources, watchlists, STIX indicator sources, MMDB databases, and DNS caches. Their values do not depend on the tenant. Deploy one daemon per tenant when process-level or CPU-level isolation matters.
@@ -164,7 +167,9 @@ Every API route has a tenancy class. Tenant tokens get `403` on operator-only ro
 
 Silences and dispositions written by a tenant token are bound to its tenant. A body `tenant` naming another tenant is `403`. An `all_tenants` token must send `tenant` on a write, or it is `400`.
 
-An MCP bridge (`rsigma mcp serve --daemon-url`) acts with the reach of its daemon token, and incident content carries event fields that a tenant's sources control. Give each tenant's agent its own bridge with a token bound to that tenant. Keep a bridge that holds an `all_tenants` token read-only: give it a token with only `incidents:read`, `incident-bundles:read`, `risk:read`, `dispositions:read`, and `silences:read` and leave out `--allow-operate-writes`, so text injected through one tenant's events cannot steer the agent into silencing another tenant's alerts.
+Maintenance windows follow the same rules on `POST /api/v1/maintenance`. `GET /api/v1/maintenance` shows a tenant token its own windows and the file windows that apply to every tenant. `DELETE /api/v1/maintenance/{id}` removes only an API window in the caller's reach; when an `all_tenants` token names an id that several tenants use, it gets `409` and must add `?tenant=<id>`. {{ added "unreleased" }}
+
+An MCP bridge (`rsigma mcp serve --daemon-url`) acts with the reach of its daemon token, and incident content carries event fields that a tenant's sources control. Give each tenant's agent its own bridge with a token bound to that tenant. Keep a bridge that holds an `all_tenants` token read-only: give it a token with only `incidents:read`, `incident-bundles:read`, `risk:read`, `dispositions:read`, `silences:read`, and `maintenance:read` and leave out `--allow-operate-writes`, so text injected through one tenant's events cannot steer the agent into silencing another tenant's alerts or muting its correlations.
 
 ## Ruleset bindings
 
@@ -176,7 +181,7 @@ A tenant reader sees the rules and correlation definitions of the unbound rulese
 
 `daemon.tenancy.quotas` caps correlation state, active alerts, incidents, and risk entities per tenant. At a tenant's cap, a new entry evicts that tenant's own expired entries first, then its stalest entries; a result that joins an open incident or an existing entry evicts nothing. Risk entities are the exception: a new risk entity reclaims the tenant's entity with the lowest window score, and an entity at or above a risk threshold goes only when all of the tenant's entities are (see [Risk-Based Alerting](risk-based-alerting.md)). {{ added "0.29.0" }} A restore or reload trims each tenant to its quota. The global caps remain as a backstop.
 
-Three more quotas refuse new entries instead of evicting, so a tenant cannot take another tenant's share of a shared control. `silences` caps a tenant's dynamic silences, and `POST /api/v1/silences` returns `429` at the cap. `inhibition_sources` caps a tenant's inhibition sources; a new source over the cap is not tracked, counts in `rsigma_inhibit_sources_refused_total`, and a restore or reload trims each tenant to the quota. `stream_sessions` caps a tenant's concurrent sessions on `GET /api/v1/tap` and on `GET /api/v1/detections/stream`, and a new session returns `409` at the cap. `capture_spool_bytes` caps a tenant's completed capture bundles on disk; a tenant over it evicts its own oldest bundles first (see [Verdict-Driven Corpora](verdict-to-corpus.md#tenancy)). {{ added "0.29.0" }} Sessions and silences of an `all_tenants` token that names no tenant count only against the global caps.
+Three more quotas refuse new entries instead of evicting, so a tenant cannot take another tenant's share of a shared control. `silences` caps a tenant's dynamic silences, and `POST /api/v1/silences` returns `429` at the cap. `inhibition_sources` caps a tenant's inhibition sources; a new source over the cap is not tracked, counts in `rsigma_inhibit_sources_refused_total`, and a restore or reload trims each tenant to the quota. `stream_sessions` caps a tenant's concurrent sessions on `GET /api/v1/tap` and on `GET /api/v1/detections/stream`, and a new session returns `409` at the cap. `capture_spool_bytes` caps a tenant's completed capture bundles on disk; a tenant over it evicts its own oldest bundles first (see [Verdict-Driven Corpora](verdict-to-corpus.md#tenancy)). {{ added "0.29.0" }} Sessions and silences of an `all_tenants` token that names no tenant count only against the global caps. `maintenance` caps a tenant's API maintenance windows, and `POST /api/v1/maintenance` returns `429` with the hint `raise daemon.tenancy.quotas.maintenance` at the cap; windows from the maintenance file do not count. {{ added "unreleased" }}
 
 Disposition idempotency ids are kept per tenant, and `max_seen_ids` applies to each tenant's set, so one tenant's volume cannot evict another tenant's ids and let a redelivered disposition count twice. `daemon.dispositions.max_rules` likewise caps the rules each tenant counts, so one tenant posting dispositions for many rules cannot refuse another tenant's, and `daemon.dispositions.max_rules_total` bounds the store across all tenants. {{ added "0.29.0" }} A disposition counts only for a rule that a ruleset evaluating its tenant holds (an unbound ruleset or one bound to that tenant). A rule held only by another tenant's rulesets is refused with the same error as a rule that does not exist, so a tenant cannot probe which rules other tenants run. {{ added "0.29.0" }}
 
@@ -193,9 +198,3 @@ Three families report tenancy: `rsigma_tenant_rejected_total`, `rsigma_tenant_qu
 ## Running with `--config`
 
 Tenancy settings, tokens, `nats_tenants`, and ruleset tenant bindings are read at startup and are not hot-reloadable. Run the daemon with `engine daemon --config <PATH>`; an explicit config replaces discovery, so no project layer is loaded and the project-layer refusal cannot trigger.
-
-## Maintenance quota
-
-{{ added "unreleased" }}
-
-API maintenance windows are bounded per tenant by `daemon.tenancy.quotas.maintenance`, next to `silences`. A tenant token binds the window it creates to its own tenant; a token that can see every tenant must name one. Static windows from the maintenance file apply to every tenant unless the file sets one.

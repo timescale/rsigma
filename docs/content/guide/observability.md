@@ -108,6 +108,8 @@ The daemon binds `/metrics` on the same `--api-addr` as the REST API. It exposes
 | **Alert pipeline** | `rsigma_dedup_results_total`, `rsigma_incidents_open`, `rsigma_incidents_emitted_total`, `rsigma_silenced_total`, `rsigma_inhibited_total` | How are dedup, grouping, silences, and inhibition behaving? |
 | **Risk** | `rsigma_risk_annotations_total`, `rsigma_risk_entities_open`, `rsigma_risk_incidents_emitted_total` | How is entity risk accumulating and when do risk incidents fire? |
 | **Absence correlations** | `rsigma_correlation_absence_pending`, `rsigma_correlation_absence_fired_total`, `rsigma_correlation_absence_cancelled_total`, `rsigma_correlation_absence_refused_total`, `rsigma_correlation_absence_late_negatives_total` | How many deadlines are pending, which fired or were cancelled, what was refused, and how many negated hits arrived late? {{ added "0.29.0" }} |
+| **Late events and maintenance** | `rsigma_correlation_absence_held_total`, `rsigma_correlation_absence_retracted_total`, `rsigma_correlation_absence_restored_total`, `rsigma_correlation_absence_source_lag_seconds{source}`, `rsigma_correlation_reorder_held`, `rsigma_correlation_reorder_late_total`, `rsigma_correlation_reorder_forced_total`, `rsigma_correlation_maintenance_total{kind}`, `rsigma_correlation_maintenance_windows{origin}`, `rsigma_alert_retraction_resolutions_total{target}`, `rsigma_risk_retractions_total` | How far behind is each log source, how many deadlines wait for their sources, how many alerts did late hits retract, is the reorder buffer keeping up, and what did maintenance windows drop, extend, or suppress? {{ added "unreleased" }} |
+| **Input stalls** (with `--stall-after`) | `rsigma_input_stalls_total`, `rsigma_input_stalled_tenants` | Has a watched tenant's input stopped, and how many tenants are stalled? {{ added "unreleased" }} |
 | **Triage dispositions** | `rsigma_dispositions_total`, `rsigma_disposition_ingest_total`, `rsigma_rule_false_positive_ratio` | Are analyst verdicts landing, and what is each rule's live FP ratio? |
 | **Verdict-driven capture** | `rsigma_capture_incidents_open`, `rsigma_capture_events_held`, `rsigma_capture_spool_jobs_total` | Is the evidence ring holding events, and are accepted verdicts spooling? |
 | **Dynamic sources** (with `-p` pipelines that declare sources) | `rsigma_source_resolves_total`, `rsigma_source_resolve_errors_total`, `rsigma_source_resolve_seconds`, `rsigma_source_cache_hits_total`, `rsigma_source_last_resolved_timestamp`, `rsigma_source_reloads_total` | Are HTTP/file/command sources reachable and timely? |
@@ -135,7 +137,7 @@ The full table with every label and source-of-truth pointer lives in the [Promet
 
 ## Useful alerting recipes
 
-These four alerts catch most operational regressions.
+These alerts catch most operational regressions. `RsigmaInputStalled` applies when the daemon runs with `--stall-after`. {{ added "unreleased" }}
 
 ```yaml
 groups:
@@ -172,7 +174,17 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: rsigma rule reload is failing
+
+      # A watched tenant's input stopped for longer than --stall-after.
+      - alert: RsigmaInputStalled
+        expr: rsigma_input_stalled_tenants > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: rsigma stopped receiving input for a watched tenant
 ```
+
+A log source that falls behind the others holds absence deadlines open for up to `--absence-max-lag`. Graph `rsigma_correlation_absence_source_lag_seconds` by `source` to find it. {{ added "unreleased" }}
 
 ## Detection coverage with `--observe-fields`
 
@@ -260,9 +272,3 @@ The first lines of `/metrics` should be `# HELP rsigma_...` blocks (Prometheus t
 - [Prometheus metrics reference](../reference/metrics.md) for the full {{ rsigma.metrics.names }}-metric catalog.
 - [HTTP API reference](../reference/http-api.md) for every endpoint exposed alongside `/metrics`.
 - [`tracing` filter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives) for the exact `RUST_LOG` directive grammar.
-
-## Absence stalls and retractions
-
-{{ added "unreleased" }}
-
-Alert on `rsigma_input_stalled_tenants > 0` to catch a tenant whose input stopped, and on `rsigma_correlation_absence_source_lag_seconds` to see a lagging log source. `rsigma_correlation_absence_retracted_total` and `rsigma_alert_retraction_resolutions_total` show late negated hits withdrawing alerts.

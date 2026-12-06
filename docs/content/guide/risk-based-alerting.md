@@ -43,7 +43,7 @@ The score and objects are injected into `header.enrichments` under the reserved 
 
 When an `incident:` block is configured, a per-entity sliding-window accumulator keyed by `(entity_type, entity_value)` sums risk over the window and tracks two modifiers: the **distinct ATT&CK tactic count** (read from each firing's `attack.<tactic>` tags; only known tactic short names count, with hyphen and underscore spellings normalized; technique tags like `attack.t1059` do not) and the **distinct contributing-source count** (distinct rule identities). A `RiskIncidentResult` fires when an entity crosses `score_threshold` (the window risk sum) or `tactic_count_threshold` (distinct tactics over the window), subject to a per-entity `cooldown` so one entity does not re-fire on every subsequent event. At least one of the two thresholds is required.
 
-The incident is one flat NDJSON object disambiguated by a `risk_incident_id` (UUIDv4). It carries the entity, the window score, the contributing tactics and sources, the window bounds, the `trigger` (`score` or `tactic_count`), and the top contributing detections (`include: refs` for lightweight references, the default, or `include: results` for full event-stripped results), bounded by the caps. It is delivered through the same sink path as the alert pipeline's incidents, optionally to a dedicated NATS subject.
+The incident is one flat NDJSON object disambiguated by a `risk_incident_id` (UUIDv4). It carries the entity, the window score, the contributing tactics and sources, the window bounds, the `trigger` (`score` or `tactic_count`, or `retracted` as described in [Retractions](#retractions)), and the top contributing detections (`include: refs` for lightweight references, the default, or `include: results` for full event-stripped results), bounded by the caps. It is delivered through the same sink path as the alert pipeline's incidents, optionally to a dedicated NATS subject.
 
 The window score and the tactic, source, and result counts are exact over the window, for any window length: a contribution stops counting on the second it passes the window edge. Each entity keeps its risk sum and contribution count per second that had contributions, and the newest contribution time of each tactic and source, so its state holds at most one small entry per second of the window with contributions. {{ added "0.29.0" }}
 
@@ -56,6 +56,18 @@ Three caps bound memory:
 With tenancy, `daemon.tenancy.quotas.risk_entities` caps each tenant the same way: at a tenant's quota, its own lowest-ranked entity is reclaimed. `max_open_entities` must be at least `1`, `window` at least `1s`, and `tactic_count_threshold` between `1` and `14` (the number of ATT&CK tactics); other values reject the config. {{ added "0.29.0" }}
 
 Entities whose whole window has aged out are dropped on a one-second tick and count as `reason="aged"`. A reload that lowers a cap or changes a threshold re-ranks the entities and reclaims down to the new caps at once.
+
+### Retractions
+
+{{ added "unreleased" }}
+
+An absence correlation can withdraw an alert it fired: a late negated hit produces a result with `absence.status: retracted` inside the retraction window (`--absence-retract`, or `rsigma.absence_retract` per correlation), and a tenant whose input resumes after a stall produces one with `absence.status: resumed` (see [Correlations](correlations.md)). Results with an absence status (`retracted`, `stalled`, or `resumed`) never add risk and are not annotated; they pass through to the alert pipeline.
+
+A fired absence alert is scored like any firing, and the accumulator keeps a ledger from the alert's absence key to the contributions it made. A `retracted` or `resumed` result with the same key subtracts them from each entity: the window score and contribution count go down and the matching sample is dropped. The entity's tactics and sources are recomputed when it still holds every sample of its window; when `max_results_per_incident` already dropped samples, they keep counting until they age out. Each subtracted contribution counts in `rsigma_risk_retractions_total` and, with `emit_risk_events`, produces a risk event with the negated `risk_score` and `retracted: true`. The ledger is pruned as its contributions leave the window.
+
+When the subtraction takes an entity that has fired back under every threshold, the layer emits its incident again with `trigger: retracted` and the reduced score, and clears its `cooldown`, so the entity can cross again at once. This incident maps to an OCSF `Close` finding with status `Resolved` (see [OCSF Findings](ocsf-findings.md#absence-retractions-and-stalls)).
+
+Without an `incident:` block there is no ledger. With `emit_risk_events` on, a `retracted` result then resolves the score and risk objects again from the retraction, which carries the fired alert's rule, level, tags, and group key, and emits the negated risk events.
 
 ## Configuration
 
@@ -112,13 +124,13 @@ Point the daemon at it with `--risk /etc/rsigma/risk.yml` or `daemon.risk: /etc/
 
 When `--state-db` is set, a versioned risk snapshot is saved to the SQLite store in its own `rsigma_risk_state` table on the periodic and shutdown hooks beside the correlation and alert-pipeline snapshots, and restored on boot with window-aware pruning (contributions already past the window are dropped, entities left empty are skipped). `--clear-state` skips the restore and `--keep-state` forces it, matching the other state domains; a snapshot written by a newer release starts fresh with a warning.
 
-The snapshot holds each entity's per-second window aggregates as well as its samples, so the score and counts after a restart match those before it. A snapshot from an earlier release holds only the samples, and the restored aggregates are rebuilt from them. A restore that would exceed `max_open_entities` or a tenant's quota keeps the highest-ranked entities, in the same order the caps use. {{ added "0.29.0" }}
+The snapshot holds each entity's per-second window aggregates as well as its samples, so the score and counts after a restart match those before it. A snapshot from an earlier release holds only the samples, and the restored aggregates are rebuilt from them. A restore that would exceed `max_open_entities` or a tenant's quota keeps the highest-ranked entities, in the same order the caps use. {{ added "0.29.0" }} The snapshot also holds the [retraction](#retractions) ledger, so a retraction after a restart still subtracts what its alert added. {{ added "unreleased" }}
 
 Restore reads the snapshot entity by entity. {{ added "0.29.0" }} An entity that does not parse is logged, counted in `rsigma_state_restore_skipped_total{kind="risk_entity"}`, and left out; the entities beside it still restore, and a batch run continues. Within an entity, a sample contribution that does not parse is left out the same way and counted with `kind="risk_sample"`, while the entity's window aggregates still restore. With `include: results`, a retained result keeps at most 160 levels of nesting and stores anything deeper as JSON text, so every snapshot the daemon writes reads back.
 
 ## Observability
 
-The open entities, each with its current window score, distinct tactic count, source count, and window bounds, are readable at `GET /api/v1/risk` when an `incident:` block is configured (annotation-only configs return an empty list). The layer exposes nine Prometheus metrics: `rsigma_risk_annotations_total{action}`, `rsigma_risk_annotation_score`, `rsigma_risk_objects_total`, `rsigma_risk_entities_open`, `rsigma_risk_state_entries` (samples kept across all entities), `rsigma_risk_evictions_total{reason}` (`aged` or `cap`), `rsigma_risk_incidents_emitted_total{trigger}`, `rsigma_risk_incident_results_total`, and `rsigma_risk_layer_duration_seconds`.
+The open entities, each with its current window score, distinct tactic count, source count, and window bounds, are readable at `GET /api/v1/risk` when an `incident:` block is configured (annotation-only configs return an empty list). The layer exposes these Prometheus metrics: `rsigma_risk_annotations_total{action}`, `rsigma_risk_annotation_score`, `rsigma_risk_objects_total`, `rsigma_risk_entities_open`, `rsigma_risk_state_entries` (samples kept across all entities), `rsigma_risk_evictions_total{reason}` (`aged` or `cap`), `rsigma_risk_incidents_emitted_total{trigger}`, `rsigma_risk_incident_results_total`, and `rsigma_risk_layer_duration_seconds`. `rsigma_risk_retractions_total` counts contributions subtracted by retractions and resumes. {{ added "unreleased" }}
 
 ## Relationship to the alert pipeline
 
@@ -131,9 +143,3 @@ The risk layer and the [alert pipeline](alert-pipeline.md) are siblings built on
 - [Alert Pipeline](alert-pipeline.md) for the stage that runs after risk.
 - [Prometheus metrics reference](../reference/metrics.md) for the full risk metric set.
 - [HTTP API reference](../reference/http-api.md) for `GET /api/v1/risk`.
-
-## Retraction
-
-{{ added "unreleased" }}
-
-Status results never add risk. A fired absence result is scored as usual, and the layer keeps a ledger from its absence key to the contributions it made. A retraction subtracts them: the slice score and count decrease, the sample is dropped, the rule's source is removed when no contribution of that rule remains, and tactics are recomputed. When risk events are on, one negative event per entity carries `risk_score` and `retracted: true`. An entity that had a risk incident in its current window and falls below every threshold is emitted again with `trigger: retracted` and the reduced score, and can cross again later.

@@ -22,6 +22,8 @@ Unlike `engine eval --fail-on-detection`, which is corpus-global and inverts on 
 
 Backtest reuses the same input parsing as `engine eval`, so NDJSON, syslog, plain, logfmt, and CEF corpora work the same way. EVTX corpora require a build with the `evtx` feature; builds without it skip `.evtx` corpus files with a warning. Correlation rules are first-class; correlation state is reset for each corpus file, so each file is an independent time slice (carrying window state across files would produce phantom correlations).
 
+Absence correlations read their per-rule attributes as they do under `engine eval`: `rsigma.absence_grace`, `rsigma.absence_max_lag`, and `rsigma.absence_retract` apply, and pending obligations fire when each corpus file is finalized. Backtest has no engine flags for these settings, so without the attributes it runs with no source lag, no retraction, no reordering, and no maintenance windows. {{ added "unreleased" }}
+
 Without an `--expectations` file, backtest still runs and prints per-rule statistics; it just has nothing to diff.
 
 ## Flags
@@ -127,9 +129,3 @@ rsigma rule backtest -r rules/ --corpus samples/ --output-format json | jq '.rul
 - [`engine eval`](../engine/eval.md) for one-shot evaluation; backtest is the corpus-replay test harness built on top of it.
 - [Configuration](../../reference/configuration.md) for the `backtest` config section.
 - [Exit Codes reference](../../reference/exit-codes.md) for the canonical table.
-
-## Absence attributes
-
-{{ added "unreleased" }}
-
-`rule backtest` reads the rule attributes only: `rsigma.absence_grace`, `rsigma.absence_max_lag`, and `rsigma.absence_retract` apply as they do under `engine eval`. The engine-level flags do not.

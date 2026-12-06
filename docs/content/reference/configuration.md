@@ -89,6 +89,7 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `daemon.state.db` | Always, even inside the project. The daemon restores correlation, alert, and risk state from the database and keeps the audit trail in it, and a database a checkout ships could carry triggers or altered tables. {{ added "0.29.0" }} |
 | `daemon.alert_pipeline` | The alert-pipeline file sets the NATS subject incidents are published to and the limits on silences. {{ added "0.29.0" }} |
 | `daemon.risk` | The risk file sets the NATS subjects risk events and incidents are published to. {{ added "0.29.0" }} |
+| `daemon.correlation.maintenance` | The maintenance file suppresses correlations and sets the limits on API maintenance windows. {{ added "unreleased" }} |
 | `daemon.api.tls.cert` | A certificate and key a checkout ships are known to whoever wrote them, who could then impersonate the API to its clients. {{ added "0.29.0" }} |
 | `daemon.api.tls.key` | The same, for the private key. {{ added "0.29.0" }} |
 | `daemon.stix_store` | `type: stix` enrichers read indicators and their markings from this store. {{ added "0.29.0" }} |
@@ -210,6 +211,7 @@ daemon:
   sources: [/etc/rsigma/sources]
   # alert_pipeline: /etc/rsigma/alert-pipeline.yml   # dedup (see the Alert Pipeline guide)
   # risk: /etc/rsigma/risk.yml                       # risk-based alerting (see the Risk-Based Alerting guide)
+  # stall_after: 5m        # stall a watched tenant with no input for this long (must be > 0)
   api:
     addr: "0.0.0.0:9090"   # TCP host:port, or unix:///run/rsigma/api.sock (Unix; no TLS)
                            # non-loopback TCP needs TLS (or tls.allow_plaintext) and auth, tls.client_ca, or allow_unauthenticated
@@ -242,9 +244,18 @@ daemon:
     # max_group_entries: 10000  # per-group window-state cap; unset = 10000, raised for larger count thresholds
     max_future_skew: 5m         # timestamps further ahead of the wall clock skip correlation
     emit_detections: false      # include detection and correlation matches that only feed correlations
+    absence_max_lag: 0s         # hold an absence deadline this long while its negated sources lag; 0s fires on the tenant clock
+    # absence_retract: 1h       # let a late negated hit retract a fired absence alert within this long after its deadline
+    reorder_window: 0s          # event-time window for reordering correlation input; 0s applies it as it arrives
+    max_reorder_events: 100000  # events held for reordering across all tenants
+    # maintenance: /etc/rsigma/maintenance.yml   # maintenance file (see Maintenance file below)
   state:
     save_interval: 30
     watchlist_archive_max_age: 90d  # retention for saved indicators of removed watchlists
+  # tenancy:
+  #   enabled: true
+  #   quotas:
+  #     maintenance: 100    # API maintenance windows per tenant
   runtime:                  # thread pools; unset keys keep the environment variable or default
     # worker_threads: 4     # Tokio workers (--worker-threads)
     # detect_threads: 8     # parsing and detection pool (--detect-threads, else RAYON_NUM_THREADS)
@@ -395,7 +406,14 @@ Run [`rsigma config init`](../cli/config/init.md) to scaffold a full, commented 
 | `daemon.runtime` | `engine daemon` | Thread pool sizing: `worker_threads`, `detect_threads`, and `detect_inflight` (1 to 8), each at least 1. A flag beats the key, and the key beats `RAYON_NUM_THREADS` and `RSIGMA_DETECT_INFLIGHT`. See [`engine daemon`: Throughput](../cli/engine/daemon.md#throughput). {{ added "0.28.0" }} |
 | `daemon.schema` | `engine daemon` | Schema classification and routing (`observe`, `discover`, `routing`, `partition_rules`, `config`, `on_unknown`). All opt-in. See [Schema Routing](../guide/schema-routing.md). |
 | `daemon.logsource_routing` | `engine daemon` | Conflict-based logsource pruning (`enabled`, `field_map`, `event_logsource`). `strict` is accepted and ignored. Opt-in. See [Logsource-Aware Evaluation](../guide/logsource-routing.md). |
-| `eval` | `engine eval` | Mirrors the eval flag surface. |
+| `daemon.stall_after` | `engine daemon` | How long a watched tenant may deliver no input before the daemon stalls it, emitting one `rsigma-input-stalled` result and freezing its absence clock. Must be greater than zero. Unset turns the watch off. Same as `--stall-after`. {{ added "unreleased" }} |
+| `daemon.correlation.absence_max_lag` | `engine daemon` | How long an absence deadline is held while the sources of its negated rules lag. Default `0s`, which fires on the tenant clock. A correlation's `rsigma.absence_max_lag` overrides it. Same as `--absence-max-lag`. {{ added "unreleased" }} |
+| `daemon.correlation.absence_retract` | `engine daemon` | How long after its deadline a fired absence alert can be retracted by a late negated hit. Unset never retracts. A correlation's `rsigma.absence_retract` overrides it. Same as `--absence-retract`. {{ added "unreleased" }} |
+| `daemon.correlation.reorder_window` | `engine daemon` | Event-time window over which correlation input is held and released in event-time order. Default `0s`, which applies it as it arrives. Same as `--reorder-window`. {{ added "unreleased" }} |
+| `daemon.correlation.max_reorder_events` | `engine daemon` | Most correlation events held for reordering across all tenants. Default `100000`; must be at least 1 when `reorder_window` is set. Same as `--max-reorder-events`. {{ added "unreleased" }} |
+| `daemon.correlation.maintenance` | `engine daemon` | Path to the [maintenance file](#maintenance-file). Ignored in a project config file (see [Project config trust](#project-config-trust)). Same as `--maintenance`. {{ added "unreleased" }} |
+| `daemon.tenancy.quotas.maintenance` | `engine daemon` | Most API maintenance windows one tenant may hold. At the quota, `POST /api/v1/maintenance` returns `429`. Requires `daemon.tenancy.enabled`. {{ added "unreleased" }} |
+| `eval` | `engine eval` | Mirrors the eval flag surface. `--absence-max-lag`, `--absence-retract`, `--reorder-window`, `--max-reorder-events`, and `--maintenance` have no `eval` key and are set on the command line only. {{ added "unreleased" }} |
 | `eval.ruleset`, `eval.rulesets` | `engine eval` | One named ruleset, or several evaluated side by side with optional `when` schema bindings. Set at most one of them, and neither with `eval.rules`. An empty `eval.rulesets` list counts as unset. {{ added "0.28.0" }} |
 | `eval.output` | `engine eval` | Write results to this file instead of stdout (`-o, --output`). The CLI flag takes precedence. {{ added "0.25.0" }} |
 | `eval.schema` | `engine eval` | Schema routing for one-shot eval (`routing`, `config`, `on_unknown`). `observe`/`discover` have no effect here. |
@@ -457,15 +475,60 @@ In `config show` output the layer is one of `default`, `file`, or `env`. In a co
 
 Every config carries `version: 1` at the top level. The loader currently accepts any value (the field is informational), but future migrations will gate on it; treat it as required when authoring new files.
 
+## Maintenance file
+
+{{ added "unreleased" }}
+
+A maintenance file declares static maintenance windows, which suppress correlation alerts while a host or service is under planned work, and sets the limits on windows created through [`POST /api/v1/maintenance`](http-api-state.md#maintenance-windows). [`engine eval`](../cli/engine/eval.md) and [`engine daemon`](../cli/engine/daemon.md) load it with `--maintenance <PATH>`; the daemon also reads it from `daemon.correlation.maintenance`, which a project config file cannot set, because the file mutes correlations and widens what API callers may mute.
+
+```yaml
+max_maintenance_duration: 720h   # longest API window; 0 lifts the limit
+max_maintenance_windows: 1000    # most API windows across all tenants
+windows:
+  # One-off window: both starts_at and ends_at.
+  - id: db-01-patching
+    rules: ["Host stopped sending heartbeats"]
+    group:
+      host.id: db-01
+    starts_at: 2026-12-12T02:00:00Z
+    ends_at: 2026-12-12T04:00:00Z
+    comment: monthly patching
+    created_by: ops
+  # Recurring window: every Sunday 01:00 to 04:00 Berlin time, until the end of June.
+  - id: sunday-backups
+    tenant: acme
+    rules: [backup-heartbeat-missing]
+    schedule:
+      cron: "0 1 * * SUN"
+      duration: 3h
+      timezone: Europe/Berlin
+    ends_at: 2027-06-30T00:00:00Z
+```
+
+| Key | Description |
+|-----|-------------|
+| `max_maintenance_duration` | Longest API window: `ends_at` may be at most this far from the time of the request, and a schedule's `duration` at most this long. A duration string such as `720h` or `30d`. Default `720h`. `0` (also `"0"` or `0s`) lifts both bounds; any other bare number is rejected, so write `3600s` rather than `3600`. {{ added "unreleased" }} |
+| `max_maintenance_windows` | Most API windows the daemon holds, counted across all tenants. A `POST` at the limit returns `429`. Default `1000`. `daemon.tenancy.quotas.maintenance` adds a per-tenant limit. {{ added "unreleased" }} |
+| `windows[].id` | Required. The window's id, at most 256 bytes. An API window cannot reuse the id of a window, static or API, with the same `tenant`. {{ added "unreleased" }} |
+| `windows[].tenant` | Tenant the window applies to. Unset applies it to every tenant. {{ added "unreleased" }} |
+| `windows[].rules` | Correlation ids, names, or titles the window applies to, at most 32. Empty matches every correlation. {{ added "unreleased" }} |
+| `windows[].group` | Map of group-by field to exact value, at most 32 pairs. Empty matches every group. {{ added "unreleased" }} |
+| `windows[].starts_at`, `windows[].ends_at` | RFC 3339 times. A one-off window needs both, with `ends_at` after `starts_at`. With a `schedule`, either or both bound the series. {{ added "unreleased" }} |
+| `windows[].schedule.cron` | Cron expression for the start of each occurrence: five fields (minute, hour, day of month, month, day of week), with day and month names allowed. A leading seconds field (six fields) and a trailing year field (seven) are also accepted. {{ added "unreleased" }} |
+| `windows[].schedule.duration` | How long each occurrence lasts, as a duration string such as `3h`. Must be greater than zero. {{ added "unreleased" }} |
+| `windows[].schedule.timezone` | IANA time zone the cron expression is read in, such as `Europe/Berlin`. Default UTC. {{ added "unreleased" }} |
+| `windows[].comment` | Free text, at most 4096 bytes. {{ added "unreleased" }} |
+| `windows[].created_by` | Who created the window, at most 256 bytes. {{ added "unreleased" }} |
+
+A window matches a correlation alert when one of its `rules` names the correlation and every `group` pair is in the alert's group key; with both set, it covers only those groups of those correlations. At least one of the two must be set. A matching window suppresses alerts of every correlation type. For absence correlations it drops a pending obligation whose window overlaps an occurrence, and pushes an armed deadman's deadline out to at least the end of the occurrence plus the correlation's timespan. Times are compared with the tenant's event-time clock, so a replay through `engine eval` honors the windows that applied when the events happened. The [Correlation Rules](../guide/correlations.md#late-and-delayed-events) guide describes the effect on absence alerts in detail.
+
+Each string field is at most 256 bytes (the `comment` aside), and unknown keys are rejected. Recurring schedules need the `maintenance-schedules` feature of `rsigma-eval`, which the `rsigma` CLI enables by default. A file that fails to parse or validate stops `engine eval` and `engine daemon` at startup with exit code 3.
+
+The daemon re-reads the file on every reload (`SIGHUP`, `POST /api/v1/reload`, or a change the file watcher picks up). The watcher does not follow the maintenance file's own directory, so after editing the file, trigger a reload. When the file loads, its limits apply at once and its windows replace the static windows once the reload applies; API windows are kept. A file that fails to load logs a warning and keeps the previous windows and limits. The limits apply to API windows only; static windows are not bounded by them.
+
 ## See also
 
 - [`rsigma config init`](../cli/config/init.md) to scaffold a template.
 - [`rsigma config validate`](../cli/config/validate.md) for layered loading with diagnostics.
 - [Environment Variables](environment-variables.md) for the legacy single-underscore names and the precedence with CLI flags.
 - [Exit codes](exit-codes.md) for the `CONFIG_ERROR` (3) contract used by every config command.
-
-## Absence, reorder, stall, and maintenance
-
-{{ added "unreleased" }}
-
-`daemon.correlation.absence_max_lag`, `absence_retract`, `reorder_window`, `max_reorder_events`, and `maintenance`; `daemon.stall_after`; and `daemon.tenancy.quotas.maintenance` mirror the flags. All are off by default.

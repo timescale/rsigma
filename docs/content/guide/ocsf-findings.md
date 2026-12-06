@@ -100,15 +100,15 @@ By default all four emitted shapes (detections, correlations, alert-pipeline inc
 |------------|--------|
 | `action_id` / `action` | `0` (`Unknown`): RSigma reports the detection but does not itself take a control action. |
 | `class_uid` / `category_uid` / `class_name` / `category_name` | Constants: `2004` / `2` / `Detection Finding` / `Findings`. |
-| `activity_id` / `activity_name` | Detections, correlations, and risk incidents: `1` (`Create`). Alert-pipeline incidents by trigger: `group_wait` is `1` (`Create`), `group_interval` and `repeat` are `2` (`Update`), `resolved` is `3` (`Close`). |
+| `activity_id` / `activity_name` | Detections, correlations, and risk incidents: `1` (`Create`). Alert-pipeline incidents by trigger: `group_wait` is `1` (`Create`), `group_interval` and `repeat` are `2` (`Update`), `resolved` is `3` (`Close`). A correlation result with `absence.status` `retracted` or `resumed`, an alert-pipeline incident with trigger `retracted`, and a risk incident with trigger `retracted` are `3` (`Close`). {{ added "unreleased" }} |
 | `type_uid` / `type_name` | `class_uid * 100 + activity_id`, so `200401` / `200402` / `200403`. |
-| `status_id` / `status` | `1` (`New`), or `4` (`Resolved`) for a resolved incident. |
+| `status_id` / `status` | `1` (`New`), or `4` (`Resolved`) for a resolved incident. Every `Close` finding listed above is `4` (`Resolved`). {{ added "unreleased" }} |
 | `severity_id` / `severity` | From the rule level: informational `1`, low `2`, medium `3`, high `4`, critical `5`. An absent or unrecognized level is `0` (`Unknown`), never a guess. A risk incident carries no rule level, so its severity is `Unknown` and its weight rides `risk_score`. |
 | `time` | Detections, correlations, and alert-pipeline incidents: the serialization/emission clock. Risk incidents: `window_end`. Always UTC milliseconds, with `timezone_offset: 0`. |
 | `start_time` / `end_time` | `first_seen` / `last_seen` on incidents, `window_start` / `window_end` on risk incidents. |
 | `message` | The same string as `finding_info.title`, so a consumer that renders only `message` still shows something readable. |
 | `metadata` | `product` names `rsigma` and its version, `version` is the OCSF schema version (`1.1.0` by default), and `uid` uniquely identifies the emitted event. Daemon delivery derives it from stable per-dispatch state, so fan-out and retries preserve it. Class 2004 sets `profiles` to `["security_control"]`, and appends `"host"` when the finding has an `actor`. A detection whose enrichments include a string `incident_id` copies it to `correlation_uid`. |
-| `finding_info.title` | The rule title for detections and correlations. Incidents carry no rule name, so the title is synthesized: the busiest contributing rule plus the count of the others (`rule-1 and 2 other rules`, or `rule-1 and 1 other rule` for a single peer), falling back to the group key (`incident for match.User=alice`) and then the bare id. A risk incident names what crossed and for whom (`risk threshold crossed for user alice`). |
+| `finding_info.title` | The rule title for detections and correlations. Incidents carry no rule name, so the title is synthesized: the busiest contributing rule plus the count of the others (`rule-1 and 2 other rules`, or `rule-1 and 1 other rule` for a single peer), falling back to the group key (`incident for match.User=alice`) and then the bare id. A risk incident names what crossed and for whom (`risk threshold crossed for user alice`), and a retracted one says it is no longer crossed (`risk threshold no longer crossed for user alice`). {{ added "unreleased" }} |
 | `finding_info.uid` | The incident id for the two incident shapes (re-emissions of one incident share it). Per-result findings use an identifier minted once per dispatch and preserved across sinks and retries. OCSF requires this to identify the finding, and one rule produces many, so rule identity lives in `analytic.uid` instead. |
 | `finding_info.analytic` | `{type_id: 1, type: "Rule", name: <rule title>, uid: <rule id>}` for detections and correlations. Incidents name the `alert pipeline`, risk incidents the `risk accumulator`, with their contributing rules in `related_analytics`. |
 | `finding_info.attacks[]` | Parsed from the rule's tags: `attack.t1059.001` becomes `sub_technique: {uid: "T1059.001"}` and `attack.credential_access` becomes `tactic: {name: "Credential Access", uid: "TA0006"}`. A risk incident's contributing tactics map the same way. A tag cannot say which tactic a technique was used for, so techniques and tactics are separate entries rather than paired by guesswork. Tags in other taxonomies are skipped here and carried under `unmapped.tags`. |
@@ -117,7 +117,7 @@ By default all four emitted shapes (detections, correlations, alert-pipeline inc
 | `actor.user.name` | The first `risk.objects` entry of type `user`, or a risk incident whose entity type is `user`. |
 | `risk_score` | The `risk.score` enrichment, or a risk incident's accumulated `score`. |
 | `count` | `result_count` on both incident shapes: OCSF's occurrence count for the group. |
-| `unmapped` | Everything without a faithful OCSF home, under its native key: `matched_selections`, `matched_fields` in full fidelity, `correlation_type`, `group_key`, `aggregated_value`, `timespan_secs`, `tags`, `custom_attributes`, `ruleset` {{ added "0.28.0" }} (the named ruleset that produced the match), the remaining enrichments (including the alert pipeline's `incident_id`), and the incident-only `state`, `trigger`, `rule_counts`, `refs`, `results`, `tactic_count`, `tactic_count_threshold`, `score_threshold`, and `source_count`. |
+| `unmapped` | Everything without a faithful OCSF home, under its native key: `matched_selections`, `matched_fields` in full fidelity, `correlation_type`, `group_key`, `aggregated_value`, `timespan_secs`, `tags`, `custom_attributes`, `ruleset` {{ added "0.28.0" }} (the named ruleset that produced the match), the remaining enrichments (including the alert pipeline's `incident_id`), and the incident-only `state`, `trigger`, `rule_counts`, `refs`, `results`, `tactic_count`, `tactic_count_threshold`, `score_threshold`, and `source_count`. An absence correlation carries its `absence` object (`missing`, `window_start`, and `deadline`). {{ added "0.29.0" }} A status result adds `absence.status`. {{ added "unreleased" }} |
 
 ### Nothing is dropped
 
@@ -142,8 +142,19 @@ An `EvaluationResult` has no event-timestamp field (the native NDJSON has none e
 | Dedup `repeat` summary | Update | New |
 | Dedup `resolved` summary | Close | Resolved |
 | Risk event (`risk_event: true`) | Create | New |
+| Retraction risk event (`retracted: true`) {{ added "unreleased" }} | Close | Resolved |
 
-On an OCSF sink (`?format=ocsf`), each sidecar maps to class 2004 like detections. The native NDJSON wire is unchanged on an NDJSON sink. A dedup finding's `finding_info.uid` is `dedup-<fingerprint>-<first_seen>`. `dedup_fire_count`, `dedup_first_seen`, and `dedup_last_seen` become `count`, `start_time`, and `end_time` (epoch milliseconds); the fingerprint, state, and matched fields stay under `unmapped.enrichments`. A risk event sets `finding_info.types` to `["Risk Event"]` and adds the `host` profile when its actor is a user. {{ added "0.28.0" }}
+On an OCSF sink (`?format=ocsf`), each sidecar maps to class 2004 like detections. The native NDJSON wire is unchanged on an NDJSON sink. A dedup finding's `finding_info.uid` is `dedup-<fingerprint>-<first_seen>`. `dedup_fire_count`, `dedup_first_seen`, and `dedup_last_seen` become `count`, `start_time`, and `end_time` (epoch milliseconds); the fingerprint, state, and matched fields stay under `unmapped.enrichments`. A risk event sets `finding_info.types` to `["Risk Event"]` and adds the `host` profile when its actor is a user. {{ added "0.28.0" }} A dedup `resolved` summary that a retraction or resume produced keeps `dedup_resolved_by` under `unmapped.enrichments`. A retraction risk event carries its negative score in `risk_score` and `unmapped.retracted: true`. {{ added "unreleased" }}
+
+### Absence retractions and stalls
+
+{{ added "unreleased" }}
+
+A late negated hit that retracts a fired absence alert produces a correlation result with `absence.status: retracted`. Its finding is a class-2004 Detection Finding with activity `3` (`Close`) and status `4` (`Resolved`), so `type_uid` is `200403`. It names the same rule in `finding_info.analytic` and carries the fired alert's `group_key` and `absence.window_start` and `absence.deadline` under `unmapped`, with `aggregated_value` `0`. When the correlation retains events, `evidences[].data` holds the late event that retracted it. A `resumed` result maps the same way, and a `stalled` result is a `Create` and `New` finding like a fired alert.
+
+`finding_info.uid` is minted per result, so the `Close` finding does not repeat the uid of the finding it withdraws. Join the two on `finding_info.analytic.uid`, `unmapped.group_key`, and `unmapped.absence.deadline`.
+
+A retraction also reaches the incident shapes. An alert-pipeline incident that loses its last contribution to retractions resolves with trigger `retracted` and maps to `Close` and `Resolved`, with `count` `0`. When a retraction takes an entity that already raised a risk incident back under every threshold, the incident is emitted again with trigger `retracted`, the reduced `risk_score`, and the title `risk threshold no longer crossed for <type> <value>`, also `Close` and `Resolved`. Both apply to class 2005 as well.
 
 ## Incident Finding (class 2005)
 
@@ -178,9 +189,9 @@ A risk contributor that the alert pipeline later folds into a dedup alert or sil
 | OCSF field | Source |
 |------------|--------|
 | `class_uid` / `class_name` / `category_uid` / `category_name` | Constants: `2005` / `Incident Finding` / `2` / `Findings`. |
-| `activity_id` / `activity_name` | Alert-pipeline incidents by trigger, as in class 2004: `group_wait` is `1` (`Create`), `group_interval` and `repeat` are `2` (`Update`), `resolved` is `3` (`Close`). Risk incidents: `1` (`Create`). |
+| `activity_id` / `activity_name` | Alert-pipeline incidents by trigger, as in class 2004: `group_wait` is `1` (`Create`), `group_interval` and `repeat` are `2` (`Update`), `resolved` is `3` (`Close`). Risk incidents: `1` (`Create`). Both shapes with trigger `retracted` are `3` (`Close`). {{ added "unreleased" }} |
 | `type_uid` / `type_name` | `200501` / `200502` / `200503`. |
-| `status_id` / `status` | `1` (`New`), or `4` (`Resolved`) for a resolved incident. |
+| `status_id` / `status` | `1` (`New`), or `4` (`Resolved`) for a resolved incident. A `retracted` incident is `4` (`Resolved`). {{ added "unreleased" }} |
 | `severity_id` / `severity` | The incident's `max_level`. A risk incident carries no rule level, so its severity is `0` (`Unknown`). |
 | `time`, `start_time`, `end_time`, `count`, `message` | As in class 2004. |
 | `metadata.correlation_uid` | The incident id (`incident_id` or `risk_incident_id`). Every emission of one incident shares it. Class 2005 does not set `metadata.profiles`. |
@@ -244,9 +255,3 @@ This is output only. RSigma does not deserialize OCSF findings, does not bless a
 - [Streaming Detection](streaming-detection.md) for the sink and delivery model the format rides on.
 - [Schema Routing](schema-routing.md) for recognizing OCSF events on the input side.
 - [`rsigma engine daemon`](../cli/engine/daemon.md) for the full sink-spec grammar.
-
-## Absence status
-
-{{ added "unreleased" }}
-
-A retracted or resumed absence result maps to a Detection Finding with the Close activity and Resolved status; a stalled result maps to Create and New. `unmapped.absence.status` carries the status. A retracted incident maps like a resolved incident.

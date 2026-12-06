@@ -25,6 +25,8 @@ CLI flags and library API calls always take precedence over `custom_attributes` 
 | `rsigma.max_correlation_events` | Cap on events stored per correlation window for this rule. Integer. On a chained parent, also raises its child correlations' retention cap to at least this value. {{ added "0.28.0" }} | `--max-correlation-events` | Per-correlation |
 | `rsigma.max_group_entries` | Cap on retained entries within a single group's window state for this rule (timestamps, value pairs, or per-rule hits). Oldest entries are dropped; session windows keep their span anchor. Integer, quoted. Without it or the flag, the cap is 10,000, raised to one more than the largest threshold of an `event_count` or `value_count` condition. {{ added "0.29.0" }} For `value_count` an entry is a distinct value, and for the temporal types hits in the same second are one entry. {{ added "0.29.0" }} | `--max-group-entries` | Per-correlation |
 | `rsigma.absence_grace` | Delay past an absence correlation's deadline before it fires. Duration string such as `30s`; `0s` is allowed and is the default. Read at compile time, so it works at the top level, in this block, and from pipelines and overlays. An unparseable value on an absence correlation is a compile error; on any other correlation it has no effect. See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities). {{ added "0.29.0" }} | None | Per-correlation |
+| `rsigma.absence_max_lag` | How long an absence correlation's due deadline may be held while a negated log source lags behind the tenant clock. Duration string such as `10m`; `0s` never holds a deadline. Without it or the flag, a deadline fires as soon as the tenant clock passes the deadline plus grace. Read at compile time like `rsigma.absence_grace`. An unparseable value on an absence correlation is a compile error and is ignored on any other correlation; `rule lint` reports it as `invalid_absence_max_lag`, and a valid value on a non-absence correlation as `absence_attribute_without_absence`. See [Sources that lag behind the others](../guide/correlations.md#sources-that-lag-behind-the-others). {{ added "unreleased" }} | `--absence-max-lag` | Per-correlation |
+| `rsigma.absence_retract` | How long after its deadline a fired absence alert can be retracted by a late negated hit. Duration string such as `1h`. Unset disables retraction unless the flag sets a default. Read at compile time like `rsigma.absence_grace`. An unparseable value on an absence correlation is a compile error and is ignored on any other correlation; `rule lint` reports it as `invalid_absence_retract`, and a valid value on a non-absence correlation as `absence_attribute_without_absence`. See [Retracting a fired alert](../guide/correlations.md#retracting-a-fired-alert). {{ added "unreleased" }} | `--absence-retract` | Per-correlation |
 | `rsigma.exemplars` | Embedded example events that should or should not match this rule. The engine never interprets them at match time; [`rule test`](../cli/rule/test.md) executes them. | `rule test` | Per-rule |
 
 ### Example: keep full events for a brute-force rule, default for everything else
@@ -198,15 +200,3 @@ The `custom_attributes:` mapping is namespace-aware: only `rsigma.*` and `postgr
 - [Processing Pipelines: custom attributes](../guide/processing-pipelines.md#custom-attributes-rsigma-and-postgres) for setting these via `set_custom_attribute` instead of writing them per rule.
 - [Rule Conversion: custom table per rule](../guide/rule-conversion.md#custom-table-per-rule) for the PostgreSQL routing flow.
 - [`rsigma-eval` README: custom attributes](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#custom-attributes-rsigma) for the library API.
-
-### `rsigma.absence_max_lag`
-
-{{ added "unreleased" }}
-
-How long an absence deadline may be held while its negated source lags, e.g. `10m`. Default `0s`, which keeps today's behavior. An unparseable value on an absence correlation is a compile error; on another correlation it is ignored and flagged by lint.
-
-### `rsigma.absence_retract`
-
-{{ added "unreleased" }}
-
-How long after its deadline a fired absence alert can be retracted by a late negated hit, e.g. `1h`. Unset disables retraction.
