@@ -332,6 +332,8 @@ fn an_api_window_drops_an_obligation_and_survives_a_restart() {
         metric(&daemon, "rsigma_correlation_absence_fired_total "),
         Some(0.0)
     );
+    // Windows has no graceful shutdown in the harness, so wait for a periodic save.
+    std::thread::sleep(Duration::from_secs(2));
     drop(daemon);
 
     let daemon = DaemonProcess::spawn_http_with_args(rule.path().to_str().unwrap(), &args);
