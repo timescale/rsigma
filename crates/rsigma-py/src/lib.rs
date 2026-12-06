@@ -4,6 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyFrozenSet;
 
 mod convert_py;
+mod correlation;
 mod engine;
 mod errors;
 mod lint;
@@ -60,5 +61,6 @@ fn _rsigma(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<lint::FixResult>()?;
     m.add_class::<lower::LowerResult>()?;
     m.add_class::<engine::Engine>()?;
+    m.add_class::<correlation::CorrelationEngine>()?;
     Ok(())
 }

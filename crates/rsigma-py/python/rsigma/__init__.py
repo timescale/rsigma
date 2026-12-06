@@ -2,6 +2,7 @@
 
 from ._rsigma import (
     ConvertError,
+    CorrelationEngine,
     DaemonError,
     Engine,
     EvalError,
@@ -30,6 +31,7 @@ from ._rsigma import (
 
 __all__ = [
     "ConvertError",
+    "CorrelationEngine",
     "DaemonError",
     "Engine",
     "EvalError",
