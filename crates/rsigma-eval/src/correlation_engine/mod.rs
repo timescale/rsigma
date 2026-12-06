@@ -1864,6 +1864,102 @@ impl<L> CorrelationEngine<L> {
         results
     }
 
+    /// Process a batch of events at caller-supplied Unix epoch timestamps.
+    ///
+    /// Detection runs in parallel, then correlation runs sequentially in input
+    /// order, each event at its timestamp as
+    /// [`process_event_at`](Self::process_event_at) would. `timestamps` must be
+    /// exactly as long as `events`; any other length is a caller bug: in debug
+    /// builds it trips a `debug_assert!`, and in release builds it logs and
+    /// returns one empty result per event.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rsigma_parser::parse_sigma_yaml;
+    /// use rsigma_eval::event::JsonEvent;
+    /// use rsigma_eval::{CorrelationConfig, CorrelationEngine, ProcessResultExt};
+    /// use serde_json::json;
+    ///
+    /// let yaml = r#"
+    /// title: Base Rule
+    /// id: base
+    /// logsource:
+    ///     product: windows
+    /// detection:
+    ///     selection:
+    ///         CommandLine|contains: 'whoami'
+    ///     condition: selection
+    /// ---
+    /// title: Burst
+    /// correlation:
+    ///     type: event_count
+    ///     rules:
+    ///         - base
+    ///     timespan: 60s
+    ///     condition:
+    ///         gte: 2
+    /// "#;
+    /// let collection = parse_sigma_yaml(yaml).unwrap();
+    /// let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    /// engine.add_collection(&collection).unwrap();
+    ///
+    /// let events = [
+    ///     json!({"CommandLine": "whoami"}),
+    ///     json!({"CommandLine": "whoami"}),
+    /// ];
+    /// let borrowed: Vec<JsonEvent<'_>> = events.iter().map(JsonEvent::borrow).collect();
+    /// let handles: Vec<&JsonEvent<'_>> = borrowed.iter().collect();
+    /// let results = engine.process_batch_at(&handles, &[1000, 1001]);
+    /// assert_eq!(results[1].correlation_count(), 1);
+    /// ```
+    pub fn process_batch_at<E: Event + Sync>(
+        &mut self,
+        events: &[&E],
+        timestamps: &[i64],
+    ) -> Vec<ProcessResult>
+    where
+        L: ExtractLogSource<E> + Sync,
+    {
+        if timestamps.len() != events.len() {
+            debug_assert!(
+                false,
+                "timestamps must be parallel to events: {} timestamps for {} events",
+                timestamps.len(),
+                events.len()
+            );
+            log::error!(
+                "timestamp slice length mismatch: {} timestamps for {} events; returning empty results",
+                timestamps.len(),
+                events.len()
+            );
+            return vec![ProcessResult::new(); events.len()];
+        }
+
+        let engine = &self.engine;
+        let batch_results: Vec<(Vec<IdentifiedEvaluation>, Option<LogSource>)> =
+            crate::parallel::map_ordered(events, |e| engine.evaluate_identified(e));
+
+        let mut results = Vec::with_capacity(events.len());
+        for ((identified, logsource), (event, ts)) in batch_results
+            .into_iter()
+            .zip(events.iter().zip(timestamps.iter()))
+        {
+            let (detections, identities) = split_identified(identified);
+            results.push(self.process_with_detection_identities(
+                *event,
+                detections,
+                identities,
+                *ts,
+                None,
+                true,
+                logsource.as_ref(),
+                None,
+            ));
+        }
+        results
+    }
+
     /// Filter detections by the `generate` flag / `emit_detections` config.
     ///
     /// If `emit_detections` is false and some rules are correlation-only,

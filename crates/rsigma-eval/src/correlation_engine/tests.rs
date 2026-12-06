@@ -9695,3 +9695,200 @@ level: high
     assert_eq!(result.correlation_count(), 1);
     assert_eq!(restored.future_skipped(), 0);
 }
+
+fn batch_at_matches_loop(yaml: &str, events: &[serde_json::Value], timestamps: &[i64]) {
+    let config = || CorrelationConfig {
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    };
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut sequential = CorrelationEngine::new(config());
+    sequential.add_collection(&collection).unwrap();
+    let mut expected = Vec::new();
+    for (event_value, ts) in events.iter().zip(timestamps) {
+        let event = JsonEvent::borrow(event_value);
+        expected.push(sequential.process_event_at(&event, *ts));
+    }
+
+    let mut batched = CorrelationEngine::new(config());
+    batched.add_collection(&collection).unwrap();
+    let borrowed: Vec<JsonEvent<'_>> = events.iter().map(JsonEvent::borrow).collect();
+    let handles: Vec<&JsonEvent<'_>> = borrowed.iter().collect();
+    let actual = batched.process_batch_at(&handles, timestamps);
+
+    assert!(
+        expected.iter().any(|result| result.correlation_count() > 0),
+        "the fixture must fire a correlation"
+    );
+    assert_eq!(actual.len(), expected.len());
+    for (index, (a, e)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            serde_json::to_value(e).unwrap(),
+            "result {index} differs from the event-at loop"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "timestamps must be parallel to events")
+)]
+fn batch_at_length_mismatch_returns_empty_results() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Click
+id: batch-mismatch-click
+logsource:
+    category: test
+detection:
+    selection:
+        action: click
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    let v = json!({"action": "click"});
+    let event = JsonEvent::borrow(&v);
+    let results = engine.process_batch_at(&[&event, &event], &[1000]);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| result.is_empty()));
+}
+
+#[test]
+fn batch_at_matches_event_at_loop() {
+    let event_count = r#"
+title: Click
+id: batch-click
+logsource:
+    category: test
+detection:
+    selection:
+        action: click
+    condition: selection
+---
+title: Click Burst
+id: batch-click-burst
+correlation:
+    type: event_count
+    rules:
+        - batch-click
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let click_events = vec![
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+    ];
+    batch_at_matches_loop(event_count, &click_events, &[1000, 1001, 1002]);
+
+    let temporal = r#"
+title: Rule A
+id: batch-rule-a
+logsource:
+    category: test
+detection:
+    selection:
+        EventType: a
+    condition: selection
+---
+title: Rule B
+id: batch-rule-b
+logsource:
+    category: test
+detection:
+    selection:
+        EventType: b
+    condition: selection
+---
+title: A then B
+id: batch-temporal
+correlation:
+    type: temporal
+    rules:
+        - batch-rule-a
+        - batch-rule-b
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+level: high
+"#;
+    let temporal_events = vec![
+        json!({"EventType": "a", "User": "bob"}),
+        json!({"EventType": "b", "User": "bob"}),
+    ];
+    batch_at_matches_loop(temporal, &temporal_events, &[2000, 2010]);
+
+    let value_count = r#"
+title: Login
+id: batch-login
+logsource:
+    category: test
+detection:
+    selection:
+        action: login
+    condition: selection
+---
+title: Many Users
+id: batch-many-users
+correlation:
+    type: value_count
+    rules:
+        - batch-login
+    group-by:
+        - Host
+    timespan: 100s
+    condition:
+        field: User
+        gte: 2
+level: medium
+"#;
+    let login_events = vec![
+        json!({"action": "login", "Host": "srv01", "User": "a"}),
+        json!({"action": "login", "Host": "srv01", "User": "b"}),
+    ];
+    batch_at_matches_loop(value_count, &login_events, &[3000, 3001]);
+}
+
+#[test]
+fn batch_at_out_of_order_matches_loop() {
+    let yaml = r#"
+title: Click
+id: batch-oo-click
+logsource:
+    category: test
+detection:
+    selection:
+        action: click
+    condition: selection
+---
+title: Click Burst
+id: batch-oo-burst
+correlation:
+    type: event_count
+    rules:
+        - batch-oo-click
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let events = vec![
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+    ];
+    batch_at_matches_loop(yaml, &events, &[1002, 1000, 1001]);
+}
