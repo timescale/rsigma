@@ -1,0 +1,2 @@
+{"CommandLine":"cmd /c whoami","product":"windows","category":"process_creation"}
+{"CommandLine":"hostname","product":"windows","category":"process_creation"}

@@ -17,3 +17,5 @@ crates/rsigma-ir/schema/** text eol=lf
 crates/rsigma-ir/tests/fixtures/** text eol=lf
 crates/rsigma-cli/tests/fixtures/rule_lower/** text eol=lf
 crates/rsigma-cli/tests/fixtures/ir_documents/** text eol=lf
+crates/rsigma-py/tests/fixtures/** text eol=lf
+crates/rsigma-py/tests/golden/** text eol=lf

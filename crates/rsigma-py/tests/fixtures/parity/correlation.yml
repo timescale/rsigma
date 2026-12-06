@@ -1,0 +1,18 @@
+title: Login
+id: login
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Many logins
+id: many
+correlation:
+    type: event_count
+    rules: [login]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 2
