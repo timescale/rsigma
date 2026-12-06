@@ -57,6 +57,10 @@ class FixResult:
     applied: int
     failed: int
 
+class ConversionResult:
+    queries: list[dict[str, Any]]
+    warnings: list[str]
+
 class LowerResult:
     document: str
     skipped: list[dict[str, Any]]
@@ -75,5 +79,8 @@ def lower(
     pipelines: list[str] | None = None,
     skip_unsupported: bool = False,
 ) -> LowerResult: ...
+def backends() -> list[str]: ...
+def convert(text: str, target: str, pipelines: list[str] | None = None, output_format: str | None = None, options: dict[str, str] | None = None) -> ConversionResult: ...
+def convert_ir(document: str | bytes, target: str, pipelines: list[str] | None = None, output_format: str | None = None, options: dict[str, str] | None = None) -> ConversionResult: ...
 def builtin_pipelines() -> list[str]: ...
 def builtin_pipeline_yaml(name: str) -> str: ...

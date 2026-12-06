@@ -1,6 +1,7 @@
 """Python bindings for rsigma, a Sigma rule toolchain."""
 
 from ._rsigma import (
+    ConversionResult,
     ConvertError,
     CorrelationEngine,
     DaemonError,
@@ -15,8 +16,11 @@ from ._rsigma import (
     StateError,
     __features__,
     __version__,
+    backends,
     builtin_pipeline_yaml,
     builtin_pipelines,
+    convert,
+    convert_ir,
     fix,
     fmt,
     lint,
@@ -30,6 +34,7 @@ from ._rsigma import (
 )
 
 __all__ = [
+    "ConversionResult",
     "ConvertError",
     "CorrelationEngine",
     "DaemonError",
@@ -44,8 +49,11 @@ __all__ = [
     "StateError",
     "__features__",
     "__version__",
+    "backends",
     "builtin_pipeline_yaml",
     "builtin_pipelines",
+    "convert",
+    "convert_ir",
     "fix",
     "fmt",
     "lint",
