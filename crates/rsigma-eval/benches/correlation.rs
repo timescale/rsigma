@@ -680,6 +680,57 @@ correlation:
     )
 }
 
+/// An ordered absence over `a-rule` on product `alpha` and `b-rule` on
+/// product `beta`, so the negated rule has a source clock of its own.
+fn sourced_absence_yaml(attributes: &str) -> String {
+    format!(
+        r#"
+title: A
+id: a-rule
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b-rule
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Absence Bench
+name: missing
+correlation:
+    type: temporal_ordered
+    rules: [a-rule, b-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: a-rule and not b-rule
+{attributes}"#
+    )
+}
+
+fn sourced_engine(
+    collection: &rsigma_parser::SigmaCollection,
+    extractor: bool,
+) -> CorrelationEngine {
+    let mut engine = if extractor {
+        CorrelationEngine::with_logsource_extractor(
+            CorrelationConfig::default(),
+            rsigma_eval::LogSourceExtractor::new(),
+        )
+    } else {
+        CorrelationEngine::new(CorrelationConfig::default())
+    };
+    engine.add_collection(collection).unwrap();
+    engine
+}
+
 fn bench_correlation_absence(c: &mut Criterion) {
     let mut group = c.benchmark_group("correlation_absence");
     group.sample_size(10);
@@ -717,42 +768,142 @@ fn bench_correlation_absence(c: &mut Criterion) {
             },
         );
 
-        for max_lag in ["0s", "10m"] {
-            let yaml = format!(
-                "{}rsigma.absence_max_lag: {max_lag}\n",
-                absence_rules_yaml("24h", false)
-            );
-            let collection = parse_sigma_yaml(&yaml).unwrap();
+        for (max_lag, extractor) in [("0s", true), ("10m", true), ("10m", false)] {
+            let collection = parse_sigma_yaml(&sourced_absence_yaml(&format!(
+                "rsigma.absence_max_lag: {max_lag}\n"
+            )))
+            .unwrap();
+            let name = if extractor {
+                format!("source_clocks_lag_{max_lag}")
+            } else {
+                format!("source_clocks_lag_{max_lag}_no_extractor")
+            };
             group.throughput(criterion::Throughput::Elements(n_groups as u64));
-            group.bench_with_input(
-                BenchmarkId::new(format!("source_clocks_lag_{max_lag}"), n_groups),
-                &n_groups,
-                |b, &n_groups| {
-                    b.iter_with_setup(
-                        || {
-                            let mut engine = CorrelationEngine::with_logsource_extractor(
-                                CorrelationConfig::default(),
-                                rsigma_eval::LogSourceExtractor::new(),
-                            );
-                            engine.add_collection(&collection).unwrap();
-                            engine
-                        },
-                        |mut engine| {
-                            let base_ts = 1_000_000i64;
-                            for i in 0..n_groups {
-                                let user = format!("user_{i:06}");
-                                let a = serde_json::json!({"Action": "a", "User": user, "product": "alpha"});
-                                let b = serde_json::json!({"Action": "b", "User": user, "product": "beta"});
-                                let ts = base_ts + i as i64;
-                                let _ = engine.process_event_at(&JsonEvent::borrow(&a), ts);
-                                let _ = engine.process_event_at(&JsonEvent::borrow(&b), ts);
-                            }
-                            black_box(engine.source_clocks(None).len());
-                        },
-                    );
-                },
-            );
+            group.bench_with_input(BenchmarkId::new(name, n_groups), &n_groups, |b, &n_groups| {
+                b.iter_with_setup(
+                    || sourced_engine(&collection, extractor),
+                    |mut engine| {
+                        let base_ts = 1_000_000i64;
+                        for i in 0..n_groups {
+                            let user = format!("user_{i:06}");
+                            let a = serde_json::json!({"Action": "a", "User": user, "product": "alpha"});
+                            let b = serde_json::json!({"Action": "b", "User": user, "product": "beta"});
+                            let ts = base_ts + i as i64;
+                            let _ = engine.process_event_at(&JsonEvent::borrow(&a), ts);
+                            let _ = engine.process_event_at(&JsonEvent::borrow(&b), ts);
+                        }
+                        black_box(engine.source_clocks(None).len());
+                    },
+                );
+            });
         }
+
+        // The negated source runs five minutes behind, so every obligation
+        // waits for it and fires through the source gate as it catches up.
+        let lagging =
+            parse_sigma_yaml(&sourced_absence_yaml("rsigma.absence_max_lag: 10m\n")).unwrap();
+        group.throughput(criterion::Throughput::Elements(n_groups as u64));
+        group.bench_with_input(
+            BenchmarkId::new("lagging_source", n_groups),
+            &n_groups,
+            |b, &n_groups| {
+                b.iter_with_setup(
+                    || sourced_engine(&lagging, true),
+                    |mut engine| {
+                        let base_ts = 1_000_000i64;
+                        let mut fired = 0;
+                        for i in 0..n_groups {
+                            let ts = base_ts + i as i64;
+                            let a = serde_json::json!({"Action": "a", "User": format!("user_{i:06}"), "product": "alpha"});
+                            let b = serde_json::json!({"Action": "b", "User": "probe", "product": "beta"});
+                            fired += engine.process_event_at(&JsonEvent::borrow(&a), ts).len();
+                            fired += engine
+                                .process_event_at(&JsonEvent::borrow(&b), ts - 300)
+                                .len();
+                        }
+                        black_box(fired);
+                    },
+                );
+            },
+        );
+
+        // Obligations held behind a stalled negated source; one event on that
+        // source moves its clock past every deadline and fires them all.
+        let catch_up =
+            parse_sigma_yaml(&sourced_absence_yaml("rsigma.absence_max_lag: 24h\n")).unwrap();
+        group.throughput(criterion::Throughput::Elements(n_groups as u64));
+        group.bench_with_input(
+            BenchmarkId::new("source_gate_catch_up", n_groups),
+            &n_groups,
+            |b, &n_groups| {
+                b.iter_with_setup(
+                    || {
+                        let mut engine = sourced_engine(&catch_up, true);
+                        let base_ts = 1_000_000i64;
+                        let b = serde_json::json!({"Action": "b", "User": "probe", "product": "beta"});
+                        let _ = engine.process_event_at(&JsonEvent::borrow(&b), base_ts - 1);
+                        for i in 0..n_groups {
+                            let a = serde_json::json!({"Action": "a", "User": format!("user_{i:06}"), "product": "alpha"});
+                            let _ = engine.process_event_at(&JsonEvent::borrow(&a), base_ts + i as i64);
+                        }
+                        assert_eq!(engine.absence_pending(), n_groups);
+                        (engine, base_ts + n_groups as i64 + 120)
+                    },
+                    |(mut engine, caught_up)| {
+                        let b = serde_json::json!({"Action": "b", "User": "probe", "product": "beta"});
+                        let fired = engine.process_event_at(&JsonEvent::borrow(&b), caught_up);
+                        assert_eq!(
+                            fired.iter().filter(|r| r.as_correlation().is_some()).count(),
+                            n_groups
+                        );
+                        black_box(fired.len());
+                    },
+                );
+            },
+        );
+
+        // Every fired alert feeds a parent and is then retracted by a late
+        // negated hit, which withdraws the parent's hit as well.
+        let chained = parse_sigma_yaml(&format!(
+            "{}rsigma.absence_retract: 24h\n---\ntitle: Parent\ncorrelation:\n    type: event_count\n    rules: [missing]\n    group-by: [User]\n    timespan: 1h\n    condition:\n        gte: 1\n",
+            sourced_absence_yaml("")
+        ))
+        .unwrap();
+        group.throughput(criterion::Throughput::Elements(n_groups as u64));
+        group.bench_with_input(
+            BenchmarkId::new("chained_retraction", n_groups),
+            &n_groups,
+            |b, &n_groups| {
+                b.iter_with_setup(
+                    || {
+                        let mut engine = sourced_engine(&chained, false);
+                        let base_ts = 1_000_000i64;
+                        for i in 0..n_groups {
+                            let a =
+                                serde_json::json!({"Action": "a", "User": format!("user_{i:06}")});
+                            let _ =
+                                engine.process_event_at(&JsonEvent::borrow(&a), base_ts + i as i64);
+                        }
+                        let fired = engine.advance_clock(None, base_ts + n_groups as i64 + 61);
+                        assert!(!fired.is_empty());
+                        engine
+                    },
+                    |mut engine| {
+                        let base_ts = 1_000_000i64;
+                        let mut retracted = 0;
+                        for i in 0..n_groups {
+                            let b =
+                                serde_json::json!({"Action": "b", "User": format!("user_{i:06}")});
+                            retracted += engine
+                                .process_event_at(&JsonEvent::borrow(&b), base_ts + i as i64 + 1)
+                                .len();
+                        }
+                        assert_eq!(engine.take_absence_counters().retracted, n_groups as u64);
+                        black_box(retracted);
+                    },
+                );
+            },
+        );
 
         group.throughput(criterion::Throughput::Elements(n_groups as u64));
         group.bench_with_input(
@@ -845,6 +996,34 @@ fn bench_correlation_reorder(c: &mut Criterion) {
                             let user = format!("user_{:06}", i % 100);
                             let a = serde_json::json!({"Action": "a", "User": user});
                             let _ = engine.process_event_at(&JsonEvent::borrow(&a), base_ts + i);
+                        }
+                        black_box(engine.reorder_held());
+                    },
+                );
+            },
+        );
+        // Each block of 30 seconds arrives in a fixed shuffled order.
+        group.bench_with_input(
+            BenchmarkId::new("shuffled_window_secs", window),
+            &window,
+            |b, &window| {
+                b.iter_with_setup(
+                    || {
+                        let mut engine = CorrelationEngine::new(CorrelationConfig {
+                            reorder_window: window,
+                            max_reorder_events: 100_000,
+                            ..CorrelationConfig::default()
+                        });
+                        engine.add_collection(&collection).unwrap();
+                        engine
+                    },
+                    |mut engine| {
+                        let base_ts = 1_000_000i64;
+                        for i in 0..1_000i64 {
+                            let ts = base_ts + i / 30 * 30 + i * 7 % 30;
+                            let user = format!("user_{:06}", i % 100);
+                            let a = serde_json::json!({"Action": "a", "User": user});
+                            let _ = engine.process_event_at(&JsonEvent::borrow(&a), ts);
                         }
                         black_box(engine.reorder_held());
                     },

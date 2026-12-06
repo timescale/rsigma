@@ -418,8 +418,9 @@ fn scenario_absence(n_groups: usize, deadman: bool) -> RunStats {
 
 fn scenario_reorder_held(n_events: usize) -> RunStats {
     let yaml = absence_rules_yaml("7d", false);
+    // A window longer than the stream holds every event.
     let mut engine = CorrelationEngine::new(CorrelationConfig {
-        reorder_window: 3_600,
+        reorder_window: n_events as u64 + 1,
         max_reorder_events: 1_000_000,
         ..CorrelationConfig::default()
     });
@@ -439,6 +440,7 @@ fn scenario_reorder_held(n_events: usize) -> RunStats {
         let event = JsonEvent::borrow(&v);
         let _ = engine.process_event_at(&event, base_ts + i as i64);
     }
+    assert_eq!(engine.reorder_held(), n_events);
 
     RunStats {
         events: n_events,
