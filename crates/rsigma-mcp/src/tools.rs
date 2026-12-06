@@ -331,7 +331,7 @@ impl ServerHandler for RsigmaMcp {
         if self.daemon().is_some() {
             instructions.push_str(
                 " A daemon URL is configured, so operate tools are available: list_incidents, \
-                 get_incident, get_incident_bundle, list_risk_entities, get_rule_quality, and \
+                 get_incident, get_incident_bundle, list_risk_entities, get_rule_quality, \
                  list_silences, and list_maintenance_windows.",
             );
             if self.state.allow_operate_writes {

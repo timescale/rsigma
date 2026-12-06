@@ -74,11 +74,11 @@ async fn main() -> anyhow::Result<()> {
 | `create_maintenance_window` | Create a maintenance window (`--allow-operate-writes`). |
 | `post_disposition` | Record an analyst verdict (`--allow-operate-writes`). |
 
-Engineer-cycle tools always register. Operate-cycle tools appear in `tools/list` only when a daemon URL is configured; the two mutating tools also require `--allow-operate-writes`. Every Engineer tool accepts inline content (`yaml`/`condition`/`events`) xor a file `path` (the five rule-loading tools also accept a named `ruleset`) and returns structured JSON. Stdout is reserved for the MCP transport; diagnostics go to stderr.
+Engineer-cycle tools always register. Operate-cycle tools appear in `tools/list` only when a daemon URL is configured; the three mutating tools also require `--allow-operate-writes`. Every Engineer tool accepts inline content (`yaml`/`condition`/`events`) xor a file `path` (the five rule-loading tools also accept a named `ruleset`) and returns structured JSON. Stdout is reserved for the MCP transport; diagnostics go to stderr.
 
 ## Resources
 
-Four read-only resources expose reference data: `rsigma://lint/catalogue` (100 entries: 99 emitted lint rules plus the reserved `empty_filter_rules` rule), `rsigma://ads/schema` (the ADS section catalogue), `rsigma://reference/modifiers`, and `rsigma://reference/mitre-tactics`.
+Four read-only resources expose reference data: `rsigma://lint/catalogue` (106 entries: 105 emitted lint rules plus the reserved `empty_filter_rules` rule), `rsigma://ads/schema` (the ADS section catalogue), `rsigma://reference/modifiers`, and `rsigma://reference/mitre-tactics`.
 
 ## Design
 

@@ -56,7 +56,7 @@ pub struct MaintenanceScheduleInput {
 impl RsigmaMcp {
     /// Create a maintenance window on the daemon.
     #[tool(
-        description = "Create a maintenance window on the configured rsigma daemon (POST /api/v1/maintenance). Supply ends_at (RFC 3339) and at least one of rules or group. A schedule makes the window recurring. The daemon caps ends_at at max_maintenance_duration and the number of API windows at max_maintenance_windows."
+        description = "Create a maintenance window on the configured rsigma daemon (POST /api/v1/maintenance). Supply ends_at (RFC 3339) and at least one of rules or group; with both, the window covers only those groups of those rules. A schedule makes the window recurring. The daemon caps ends_at at max_maintenance_duration and the number of API windows at max_maintenance_windows."
     )]
     async fn create_maintenance_window(
         &self,
