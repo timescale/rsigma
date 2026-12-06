@@ -4771,6 +4771,7 @@ dependencies = [
  "insta",
  "log",
  "rsigma-eval",
+ "rsigma-ir",
  "rsigma-parser",
  "tokio",
  "tower-lsp-server",

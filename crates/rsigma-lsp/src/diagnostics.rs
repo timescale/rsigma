@@ -17,7 +17,19 @@ pub fn diagnose_with_config(
     text: &str,
     config: &LintConfig,
     root: Option<&Path>,
+    path: Option<&Path>,
 ) -> Vec<Diagnostic> {
+    if let Some(path) = path
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        if rsigma_ir::document::looks_like_ir_document(Some(path), text) {
+            return diagnose_ir_document(text, config, Some(path));
+        }
+        return Vec::new();
+    }
     let index = LineIndex::new(text);
     let mut diagnostics = Vec::new();
 
@@ -50,6 +62,132 @@ pub fn diagnose_with_config(
     }
 
     diagnostics
+}
+
+/// Diagnostics for an rsigma IR document.
+///
+/// Decode errors use the JSON line and column, or the entry a key or load error
+/// names. Lint findings and compile errors land on the entry they belong to.
+pub fn diagnose_ir_document(
+    text: &str,
+    config: &LintConfig,
+    path: Option<&Path>,
+) -> Vec<Diagnostic> {
+    use rsigma_ir::document::{DocumentError, decode_document_stream, document_entry_ranges};
+
+    let index = LineIndex::new(text);
+    let ranges = document_entry_ranges(text);
+    let entry_range = |pointer: &str| -> Range {
+        ranges
+            .iter()
+            .find(|(found, _)| found == pointer)
+            .map(|(_, range)| {
+                Range::new(index.position_of(range.start), index.position_of(range.end))
+            })
+            .unwrap_or_else(|| first_line_range(text, &index))
+    };
+    let pointer_of = |path: &str| -> Option<String> {
+        let parts: Vec<&str> = path
+            .trim_start_matches('/')
+            .split(['/', '.'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        let kind = parts.first()?;
+        let index = parts.get(1)?;
+        Some(format!("/{kind}/{index}"))
+    };
+
+    let document = match decode_document_stream(text) {
+        Ok(document) => document,
+        Err(error) => {
+            let range = match &error {
+                DocumentError::Json(json) => {
+                    let line = json.line().saturating_sub(1) as u32;
+                    let col = json.column().saturating_sub(1) as u32;
+                    Range::new(Position::new(line, col), Position::new(line, col + 1))
+                }
+                DocumentError::UnknownKey { path } => pointer_of(path)
+                    .map_or_else(|| first_line_range(text, &index), |p| entry_range(&p)),
+                _ => first_line_range(text, &index),
+            };
+            return vec![Diagnostic {
+                range,
+                severity: Some(DiagnosticSeverity::ERROR),
+                code: Some(NumberOrString::String("ir_document_error".to_string())),
+                source: Some("rsigma".to_string()),
+                message: error.to_string(),
+                ..Default::default()
+            }];
+        }
+    };
+
+    let collection = match document.into_collection() {
+        Ok(collection) => collection,
+        Err(error) => {
+            if let DocumentError::Raise { pointer, .. } = &error {
+                return vec![Diagnostic {
+                    range: entry_range(pointer),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: Some(NumberOrString::String("ir_document_error".to_string())),
+                    source: Some("rsigma".to_string()),
+                    message: error.to_string(),
+                    ..Default::default()
+                }];
+            }
+            return Vec::new();
+        }
+    };
+
+    let mut diagnostics = Vec::new();
+    let warnings = rsigma_parser::lint_str_with_reader(
+        text,
+        path,
+        config,
+        &rsigma_ir::document::RULE_FILE_READER,
+    );
+    for warning in &warnings {
+        let range = pointer_of(&warning.path)
+            .map_or_else(|| first_line_range(text, &index), |p| entry_range(&p));
+        diagnostics.push(Diagnostic {
+            range,
+            severity: Some(lint_severity_to_lsp(warning.severity)),
+            code: Some(NumberOrString::String(warning.rule.to_string())),
+            source: Some("rsigma".to_string()),
+            message: warning.message.clone(),
+            ..Default::default()
+        });
+    }
+
+    for (index_of_rule, rule) in collection.rules.iter().enumerate() {
+        if let Err(error) = rsigma_eval::compile_rule(rule) {
+            diagnostics.push(Diagnostic {
+                range: entry_range(&format!("/rules/{index_of_rule}")),
+                severity: Some(DiagnosticSeverity::ERROR),
+                code: Some(NumberOrString::String("compile_error".to_string())),
+                source: Some("rsigma".to_string()),
+                message: error.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    diagnostics
+}
+
+fn first_line_range(text: &str, index: &LineIndex) -> Range {
+    let (start, end) = index.line_range(0);
+    Range::new(
+        index.position_of(start),
+        index.position_of(end.min(text.len())),
+    )
+}
+
+fn lint_severity_to_lsp(severity: LintSeverity) -> DiagnosticSeverity {
+    match severity {
+        LintSeverity::Error => DiagnosticSeverity::ERROR,
+        LintSeverity::Warning => DiagnosticSeverity::WARNING,
+        LintSeverity::Info => DiagnosticSeverity::INFORMATION,
+        LintSeverity::Hint => DiagnosticSeverity::HINT,
+    }
 }
 
 /// The pipelines a lint config's `pipelines:` list names, skipping (and
@@ -236,13 +374,13 @@ mod tests {
             Some(NumberOrString::String(code)) => code.clone(),
             _ => String::new(),
         };
-        let plain = diagnose_with_config(text, &LintConfig::default(), None);
+        let plain = diagnose_with_config(text, &LintConfig::default(), None, None);
         assert!(!plain.iter().any(|d| code(d) == "unresolved_placeholder"));
         let config = LintConfig {
             pipelines: vec!["ecs_windows".to_string()],
             ..Default::default()
         };
-        let diags = diagnose_with_config(text, &config, None);
+        let diags = diagnose_with_config(text, &config, None, None);
         let finding = diags
             .iter()
             .find(|d| code(d) == "unresolved_placeholder")
@@ -348,5 +486,134 @@ detection:
             resolve_compile_error_range("invalid modifier combination: something", text, &index);
         // Should point to the condition line (line 4)
         assert_eq!(range.start.line, 4);
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use rsigma_ir::document::document_entry_ranges;
+    use rsigma_ir::lower::lower_correlation;
+    use rsigma_ir::{
+        IrDetection, IrDetectionItem, IrDocument, IrMatcher, LowerOptions, lower_rule,
+    };
+    use rsigma_parser::parse_sigma_yaml;
+
+    fn rule(title: &str, extra: &str) -> rsigma_ir::IrRule {
+        let yaml = format!(
+            "title: {title}\nlogsource:\n    product: windows\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n{extra}"
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        lower_rule(&collection.rules[0], &LowerOptions::default()).unwrap()
+    }
+
+    fn document(rules: Vec<rsigma_ir::IrRule>) -> String {
+        rsigma_ir::encode_document_json(&IrDocument::new(rules, Vec::new(), None), true).unwrap()
+    }
+
+    fn entry_line(text: &str, pointer: &str) -> u32 {
+        let ranges = document_entry_ranges(text);
+        let range = ranges
+            .iter()
+            .find(|(found, _)| found == pointer)
+            .map(|(_, range)| range)
+            .unwrap();
+        LineIndex::new(text).position_of(range.start).line
+    }
+
+    #[test]
+    fn ir_decode_error_has_json_position() {
+        let text =
+            "{\n  \"format\": \"rsigma-ir\",\n  \"ir_schema_version\": 4,\n  \"rules\": [}\n";
+        let diagnostics = diagnose_ir_document(text, &LintConfig::default(), None);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].range.start.line, 3, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn ir_unknown_key_lands_on_its_rule() {
+        let text = document(vec![rule("One", ""), rule("Two", "")]).replacen(
+            "\"matcher\":",
+            "\"matchr\":",
+            1,
+        );
+        let expected = entry_line(&text, "/rules/0");
+        let diagnostics = diagnose_ir_document(&text, &LintConfig::default(), None);
+        let diagnostic = diagnostics
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("ir_document_error".into())))
+            .unwrap();
+        assert_eq!(diagnostic.range.start.line, expected, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn ir_raise_error_lands_on_its_rule() {
+        let yaml = "title: Corr\nid: corr\ncorrelation:\n    type: temporal\n    rules: [a, b]\n    group-by: [User]\n    timespan: 5m\n    condition: a and b\n";
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        let mut correlation = lower_correlation(&collection.correlations[0]).unwrap();
+        correlation.timespan.seconds = 60;
+        let text = rsigma_ir::encode_document_json(
+            &IrDocument::new(Vec::new(), vec![correlation], None),
+            true,
+        )
+        .unwrap();
+        let expected = entry_line(&text, "/correlations/0");
+        let diagnostics = diagnose_ir_document(&text, &LintConfig::default(), None);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].range.start.line, expected);
+        assert!(
+            diagnostics[0].message.contains("timespan"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn ir_lint_finding_lands_on_its_rule() {
+        let text = document(vec![rule("No description", "")]);
+        let expected = entry_line(&text, "/rules/0");
+        let diagnostics = diagnose_ir_document(&text, &LintConfig::default(), None);
+        let finding = diagnostics
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("missing_description".into())))
+            .unwrap();
+        assert_eq!(finding.range.start.line, expected);
+    }
+
+    #[test]
+    fn ir_compile_error_lands_on_its_rule() {
+        let mut rule = rule("Bad regex", "");
+        rule.detections.insert(
+            "selection".to_string(),
+            IrDetection::AllOf(vec![IrDetectionItem {
+                field: Some("Field".to_string()),
+                matcher: IrMatcher::Regex {
+                    pattern: "(".to_string(),
+                    case_insensitive: false,
+                    multiline: false,
+                    dotall: false,
+                    cased: false,
+                },
+                exists: None,
+            }]),
+        );
+        let text = document(vec![rule]);
+        let expected = entry_line(&text, "/rules/0");
+        let diagnostics = diagnose_ir_document(&text, &LintConfig::default(), None);
+        let compile = diagnostics
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("compile_error".into())))
+            .unwrap();
+        assert_eq!(compile.range.start.line, expected);
+    }
+
+    #[test]
+    fn plain_json_gets_no_diagnostics() {
+        let diagnostics = diagnose_with_config(
+            "{\"name\":\"not a rule\"}",
+            &LintConfig::default(),
+            None,
+            Some(Path::new("package.json")),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 }

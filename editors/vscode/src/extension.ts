@@ -36,15 +36,17 @@ export function activate(context: ExtensionContext): void {
   };
 
   const clientOptions: LanguageClientOptions = {
-    // Activate for YAML files — Sigma rules are YAML
+    // Activate for Sigma YAML and for JSON, where IR documents live. The
+    // server ignores JSON that is not an IR document.
     documentSelector: [
       { scheme: "file", language: "yaml" },
       { scheme: "file", pattern: "**/*.yml" },
       { scheme: "file", pattern: "**/*.yaml" },
+      { scheme: "file", language: "json" },
     ],
     synchronize: {
-      // Watch for changes to .yml/.yaml files
-      fileEvents: workspace.createFileSystemWatcher("**/*.{yml,yaml}"),
+      // Watch for changes to rule files and IR documents
+      fileEvents: workspace.createFileSystemWatcher("**/*.{yml,yaml,json}"),
     },
     outputChannelName: "rsigma",
   };

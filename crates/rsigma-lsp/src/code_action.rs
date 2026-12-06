@@ -19,6 +19,11 @@ pub fn code_actions(
     request_range: &Range,
     config: &LintConfig,
 ) -> Vec<CodeAction> {
+    let path = uri.to_file_path();
+    if rsigma_ir::document::looks_like_ir_document(path.as_deref(), text) {
+        return document_fix_all(uri, path.as_deref(), text, config);
+    }
+
     let index = LineIndex::new(text);
     let warnings = lint_yaml_str_with_config(text, config);
 
@@ -66,6 +71,50 @@ pub fn code_actions(
     }
 
     actions
+}
+
+/// One fix-all action for an IR document when a safe fix exists.
+fn document_fix_all(
+    uri: &Uri,
+    path: Option<&std::path::Path>,
+    text: &str,
+    config: &LintConfig,
+) -> Vec<CodeAction> {
+    let warnings = rsigma_parser::lint_str_with_reader(
+        text,
+        path,
+        config,
+        &rsigma_ir::document::RULE_FILE_READER,
+    );
+    let has_safe_fix = warnings.iter().any(|warning| {
+        warning
+            .fix
+            .as_ref()
+            .is_some_and(|fix| fix.disposition == FixDisposition::Safe)
+    });
+    if !has_safe_fix {
+        return Vec::new();
+    }
+    let Ok(fixed) = rsigma_ir::document::fix_document(text, config) else {
+        return Vec::new();
+    };
+    if fixed.applied == 0 || fixed.text == text {
+        return Vec::new();
+    }
+    let index = LineIndex::new(text);
+    let range = Range::new(Position::new(0, 0), index.position_at(text, text.len()));
+    let mut changes = HashMap::new();
+    changes.insert(uri.clone(), vec![TextEdit::new(range, fixed.text)]);
+    vec![CodeAction {
+        title: "Apply safe lint fixes to this document".to_string(),
+        kind: Some(CodeActionKind::SOURCE_FIX_ALL),
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }),
+        is_preferred: Some(true),
+        ..Default::default()
+    }]
 }
 
 fn warning_range(w: &LintWarning, text: &str, index: &LineIndex) -> Range {
@@ -369,5 +418,71 @@ detection:
         === rename 'Status' to 'status' ===
           10:0-11:0: "status: test\n"
         "#);
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use rsigma_ir::{IrDocument, LowerOptions, encode_document_json, lower_rule};
+    use rsigma_parser::parse_sigma_yaml;
+
+    fn document(extra: &str) -> String {
+        let yaml = format!(
+            "title: Code action\nlogsource:\n    product: windows\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n{extra}"
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        let rule = lower_rule(&collection.rules[0], &LowerOptions::default()).unwrap();
+        encode_document_json(&IrDocument::new(vec![rule], Vec::new(), None), true).unwrap()
+    }
+
+    fn uri() -> Uri {
+        "file:///test.json".parse().unwrap()
+    }
+
+    fn full_range() -> Range {
+        Range::new(Position::new(0, 0), Position::new(u32::MAX, 0))
+    }
+
+    #[test]
+    fn ir_document_offers_fix_all() {
+        let text = document("tags: [attack.t1110, attack.t1110]\n");
+        let actions = code_actions(&uri(), &text, &full_range(), &LintConfig::default());
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0].title, "Apply safe lint fixes to this document");
+        assert_eq!(actions[0].kind, Some(CodeActionKind::SOURCE_FIX_ALL));
+        let edits = actions[0]
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.changes.as_ref())
+            .and_then(|changes| changes.values().next())
+            .unwrap();
+        assert_eq!(edits[0].range.start, Position::new(0, 0));
+        assert!(
+            edits[0].new_text.contains("\"attack.t1110\""),
+            "{}",
+            edits[0].new_text
+        );
+    }
+
+    #[test]
+    fn ir_document_without_fixes_offers_nothing() {
+        let text = document(
+            "description: A clean rule\nauthor: Tester\ntags: [attack.t1110]\nlevel: low\n",
+        );
+        let actions = code_actions(&uri(), &text, &full_range(), &LintConfig::default());
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn concatenated_ir_documents_offer_fix_all() {
+        let text = format!(
+            "{}\n{}",
+            document("tags: [attack.t1110, attack.t1110]\n"),
+            document("")
+        );
+        let actions = code_actions(&uri(), &text, &full_range(), &LintConfig::default());
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(actions[0].kind, Some(CodeActionKind::SOURCE_FIX_ALL));
     }
 }
