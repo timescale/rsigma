@@ -1,5 +1,5 @@
 use super::*;
-use crate::event::JsonEvent;
+use crate::event::{Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent};
 use crate::result::ProcessResultExt;
 use rsigma_parser::parse_sigma_yaml;
 use serde_json::json;
@@ -9891,4 +9891,196 @@ level: high
         json!({"action": "click", "User": "alice"}),
     ];
     batch_at_matches_loop(yaml, &events, &[1002, 1000, 1001]);
+}
+
+/// An event that can only be read field by field and by id. Serializing it is
+/// a bug, so `to_json` panics.
+struct IdOnlyEvent {
+    action: &'static str,
+    product: &'static str,
+}
+
+impl Event for IdOnlyEvent {
+    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+        match path {
+            "Action" => Some(EventValue::Str(std::borrow::Cow::Borrowed(self.action))),
+            "User" => Some(EventValue::Str(std::borrow::Cow::Borrowed("alice"))),
+            "product" => Some(EventValue::Str(std::borrow::Cow::Borrowed(self.product))),
+            _ => None,
+        }
+    }
+
+    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
+        pred(self.action) || pred("alice") || pred(self.product)
+    }
+
+    fn all_string_values(&self) -> Vec<std::borrow::Cow<'_, str>> {
+        vec![
+            std::borrow::Cow::Borrowed(self.action),
+            std::borrow::Cow::Borrowed("alice"),
+            std::borrow::Cow::Borrowed(self.product),
+        ]
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        panic!("IdOnlyEvent must not be serialized")
+    }
+
+    fn visit_field_keys(
+        &self,
+        _budget: &FieldKeyBudget,
+        visit: &mut dyn FnMut(&str),
+    ) -> FieldKeyOverflow {
+        visit("Action");
+        visit("User");
+        visit("product");
+        FieldKeyOverflow::default()
+    }
+
+    fn has_any_field(&self) -> bool {
+        true
+    }
+
+    fn event_id(&self) -> Option<String> {
+        Some("h1".to_string())
+    }
+}
+
+#[test]
+fn refs_mode_never_serializes_the_event() {
+    let yaml = r#"
+title: Base Rule
+id: refs-base
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Burst
+id: refs-burst
+correlation:
+    type: event_count
+    rules:
+        - refs-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    });
+    engine.add_collection(&collection).unwrap();
+
+    let event = IdOnlyEvent {
+        action: "a",
+        product: "alpha",
+    };
+    let first = engine.process_event_at(&event, 100);
+    assert_eq!(first.correlation_count(), 0);
+    let second = engine.process_event_at(&event, 101);
+    assert_eq!(second.correlation_count(), 1);
+    let refs = second
+        .correlations()
+        .next()
+        .unwrap()
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .as_ref()
+        .expect("refs mode keeps event references");
+    assert_eq!(refs[0].id.as_deref(), Some("h1"));
+}
+
+#[test]
+fn process_batch_keeps_override_ids() {
+    let yaml = r#"
+title: Base Rule
+id: batch-ids-base
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Burst
+id: batch-ids-burst
+correlation:
+    type: event_count
+    rules:
+        - batch-ids-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    });
+    engine.add_collection(&collection).unwrap();
+
+    let event = IdOnlyEvent {
+        action: "a",
+        product: "alpha",
+    };
+    let results = engine.process_batch(&[&event, &event]);
+    let refs = results[1]
+        .correlations()
+        .next()
+        .expect("the second event fires the burst")
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .as_ref()
+        .expect("refs mode keeps event references");
+    assert_eq!(refs[0].id.as_deref(), Some("h1"));
+}
+
+#[test]
+fn absence_retraction_uses_event_id() {
+    let yaml = format!(
+        "{}{}rsigma.absence_retract: 1h\n",
+        source_clock_rules(),
+        gated_correlation("0s")
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig {
+            correlation_event_mode: CorrelationEventMode::Refs,
+            ..Default::default()
+        },
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let fired = tick(&mut engine, "alpha", 161);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let late = IdOnlyEvent {
+        action: "b",
+        product: "beta",
+    };
+    let results = engine.process_event_at(&late, 130);
+    let retracted = retraction_results(&results);
+    assert_eq!(retracted.len(), 1);
+    let refs = retracted[0]
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .as_ref()
+        .expect("refs mode keeps the retraction reference");
+    assert_eq!(refs[0].id.as_deref(), Some("h1"));
 }
