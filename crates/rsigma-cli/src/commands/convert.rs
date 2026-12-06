@@ -3,6 +3,7 @@ use std::process;
 
 use clap::Args;
 
+use rsigma_convert::backends::{NATIVE_TARGETS, native_backend};
 use serde::Serialize;
 
 use crate::output::{OutputCtx, OutputFormat, Tabular, render_json, render_report};
@@ -49,37 +50,6 @@ pub(crate) struct ConvertArgs {
     /// Backend options as key=value pairs (repeatable)
     #[arg(short = 'O', long = "option")]
     pub backend_options: Vec<String>,
-}
-
-/// Canonical names of the targets rsigma converts natively, for listings and
-/// error messages. Aliases (`postgresql`, `pg`) and the internal test backends
-/// are accepted by [`try_native_backend`] but intentionally not advertised.
-pub(crate) const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus"];
-
-/// Return the native backend for `target`, or `None` when rsigma has no native
-/// backend for it, in which case `backend convert` delegates to sigma-cli.
-pub(crate) fn try_native_backend(
-    target: &str,
-    options: &std::collections::HashMap<String, String>,
-) -> Option<Box<dyn rsigma_convert::Backend>> {
-    match target {
-        "postgres" | "postgresql" | "pg" => Some(Box::new(
-            rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
-        )),
-        "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
-        )),
-        "fibratus" => Some(Box::new(
-            rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
-        )),
-        "test" => Some(Box::new(
-            rsigma_convert::backends::test::TextQueryTestBackend::new(),
-        )),
-        "test_mandatory_pipeline" => Some(Box::new(
-            rsigma_convert::backends::test::MandatoryPipelineTestBackend::new(),
-        )),
-        _ => None,
-    }
 }
 
 /// One rule-loading request for the shared conversion core.
@@ -140,7 +110,7 @@ pub(crate) struct DelegatedOutput {
 
 /// Convert a collection with a native backend.
 pub(crate) fn convert_native(req: &ConvertRequest<'_>) -> Result<ConvertOutput, ConvertFailure> {
-    let Some(backend) = try_native_backend(req.target, &req.options) else {
+    let Some(backend) = native_backend(req.target, &req.options) else {
         return Err(ConvertFailure::Config(format!(
             "unknown target '{}'; available: {}",
             req.target,
@@ -383,7 +353,7 @@ pub(crate) fn cmd_convert(args: ConvertArgs, ctx: OutputCtx) {
         ctx.warn_ignored("backend convert", "--output always writes raw query text");
     }
 
-    let Some(backend) = try_native_backend(&args.target, &options) else {
+    let Some(backend) = native_backend(&args.target, &options) else {
         let tempdir = args.ruleset.as_deref().map(|name| {
             let (name, spec) = crate::ruleset::load_named(name, args.config.as_deref());
             let resolved = crate::ruleset::resolve_or_exit(&name, &spec, &ctx);
@@ -839,7 +809,7 @@ pub(crate) fn cmd_list_targets(ctx: OutputCtx) {
 }
 
 pub(crate) fn cmd_list_formats(target: String, ctx: OutputCtx) {
-    if let Some(backend) = try_native_backend(&target, &std::collections::HashMap::new()) {
+    if let Some(backend) = native_backend(&target, &std::collections::HashMap::new()) {
         let mut rows = Vec::new();
         for (name, desc) in backend.formats() {
             rows.push(FormatRow {

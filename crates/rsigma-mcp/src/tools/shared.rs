@@ -100,9 +100,7 @@ pub(crate) fn parse_match_detail(level: Option<&str>) -> Result<MatchDetailLevel
     }
 }
 
-/// Canonical names of the natively supported conversion targets, for error
-/// messages and the sigma-cli install hint.
-pub(crate) const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus"];
+pub(crate) use rsigma_convert::backends::NATIVE_TARGETS;
 
 /// Return the native backend for `target`, or `None` when rsigma has no native
 /// backend for it (the delegation dispatch point). Test-only backends are
@@ -111,18 +109,10 @@ pub(crate) fn try_native_backend(
     target: &str,
     options: &HashMap<String, String>,
 ) -> Option<Box<dyn Backend>> {
-    match target {
-        "postgres" | "postgresql" | "pg" => Some(Box::new(
-            rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
-        )),
-        "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
-        )),
-        "fibratus" => Some(Box::new(
-            rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
-        )),
-        _ => None,
+    if rsigma_convert::backends::TEST_TARGETS.contains(&target) {
+        return None;
     }
+    rsigma_convert::backends::native_backend(target, options)
 }
 
 /// Construct a conversion backend by target name, returning a structured error
@@ -357,6 +347,22 @@ impl RsigmaMcp {
                 }
                 Ok(out)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_backend_lookup_refuses_test_backends() {
+        let options = HashMap::new();
+        for target in ["postgres", "pg", "postgresql", "lynxdb", "fibratus"] {
+            assert!(try_native_backend(target, &options).is_some(), "{target}");
+        }
+        for target in rsigma_convert::backends::TEST_TARGETS {
+            assert!(try_native_backend(target, &options).is_none(), "{target}");
         }
     }
 }

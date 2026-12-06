@@ -194,13 +194,13 @@ def check_native_backends() -> list[str]:
         match = re.search(r"NATIVE_TARGETS:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]", read(path))
         return re.findall(r'"([a-z0-9_-]+)"', match.group(1)) if match else []
 
-    cli = targets(ROOT / "crates" / "rsigma-cli" / "src" / "commands" / "convert.rs")
+    cli = targets(ROOT / "crates" / "rsigma-convert" / "src" / "backends" / "mod.rs")
     mcp = targets(ROOT / "crates" / "rsigma-mcp" / "src" / "tools" / "shared.rs")
     errors = []
     if not cli:
-        return ["NATIVE_TARGETS not found in crates/rsigma-cli/src/commands/convert.rs"]
-    if cli != mcp:
-        errors.append(f"NATIVE_TARGETS differ between the CLI {cli} and the MCP server {mcp}")
+        return ["NATIVE_TARGETS not found in crates/rsigma-convert/src/backends/mod.rs"]
+    if mcp and cli != mcp:
+        errors.append(f"NATIVE_TARGETS differ between rsigma-convert {cli} and the MCP server {mcp}")
     pages = {
         "docs/content/cli/backend/targets.md": read(CONTENT / "cli" / "backend" / "targets.md"),
         "docs/content/cli/backend/formats.md": read(CONTENT / "cli" / "backend" / "formats.md"),
