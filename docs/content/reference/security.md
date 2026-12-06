@@ -598,6 +598,7 @@ See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/ma
 | `RUSTSEC-2026-0620` | `curve25519-dalek` 4.1.3, reached through `async-nats` and `nkeys` (the `daemon-nats` feature) | The flaw is in the AVX-512 backend, which version 4.1.3 compiles only on a nightly compiler, and it affects scalar multiplication of an attacker-chosen point. Release binaries and the Docker image build with the pinned stable toolchain, so they do not contain that backend. `async-nats` uses `nkeys` only to load the client's seed and sign the server's nonce, which multiplies the fixed base point, so no build reaches the affected operation. `nkeys` 0.4.5, the newest release, requires `curve25519-dalek` 4, and a `[patch]` would not reach users who install from crates.io. | `nkeys` releases on `curve25519-dalek` 5.1 or later and `async-nats` accepts it |
 | `RUSTSEC-2026-0543` | `chrono` | Unmaintained notice only, with no vulnerability; no maintained replacement exists. | A maintained replacement is available or `chrono` is maintained again |
 | `RUSTSEC-2026-0542` | `humantime` | Unmaintained notice only, because it wraps `chrono`. | Same as `chrono` |
+| `RUSTSEC-2026-0555` | `chrono-tz`, used by the `maintenance-schedules` feature of `rsigma-eval` and reached through `cel` | Unmaintained notice only, with no vulnerability, announced with `chrono`. `croner` evaluates schedules on `chrono` time zones, and no maintained crate provides IANA zones for them. | Same as `chrono` {{ added "unreleased" }} |
 
 ## Threat model summary
 
