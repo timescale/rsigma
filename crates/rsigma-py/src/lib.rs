@@ -4,8 +4,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyFrozenSet;
 
 mod convert_py;
+mod engine;
 mod errors;
 mod lint;
+mod logsource;
 mod lower;
 mod parse;
 mod pipelines;
@@ -57,5 +59,6 @@ fn _rsigma(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<parse::ParseResult>()?;
     m.add_class::<lint::FixResult>()?;
     m.add_class::<lower::LowerResult>()?;
+    m.add_class::<engine::Engine>()?;
     Ok(())
 }

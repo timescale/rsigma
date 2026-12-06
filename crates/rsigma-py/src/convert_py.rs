@@ -2,7 +2,7 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use serde_json::{Map, Number, Value};
 
 const MAX_DEPTH: usize = 64;
@@ -91,4 +91,41 @@ fn convert(value: &Bound<'_, PyAny>, depth: usize, budget: &mut Budget) -> PyRes
         "unsupported event value type: {}",
         value.get_type().name()?
     )))
+}
+
+/// The bytes of a `str` (UTF-8 encoded) or `bytes` argument named `name`.
+pub(crate) fn str_or_bytes(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u8>> {
+    if let Ok(text) = value.cast::<PyString>() {
+        return Ok(text.to_cow()?.into_owned().into_bytes());
+    }
+    if let Ok(bytes) = value.cast::<PyBytes>() {
+        return Ok(bytes.as_bytes().to_vec());
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be str or bytes, not {}",
+        value.get_type().name()?
+    )))
+}
+
+/// The text of a `str` or UTF-8 `bytes` argument named `name`.
+pub(crate) fn text(value: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+    String::from_utf8(str_or_bytes(value, name)?)
+        .map_err(|_| PyValueError::new_err(format!("{name} is not valid UTF-8")))
+}
+
+/// Decode each non-blank line of `data` as a JSON event. An invalid line is an
+/// `EvalError` naming its 1-based line number.
+pub(crate) fn ndjson_values(data: &[u8]) -> PyResult<Vec<Value>> {
+    data.split(|byte| *byte == b'\n')
+        .enumerate()
+        .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
+        .map(|(index, line)| {
+            serde_json::from_slice(line).map_err(|error| {
+                crate::errors::EvalError::new_err(format!(
+                    "invalid JSON on line {}: {error}",
+                    index + 1
+                ))
+            })
+        })
+        .collect()
 }

@@ -1,0 +1,11 @@
+title: Whoami
+id: whoami-rule
+name: whoami
+logsource:
+    product: windows
+    category: process_creation
+detection:
+    selection:
+        CommandLine|contains: whoami
+    condition: selection
+level: medium

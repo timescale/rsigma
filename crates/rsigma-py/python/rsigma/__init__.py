@@ -3,6 +3,7 @@
 from ._rsigma import (
     ConvertError,
     DaemonError,
+    Engine,
     EvalError,
     FixResult,
     LowerResult,
@@ -30,6 +31,7 @@ from ._rsigma import (
 __all__ = [
     "ConvertError",
     "DaemonError",
+    "Engine",
     "EvalError",
     "FixResult",
     "LowerResult",
