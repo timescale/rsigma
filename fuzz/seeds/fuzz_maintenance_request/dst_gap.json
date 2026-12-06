@@ -1,0 +1,1 @@
+0{"rules":["r"],"starts_at":"2026-03-29T00:00:00Z","ends_at":"2026-04-01T00:00:00Z","schedule":{"cron":"30 2 * * *","duration":"1h","timezone":"Europe/Berlin"}}

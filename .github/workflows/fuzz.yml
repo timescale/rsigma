@@ -199,7 +199,7 @@ jobs:
           - target: fuzz_correlation_reorder
             max_len: 8192
           - target: fuzz_maintenance_request
-            max_len: 65536
+            max_len: 65600
           - target: fuzz_parse_json_event
             max_len: 16384
           - target: fuzz_terminal_escape

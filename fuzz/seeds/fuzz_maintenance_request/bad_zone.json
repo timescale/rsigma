@@ -1,0 +1,1 @@
+0{"rules":["r"],"ends_at":"2026-01-02T00:00:00Z","schedule":{"cron":"0 2 * * *","duration":"1h","timezone":"Mars/Olympus"}}
