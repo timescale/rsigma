@@ -851,3 +851,180 @@ custom_attributes:
     assert!(stdout.contains("FROM logs"), "{stdout}");
     assert!(!stdout.contains("security_events"), "{stdout}");
 }
+
+#[test]
+fn native_convert_from_document_matches_yaml() {
+    let yaml = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rule_lower/whoami.yml");
+    let lowered = rsigma()
+        .args([
+            "rule",
+            "lower",
+            yaml.to_str().unwrap(),
+            "--output-format",
+            "ndjson",
+        ])
+        .output()
+        .unwrap();
+    assert!(lowered.status.success());
+    let document = temp_file(".json", &String::from_utf8_lossy(&lowered.stdout));
+
+    let convert = |path: &std::path::Path| {
+        rsigma()
+            .args([
+                "backend",
+                "convert",
+                path.to_str().unwrap(),
+                "--target",
+                "test",
+            ])
+            .output()
+            .unwrap()
+    };
+    let yaml_output = convert(&yaml);
+    let document_output = convert(document.path());
+    assert!(
+        yaml_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&yaml_output.stderr)
+    );
+    assert!(
+        document_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&document_output.stderr)
+    );
+    assert_eq!(yaml_output.stdout, document_output.stdout);
+}
+
+#[cfg(unix)]
+fn lowered_whoami() -> String {
+    let yaml = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rule_lower/whoami.yml");
+    let lowered = rsigma()
+        .args([
+            "rule",
+            "lower",
+            yaml.to_str().unwrap(),
+            "--output-format",
+            "ndjson",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lowered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+    String::from_utf8_lossy(&lowered.stdout).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_stages_documents_as_yaml() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("fake-sigma");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv.txt\"\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncp \"$last\" \"$(dirname \"$0\")/staged.yml\"\necho 'query one'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let document = temp_file(".json", &lowered_whoami());
+
+    let output = rsigma()
+        .env("RSIGMA_SIGMA_CLI", &fake)
+        .args([
+            "backend",
+            "convert",
+            document.path().to_str().unwrap(),
+            "--target",
+            "splunk",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let argv = std::fs::read_to_string(dir.path().join("argv.txt")).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert!(argv.contains(&"-t"), "{argv:?}");
+    let staged_path = argv.last().unwrap();
+    assert!(
+        staged_path.ends_with("rules.yml"),
+        "documents are staged as YAML: {argv:?}"
+    );
+    let staged = std::fs::read_to_string(dir.path().join("staged.yml")).unwrap();
+    let collection = rsigma_parser::parse_sigma_yaml(&staged).unwrap();
+    assert_eq!(collection.rules.len(), 1);
+    assert_eq!(collection.rules[0].title, "Whoami");
+    let staged_path = std::path::Path::new(staged_path);
+    assert!(
+        !staged_path.parent().unwrap().exists(),
+        "the staging directory is removed: {}",
+        staged_path.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_rejects_a_broken_document() {
+    let dir = TempDir::new().unwrap();
+    let script = recording_sigma_cli(dir.path());
+    let rules = TempDir::new().unwrap();
+    let broken = rules.path().join("broken.json");
+    std::fs::write(
+        &broken,
+        r#"{"format":"rsigma-ir","ir_schema_version":3,"rules":[]}"#,
+    )
+    .unwrap();
+    for path in [rules.path(), broken.as_path()] {
+        rsigma()
+            .env("RSIGMA_SIGMA_CLI", &script)
+            .args(["backend", "convert", path.to_str().unwrap(), "-t", "splunk"])
+            .assert()
+            .code(2)
+            .stderr(
+                predicate::str::contains("Error loading rule").and(predicate::str::contains(
+                    "IR schema version 3 is not supported",
+                )),
+            );
+        assert!(!dir.path().join("ran").exists(), "sigma-cli must not run");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_rejects_broken_yaml_staged_with_a_document() {
+    let dir = TempDir::new().unwrap();
+    let script = recording_sigma_cli(dir.path());
+    let rules = TempDir::new().unwrap();
+    std::fs::write(rules.path().join("whoami.json"), lowered_whoami()).unwrap();
+    let broken = rules.path().join("broken.yml");
+    std::fs::write(
+        &broken,
+        "title: Broken\nlogsource:\n    product: windows\ndetection:\n    selection:\n        EventID: 1\n    condition: missing\n",
+    )
+    .unwrap();
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            rules.path().to_str().unwrap(),
+            "-t",
+            "splunk",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(format!(
+            "Error loading rule {}: Invalid detection",
+            broken.display()
+        )));
+    assert!(!dir.path().join("ran").exists(), "sigma-cli must not run");
+}

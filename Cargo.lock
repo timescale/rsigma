@@ -4875,6 +4875,7 @@ dependencies = [
  "regex-syntax",
  "reqwest",
  "rsigma-eval",
+ "rsigma-ir",
  "rsigma-parser",
  "rstix",
  "rusqlite",

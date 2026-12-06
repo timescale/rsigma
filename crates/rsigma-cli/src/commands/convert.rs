@@ -235,19 +235,54 @@ pub(crate) fn convert_delegated(
 ) -> Result<DelegatedOutput, ConvertFailure> {
     use rsigma_convert::sigma_cli::{self, DelegateError, SigmaCli};
 
-    // sigma-cli reads the files itself and reports their errors, so rules
-    // that do not load here are left to it.
+    // sigma-cli reads the files itself and reports their errors, so YAML
+    // rules that do not load here are left to it unless the rules are staged,
+    // when sigma-cli never sees those files. An IR document that does not
+    // load cannot be reported there, so it fails the conversion.
+    let has_ir = rsigma_ir::document::contains_ir_documents(paths, &crate::walk_options())
+        .map_err(|e| ConvertFailure::Config(format!("cannot read rules: {e}")))?;
     let mut collection = rsigma_parser::SigmaCollection::new();
+    let mut load_errors = String::new();
     for path in paths {
         let loaded = if path.is_dir() {
-            rsigma_parser::parse_sigma_directory_with(path, &crate::walk_options())
+            rsigma_ir::document::parse_rules_directory(path, &crate::walk_options())
         } else {
-            rsigma_parser::parse_sigma_file(path)
+            rsigma_ir::document::parse_rules_file(path).map_err(|e| e.into_parser_error())
         };
-        if let Ok(loaded) = loaded {
-            collection.rules.extend(loaded.rules);
-            collection.correlations.extend(loaded.correlations);
-            collection.filters.extend(loaded.filters);
+        match loaded {
+            Ok(loaded) => {
+                if let Some(error) = loaded.errors().find(|diagnostic| {
+                    matches!(
+                        diagnostic.kind,
+                        rsigma_parser::DiagnosticKind::File(
+                            rsigma_parser::SigmaParserErrorKind::IrDocument
+                        )
+                    )
+                }) {
+                    return Err(ConvertFailure::Rule(format!(
+                        "Error loading rule {}: {error}\n",
+                        path.display()
+                    )));
+                }
+                for error in loaded.errors() {
+                    load_errors.push_str(&format!(
+                        "Error loading rule {}\n",
+                        crate::ruleset::diagnostic_label(error)
+                    ));
+                }
+                collection.rules.extend(loaded.rules);
+                collection.correlations.extend(loaded.correlations);
+                collection.filters.extend(loaded.filters);
+            }
+            Err(error) => {
+                if has_ir {
+                    return Err(ConvertFailure::Rule(format!(
+                        "Error loading rule {}: {error}\n",
+                        path.display()
+                    )));
+                }
+                load_errors.push_str(&format!("Error loading rule {}: {error}\n", path.display()));
+            }
         }
     }
     let review = sigma_cli::review_delegated_rules(&collection, target, !pipelines.is_empty());
@@ -258,15 +293,18 @@ pub(crate) fn convert_delegated(
         .collect();
     let mut staged: Option<tempfile::TempDir> = None;
     let mut rule_paths = paths.to_vec();
-    if !review.unresolved.is_empty() {
-        if !skip_unsupported {
-            return Err(ConvertFailure::Rule(
-                review
-                    .unresolved
-                    .iter()
-                    .map(|(title, error)| format!("Error: rule '{title}' failed: {error}\n"))
-                    .collect(),
-            ));
+    if !review.unresolved.is_empty() && !skip_unsupported {
+        return Err(ConvertFailure::Rule(
+            review
+                .unresolved
+                .iter()
+                .map(|(title, error)| format!("Error: rule '{title}' failed: {error}\n"))
+                .collect(),
+        ));
+    }
+    if has_ir || !review.unresolved.is_empty() {
+        if !load_errors.is_empty() {
+            return Err(ConvertFailure::Rule(load_errors));
         }
         let titles: Vec<&str> = review.unresolved.iter().map(|(t, _)| t.as_str()).collect();
         for (title, error) in &review.unresolved {

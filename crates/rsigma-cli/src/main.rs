@@ -53,9 +53,7 @@ use rsigma_eval::{
     resolve_builtin_pipeline,
 };
 use rsigma_parser::walk::WalkOptions;
-use rsigma_parser::{
-    CollectionDiagnostic, SigmaCollection, parse_sigma_directory_with, parse_sigma_file,
-};
+use rsigma_parser::{CollectionDiagnostic, SigmaCollection};
 use serde_json_path::JsonPath;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -707,6 +705,7 @@ pub(crate) fn walk_options() -> WalkOptions<'static> {
 pub(crate) fn resolve_options() -> rsigma_parser::ruleset::ResolveOptions {
     rsigma_parser::ruleset::ResolveOptions {
         follow_external_links: follow_external_links(),
+        reader: rsigma_ir::document::RULE_FILE_READER,
         ..Default::default()
     }
 }
@@ -754,7 +753,7 @@ pub(crate) fn try_load_pipelines(paths: &[PathBuf]) -> Result<Vec<Pipeline>, Str
 
 pub(crate) fn load_collection(path: &std::path::Path) -> SigmaCollection {
     let collection = if path.is_dir() {
-        match parse_sigma_directory_with(path, &walk_options()) {
+        match rsigma_ir::document::parse_rules_directory(path, &walk_options()) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("Error loading rules from {}: {e}", path.display());
@@ -762,7 +761,7 @@ pub(crate) fn load_collection(path: &std::path::Path) -> SigmaCollection {
             }
         }
     } else {
-        match parse_sigma_file(path) {
+        match rsigma_ir::document::parse_rules_file(path).map_err(|e| e.into_parser_error()) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("Error loading rule {}: {e}", path.display());
@@ -789,7 +788,7 @@ pub(crate) fn load_collection_multi(paths: &[PathBuf]) -> SigmaCollection {
     let mut collection = SigmaCollection::new();
     for path in paths {
         if path.is_dir() {
-            match parse_sigma_directory_with(path, &walk_options()) {
+            match rsigma_ir::document::parse_rules_directory(path, &walk_options()) {
                 Ok(dir_collection) => {
                     collection.rules.extend(dir_collection.rules);
                     collection.correlations.extend(dir_collection.correlations);
@@ -802,7 +801,7 @@ pub(crate) fn load_collection_multi(paths: &[PathBuf]) -> SigmaCollection {
                 }
             }
         } else if path.is_file() {
-            match parse_sigma_file(path) {
+            match rsigma_ir::document::parse_rules_file(path).map_err(|e| e.into_parser_error()) {
                 Ok(file_collection) => {
                     collection.rules.extend(file_collection.rules);
                     collection.correlations.extend(file_collection.correlations);

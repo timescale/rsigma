@@ -1564,7 +1564,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     }
     watched.sort();
     watched.dedup();
-    let _watcher = reload::spawn_file_watcher(&watched, reload_tx.clone());
+    let _watcher = reload::spawn_file_watcher(
+        &watched,
+        rsigma_runtime::rule_document_targets(&rule_source),
+        reload_tx.clone(),
+    );
 
     let start_time = Instant::now();
 

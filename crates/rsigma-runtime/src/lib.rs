@@ -155,7 +155,10 @@ pub use risk::{
     RiskRef, RiskSnapshotSkips, RiskState, RiskStateSnapshot,
     SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION, build_risk_layer, load_risk_file, parse_risk_config,
 };
-pub use ruleset::{PipelineRef, RuleSource, RulesetBinding, load_pipelines, watch_paths};
+pub use ruleset::{
+    PipelineRef, RuleDocumentTargets, RuleSource, RulesetBinding, load_pipelines,
+    rule_document_targets, watch_paths,
+};
 pub use selector::{Selector, SelectorParseError};
 pub use tap::{TapPayload, TapRegistry, TapSessionHandle, TapStage};
 

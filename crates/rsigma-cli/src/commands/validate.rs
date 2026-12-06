@@ -4,10 +4,7 @@ use std::process;
 
 use clap::Args;
 use rsigma_eval::Engine;
-use rsigma_parser::{
-    CollectionDiagnostic, SigmaCollection, SigmaParserError, parse_sigma_directory_with,
-    parse_sigma_file,
-};
+use rsigma_parser::{CollectionDiagnostic, SigmaCollection, SigmaParserError};
 use serde::Serialize;
 
 use crate::output::{OutputCtx, OutputFormat, Tabular, render_report};
@@ -148,9 +145,9 @@ pub(crate) fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
             .as_ref()
             .expect("clap requires a path when no ruleset is selected");
         let parsed = if path.is_dir() {
-            parse_sigma_directory_with(path, &crate::walk_options())
+            rsigma_ir::document::parse_rules_directory(path, &crate::walk_options())
         } else {
-            match parse_sigma_file(path) {
+            match rsigma_ir::document::parse_rules_file(path).map_err(|e| e.into_parser_error()) {
                 Err(SigmaParserError::Io(e)) => Err(SigmaParserError::Io(e)),
                 Err(e) => {
                     let mut collection = SigmaCollection::new();

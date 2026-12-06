@@ -16,3 +16,4 @@ fuzz/corpus/fuzz_rule_fmt/crlf.yml -text
 crates/rsigma-ir/schema/** text eol=lf
 crates/rsigma-ir/tests/fixtures/** text eol=lf
 crates/rsigma-cli/tests/fixtures/rule_lower/** text eol=lf
+crates/rsigma-cli/tests/fixtures/ir_documents/** text eol=lf
