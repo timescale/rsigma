@@ -43,13 +43,26 @@ pub(crate) use schema::{
 /// The CLI-flag layer is applied separately by each command, since only the
 /// command knows which of its flags were set explicitly.
 pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
+    try_load_and_merge(explicit).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(crate::exit_code::CONFIG_ERROR);
+    })
+}
+
+/// [`load_and_merge`] that returns the error text (one line per problem)
+/// instead of printing it and exiting.
+pub(crate) fn try_load_and_merge(explicit: Option<&Path>) -> Result<RsigmaConfigPartial, String> {
     match load_layered(explicit) {
         Ok(loaded) => {
             if !loaded.unknown_keys.is_empty() {
-                for (path, key) in &loaded.unknown_keys {
-                    eprintln!("error: unknown config key '{key}' in {}", path.display());
-                }
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(loaded
+                    .unknown_keys
+                    .iter()
+                    .map(|(path, key)| {
+                        format!("error: unknown config key '{key}' in {}", path.display())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"));
             }
             for (path, reason) in &loaded.skipped_files {
                 warn_once(skipped_file_warning(path, reason));
@@ -62,15 +75,22 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
                     "warning: config section '{section}' is set but inert in this build (feature disabled)"
                 ));
             }
-            defaults::defaults_partial()
+            Ok(defaults::defaults_partial()
                 .merge(loaded.config)
-                .merge(resolve::env_partial())
+                .merge(resolve::env_partial()))
         }
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        }
+        Err(e) => Err(format!("error: {e}")),
     }
+}
+
+/// The config files folded with the `RSIGMA_*` environment layer, without the
+/// compiled defaults, so a caller can tell which keys an operator set.
+/// `None` when the files cannot be read.
+#[cfg(feature = "daemon")]
+pub(crate) fn operator_partial(explicit: Option<&Path>) -> Option<RsigmaConfigPartial> {
+    load_layered(explicit)
+        .ok()
+        .map(|loaded| loaded.config.merge(resolve::env_partial()))
 }
 
 /// Exit with `CONFIG_ERROR` when discovery skipped the system or user config
@@ -79,29 +99,47 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
 /// operator's own settings, such as its API guards, would otherwise run on
 /// defaults with only a warning nobody reads. `command` names the server
 /// in the message.
-#[cfg(any(feature = "daemon", feature = "mcp"))]
+#[cfg(feature = "mcp")]
 pub(crate) fn refuse_skipped_operator_config(
     explicit: Option<&Path>,
     allowed: bool,
     command: &str,
 ) {
+    if let Err(message) = try_refuse_skipped_operator_config(explicit, allowed, command) {
+        eprintln!("{message}");
+        std::process::exit(crate::exit_code::CONFIG_ERROR);
+    }
+}
+
+/// [`refuse_skipped_operator_config`] that returns the error text (one line
+/// per skipped file) instead of printing it and exiting.
+#[cfg(any(feature = "daemon", feature = "mcp"))]
+pub(crate) fn try_refuse_skipped_operator_config(
+    explicit: Option<&Path>,
+    allowed: bool,
+    command: &str,
+) -> Result<(), String> {
     if allowed || explicit.is_some() {
-        return;
+        return Ok(());
     }
     let Ok(loaded) = load_layered(None) else {
-        return;
+        return Ok(());
     };
     if loaded.skipped_operator_files.is_empty() {
-        return;
+        return Ok(());
     }
-    for (layer, path, reason) in &loaded.skipped_operator_files {
-        eprintln!(
-            "error: refusing to start {command}: the {} config {} was skipped: {reason}; fix who owns and may write it, pass it with --config, or pass --allow-skipped-config to start without it",
-            layer.name(),
-            path.display()
-        );
-    }
-    std::process::exit(crate::exit_code::CONFIG_ERROR);
+    Err(loaded
+        .skipped_operator_files
+        .iter()
+        .map(|(layer, path, reason)| {
+            format!(
+                "error: refusing to start {command}: the {} config {} was skipped: {reason}; fix who owns and may write it, pass it with --config, or pass --allow-skipped-config to start without it",
+                layer.name(),
+                path.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// Print a config warning to stderr unless this process already printed it.

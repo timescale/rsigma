@@ -15,7 +15,7 @@ use rsigma_eval::{
 use rsigma_parser::{CorrelationType, Level};
 
 use crate::engine::RuntimeEngine;
-use crate::input::{EventInputDecoded, InputFormat, parse_line_counted};
+use crate::input::{EventInputDecoded, IdentifiedEvent, InputFormat, parse_line_counted};
 use crate::metrics::MetricsHook;
 use crate::ruleset::RuleSource;
 use crate::tap::{TapPayload, TapRegistry, TapStage};
@@ -1130,7 +1130,39 @@ impl LogProcessor {
         format: &InputFormat,
         event_filter: Option<&EventFilter>,
     ) -> BatchProcessOutcome {
-        for (name, len) in [("tenant", tenants.len()), ("format", formats.len())] {
+        self.process_identified_batch_for_tenants(
+            batch,
+            tenants,
+            formats,
+            &[],
+            format,
+            event_filter,
+        )
+    }
+
+    /// Like
+    /// [`process_batch_with_formats_detailed_for_tenants`](Self::process_batch_with_formats_detailed_for_tenants),
+    /// with a per-line event id: a line whose entry in `event_ids` is `Some`
+    /// reports that id in correlation event references instead of an id read
+    /// from the line, as an [`IdentifiedEvent`]. Every event an event filter
+    /// expands a line into carries the line's id.
+    ///
+    /// `event_ids` is empty or exactly parallel to `batch`, like `tenants`
+    /// and `formats`.
+    pub fn process_identified_batch_for_tenants(
+        &self,
+        batch: &[String],
+        tenants: &[Option<TenantId>],
+        formats: &[Option<InputFormat>],
+        event_ids: &[Option<String>],
+        format: &InputFormat,
+        event_filter: Option<&EventFilter>,
+    ) -> BatchProcessOutcome {
+        for (name, len) in [
+            ("tenant", tenants.len()),
+            ("format", formats.len()),
+            ("event id", event_ids.len()),
+        ] {
             if len != 0 && len != batch.len() {
                 debug_assert!(
                     false,
@@ -1243,16 +1275,22 @@ impl LogProcessor {
                 );
             }
 
+            let identified = |event| IdentifiedEvent {
+                event,
+                event_id: event_ids.get(line_idx).cloned().flatten(),
+            };
             // For JSON events with an event filter, apply the filter which
             // may produce multiple payloads (e.g. `.records[]`).
             match (event_filter, decoded) {
                 (Some(filter), EventInputDecoded::Json(json_event)) => {
                     for payload in filter(json_event.into_value()) {
-                        decoded_events
-                            .push((line_idx, EventInputDecoded::Json(JsonEvent::owned(payload))));
+                        decoded_events.push((
+                            line_idx,
+                            identified(EventInputDecoded::Json(JsonEvent::owned(payload))),
+                        ));
                     }
                 }
-                (_, decoded) => decoded_events.push((line_idx, decoded)),
+                (_, decoded) => decoded_events.push((line_idx, identified(decoded))),
             }
         }
         self.metrics
@@ -1307,7 +1345,8 @@ impl LogProcessor {
 
         // Batch evaluation: shared read for detection-only; exclusive write
         // when correlation state must advance in batch order.
-        let event_refs: Vec<&EventInputDecoded> = decoded_events.iter().map(|(_, e)| e).collect();
+        let event_refs: Vec<&IdentifiedEvent<EventInputDecoded>> =
+            decoded_events.iter().map(|(_, e)| e).collect();
         let event_tenants: Vec<Option<TenantId>> = if tenants.is_empty() {
             Vec::new()
         } else {
@@ -1974,6 +2013,69 @@ detection:
             results[1].detection_count() == 0,
             "EventID=2 should not match"
         );
+    }
+
+    #[test]
+    fn assigned_event_ids_name_correlation_event_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rules.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Base
+id: ids-base
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Burst
+correlation:
+    type: event_count
+    rules:
+        - ids-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+"#,
+        )
+        .unwrap();
+        let config = CorrelationConfig {
+            correlation_event_mode: rsigma_eval::CorrelationEventMode::Refs,
+            ..CorrelationConfig::default()
+        };
+        let mut engine = RuntimeEngine::new(rule_path, vec![], config, false);
+        engine.load_rules().unwrap();
+        let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+
+        let batch = vec![
+            r#"{"EventID": 1, "User": "a", "id": "theirs-1"}"#.to_string(),
+            r#"{"EventID": 1, "User": "a", "id": "theirs-2"}"#.to_string(),
+        ];
+        let ids = [Some("h1".to_string()), None];
+        let outcome = proc.process_identified_batch_for_tenants(
+            &batch,
+            &[],
+            &[],
+            &ids,
+            &InputFormat::Json,
+            None,
+        );
+        let refs = outcome.results[1]
+            .correlations()
+            .next()
+            .expect("the second event fires the burst")
+            .as_correlation()
+            .unwrap()
+            .event_refs
+            .clone()
+            .expect("refs mode keeps event references");
+        let ids: Vec<Option<&str>> = refs.iter().map(|r| r.id.as_deref()).collect();
+        assert_eq!(ids, [Some("h1"), Some("theirs-2")]);
     }
 
     #[test]

@@ -179,6 +179,7 @@ impl EventSource for UnixSocketSource {
                         ack_token: AckToken::Noop,
                         tenant: None,
                         format: None,
+                        event_id: None,
                     });
                 }
                 Some(_) => continue,

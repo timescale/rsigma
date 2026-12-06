@@ -741,6 +741,7 @@ impl<'a> LogRecordConverter<'a> {
                 ack_token: AckToken::Noop,
                 tenant: self.tenant.clone(),
                 format: Some(crate::input::InputFormat::Json),
+                event_id: None,
             }));
         }
     }

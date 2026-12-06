@@ -128,16 +128,16 @@ pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};
-pub use input::{EventInputDecoded, InputFormat, parse_line, parse_line_counted};
+pub use input::{EventInputDecoded, IdentifiedEvent, InputFormat, parse_line, parse_line_counted};
 pub use io::webhook::{
     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
     build_webhooks, load_webhooks_file,
 };
 pub use io::{
     AckToken, DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope,
-    DeliverySink, Dispatcher, EventSource, FileSink, FormattedIncidentEnvelope, FramedLine,
-    IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull, RawEvent, Sink, SinkFormat,
-    StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
+    DeliverySink, Dispatcher, EmbeddedSink, EmbeddedSource, EventSource, FileSink,
+    FormattedIncidentEnvelope, FramedLine, IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull,
+    RawEvent, Sink, SinkFormat, StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
     validate_nats_subject_template,
 };
 #[cfg(all(unix, feature = "uds"))]

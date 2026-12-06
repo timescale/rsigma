@@ -1,4 +1,5 @@
 mod delivery;
+pub mod embedded;
 mod file;
 mod line_framer;
 mod lines;
@@ -24,6 +25,7 @@ pub use delivery::{
     DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope, DeliverySink,
     Dispatcher, OnFull,
 };
+pub use embedded::{EmbeddedSink, EmbeddedSource};
 pub use file::FileSink;
 pub use line_framer::{FramedLine, LineFramer, MAX_LINE_BYTES};
 #[cfg(feature = "nats")]
@@ -410,6 +412,10 @@ pub struct RawEvent {
     /// their own encoding (the OTLP receiver emits JSON). `None` decodes the
     /// payload with the configured input format.
     pub format: Option<crate::input::InputFormat>,
+    /// Id the producer assigned to this event, which correlation event
+    /// references report instead of an id read from the payload. `None`
+    /// reads the id from the payload.
+    pub event_id: Option<String>,
 }
 
 /// Contract for event input adapters.
@@ -485,6 +491,8 @@ pub enum Sink {
     /// Write NDJSON to a Unix domain socket (client connection).
     #[cfg(all(unix, feature = "uds"))]
     Unix(Box<UnixSocketSink>),
+    /// Send each result to an embedded host.
+    Embedded(EmbeddedSink),
     /// Fan out to multiple sinks.
     FanOut(Vec<Sink>),
 }
@@ -522,6 +530,7 @@ impl Sink {
                 Sink::Webhook(s) => s.send(result, &DeliveryContext::new()).await,
                 #[cfg(all(unix, feature = "uds"))]
                 Sink::Unix(s) => s.send(result).await,
+                Sink::Embedded(s) => s.send_result(result, None).await,
                 Sink::FanOut(sinks) => {
                     for (idx, sink) in sinks.iter_mut().enumerate() {
                         if let Err(e) = sink.send(result).await {
@@ -557,6 +566,7 @@ impl Sink {
                 Sink::Webhook(s) => s.send(result, ctx).await,
                 #[cfg(all(unix, feature = "uds"))]
                 Sink::Unix(s) => s.send_with_context(result, ctx).await,
+                Sink::Embedded(s) => s.send_result(result, Some(ctx)).await,
                 Sink::FanOut(sinks) => {
                     for (idx, sink) in sinks.iter_mut().enumerate() {
                         if let Err(e) = sink.send_with_context(result, ctx).await {
@@ -593,6 +603,7 @@ impl Sink {
                 Sink::Webhook(s) => s.send_batch(items).await,
                 #[cfg(all(unix, feature = "uds"))]
                 Sink::Unix(s) => s.send_batch(items).await,
+                Sink::Embedded(s) => s.send_batch(items).await,
                 _ => {
                     let mut outcomes = Vec::with_capacity(items.len());
                     for (result, ctx) in items {
@@ -630,6 +641,7 @@ impl Sink {
                 Sink::Webhook(_) => Ok(()),
                 #[cfg(all(unix, feature = "uds"))]
                 Sink::Unix(s) => s.send_raw(json).await,
+                Sink::Embedded(s) => s.send_raw(json).await,
                 Sink::FanOut(sinks) => {
                     for (idx, sink) in sinks.iter_mut().enumerate() {
                         if let Err(e) = sink.send_raw(json).await {
@@ -677,6 +689,7 @@ impl Sink {
                 Sink::Webhook(_) => Ok(()),
                 #[cfg(all(unix, feature = "uds"))]
                 Sink::Unix(s) => s.send_raw_for_tenant(&env.json, env.tenant.as_ref()).await,
+                Sink::Embedded(s) => s.send_raw_for_tenant(&env.json, env.tenant.as_ref()).await,
                 Sink::FanOut(sinks) => {
                     for (idx, sink) in sinks.iter_mut().enumerate() {
                         if let Err(e) = sink.send_incident(env).await {
@@ -730,6 +743,11 @@ impl Sink {
                     s.send_raw_for_tenant(&line, env.native().tenant.as_ref())
                         .await
                 }
+                Sink::Embedded(s) => {
+                    let line = formatted_incident_line(env, s.format(), s.ocsf_options())?;
+                    s.send_raw_for_tenant(&line, env.native().tenant.as_ref())
+                        .await
+                }
                 Sink::FanOut(sinks) => {
                     for (idx, sink) in sinks.iter_mut().enumerate() {
                         if let Err(e) = sink.send_formatted_incident(env).await {
@@ -764,6 +782,7 @@ impl Sink {
             Sink::Webhook(_) => None,
             #[cfg(all(unix, feature = "uds"))]
             Sink::Unix(s) => Some(s.format()),
+            Sink::Embedded(s) => Some(s.format()),
             Sink::FanOut(_) => None,
         }
     }
@@ -781,6 +800,7 @@ impl Sink {
             Sink::Nats(s) => s.ocsf_options(),
             #[cfg(all(unix, feature = "uds"))]
             Sink::Unix(s) => s.ocsf_options(),
+            Sink::Embedded(s) => s.ocsf_options(),
             _ => return None,
         };
         (self.format() == Some(SinkFormat::Ocsf)).then(|| options.clone())
@@ -796,6 +816,7 @@ impl Sink {
             Sink::Nats(_) => "nats",
             #[cfg(feature = "otlp")]
             Sink::Otlp(_) => "otlp",
+            Sink::Embedded(_) => "embedded",
             // The webhook id (leaked to `&'static`) so its shared per-sink
             // series maps one-to-one to the `rsigma_webhook_*` series.
             Sink::Webhook(s) => s.label(),
@@ -819,6 +840,7 @@ impl Sink {
             Sink::Webhook(s) => Some(s.delivery_scope()),
             #[cfg(all(unix, feature = "uds"))]
             Sink::Unix(s) => s.delivery_scope(),
+            Sink::Embedded(s) => s.delivery_scope(),
             Sink::FanOut(_) => None,
         }
     }
@@ -840,6 +862,7 @@ impl Sink {
             Sink::Webhook(s) => s.abandon(result, ctx),
             #[cfg(all(unix, feature = "uds"))]
             Sink::Unix(s) => s.abandon(result, ctx),
+            Sink::Embedded(s) => s.abandon(result),
             Sink::FanOut(_) => result.iter().collect(),
         }
     }
@@ -1094,6 +1117,7 @@ mod tests {
             ack_token: AckToken::Noop,
             tenant: None,
             format: None,
+            event_id: None,
         }
     }
 
@@ -1186,6 +1210,7 @@ mod tests {
                 ack_token: AckToken::Noop,
                 tenant: None,
                 format: None,
+                event_id: None,
             }],
         };
         let mut source = WithTenant::new(source, tenant.clone());

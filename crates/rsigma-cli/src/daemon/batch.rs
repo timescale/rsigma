@@ -67,21 +67,22 @@ impl<S: EventSource> EventSource for StdinInput<S> {
     }
 }
 
-/// Refuse to start a stdin run whose stored state cannot be restored. Nothing
-/// has been written to the database at this point, so the stored snapshot is
-/// left untouched for inspection or for a later `--clear-state` run.
-pub(crate) fn exit_unrestorable(store: &'static str, reason: &str) -> ! {
+/// The failure that refuses to start a stdin run whose stored state cannot
+/// be restored. Nothing has been written to the database at this point, so
+/// the stored snapshot is left untouched for inspection or for a later
+/// `--clear-state` run.
+pub(crate) fn unrestorable(store: &'static str, reason: &str) -> super::DaemonExit {
     tracing::error!(
         store,
         reason,
         "Stored state cannot be restored; pass --clear-state to start fresh"
     );
-    super::daemon_fail(
+    super::DaemonExit::logged(
         exit_code::CONFIG_ERROR,
         format!(
             "stored state in {store} cannot be restored: {reason}; pass --clear-state to start fresh"
         ),
-    );
+    )
 }
 
 /// Log a pipeline task that did not finish normally, and report whether it
@@ -155,6 +156,7 @@ mod tests {
             ack_token: AckToken::Noop,
             tenant: None,
             format: None,
+            event_id: None,
         }))
     }
 

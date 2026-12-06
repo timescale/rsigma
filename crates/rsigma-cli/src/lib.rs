@@ -2,7 +2,9 @@ mod commands;
 mod config;
 #[cfg(feature = "daemon")]
 mod daemon;
-pub(crate) mod exit_code;
+#[cfg(feature = "daemon")]
+pub mod embed;
+pub mod exit_code;
 mod features;
 pub(crate) mod fetch;
 mod fix;
@@ -377,7 +379,7 @@ pub fn run() -> std::process::ExitCode {
             return std::process::ExitCode::from(exit_code::CONFIG_ERROR as u8);
         }
     };
-    let _ = policy.provider().install_default();
+    let _ = install_tls_client_kx_policy(policy);
     let log_format = cli.log_format.or_else(|| {
         config::discovered_log_format(cfg_override.as_deref()).and_then(|s| parse_log_format(&s))
     });
@@ -406,6 +408,25 @@ pub fn run() -> std::process::ExitCode {
     dispatch(cli.command, &matches, ctx);
 
     std::process::ExitCode::SUCCESS
+}
+
+/// Install `policy` as the default for every outbound TLS client.
+///
+/// rustls keeps one default provider per process, so the first policy
+/// installed stays; a different `policy` later returns the installed one.
+pub(crate) fn install_tls_client_kx_policy(
+    policy: tls_policy::TlsKxPolicy,
+) -> Result<(), tls_policy::TlsKxPolicy> {
+    static INSTALLED: std::sync::OnceLock<tls_policy::TlsKxPolicy> = std::sync::OnceLock::new();
+    let installed = *INSTALLED.get_or_init(|| {
+        let _ = policy.provider().install_default();
+        policy
+    });
+    if installed == policy {
+        Ok(())
+    } else {
+        Err(installed)
+    }
 }
 
 /// Pre-scan argv for an explicit `--config <PATH>` / `--config=<PATH>` /
@@ -907,26 +928,27 @@ fn compile_jq_filter(jq_expr: &str) -> Result<CompiledJqFilter, String> {
 
 /// Build an `EventFilter` from CLI arguments. Exits on parse errors.
 pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -> EventFilter {
+    try_build_event_filter(jq, jsonpath).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        process::exit(exit_code::CONFIG_ERROR);
+    })
+}
+
+/// [`build_event_filter`] that returns the error text instead of exiting.
+pub(crate) fn try_build_event_filter(
+    jq: Option<String>,
+    jsonpath: Option<String>,
+) -> Result<EventFilter, String> {
     if let Some(jq_expr) = jq {
         eprintln!("Event filter: jq '{jq_expr}'");
-        match compile_jq_filter(&jq_expr) {
-            Ok(filter) => EventFilter::Jq(filter),
-            Err(e) => {
-                eprintln!("{e}");
-                process::exit(exit_code::CONFIG_ERROR);
-            }
-        }
+        compile_jq_filter(&jq_expr).map(EventFilter::Jq)
     } else if let Some(jp_expr) = jsonpath {
         eprintln!("Event filter: jsonpath '{jp_expr}'");
-        match JsonPath::parse(&jp_expr) {
-            Ok(path) => EventFilter::JsonPath(path),
-            Err(e) => {
-                eprintln!("Invalid JSONPath: {e}");
-                process::exit(exit_code::CONFIG_ERROR);
-            }
-        }
+        JsonPath::parse(&jp_expr)
+            .map(EventFilter::JsonPath)
+            .map_err(|e| format!("Invalid JSONPath: {e}"))
     } else {
-        EventFilter::None
+        Ok(EventFilter::None)
     }
 }
 
@@ -949,49 +971,84 @@ pub(crate) fn build_correlation_config(
     reorder_window: &str,
     max_reorder_events: usize,
 ) -> CorrelationConfig {
-    let suppress_secs = suppress.map(|s| match rsigma_parser::Timespan::parse(&s) {
-        Ok(ts) => ts.seconds,
-        Err(e) => {
-            eprintln!("Invalid suppress duration '{s}': {e}");
-            process::exit(exit_code::CONFIG_ERROR);
-        }
-    });
+    try_build_correlation_config(
+        suppress,
+        action,
+        emit_detections,
+        correlation_event_mode,
+        max_correlation_events,
+        max_state_entries,
+        max_absence_entries,
+        max_group_entries,
+        max_future_skew,
+        extra_timestamp_fields,
+        timestamp_fallback,
+        absence_max_lag,
+        absence_retract,
+        reorder_window,
+        max_reorder_events,
+    )
+    .unwrap_or_else(|message| {
+        eprintln!("{message}");
+        process::exit(exit_code::CONFIG_ERROR);
+    })
+}
+
+/// [`build_correlation_config`] that returns the error text instead of
+/// exiting.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_correlation_config(
+    suppress: Option<String>,
+    action: Option<String>,
+    emit_detections: bool,
+    correlation_event_mode: String,
+    max_correlation_events: usize,
+    max_state_entries: usize,
+    max_absence_entries: usize,
+    max_group_entries: Option<usize>,
+    max_future_skew: &str,
+    extra_timestamp_fields: Vec<String>,
+    timestamp_fallback: &str,
+    absence_max_lag: &str,
+    absence_retract: Option<&str>,
+    reorder_window: &str,
+    max_reorder_events: usize,
+) -> Result<CorrelationConfig, String> {
+    let suppress_secs = suppress
+        .map(|s| match rsigma_parser::Timespan::parse(&s) {
+            Ok(ts) => Ok(ts.seconds),
+            Err(e) => Err(format!("Invalid suppress duration '{s}': {e}")),
+        })
+        .transpose()?;
 
     let max_future_skew = match rsigma_parser::Timespan::parse(max_future_skew) {
         Ok(ts) => ts.seconds,
         Err(e) => {
-            eprintln!("Invalid max-future-skew duration '{max_future_skew}': {e}");
-            process::exit(exit_code::CONFIG_ERROR);
+            return Err(format!(
+                "Invalid max-future-skew duration '{max_future_skew}': {e}"
+            ));
         }
     };
 
     let parse_duration = |flag: &str, value: &str| match rsigma_parser::Timespan::parse(value) {
-        Ok(ts) => ts.seconds,
-        Err(e) => {
-            eprintln!("Invalid {flag} duration '{value}': {e}");
-            process::exit(exit_code::CONFIG_ERROR);
-        }
+        Ok(ts) => Ok(ts.seconds),
+        Err(e) => Err(format!("Invalid {flag} duration '{value}': {e}")),
     };
-    let absence_max_lag_secs = parse_duration("--absence-max-lag", absence_max_lag);
-    let absence_retract_secs =
-        absence_retract.map(|value| parse_duration("--absence-retract", value));
-    let reorder_window_secs = parse_duration("--reorder-window", reorder_window);
+    let absence_max_lag_secs = parse_duration("--absence-max-lag", absence_max_lag)?;
+    let absence_retract_secs = absence_retract
+        .map(|value| parse_duration("--absence-retract", value))
+        .transpose()?;
+    let reorder_window_secs = parse_duration("--reorder-window", reorder_window)?;
 
     let action_on_match = action
-        .map(|s| {
-            s.parse::<CorrelationAction>().unwrap_or_else(|e| {
-                eprintln!("{e}");
-                process::exit(exit_code::CONFIG_ERROR);
-            })
-        })
+        .map(|s| s.parse::<CorrelationAction>())
+        .transpose()
+        .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
     let event_mode = correlation_event_mode
         .parse::<CorrelationEventMode>()
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            process::exit(exit_code::CONFIG_ERROR);
-        });
+        .map_err(|e| e.to_string())?;
 
     let ts_fallback = match timestamp_fallback {
         "skip" => rsigma_eval::TimestampFallback::Skip,
@@ -1030,12 +1087,9 @@ pub(crate) fn build_correlation_config(
         config.timestamp_fields = fields;
     }
 
-    if let Err(e) = config.validate() {
-        eprintln!("{e}");
-        process::exit(exit_code::CONFIG_ERROR);
-    }
+    config.validate().map_err(|e| e.to_string())?;
 
-    config
+    Ok(config)
 }
 
 /// Apply the event filter, returning one or more extracted JSON values.

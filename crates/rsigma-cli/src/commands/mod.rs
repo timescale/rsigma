@@ -59,7 +59,7 @@ pub(crate) use convert::{
 };
 pub(crate) use coverage::{CoverageArgs, apply_coverage_config, cmd_coverage};
 #[cfg(feature = "daemon")]
-pub(crate) use daemon::{DaemonArgs, cmd_daemon, parse_input_format};
+pub(crate) use daemon::{DaemonArgs, cmd_daemon, parse_input_format, run_daemon_blocking};
 pub(crate) use discover::{DiscoverArgs, cmd_discover};
 pub(crate) use doc::{DocArgs, apply_doc_config, cmd_doc};
 pub(crate) use draft::{DraftArgs, cmd_draft};

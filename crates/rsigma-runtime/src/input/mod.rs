@@ -158,6 +158,74 @@ impl Event for EventInputDecoded {
             EventInputDecoded::Plain(e) => e.visit_top_level_keys(visit),
         }
     }
+
+    fn event_id(&self) -> Option<String> {
+        match self {
+            EventInputDecoded::Json(e) => e.event_id(),
+            EventInputDecoded::Kv(e) => e.event_id(),
+            EventInputDecoded::Syslog(e) => e.event_id(),
+            EventInputDecoded::Plain(e) => e.event_id(),
+        }
+    }
+}
+
+/// A decoded event with the id its producer assigned, which
+/// [`Event::event_id`] returns instead of an id read from the event. Without
+/// an assigned id it reads the event's own.
+#[derive(Debug)]
+pub struct IdentifiedEvent<E> {
+    pub event: E,
+    pub event_id: Option<String>,
+}
+
+impl<E: Event> Event for IdentifiedEvent<E> {
+    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+        self.event.get_field(path)
+    }
+
+    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
+        self.event.any_string_value(pred)
+    }
+
+    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
+        self.event.all_string_values()
+    }
+
+    fn visit_string_values(&self, visit: &mut dyn FnMut(&str)) {
+        self.event.visit_string_values(visit)
+    }
+
+    fn to_json(&self) -> Value {
+        self.event.to_json()
+    }
+
+    fn field_keys(&self) -> Vec<Cow<'_, str>> {
+        self.event.field_keys()
+    }
+
+    fn visit_field_keys(
+        &self,
+        budget: &rsigma_eval::FieldKeyBudget,
+        visit: &mut dyn FnMut(&str),
+    ) -> rsigma_eval::FieldKeyOverflow {
+        self.event.visit_field_keys(budget, visit)
+    }
+
+    fn has_any_field(&self) -> bool {
+        self.event.has_any_field()
+    }
+
+    fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
+        self.event.top_level_keys()
+    }
+
+    fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
+        self.event.visit_top_level_keys(visit)
+    }
+
+    fn event_id(&self) -> Option<String> {
+        self.event_id.clone().or_else(|| self.event.event_id())
+    }
 }
 
 /// Parse a raw log line using the specified format.
@@ -190,4 +258,40 @@ pub fn parse_line_counted(line: &str, format: &InputFormat) -> Option<(EventInpu
         #[cfg(feature = "cef")]
         InputFormat::Cef => cef::parse_cef_counted(line)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_json_reads_its_id_without_serializing() {
+        let decoded = parse_line(r#"{"id":"e-1","a":1}"#, &InputFormat::Json).unwrap();
+        assert_eq!(decoded.event_id().as_deref(), Some("e-1"));
+    }
+
+    #[test]
+    fn an_assigned_id_wins_over_the_event_id() {
+        let event = parse_line(r#"{"id":"e-1"}"#, &InputFormat::Json).unwrap();
+        let identified = IdentifiedEvent {
+            event,
+            event_id: Some("h1".to_string()),
+        };
+        assert_eq!(identified.event_id().as_deref(), Some("h1"));
+        let event = parse_line(r#"{"id":"e-1"}"#, &InputFormat::Json).unwrap();
+        let unassigned = IdentifiedEvent {
+            event,
+            event_id: None,
+        };
+        assert_eq!(unassigned.event_id().as_deref(), Some("e-1"));
+    }
+
+    #[test]
+    fn plain_text_carries_its_assigned_id() {
+        let identified = IdentifiedEvent {
+            event: parse_line("plain text", &InputFormat::Plain).unwrap(),
+            event_id: Some("h2".to_string()),
+        };
+        assert_eq!(identified.event_id().as_deref(), Some("h2"));
+    }
 }
