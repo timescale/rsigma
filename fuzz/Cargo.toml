@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 rsigma-parser = { path = "../crates/rsigma-parser" }
 rsigma-eval = { path = "../crates/rsigma-eval", features = ["maintenance-schedules"] }
 rsigma-convert = { path = "../crates/rsigma-convert" }
+rsigma-ir = { path = "../crates/rsigma-ir", features = ["fix"] }
 rsigma-runtime = { path = "../crates/rsigma-runtime", features = ["logfmt", "cef", "otlp", "mmdb-enrich", "dns-enrich", "stix-source"] }
 prost = "0.14"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "with-serde"] }
@@ -68,6 +69,11 @@ doc = false
 [[bin]]
 name = "fuzz_parse_yaml"
 path = "fuzz_targets/fuzz_parse_yaml.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ir_document"
+path = "fuzz_targets/fuzz_ir_document.rs"
 doc = false
 
 [[bin]]

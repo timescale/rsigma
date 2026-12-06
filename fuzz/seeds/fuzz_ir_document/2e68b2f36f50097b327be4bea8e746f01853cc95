@@ -1,0 +1,1 @@
+{"correlations":[{"aliases":[],"condition":{"Threshold":{"field":null,"percentile":null,"predicates":[["Gte",10]]}},"correlation_type":"event_c~ount","gap":null,"generate":false,"group_by":["TargetUserName"],"metadata":{"author":null,"custom_attributes":{},"date":null,"description":null,"s":[{"conditionson":null}]}

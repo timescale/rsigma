@@ -1,0 +1,1 @@
+{"correlations":[],"format":"rsigma-irz","ir_schema_version":4,"producer":"rsigma VERSION","rules":[{"conditions":[{"Sel:{oretc""pattern":{"Pattern":"selection_*"},"quantifier":{"Count":2}}}]"selection_c":{"AllOf":[{"exists":null,"field":"EventID","matcher":{"NumericEq":{"Literal":":{"NumericEq":{"Literal":ttribute}]}

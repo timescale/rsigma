@@ -1,0 +1,2 @@
+{"aorrelation\\\\\\\\\\\\\\\\\{"correlations":[],"format":"rsigma-ir","ir_schema_version":4,"producer":"rsigma VERSION","rules":[{"conditions":[{"Detection":"selection"}],"detections":{"selection":{"AllOf":[{"exists":null,"field":"Path","matcher":{"Str":{"case_insensitive":true,"op":"Exacteld":"Path","matcher":{"Str":{"ca],"id":null,"level":null,"license":null,"modified":null,"name":null,"references":[],"related":[],"schema_affinity":null,"scope":[],"status":null,"ta\\\\\\\\\\\\\\\\":"Expan\s}d"},"sigma_versi/n":null
+}]}

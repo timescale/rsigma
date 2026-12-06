@@ -1,0 +1,1 @@
+{"correlatiltiline":true,"pattern":"^a.*b$"}}ons":[],"format":"rsigma-ir","ir_schema_version":4,"producer":"rsigma VERSION","rules":[{"conditions":[{"Detection":"selection"}],"detections":{"selection":{"AllOf":\{"exists":null,],"sch+ema_affinity":null,"scope":[],"status":null,"tags":[],"taxonomy":null,"title":"Numeric and CIDR"},"sigma_version":null}]}

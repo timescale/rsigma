@@ -1,0 +1,1 @@
+{"correlations":[],"format":"zsigma-ir","ir_schema_version":4,"producer":"rsigma VERSION","rules":[{"conditions":[{"Detectino":"selection"}],"detections":{"sechema_affinity":null,"scope":[],"status":null,"tags":[],"taxonomy":null,"title":"Whoami"},"sigma_version":null}]}

@@ -1,0 +1,1 @@
+{"correlations":[],"format":"rsigma-ir","ir_schema_version":4,"producer":"rsigma VERSION","rules":[{"conditions":[{"Detgsource":{"category":null,"defin":null,"product":"windows","service":null},"metadata":{"author":null,"custom_attributma_affinity":null,"scope":[],le":"Whoami"},"sigma_version":null}]}
