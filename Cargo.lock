@@ -4790,6 +4790,7 @@ dependencies = [
  "rmcp",
  "rsigma-convert",
  "rsigma-eval",
+ "rsigma-ir",
  "rsigma-parser",
  "rsigma-runtime",
  "rustls",

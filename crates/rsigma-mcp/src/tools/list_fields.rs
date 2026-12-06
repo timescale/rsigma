@@ -13,7 +13,7 @@ use super::shared::json_result;
 /// Input for `list_fields`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct FieldsInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path` and `ruleset`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path` and `ruleset`.
     #[serde(default)]
     pub yaml: Option<String>,
     /// Path to a Sigma file or directory. Mutually exclusive with `yaml` and
@@ -143,5 +143,25 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{error:?}").contains("exactly one"), "{error:?}");
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn list_fields_accepts_ir_document() {
+        let value = handler()
+            .run_list_fields(FieldsInput {
+                yaml: Some(ir_document()),
+                path: None,
+                ruleset: None,
+                pipelines: vec![],
+                include_filters: true,
+            })
+            .unwrap();
+        assert_eq!(value["ok"], true);
     }
 }

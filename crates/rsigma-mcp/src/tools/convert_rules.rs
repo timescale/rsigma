@@ -10,7 +10,7 @@
 //! is killed on timeout, and concurrent delegations are bounded.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rmcp::{
@@ -22,11 +22,13 @@ use rsigma_convert::sigma_cli::{
     DelegateError, SigmaCli, build_convert_args, classify_output, emit_collection, install_hint,
     review_delegated_rules, without_rules,
 };
-use rsigma_parser::{SigmaCollection, parse_sigma_yaml};
+use rsigma_parser::SigmaCollection;
 use serde_json::{Value, json};
 
 use super::RsigmaMcp;
-use super::shared::{NATIVE_TARGETS, get_backend, invalid, json_result, try_native_backend};
+use super::shared::{
+    NATIVE_TARGETS, diagnostic_label, get_backend, invalid, json_result, try_native_backend,
+};
 use crate::input::{ensure_no_symlinks, resolve_confined_path};
 
 /// How long a delegated sigma-cli invocation may run before the subprocess is
@@ -37,7 +39,7 @@ pub(crate) const DELEGATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Input for `convert_rules`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ConvertInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path` and `ruleset`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path` and `ruleset`.
     #[serde(default)]
     pub yaml: Option<String>,
     /// Path to a Sigma file or directory. Mutually exclusive with `yaml` and
@@ -182,7 +184,10 @@ impl RsigmaMcp {
 
         // Stage the rule input: inline YAML goes to a temp file owned for the
         // duration of the call; a path is confined to --rules-dir when set.
+        // sigma-cli cannot read IR documents, so their rules are staged as
+        // YAML, and so is a ruleset after resolution.
         let mut _tempdir: Option<tempfile::TempDir> = None;
+        let mut staged: Option<SigmaCollection> = None;
         let mut rule_path = match (
             input.yaml.as_deref(),
             input.path.as_deref(),
@@ -198,6 +203,21 @@ impl RsigmaMcp {
                     "provide exactly one of `yaml`, `path`, or `ruleset`",
                 ));
             }
+            (Some(yaml), None, None) if rsigma_ir::document::looks_like_ir_document(None, yaml) => {
+                let collection = match rsigma_ir::document::parse_rules_text(yaml, None) {
+                    Ok(collection) => collection,
+                    Err(e) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("cannot load the IR document: {e}"),
+                        }));
+                    }
+                };
+                let (dir, path) = stage_collection(&collection, "the IR document")?;
+                _tempdir = Some(dir);
+                staged = Some(collection);
+                path
+            }
             (Some(yaml), None, None) => {
                 let dir = tempfile::TempDir::new()
                     .map_err(|e| invalid(format!("cannot create temp dir: {e}")))?;
@@ -207,21 +227,42 @@ impl RsigmaMcp {
                 _tempdir = Some(dir);
                 path
             }
-            (None, Some(p), None) => self.delegated_input_path(p)?,
+            (None, Some(p), None) => {
+                let path = self.delegated_input_path(p)?;
+                let has_ir = rsigma_ir::document::contains_ir_documents(
+                    std::slice::from_ref(&path),
+                    &self.rule_walk_options(),
+                )
+                .map_err(|e| invalid(format!("cannot read '{}': {e}", path.display())))?;
+                if has_ir {
+                    let collection = match self.load_for_staging(&path) {
+                        Ok(collection) => collection,
+                        Err(error) => return Ok(json!({ "ok": false, "error": error })),
+                    };
+                    let (dir, staged_path) =
+                        stage_collection(&collection, &format!("'{}'", path.display()))?;
+                    _tempdir = Some(dir);
+                    staged = Some(collection);
+                    staged_path
+                } else {
+                    path
+                }
+            }
             (None, None, Some(name)) => {
                 let (collection, _) = self.resolve_ruleset(name)?;
                 let (dir, path) = stage_collection(&collection, &format!("ruleset '{name}'"))?;
                 _tempdir = Some(dir);
+                staged = Some(collection);
                 path
             }
         };
 
         // rsigma's own review of the rules: placeholders pySigma cannot fill
         // without a pipeline, and fieldref semantics that may differ.
-        let collection = match (input.yaml.as_deref(), input.ruleset.as_deref()) {
-            (Some(yaml), _) => parse_sigma_yaml(yaml).ok(),
-            (_, Some(name)) => self.resolve_ruleset(name).ok().map(|(c, _)| c),
-            _ => self
+        let collection = match (staged, input.yaml.as_deref()) {
+            (Some(collection), _) => Some(collection),
+            (None, Some(yaml)) => rsigma_ir::document::parse_rules_text(yaml, None).ok(),
+            (None, None) => self
                 .load_collection(None, Some(&rule_path.to_string_lossy()), None)
                 .ok()
                 .map(|(c, _)| c),
@@ -411,6 +452,24 @@ impl RsigmaMcp {
             ensure_no_symlinks(&resolved, self.root())?;
         }
         Ok(resolved)
+    }
+
+    /// Load the rules under `path` for staging. Any rule that does not load
+    /// fails the conversion, because sigma-cli never reads the original files
+    /// and so cannot report it.
+    fn load_for_staging(&self, path: &Path) -> Result<SigmaCollection, String> {
+        let loaded = if path.is_dir() {
+            rsigma_ir::document::parse_rules_directory(path, &self.rule_walk_options())
+        } else {
+            rsigma_ir::document::parse_rules_file(path).map_err(|e| e.into_parser_error())
+        };
+        let collection = loaded.map_err(|e| format!("cannot load '{}': {e}", path.display()))?;
+        let errors: Vec<String> = collection.errors().map(diagnostic_label).collect();
+        if errors.is_empty() {
+            Ok(collection)
+        } else {
+            Err(format!("cannot load rules: {}", errors.join("; ")))
+        }
     }
 }
 
@@ -922,7 +981,7 @@ mod tests {
 
     #[test]
     fn mcp_convert_rejects_bad_emitted_doc() {
-        let mut collection = parse_sigma_yaml(VALID_RULE).unwrap();
+        let mut collection = rsigma_parser::parse_sigma_yaml(VALID_RULE).unwrap();
         stage_collection(&collection, "rules").expect("a parsed rule stages");
         let tag = |name: &str, value| {
             yaml_serde::Value::Tagged(Box::new(yaml_serde::value::TaggedValue {
@@ -941,5 +1000,140 @@ mod tests {
                 .starts_with("cannot stage ruleset 'base': detection 'Whoami Execution' "),
             "{error:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn convert_rules_accepts_ir_document() {
+        let value = handler()
+            .run_convert_rules(ConvertInput {
+                yaml: Some(ir_document()),
+                path: None,
+                ruleset: None,
+                target: "postgres".to_string(),
+                format: None,
+                pipelines: vec![],
+                options: HashMap::new(),
+                skip_unsupported: false,
+            })
+            .unwrap();
+        assert_eq!(value["ok"], true);
+    }
+
+    /// A fake sigma-cli that prints the rule file it is given.
+    #[cfg(unix)]
+    fn printing_sigma(dir: &std::path::Path) -> SigmaCli {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("sigma");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nfor arg; do last=$arg; done\ncat \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SigmaCli::from_program(&program, true)
+    }
+
+    #[cfg(unix)]
+    fn delegate(
+        server: &RsigmaMcp,
+        cli: &SigmaCli,
+        yaml: Option<String>,
+        path: Option<&str>,
+    ) -> Value {
+        crate::tools::block_on(server.delegate_convert(
+            cli,
+            ConvertInput {
+                yaml,
+                path: path.map(str::to_string),
+                ruleset: None,
+                target: "splunk".to_string(),
+                format: None,
+                pipelines: vec![],
+                options: HashMap::new(),
+                skip_unsupported: false,
+            },
+            Duration::from_secs(60),
+        ))
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn assert_staged_as_yaml(value: &Value) {
+        assert_eq!(value["ok"], true, "envelope: {value}");
+        let raw = value["raw"].as_str().unwrap();
+        let collection = rsigma_parser::parse_sigma_yaml(raw).unwrap();
+        assert_eq!(collection.rules.len(), 1, "{raw}");
+        assert_eq!(collection.rules[0].title, "Whoami Execution");
+        assert!(!raw.contains("rsigma-ir"), "{raw}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegation_stages_an_inline_document_as_yaml() {
+        let bin = tempfile::tempdir().unwrap();
+        let cli = printing_sigma(bin.path());
+        let value = delegate(
+            &crate::tools::delegating_handler(None),
+            &cli,
+            Some(ir_document()),
+            None,
+        );
+        assert_staged_as_yaml(&value);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegation_stages_a_document_path_as_yaml() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("rules")).unwrap();
+        std::fs::write(root.path().join("rules/whoami.json"), ir_document()).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let cli = printing_sigma(bin.path());
+        let server = crate::tools::delegating_handler(Some(root.path().to_path_buf()));
+        for path in ["rules", "rules/whoami.json"] {
+            assert_staged_as_yaml(&delegate(&server, &cli, None, Some(path)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegation_rejects_documents_that_do_not_load() {
+        let broken = r#"{"format":"rsigma-ir","ir_schema_version":3,"rules":[]}"#;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("rules")).unwrap();
+        std::fs::write(root.path().join("rules/broken.json"), broken).unwrap();
+        std::fs::create_dir(root.path().join("mixed")).unwrap();
+        std::fs::write(root.path().join("mixed/whoami.json"), ir_document()).unwrap();
+        std::fs::write(
+            root.path().join("mixed/broken.yml"),
+            "title: Broken\nlogsource:\n    product: windows\ndetection:\n    selection:\n        EventID: 1\n    condition: missing\n",
+        )
+        .unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let cli = printing_sigma(bin.path());
+        let server = crate::tools::delegating_handler(Some(root.path().to_path_buf()));
+
+        for value in [
+            delegate(&server, &cli, Some(broken.to_string()), None),
+            delegate(&server, &cli, None, Some("rules")),
+            delegate(&server, &cli, None, Some("rules/broken.json")),
+        ] {
+            assert_eq!(value["ok"], false, "envelope: {value}");
+            let error = value["error"].as_str().unwrap();
+            assert!(
+                error.contains("IR schema version 3 is not supported"),
+                "{error}"
+            );
+        }
+        let mixed = delegate(&server, &cli, None, Some("mixed"));
+        assert_eq!(mixed["ok"], false, "envelope: {mixed}");
+        let error = mixed["error"].as_str().unwrap();
+        assert!(error.contains("broken.yml: Invalid detection"), "{error}");
     }
 }

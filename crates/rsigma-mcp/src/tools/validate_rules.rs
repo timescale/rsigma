@@ -14,7 +14,7 @@ use super::shared::{diagnostic_messages, json_result};
 /// Input for `validate_rules`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ValidateInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path` and `ruleset`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path` and `ruleset`.
     #[serde(default)]
     pub yaml: Option<String>,
     /// Path to a Sigma file or directory. Mutually exclusive with `yaml` and
@@ -362,5 +362,25 @@ mod tests {
         let input: ValidateInput =
             serde_json::from_value(json!({ "yaml": "x", "fail_level": "warning" })).unwrap();
         assert_eq!(input.fail_level, FailLevel::Warning);
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn validate_rules_accepts_ir_document() {
+        let value = crate::tools::block_on(handler().run_validate_rules(ValidateInput {
+            yaml: Some(ir_document()),
+            path: None,
+            ruleset: None,
+            pipelines: vec![],
+            resolve_sources: false,
+            fail_level: FailLevel::default(),
+        }))
+        .unwrap();
+        assert_eq!(value["ok"], true);
     }
 }

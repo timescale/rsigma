@@ -15,10 +15,7 @@ use rmcp::{
 use rsigma_convert::Backend;
 use rsigma_eval::{MatchDetailLevel, Pipeline, parse_pipeline_file, resolve_builtin_pipeline};
 use rsigma_parser::ruleset::{ResolveOptions, RulesetError, RulesetSpec, resolve_ruleset};
-use rsigma_parser::{
-    CollectionDiagnostic, LintWarning, SigmaCollection, parse_sigma_directory_with,
-    parse_sigma_file, parse_sigma_yaml,
-};
+use rsigma_parser::{CollectionDiagnostic, LintWarning, SigmaCollection};
 use serde_json::{Value, json};
 
 use crate::input::{ensure_no_symlinks, resolve_confined_path};
@@ -41,13 +38,24 @@ pub(crate) fn diagnostic_messages<'a>(
     diagnostics.map(ToString::to_string).collect()
 }
 
+/// A collection diagnostic prefixed with its file, unless the message
+/// already names it.
+pub(crate) fn diagnostic_label(diagnostic: &CollectionDiagnostic) -> String {
+    match &diagnostic.path {
+        Some(path) if !diagnostic.message.starts_with(&*path.to_string_lossy()) => {
+            format!("{}: {diagnostic}", path.display())
+        }
+        _ => diagnostic.to_string(),
+    }
+}
+
 /// Input that accepts inline YAML xor a file path.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SourceInput {
-    /// Inline Sigma YAML (single or multi-document). Mutually exclusive with `path`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON) (single or multi-document). Mutually exclusive with `path`.
     #[serde(default)]
     pub yaml: Option<String>,
-    /// Path to a Sigma YAML file (or directory, where the tool supports it).
+    /// Path to a Sigma YAML or an rsigma IR document (JSON) file (or directory, where the tool supports it).
     /// Mutually exclusive with `yaml`. Resolved against `--rules-dir` when
     /// relative, and must stay inside it when one is configured.
     #[serde(default)]
@@ -160,16 +168,17 @@ impl RsigmaMcp {
             ));
         }
         match (yaml, path, ruleset) {
-            (Some(text), None, None) => parse_sigma_yaml(text)
+            (Some(text), None, None) => rsigma_ir::document::parse_rules_text(text, None)
                 .map(|collection| (collection, Vec::new()))
                 .map_err(|e| invalid(format!("parse error: {e}"))),
             (None, Some(p), None) => {
                 let resolved = resolve_confined_path(p, self.root())?;
                 let result = if resolved.is_dir() {
                     ensure_no_symlinks(&resolved, self.root())?;
-                    parse_sigma_directory_with(&resolved, &self.rule_walk_options())
+                    rsigma_ir::document::parse_rules_directory(&resolved, &self.rule_walk_options())
                 } else {
-                    parse_sigma_file(&resolved)
+                    rsigma_ir::document::parse_rules_file(&resolved)
+                        .map_err(|e| e.into_parser_error())
                 };
                 result
                     .map(|collection| (collection, Vec::new()))
@@ -231,7 +240,7 @@ impl RsigmaMcp {
         let options = ResolveOptions {
             confine_to: self.root().map(Path::to_path_buf),
             follow_external_links: self.follow_external_links,
-            ..ResolveOptions::default()
+            reader: rsigma_ir::document::RULE_FILE_READER,
         };
         let pipelines = confined.pipelines.clone();
         resolve_ruleset(name, &confined, &options)

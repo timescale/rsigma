@@ -7,7 +7,7 @@ use rmcp::{
     tool_router,
 };
 use rsigma_eval::{parse_pipeline, resolve_builtin_pipeline, run_exemplars};
-use rsigma_parser::{SigmaCollection, parse_sigma_yaml};
+use rsigma_parser::SigmaCollection;
 use serde_json::{Value, json};
 
 use crate::input::resolve_confined_path;
@@ -18,7 +18,7 @@ use super::shared::{RulesetFailure, invalid, json_result, to_value};
 /// Input for `test_exemplars`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TestExemplarsInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path` and `ruleset`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path` and `ruleset`.
     #[serde(default)]
     pub yaml: Option<String>,
     /// Sigma file or directory path. Confined to `--rules-dir` when configured.
@@ -98,7 +98,7 @@ impl RsigmaMcp {
         }
         match (yaml, path, ruleset) {
             (Some(yaml), None, None) => {
-                let collection = parse_sigma_yaml(yaml)
+                let collection = rsigma_ir::document::parse_rules_text(yaml, None)
                     .map_err(|error| LoadError::Content(format!("rule parse error: {error}")))?;
                 check_collection(&collection)?;
                 Ok((collection, "inline".to_string(), Vec::new()))
@@ -114,7 +114,7 @@ impl RsigmaMcp {
                             path.display()
                         )))
                     })?;
-                    parse_sigma_yaml(&yaml).map_err(|error| {
+                    rsigma_ir::document::parse_rules_text(&yaml, Some(&path)).map_err(|error| {
                         LoadError::Content(format!(
                             "rule parse error in '{}': {error}",
                             path.display()
@@ -219,11 +219,7 @@ fn load_rule_directory(root: &Path) -> Result<SigmaCollection, LoadError> {
             }
             if metadata.is_dir() {
                 pending.push(path);
-            } else if metadata.is_file()
-                && path.extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("yml") || extension.eq_ignore_ascii_case("yaml")
-                })
-            {
+            } else if metadata.is_file() && rsigma_ir::document::is_rule_file(&path) {
                 files.push(path);
             }
         }
@@ -237,9 +233,10 @@ fn load_rule_directory(root: &Path) -> Result<SigmaCollection, LoadError> {
                 path.display()
             )))
         })?;
-        let parsed = parse_sigma_yaml(&yaml).map_err(|error| {
-            LoadError::Content(format!("rule parse error in '{}': {error}", path.display()))
-        })?;
+        let parsed =
+            rsigma_ir::document::parse_rules_text(&yaml, Some(&path)).map_err(|error| {
+                LoadError::Content(format!("rule parse error in '{}': {error}", path.display()))
+            })?;
         collection.rules.extend(parsed.rules);
         collection.correlations.extend(parsed.correlations);
         collection.filters.extend(parsed.filters);
@@ -447,5 +444,36 @@ overlays:
             })
             .unwrap_err();
         assert!(format!("{error:?}").contains("exactly one"), "{error:?}");
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::handler;
+
+    fn exemplar_document() -> String {
+        let yaml = "title: Exemplar\nlogsource:\n    category: process_creation\n    product: windows\ndetection:\n    selection:\n        CommandLine|contains: whoami\n    condition: selection\ncustom_attributes:\n    rsigma.exemplars:\n        - name: fires\n          expect: match\n          event:\n              CommandLine: whoami /all\n";
+        let collection = rsigma_parser::parse_sigma_yaml(yaml).unwrap();
+        let rule = rsigma_ir::lower_rule(&collection.rules[0], &rsigma_ir::LowerOptions::default())
+            .unwrap();
+        rsigma_ir::encode_document_json(
+            &rsigma_ir::IrDocument::new(vec![rule], Vec::new(), None),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_exemplars_accepts_ir_document() {
+        let value = handler()
+            .run_test_exemplars(TestExemplarsInput {
+                yaml: Some(exemplar_document()),
+                path: None,
+                ruleset: None,
+                pipelines: vec![],
+            })
+            .unwrap();
+        assert_eq!(value["ok"], true);
     }
 }

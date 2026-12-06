@@ -5,8 +5,8 @@ use rmcp::{
     tool_router,
 };
 use rsigma_parser::{
-    LintWarning, Severity, lint_yaml_directory_with_options, lint_yaml_file_with_config,
-    lint_yaml_str_with_config,
+    LintWarning, Severity, lint_file_with_reader, lint_str_with_reader,
+    lint_yaml_directory_with_reader,
 };
 use serde_json::{Value, json};
 
@@ -39,22 +39,31 @@ impl RsigmaMcp {
                     return Err(invalid("provide either `yaml` or `path`, not both"));
                 }
                 (None, None) => return Err(invalid("one of `yaml` or `path` is required")),
-                (Some(text), None) => {
-                    vec![("<inline>".to_string(), lint_yaml_str_with_config(text, cfg))]
-                }
+                (Some(text), None) => vec![(
+                    "<inline>".to_string(),
+                    lint_str_with_reader(text, None, cfg, &rsigma_ir::document::RULE_FILE_READER),
+                )],
                 (None, Some(p)) => {
                     let path = resolve_confined_path(p, self.root())?;
                     if path.is_dir() {
                         ensure_no_symlinks(&path, self.root())?;
-                        lint_yaml_directory_with_options(&path, cfg, self.rule_walk_options())
-                            .map_err(|e| invalid(format!("cannot lint '{}': {e}", path.display())))?
-                            .into_iter()
-                            .map(|r| (r.path.display().to_string(), r.warnings))
-                            .collect()
+                        lint_yaml_directory_with_reader(
+                            &path,
+                            cfg,
+                            self.rule_walk_options(),
+                            &rsigma_ir::document::RULE_FILE_READER,
+                        )
+                        .map_err(|e| invalid(format!("cannot lint '{}': {e}", path.display())))?
+                        .into_iter()
+                        .map(|r| (r.path.display().to_string(), r.warnings))
+                        .collect()
                     } else {
-                        let r = lint_yaml_file_with_config(&path, cfg).map_err(|e| {
-                            invalid(format!("cannot lint '{}': {e}", path.display()))
-                        })?;
+                        let r = lint_file_with_reader(
+                            &path,
+                            cfg,
+                            &rsigma_ir::document::RULE_FILE_READER,
+                        )
+                        .map_err(|e| invalid(format!("cannot lint '{}': {e}", path.display())))?;
                         vec![(r.path.display().to_string(), r.warnings)]
                     }
                 }
@@ -71,8 +80,29 @@ impl RsigmaMcp {
                         Err(_) => continue,
                     },
                 };
-                let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
-                ws.extend(rsigma_parser::finalize_external_warnings(&text, found, cfg));
+                let sniff_path = input.yaml.is_none().then(|| std::path::Path::new(path));
+                if rsigma_ir::document::looks_like_ir_document(sniff_path, &text) {
+                    if let Ok(sources) = rsigma_ir::document::RuleSources::from_text(&text) {
+                        let found: Vec<_> = sources
+                            .entry_texts()
+                            .enumerate()
+                            .flat_map(|(index, entry)| {
+                                rsigma_eval::lint::unresolved_placeholders(entry, &pipelines)
+                                    .into_iter()
+                                    .map(move |warning| (index, warning))
+                            })
+                            .map(|(index, warning)| sources.remap_entry(index, warning))
+                            .collect();
+                        ws.extend(rsigma_parser::apply_suppressions(
+                            found,
+                            cfg,
+                            &rsigma_parser::InlineSuppressions::default(),
+                        ));
+                    }
+                } else {
+                    let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
+                    ws.extend(rsigma_parser::finalize_external_warnings(&text, found, cfg));
+                }
             }
         }
 
@@ -289,5 +319,110 @@ mod tests {
         insta::with_settings!({sort_maps => true}, {
             insta::assert_json_snapshot!("lint_rules", v);
         });
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use crate::tools::shared::SourceInput;
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn lint_rules_accepts_ir_document() {
+        let value = handler()
+            .run_lint_rules(crate::tools::src(&ir_document()))
+            .unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["summary"]["files"], 1);
+    }
+
+    #[test]
+    fn lint_rules_accepts_ir_document_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        std::fs::write(&path, ir_document()).unwrap();
+        let value = handler()
+            .run_lint_rules(SourceInput {
+                yaml: None,
+                path: Some(path.display().to_string()),
+            })
+            .unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["summary"]["files"], 1);
+        assert_eq!(value["files"][0]["path"], path.display().to_string());
+    }
+
+    #[test]
+    fn lint_rules_checks_placeholders_of_an_inline_document() {
+        let yaml = "title: T\nlogsource:\n  category: test\ndetection:\n  sel:\n    a: b\n  filter:\n    F|contains|expand: '%known%'\n  condition: sel and not filter\n";
+        let collection = rsigma_parser::parse_sigma_yaml(yaml).unwrap();
+        let rule = rsigma_ir::lower_rule(
+            &collection.rules[0],
+            &rsigma_ir::LowerOptions {
+                permissive_placeholders: true,
+            },
+        )
+        .unwrap();
+        let document = rsigma_ir::encode_document_json(
+            &rsigma_ir::IrDocument::new(vec![rule], Vec::new(), None),
+            false,
+        )
+        .unwrap();
+        let config = rsigma_parser::LintConfig {
+            pipelines: vec!["ecs_windows".to_string()],
+            ..Default::default()
+        };
+        let value = crate::RsigmaMcp::new(None, config, false)
+            .run_lint_rules(crate::tools::src(&document))
+            .unwrap();
+        let finding = value["files"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule"] == "unresolved_placeholder")
+            .cloned()
+            .unwrap_or_else(|| panic!("unresolved_placeholder finding: {value}"));
+        assert!(
+            finding["path"].as_str().unwrap().starts_with("/rules/0"),
+            "{finding}"
+        );
+    }
+
+    #[test]
+    fn lint_rules_places_placeholders_on_their_document_entry() {
+        let options = rsigma_ir::LowerOptions {
+            permissive_placeholders: true,
+        };
+        let lower = |yaml: &str| {
+            let collection = rsigma_parser::parse_sigma_yaml(yaml).unwrap();
+            rsigma_ir::lower_rule(&collection.rules[0], &options).unwrap()
+        };
+        let clean = lower(
+            "title: Clean\nlogsource:\n  category: test\ndetection:\n  sel:\n    a: b\n  condition: sel\n",
+        );
+        let placeholder = lower(
+            "title: T\nlogsource:\n  category: test\ndetection:\n  sel:\n    a: b\n  filter:\n    F|contains|expand: '%known%'\n  condition: sel and not filter\n",
+        );
+        let document = rsigma_ir::encode_document_json(
+            &rsigma_ir::IrDocument::new(vec![clean, placeholder], Vec::new(), None),
+            false,
+        )
+        .unwrap();
+        let config = rsigma_parser::LintConfig {
+            pipelines: vec!["ecs_windows".to_string()],
+            ..Default::default()
+        };
+        let value = crate::RsigmaMcp::new(None, config, false)
+            .run_lint_rules(crate::tools::src(&document))
+            .unwrap();
+        let paths: Vec<&str> = value["files"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule"] == "unresolved_placeholder")
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(paths.len(), 1, "{value}");
+        assert!(paths[0].starts_with("/rules/1/"), "{value}");
     }
 }
