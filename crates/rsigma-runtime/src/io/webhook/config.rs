@@ -241,6 +241,10 @@ pub struct ScopeConfig {
     pub levels: Vec<String>,
     #[serde(default)]
     pub tenants: Vec<String>,
+    /// Absence status axis: `fired`, `retracted`, `stalled`, `resumed`.
+    /// Unset means all; `fired` matches results without a status.
+    #[serde(default)]
+    pub absence_status: Vec<String>,
 }
 
 /// Parsed `kind:` discriminator.
@@ -528,6 +532,30 @@ fn build_one(
         None => reqwest::Method::POST,
     };
 
+    let absence_status = cfg
+        .scope
+        .as_ref()
+        .map(|s| s.absence_status.clone())
+        .unwrap_or_default();
+    if kind == WebhookKind::Detection && !absence_status.is_empty() {
+        return Err(WebhookConfigError::Scope {
+            webhook_id: cfg.id.clone(),
+            message: "scope.absence_status filters correlation results; a kind: detection webhook has none".to_string(),
+        });
+    }
+    for status in &absence_status {
+        if !matches!(
+            status.as_str(),
+            "fired" | "retracted" | "stalled" | "resumed"
+        ) {
+            return Err(WebhookConfigError::Scope {
+                webhook_id: cfg.id.clone(),
+                message: format!(
+                    "scope.absence_status: unknown value '{status}' (expected fired, retracted, stalled, or resumed)"
+                ),
+            });
+        }
+    }
     let scope = match &cfg.scope {
         Some(s) => {
             let tenants = s
@@ -646,7 +674,18 @@ fn build_one(
         }
     };
     let sink = WebhookSink::new(
-        cfg.id, kind, method, cfg.url, headers, cfg.body, timeout, scope, limiter, client, metrics,
+        cfg.id,
+        kind,
+        method,
+        cfg.url,
+        headers,
+        cfg.body,
+        timeout,
+        scope,
+        absence_status,
+        limiter,
+        client,
+        metrics,
         signer,
     )
     .with_ocsf_options(ocsf);
@@ -1559,5 +1598,39 @@ webhooks:
             err.to_string().contains("invalid duration \"soon\""),
             "{err}"
         );
+    }
+
+    #[test]
+    fn an_unknown_absence_status_is_rejected() {
+        let yaml = r#"
+webhooks:
+  - id: hook
+    kind: correlation
+    url: https://example.test/hook
+    scope:
+      absence_status: [retracted, bogus]
+"#;
+        let file: WebhooksFile = yaml_serde::from_str(yaml).unwrap();
+        let error = build_webhooks(file, Arc::new(crate::NoopMetrics))
+            .err()
+            .expect("unknown absence status is rejected");
+        assert!(error.to_string().contains("absence_status"), "{error}");
+    }
+
+    #[test]
+    fn an_absence_status_on_a_detection_webhook_is_rejected() {
+        let yaml = r#"
+webhooks:
+  - id: hook
+    kind: detection
+    url: https://example.test/hook
+    scope:
+      absence_status: [fired]
+"#;
+        let file: WebhooksFile = yaml_serde::from_str(yaml).unwrap();
+        let error = build_webhooks(file, Arc::new(crate::NoopMetrics))
+            .err()
+            .expect("absence status on a detection webhook is rejected");
+        assert!(error.to_string().contains("kind: detection"), "{error}");
     }
 }

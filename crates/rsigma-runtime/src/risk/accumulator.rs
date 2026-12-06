@@ -429,6 +429,87 @@ impl Entity {
         self.add_slice(c.ts, c.score, 1);
     }
 
+    /// Remove one contribution from the aggregates, and its sample when one
+    /// was kept. Returns false when the contribution already left the window.
+    ///
+    /// A tactic or source keeps only its newest time, so one that the
+    /// contribution may have been the newest evidence for is recomputed from
+    /// the remaining samples when they still hold every contribution in the
+    /// window. Otherwise an older trimmed contribution may carry it, and it
+    /// stays until it ages out.
+    fn subtract(&mut self, c: &Contribution) -> bool {
+        let index = self.slices.partition_point(|slice| slice.ts < c.ts);
+        let Some(slice) = self.slices.get_mut(index) else {
+            return false;
+        };
+        if slice.ts != c.ts || slice.count == 0 {
+            return false;
+        }
+        let complete = self.samples.len() as u64 == self.count;
+        slice.score = slice.score.wrapping_sub(c.score);
+        slice.count -= 1;
+        if slice.count == 0 {
+            self.slices.remove(index);
+        }
+        self.score = self.score.wrapping_sub(c.score);
+        self.count -= 1;
+
+        let sample = self
+            .samples
+            .by_seq
+            .iter()
+            .find(|(_, sample)| {
+                sample.ts == c.ts && sample.score == c.score && sample.rule == c.rule
+            })
+            .map(|(seq, _)| *seq);
+        if let Some(seq) = sample {
+            self.samples.by_seq.remove(&seq);
+            self.samples.by_score.remove(&(c.score, seq));
+        }
+        if !complete {
+            return true;
+        }
+
+        let mut touched = [false; tactics::COUNT];
+        for slug in &c.tactics {
+            let Some(t) = tactics::index(slug) else {
+                continue;
+            };
+            if std::mem::replace(&mut touched[t], true) || self.tactic_last[t] != Some(c.ts) {
+                continue;
+            }
+            self.tactic_last[t] = self
+                .samples
+                .iter()
+                .filter(|sample| sample.tactics.iter().any(|s| tactics::index(s) == Some(t)))
+                .map(|sample| sample.ts)
+                .max();
+        }
+        if self
+            .sources
+            .get(c.rule.as_str())
+            .is_some_and(|source| source.last == c.ts)
+        {
+            let last = self
+                .samples
+                .iter()
+                .filter(|sample| sample.rule == c.rule)
+                .map(|sample| sample.ts)
+                .max();
+            match last {
+                Some(last) => {
+                    if let Some(source) = self.sources.get_mut(c.rule.as_str()) {
+                        source.last = last;
+                    }
+                }
+                None => {
+                    self.sources.remove(c.rule.as_str());
+                }
+            }
+        }
+        true
+    }
+
     /// Drop every contribution at or before `cutoff` from the aggregates, and
     /// the samples older than the window.
     fn expire(&mut self, cutoff: i64) {
@@ -599,6 +680,18 @@ pub struct RiskState {
     samples: usize,
     cap_warn: WarnThrottle,
     cap_warn_protected: usize,
+    /// Contributions made by fired absence alerts, keyed by the alert, so a
+    /// retraction can subtract them.
+    absence_ledger: HashMap<crate::alert_pipeline::AbsenceKey, Vec<LedgerEntry>>,
+}
+
+/// One risk contribution an absence alert made.
+#[derive(Debug, Clone)]
+pub(crate) struct LedgerEntry {
+    pub tenant: Option<TenantId>,
+    pub entity_type: String,
+    pub entity_value: String,
+    pub contribution: Contribution,
 }
 
 /// The outcome of recording one contribution.
@@ -1019,11 +1112,111 @@ impl RiskState {
         }
     }
 
+    /// Remember the contributions a fired absence alert made.
+    pub(crate) fn record_absence(
+        &mut self,
+        key: crate::alert_pipeline::AbsenceKey,
+        entry: LedgerEntry,
+    ) {
+        self.absence_ledger.entry(key).or_default().push(entry);
+    }
+
+    /// Subtract the contributions an absence alert made. Returns the ledger
+    /// entries and any risk incidents re-emitted as retracted.
+    pub(crate) fn subtract_absence(
+        &mut self,
+        cfg: &IncidentConfig,
+        key: &crate::alert_pipeline::AbsenceKey,
+    ) -> (
+        Vec<LedgerEntry>,
+        Vec<(RiskIncidentResult, crate::FindingLinks)>,
+    ) {
+        self.sync(cfg);
+        let entries = self.absence_ledger.remove(key).unwrap_or_default();
+        let mut affected: Vec<(EntityId, Option<TenantId>, String, String)> = Vec::new();
+        for entry in &entries {
+            let Some(id) = self.find_id(
+                entry.tenant.as_ref(),
+                &entry.entity_type,
+                &entry.entity_value,
+            ) else {
+                continue;
+            };
+            let Some(entity) = self.entities.get_mut(&id) else {
+                continue;
+            };
+            let samples_before = entity.samples.len();
+            if !entity.subtract(&entry.contribution) {
+                continue;
+            }
+            self.samples = self.samples - samples_before + entity.samples.len();
+            rerank(&mut self.ranks, self.thresholds, entity);
+            if !affected.iter().any(|(seen, ..)| *seen == id) {
+                affected.push((
+                    id,
+                    entry.tenant.clone(),
+                    entry.entity_type.clone(),
+                    entry.entity_value.clone(),
+                ));
+            }
+        }
+        let mut incidents = Vec::new();
+        for (id, tenant, entity_type, entity_value) in affected {
+            let Some(entity) = self.entities.get_mut(&id) else {
+                continue;
+            };
+            if self
+                .thresholds
+                .trigger(entity.score, entity.tactic_count())
+                .is_none()
+                && entity.last_fired.is_some()
+            {
+                entity.last_fired = None;
+                incidents.push(build_incident(
+                    cfg,
+                    tenant.as_ref(),
+                    &entity_type,
+                    &entity_value,
+                    "retracted",
+                    entity,
+                ));
+            }
+        }
+        self.compact_expiry();
+        (entries, incidents)
+    }
+
     /// Drop expired contributions and remove entities whose windows have fully aged
     /// out at `now`, returning the number removed (for eviction accounting).
     pub fn tick(&mut self, cfg: &IncidentConfig, now: i64) -> usize {
         self.sync(cfg);
-        self.advance(cfg.cutoff(now), None)
+        let cutoff = cfg.cutoff(now);
+        let aged = self.advance(cutoff, None);
+        self.prune_absence_ledger(cutoff);
+        aged
+    }
+
+    /// Drop ledger entries whose contribution left the window or whose
+    /// entity is gone; a retraction has nothing left to subtract for them.
+    fn prune_absence_ledger(&mut self, cutoff: i64) {
+        if self.absence_ledger.is_empty() {
+            return;
+        }
+        let mut ledger = std::mem::take(&mut self.absence_ledger);
+        ledger.retain(|_, entries| {
+            entries.retain(|entry| {
+                entry.contribution.ts > cutoff
+                    && self
+                        .find_id(
+                            entry.tenant.as_ref(),
+                            &entry.entity_type,
+                            &entry.entity_value,
+                        )
+                        .is_some()
+            });
+            !entries.is_empty()
+        });
+        self.absence_ledger = ledger;
     }
 
     /// Capture the accumulator into a versioned persistence snapshot.
@@ -1068,9 +1261,23 @@ impl RiskState {
                 },
             )
             .collect();
+        let absence = self
+            .absence_ledger
+            .iter()
+            .flat_map(|(key, entries)| {
+                entries.iter().map(|entry| super::snapshot::LedgerSnapshot {
+                    key: key.clone(),
+                    tenant: entry.tenant.clone(),
+                    entity_type: entry.entity_type.clone(),
+                    entity_value: entry.entity_value.clone(),
+                    contribution: entry.contribution.clone(),
+                })
+            })
+            .collect();
         RiskStateSnapshot {
             version: SNAPSHOT_VERSION,
             entities,
+            absence,
         }
     }
 
@@ -1153,7 +1360,26 @@ impl RiskState {
             self.insert_entity(entity);
             stats.restored += 1;
         }
+        for entry in snap.absence {
+            let keep = if tenancy {
+                entry.tenant.is_some()
+            } else {
+                entry.tenant.is_none()
+            };
+            if keep {
+                self.absence_ledger
+                    .entry(entry.key)
+                    .or_default()
+                    .push(LedgerEntry {
+                        tenant: entry.tenant,
+                        entity_type: entry.entity_type,
+                        entity_value: entry.entity_value,
+                        contribution: entry.contribution,
+                    });
+            }
+        }
         let trim = self.enforce_caps(cfg);
+        self.prune_absence_ledger(cutoff);
         let trimmed = trim.tenant + trim.global;
         if trimmed > 0 {
             tracing::warn!(
@@ -1859,7 +2085,8 @@ mod tests {
             skips,
             RiskSnapshotSkips {
                 entities: 1,
-                contributions: 0
+                contributions: 0,
+                ledger: 0,
             }
         );
         let mut fresh = RiskState::default();
@@ -1895,7 +2122,8 @@ mod tests {
             skips,
             RiskSnapshotSkips {
                 entities: 0,
-                contributions: 1
+                contributions: 1,
+                ledger: 0,
             }
         );
         let c = cfg(Some(1_000), None);
@@ -2030,6 +2258,7 @@ mod tests {
         let snap = RiskStateSnapshot {
             version: SNAPSHOT_VERSION + 1,
             entities: vec![],
+            absence: Vec::new(),
         };
         assert!(!st.restore(&cfg(Some(1), None), snap, 0, false));
     }

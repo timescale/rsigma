@@ -34,6 +34,7 @@ pub use config::{
     GroupFile, GroupModeLabel, IncludeLabel, ScopeConfig, build_alert_pipeline,
     load_alert_pipeline_file, parse_alert_pipeline_config,
 };
+pub use dedup::AbsenceKey;
 pub use dedup::DedupStore;
 pub use grouping::{
     Caps, GroupMode, IncidentRef, IncidentResult, IncidentStore, IncludeMode, SampleMode,
@@ -315,6 +316,42 @@ impl AlertPipeline {
                     kept_uids.push(finding_uid.unwrap_or_default());
                 }
             };
+            let resolving = result
+                .as_correlation()
+                .and_then(|body| body.absence.as_ref())
+                .and_then(|absence| absence.status)
+                .is_some_and(|status| {
+                    matches!(
+                        status,
+                        rsigma_eval::AbsenceStatus::Retracted | rsigma_eval::AbsenceStatus::Resumed
+                    )
+                });
+            if resolving && let Some(absence) = dedup::AbsenceKey::of(&result) {
+                let status = result
+                    .as_correlation()
+                    .and_then(|body| body.absence.as_ref())
+                    .and_then(|absence| absence.status);
+                let reason = if status == Some(rsigma_eval::AbsenceStatus::Retracted) {
+                    "retraction"
+                } else {
+                    "resume"
+                };
+                if self.dedup.is_some()
+                    && let Some(summary) = state.dedup.resolve_absence(&absence, reason)
+                {
+                    state.resolved_dedup.push(summary);
+                    metrics.on_alert_retraction_resolution("dedup", 1);
+                }
+                if let Some(gcfg) = self.group.as_ref() {
+                    for emission in state.incidents.retract(&absence, gcfg) {
+                        state
+                            .resolved_incidents
+                            .push((emission.result, emission.links));
+                        metrics.on_alert_retraction_resolution("incident", 1);
+                    }
+                }
+            }
+
             if !self.scope.matches(&result) {
                 keep(result, finding_uid);
                 continue;
@@ -324,20 +361,25 @@ impl AlertPipeline {
             // source. `evaluate` also records non-inhibited results (including
             // ones about to be silenced) as active sources, so a silenced
             // source still inhibits its targets.
-            if let Some(icfg) = self.inhibit.as_ref()
-                && let Some(rule) = state.inhibit.evaluate_counted(
-                    icfg,
-                    &result,
-                    now,
-                    self.tenant_quotas.inhibition_sources,
-                    |rule| {
-                        metrics.on_inhibit_source_refused(rule);
-                    },
-                    metrics,
-                )
-            {
-                metrics.on_alert_pipeline_inhibited(&rule);
-                continue;
+            if let Some(icfg) = self.inhibit.as_ref() {
+                let inhibited = if resolving {
+                    state.inhibit.evaluate_target(icfg, &result, now, metrics)
+                } else {
+                    state.inhibit.evaluate_counted(
+                        icfg,
+                        &result,
+                        now,
+                        self.tenant_quotas.inhibition_sources,
+                        |rule| {
+                            metrics.on_inhibit_source_refused(rule);
+                        },
+                        metrics,
+                    )
+                };
+                if let Some(rule) = inhibited {
+                    metrics.on_alert_pipeline_inhibited(&rule);
+                    continue;
+                }
             }
 
             // Silencing: an active silence mutes the result before dedup, so a
@@ -348,6 +390,14 @@ impl AlertPipeline {
                 .is_some()
             {
                 metrics.on_alert_pipeline_silenced();
+                continue;
+            }
+
+            if resolving {
+                if self.strip_event {
+                    strip_event_payloads(&mut result);
+                }
+                keep(result, finding_uid);
                 continue;
             }
 
@@ -407,8 +457,9 @@ impl AlertPipeline {
             // store is still at its global cap, a first-fire for a new
             // fingerprint passes through un-deduped rather than opening another
             // alert, bounding memory, and counts as a cap refusal.
+            let absence_key = dedup::AbsenceKey::of(&result);
             if let (Some(cfg), Some(key)) = (self.dedup.as_ref(), dedup_key) {
-                if state.dedup.fold(&key, now) {
+                if state.dedup.fold(&key, now, absence_key.clone()) {
                     metrics.on_alert_pipeline_result("folded");
                     continue;
                 }
@@ -430,7 +481,9 @@ impl AlertPipeline {
                         new_fingerprint.unwrap_or_else(|| state.dedup.allocate_fingerprint(&key));
                     let fields = identity::display_values(key.names(), &cfg.fingerprint, &result);
                     let sample = dedup::sample_of(&result);
-                    state.dedup.insert(key, fingerprint, now, sample, fields);
+                    state
+                        .dedup
+                        .insert(key, fingerprint, now, sample, fields, absence_key);
                 }
                 metrics.on_alert_pipeline_result("emitted");
             }
@@ -941,8 +994,11 @@ mod tests {
     use super::silence::SilenceSnap;
     use super::*;
     use crate::NoopMetrics;
-    use rsigma_eval::{DetectionBody, EvaluationResult, FieldMatch, ResultBody, RuleHeader};
-    use rsigma_parser::Level;
+    use rsigma_eval::{
+        AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, EvaluationResult, FieldMatch,
+        ResultBody, RuleHeader,
+    };
+    use rsigma_parser::{CorrelationType, Level};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -2308,5 +2364,290 @@ mod tests {
             (0, 3),
             "a new incident evicts the least recently seen one"
         );
+    }
+
+    fn absence(
+        user: &str,
+        status: Option<AbsenceStatus>,
+        window_start: i64,
+        deadline: i64,
+    ) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: "Login without MFA".to_string(),
+                rule_id: Some("login-without-mfa".to_string()),
+                tenant_id: None,
+                level: Some(Level::High),
+                tags: Vec::new(),
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: CorrelationType::TemporalOrdered,
+                group_key: vec![("User".to_string(), user.to_string())],
+                aggregated_value: 1.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(AbsenceDetail {
+                    missing: vec!["mfa".to_string()],
+                    window_start,
+                    deadline,
+                    status,
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
+    #[test]
+    fn a_retraction_resolves_an_active_dedup_alert() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let fired = p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(st.dedup.len(), 1);
+
+        let kept = p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(st.dedup.len(), 0);
+        let resolved = st.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1);
+        assert_eq!(
+            resolved.dedup_lines[0]["enrichments"]["dedup_resolved_by"],
+            "retraction"
+        );
+    }
+
+    #[test]
+    fn an_alert_backed_by_two_absence_alerts_stays_active_until_both_retract() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        p.process(
+            vec![absence("bob", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+
+        p.process(
+            vec![absence("bob", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            20,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 0);
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_silenced_retraction_still_resolves_but_is_not_delivered() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\nsilences:\n  - id: quiet\n    matchers:\n      - selector: correlation.absence.status\n        op: \"=\"\n        value: retracted\n",
+        );
+        let mut st = AlertPipelineState::default();
+        st.silences.set_static(p.static_silences().to_vec());
+        let fired = p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(fired.len(), 1);
+        let kept = p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert!(kept.is_empty());
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_retraction_resolves_an_alert_a_reload_moved_out_of_scope() {
+        let before = pipeline(
+            "scope:\n  levels: [high]\ndedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        before.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+
+        let after = pipeline(
+            "scope:\n  levels: [critical]\ndedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n",
+        );
+        let kept = after.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(st.dedup.len(), 0);
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_retraction_from_another_ruleset_leaves_the_alert_active() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let in_ruleset = |name: &str, status| {
+            let mut result = absence("alice", status, 100, 160);
+            result.header.ruleset = Some(Arc::from(name));
+            result
+        };
+        p.process(vec![in_ruleset("prod", None)], &mut st, 0, &NoopMetrics);
+        p.process(
+            vec![in_ruleset("staging", Some(AbsenceStatus::Retracted))],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+    }
+
+    #[test]
+    fn a_retraction_with_no_active_alert_passes_through() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+    }
+
+    #[test]
+    fn a_resume_resolves_the_stall_alert() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Stalled), 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Resumed), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = st.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1);
+        assert_eq!(
+            resolved.dedup_lines[0]["enrichments"]["dedup_resolved_by"],
+            "resume"
+        );
+    }
+
+    #[test]
+    fn an_incident_left_with_no_contributions_resolves_on_retraction() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\ngroup:\n  by: [rule]\n  group_wait: 0s\n  group_interval: 0s\n",
+        );
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = st.take_resolved();
+        assert_eq!(resolved.incidents.len(), 1);
+        assert_eq!(resolved.incidents[0].trigger, "retracted");
+        assert_eq!(resolved.incidents[0].state, "resolved");
+        assert_eq!(resolved.incidents[0].retracted_count, 1);
+        let again = st.take_resolved();
+        assert!(again.incidents.is_empty() && again.finding_links.is_empty());
+    }
+
+    #[test]
+    fn absence_ledgers_survive_a_json_snapshot_round_trip() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\ngroup:\n  by: [rule]\n  group_wait: 0s\n  group_interval: 0s\n",
+        );
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        let json = serde_json::to_string(&p.snapshot(&st)).expect("the snapshot serializes");
+        let snap: AlertPipelineSnapshot = serde_json::from_str(&json).unwrap();
+
+        let mut restored = AlertPipelineState::default();
+        assert!(p.restore(&mut restored, snap, 5, false));
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut restored,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = restored.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1, "the dedup ledger survived");
+        assert_eq!(resolved.incidents.len(), 1, "the incident ledger survived");
+        assert_eq!(resolved.incidents[0].trigger, "retracted");
+    }
+
+    #[test]
+    fn the_absence_status_selector_resolves_fired_and_status_values() {
+        let fired = absence("alice", None, 100, 160);
+        let retracted = absence("alice", Some(AbsenceStatus::Retracted), 100, 160);
+        let selector = Selector::parse("correlation.absence.status").unwrap();
+        assert_eq!(
+            selector.resolve(&fired).unwrap(),
+            serde_json::json!("fired")
+        );
+        assert_eq!(
+            selector.resolve(&retracted).unwrap(),
+            serde_json::json!("retracted")
+        );
+        assert_eq!(selector.resolve(&detection("10.0.0.1", Level::High)), None);
     }
 }

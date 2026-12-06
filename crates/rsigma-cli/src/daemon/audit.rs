@@ -356,6 +356,8 @@ pub fn is_audited(method: &Method, path: &str) -> bool {
         (method, path),
         (&Method::POST, "/api/v1/silences")
             | (&Method::DELETE, "/api/v1/silences/{id}")
+            | (&Method::POST, "/api/v1/maintenance")
+            | (&Method::DELETE, "/api/v1/maintenance/{id}")
             | (&Method::POST, "/api/v1/dispositions")
             | (&Method::POST, "/api/v1/reload")
             | (&Method::POST, "/api/v1/sources/resolve")
@@ -548,7 +550,10 @@ mod tests {
         assert!(is_audited(&Method::POST, "/api/v1/silences"));
         assert!(is_audited(&Method::DELETE, "/api/v1/silences/{id}"));
         assert!(is_audited(&Method::POST, "/api/v1/reload"));
+        assert!(is_audited(&Method::POST, "/api/v1/maintenance"));
+        assert!(is_audited(&Method::DELETE, "/api/v1/maintenance/{id}"));
         assert!(!is_audited(&Method::GET, "/api/v1/silences"));
+        assert!(!is_audited(&Method::GET, "/api/v1/maintenance"));
         assert!(!is_audited(&Method::GET, "/api/v1/audit"));
         assert!(!is_audited(&Method::POST, "/api/v1/events"));
         assert!(!is_audited(&Method::POST, "/v1/logs"));

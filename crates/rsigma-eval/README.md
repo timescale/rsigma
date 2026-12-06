@@ -76,7 +76,11 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `clock(tenant)` / `clocks()` / `absence_tenants()` | Read the per-tenant event-time clocks and the tenants with a pending absence deadline |
 | `follows_wall_clock(tenant)` | Whether the tenant's latest event took the wall-clock timestamp fallback, which does not move its clock |
 | `advance_clock(tenant, to_secs)` | Advance a tenant's event-time clock and fire every deadline that passes (monotonic) |
-| `finalize()` | Fire every pending absence obligation for every tenant, regardless of the clock; armed deadmen stay armed |
+| `finalize()` | Fire every pending absence obligation for every tenant, regardless of the clock; armed deadmen stay armed. Held reorder events are released first |
+| `source_clocks(tenant)` / `watermark(tenant)` / `reorder_held()` | Read each tracked log source's clock, the tenant's reorder watermark, and the events held for reordering |
+| `take_correlation_counters()` | Drain `CorrelationCounters` (`maintenance_suppressed`, `reorder_late`, `reorder_forced`) |
+| `set_maintenance_windows(origin, windows)` / `add_maintenance_window(window)` / `remove_maintenance_window(tenant, id)` | Replace every window of one origin (invalid windows are skipped with a warning), add one validated window (`MaintenanceError::DuplicateId` for an id its tenant already uses), or remove one |
+| `maintenance_windows()` / `maintenance_window_counts()` | List the loaded windows and count them as `(static, api)` |
 | `future_skipped()` / `take_future_skipped()` | Events skipped for correlation because their timestamp was more than `max_future_skew` ahead of the wall clock |
 | `introspect()` / `introspect_filtered(id, group)` | Read-only `CorrelationStateSnapshot`: per correlation and group, the current aggregate vs threshold, window contents, last alert and remaining suppression, and seconds to eviction |
 | `state_count()` | Number of active correlation state entries |
@@ -282,6 +286,10 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 | `emit_detections` | `bool` | `false` | Whether to emit matches for correlation-only rules, including correlations referenced by another correlation |
 | `correlation_event_mode` | `CorrelationEventMode` | `None` | `None`, `Full` (deflate-compressed), or `Refs` (timestamp + ID) |
 | `max_correlation_events` | `usize` | `10` | Max events stored per `(correlation, group_key)` window |
+| `absence_max_lag` | `u64` | `0` | Seconds a due absence deadline may be held while its negated source lags behind the tenant clock. `0` fires without waiting. Overridden per correlation by `rsigma.absence_max_lag` |
+| `absence_retract` | `Option<u64>` | `None` | Seconds after its deadline that a late negated hit can retract a fired absence alert. `None` never retracts. Overridden per correlation by `rsigma.absence_retract` |
+| `reorder_window` | `u64` | `0` | Seconds of event-time reordering for correlation input: events are held until the tenant watermark passes them, while detections are emitted at once. `0` applies input as it arrives |
+| `max_reorder_events` | `usize` | `100,000` | Cap on events held for reordering across every tenant. At the cap the incoming event's tenant releases its oldest held event early and moves its watermark to it, or applies the event at once when it holds none |
 
 ### Core Features
 
@@ -291,6 +299,8 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 - **Temporal counting**: `temporal` and `temporal_ordered` thresholds count distinct referenced rules, so a rule listed twice in `rules` counts once
 - **Extended temporal conditions**: boolean expressions over rule references (e.g. `rule_a and rule_b and not rule_c`)
 - **Absence correlations**: a negated rule reference means the correlation fires at a deadline when that rule did not match; a condition with only one negated rule is a deadman alert. The engine keeps a per-tenant event-time clock, fires pending obligations from it or from `finalize()`, and reports an `AbsenceDetail` on the result. Pending obligations and armed deadmen keep their deadlines through `export_state` and `import_state`, and `WindowState::next_fire_at` gives a group's earliest one. See `WindowState::Absence`, `Obligation`, `Deadman`, and `AbsenceCounters`
+- **Late events**: the engine keeps a clock per log source (`SourceKey`, `LogSourceKey`) and can hold a due deadline while a negated source lags (`absence_max_lag`). Within `absence_retract`, a late negated hit retracts a fired alert with a result whose `AbsenceDetail::status` is `AbsenceStatus::Retracted` and that repeats the alert's rule, group key, `window_start`, and `deadline`; `FiredRecord` and `CancelledRecord` keep what a retraction needs, including obligations a retracted chained child had cancelled. With `reorder_window`, correlation input is applied in event-time order up to the watermark
+- **Maintenance windows**: a `MaintenanceWindow` names correlation rules, exact group-key pairs, or both, for a time span or a recurring `MaintenanceSchedule` (cron and IANA time zone, behind the `maintenance-schedules` feature). It drops absence obligations it overlaps, re-arms deadmen past it, and suppresses other correlation alerts it covers, counted in `AbsenceCounters` and `CorrelationCounters`. API windows (`MaintenanceOrigin::Api`) persist in version 4 snapshots, which also carry source clocks and reorder state
 - **Numeric aggregation**: `value_sum`, `value_avg`, `value_percentile`, and `value_median` skip NaN and infinity (`EventValue::as_f64` returns only finite numbers), and a snapshot entry whose value is `null` is dropped on import while the rest of the snapshot restores
 - **Cycle detection**: DFS-based validation of the correlation reference graph at load time
 
@@ -378,6 +388,7 @@ Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&Det
 | `timespan_secs` | `u64` | Correlation window duration |
 | `events` | `Option<Vec<Value>>` | Contributing events (Full mode) |
 | `event_refs` | `Option<Vec<EventRef>>` | Event references (Refs mode) |
+| `absence` | `Option<AbsenceDetail>` | On an absence result: the negated rules that did not match (`missing`), `window_start`, `deadline`, and an optional `status` (`retracted`, `stalled`, or `resumed`) that is left out on a fired alert |
 
 ### FieldMatch
 
@@ -557,6 +568,8 @@ Pipeline transformations can configure engine behavior via `SetCustomAttribute`,
 | `rsigma.correlation_event_mode` | Sets event inclusion mode (`full` or `refs`) | `--correlation-event-mode` | Per-correlation |
 | `rsigma.max_correlation_events` | Caps stored events per correlation window (integer) | `--max-correlation-events` | Per-correlation |
 | `rsigma.max_group_entries` | Caps retained entries within a single group's window state (integer, quoted) | `--max-group-entries` | Per-correlation |
+| `rsigma.absence_max_lag` | How long an absence deadline may be held while its negated source lags (e.g. `10m`) | `--absence-max-lag` | Engine + per-correlation |
+| `rsigma.absence_retract` | How long after its deadline a fired absence alert can be retracted by a late negated hit (e.g. `1h`) | `--absence-retract` | Engine + per-correlation |
 
 CLI flags and the library API always take precedence over pipeline attributes. Engine-level attributes (`timestamp_field`, `suppress`, `action`) are only applied when the CLI did not already set the corresponding flag. Per-correlation attributes override engine defaults for individual correlation rules.
 

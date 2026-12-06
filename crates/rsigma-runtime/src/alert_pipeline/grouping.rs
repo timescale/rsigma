@@ -128,6 +128,9 @@ pub struct IncidentResult {
     pub max_level: Option<String>,
     /// Number of contributing results.
     pub result_count: u64,
+    /// Contributing results withdrawn by retractions. Skipped when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub retracted_count: u64,
     /// Per-rule contributing-result counts.
     pub rule_counts: BTreeMap<String, u64>,
     /// group_by mode: the group key field values.
@@ -198,6 +201,19 @@ pub(crate) struct Incident {
     rule_counts: BTreeMap<String, u64>,
     result_count: u64,
     refs: Vec<IncidentRef>,
+    /// Per-level contributing-result counts, for recomputing `max_level`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    level_counts: BTreeMap<String, u32>,
+    /// Absence alerts that contributed to this incident.
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        with = "absence_entries"
+    )]
+    absence: HashMap<super::dedup::AbsenceKey, AbsenceContribution>,
+    /// Contributions withdrawn by retractions.
+    #[serde(default)]
+    retracted_count: u64,
     /// Finding uids index-aligned with `refs`; in memory only.
     #[serde(skip)]
     ref_uids: Vec<Option<String>>,
@@ -289,6 +305,83 @@ impl IncidentStore {
     /// incident is already open, or the store still has room.
     pub fn can_assign(&self, key: &IdentityKey, max_open_incidents: usize) -> bool {
         self.group_ids.contains_key(key) || self.incidents.len() < max_open_incidents
+    }
+
+    /// Remove a retracted absence contribution from every incident that
+    /// absorbed it. Returns resolved emissions for incidents left with none.
+    pub(crate) fn retract(
+        &mut self,
+        key: &super::dedup::AbsenceKey,
+        cfg: &GroupConfig,
+    ) -> Vec<IncidentEmission> {
+        let ids: Vec<String> = self
+            .incidents
+            .iter()
+            .filter(|(_, incident)| incident.absence.contains_key(key))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let resolved = {
+                let Some(incident) = self.incidents.get_mut(&id) else {
+                    continue;
+                };
+                let Some(contribution) = incident.absence.remove(key) else {
+                    continue;
+                };
+                incident.result_count = incident.result_count.saturating_sub(1);
+                if let Some(count) = incident.rule_counts.get_mut(&contribution.rule) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        incident.rule_counts.remove(&contribution.rule);
+                    }
+                }
+                if let Some(level) = &contribution.level
+                    && let Some(count) = incident.level_counts.get_mut(level)
+                {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        incident.level_counts.remove(level);
+                    }
+                }
+                incident.retracted_count += 1;
+                incident.dirty = true;
+                incident.max_level = incident
+                    .level_counts
+                    .keys()
+                    .filter_map(|level| level.parse::<Level>().ok())
+                    .max_by_key(|level| level_rank(*level));
+                if let Some(slot) = contribution.sample {
+                    incident.withdraw_sample(slot);
+                }
+                (incident.result_count == 0)
+                    .then(|| incident.to_result("resolved", "retracted", cfg.include))
+            };
+            if let Some((result, links)) = resolved {
+                out.push(IncidentEmission {
+                    trigger: "retracted",
+                    result,
+                    links,
+                });
+                if let Some(incident) = self.remove_incident(&id) {
+                    self.release_entities(&incident);
+                }
+            }
+        }
+        out
+    }
+
+    /// Drop a removed incident's entity values from the join index and the
+    /// cardinality counters, where the index still attributes them to it.
+    fn release_entities(&mut self, incident: &Incident) {
+        for (sel, values) in &incident.entities {
+            for value in values {
+                self.forget_value(
+                    &incident.id,
+                    (incident.tenant.clone(), sel.clone(), value.clone()),
+                );
+            }
+        }
     }
 
     /// A snapshot of every open incident, for the admin API.
@@ -568,15 +661,27 @@ impl IncidentStore {
             inc.first_seen = inc.first_seen.min(victim.first_seen);
             inc.last_seen = inc.last_seen.max(victim.last_seen);
             inc.result_count += victim.result_count;
+            inc.retracted_count += victim.retracted_count;
             inc.dirty = true;
             inc.max_level = max_level(inc.max_level, victim.max_level);
             for (rule, count) in victim.rule_counts {
                 *inc.rule_counts.entry(rule).or_insert(0) += count;
             }
+            for (level, count) in victim.level_counts {
+                *inc.level_counts.entry(level).or_insert(0) += count;
+            }
             for (sel, values) in victim.entities {
                 inc.entities.entry(sel).or_default().extend(values);
             }
             let refs_before = inc.refs.len();
+            let results_before = inc.results.len();
+            for (key, mut contribution) in victim.absence {
+                contribution.sample = contribution
+                    .sample
+                    .map(|slot| slot.offset(refs_before, results_before));
+                inc.absence.insert(key, contribution);
+            }
+            inc.bound_absence();
             inc.ref_uids.resize(refs_before, None);
             victim.ref_uids.resize(victim.refs.len(), None);
             inc.refs.append(&mut victim.refs);
@@ -590,6 +695,7 @@ impl IncidentStore {
             inc.ref_uids.truncate(max_results);
             inc.results.truncate(max_results);
             inc.result_uids.truncate(max_results);
+            inc.drop_truncated_slots();
         }
     }
 
@@ -648,17 +754,11 @@ impl IncidentStore {
             }
         }
         for id in resolved {
+            // Drop the resolved incident's entity values from both the index
+            // and the cardinality counters so neither grows unbounded with
+            // distinct entity values over time.
             if let Some(inc) = self.remove_incident(&id) {
-                // Drop the resolved incident's entity values from both the index
-                // and the cardinality counters so neither grows unbounded with
-                // distinct entity values over time.
-                for (sel, values) in inc.entities {
-                    for value in values {
-                        let key = (inc.tenant.clone(), sel.clone(), value);
-                        self.entity_index.remove(&key);
-                        self.value_counts.remove(&key);
-                    }
-                }
+                self.release_entities(&inc);
             }
         }
         out
@@ -688,6 +788,17 @@ impl IncidentStore {
             if inc.key.is_none() {
                 inc.key = identity::rebuild_group_key(&inc.id, inc.tenant.as_ref(), &inc.group_by)
                     .map(Arc::new);
+            }
+            // Snapshots before level counts were kept hold only the highest
+            // level, so it stands for every result until they are withdrawn.
+            if inc.level_counts.is_empty()
+                && inc.result_count > 0
+                && let Some(level) = inc.max_level
+            {
+                inc.level_counts.insert(
+                    level.as_str().to_string(),
+                    u32::try_from(inc.result_count).unwrap_or(u32::MAX),
+                );
             }
             // Two incidents restored under one identity: the most recently
             // seen keeps it, and the other resolves on its own.
@@ -753,8 +864,10 @@ impl IncidentStore {
         let mut dropped: Vec<(String, (Option<TenantId>, String, String))> = Vec::new();
         for inc in self.incidents.values_mut() {
             inc.refs.truncate(caps.max_results_per_incident);
+            inc.ref_uids.truncate(caps.max_results_per_incident);
             inc.results.truncate(caps.max_results_per_incident);
             inc.result_uids.truncate(caps.max_results_per_incident);
+            inc.drop_truncated_slots();
             let tenant = inc.tenant.clone();
             for (sel, values) in inc.entities.iter_mut() {
                 while values.len() > caps.max_entities_per_incident {
@@ -854,6 +967,9 @@ impl Incident {
             rule_counts: BTreeMap::new(),
             result_count: 0,
             refs: Vec::new(),
+            level_counts: BTreeMap::new(),
+            absence: HashMap::new(),
+            retracted_count: 0,
             ref_uids: Vec::new(),
             results: Vec::new(),
             result_uids: Vec::new(),
@@ -871,17 +987,39 @@ impl Incident {
         self.dirty = true;
         self.result_count += 1;
         self.max_level = max_level(self.max_level, result.header.level);
+        if let Some(level) = result.header.level {
+            *self
+                .level_counts
+                .entry(level.as_str().to_string())
+                .or_insert(0) += 1;
+        }
         let rule = result
             .header
             .rule_id
             .clone()
             .unwrap_or_else(|| result.header.rule_title.clone());
         *self.rule_counts.entry(rule.clone()).or_insert(0) += 1;
+        let opens = result
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .is_none_or(|absence| {
+                !matches!(
+                    absence.status,
+                    Some(rsigma_eval::AbsenceStatus::Retracted)
+                        | Some(rsigma_eval::AbsenceStatus::Resumed)
+                )
+            });
+        let absence = opens
+            .then(|| super::dedup::AbsenceKey::of(result))
+            .flatten();
+        let mut sample = None;
         match cfg.include {
             IncludeMode::Refs => {
                 if self.refs.len() < cfg.caps.max_results_per_incident {
+                    self.ref_uids.resize(self.refs.len(), None);
+                    sample = Some(SampleSlot::Ref(self.refs.len()));
                     self.refs.push(IncidentRef {
-                        rule,
+                        rule: rule.clone(),
                         level: result.header.level.map(|l| l.as_str().to_string()),
                     });
                     self.ref_uids.push(finding_uid.map(str::to_string));
@@ -889,14 +1027,88 @@ impl Incident {
             }
             IncludeMode::Results => {
                 if self.results.len() < cfg.caps.max_results_per_incident {
-                    let mut sample = result.clone();
-                    strip_event_payloads(&mut sample);
+                    let mut stripped = result.clone();
+                    strip_event_payloads(&mut stripped);
                     self.result_uids.resize(self.results.len(), None);
-                    let mut value = serde_json::to_value(&sample).unwrap_or(Value::Null);
+                    let mut value = serde_json::to_value(&stripped).unwrap_or(Value::Null);
                     super::snapshot::bound_depth(&mut value);
+                    sample = Some(SampleSlot::Result(self.results.len()));
                     self.results.push(value);
                     self.result_uids.push(finding_uid.map(str::to_string));
                 }
+            }
+        }
+        if let Some(absence) = absence {
+            self.absence.insert(
+                absence,
+                AbsenceContribution {
+                    rule,
+                    level: result.header.level.map(|l| l.as_str().to_string()),
+                    sample,
+                },
+            );
+            self.bound_absence();
+        }
+    }
+
+    /// Stop tracking the absence alerts with the oldest deadlines beyond
+    /// [`MAX_ABSENCE_KEYS`](super::dedup::MAX_ABSENCE_KEYS). Their results
+    /// stay counted, so their retractions no longer shrink the incident.
+    fn bound_absence(&mut self) {
+        while self.absence.len() > super::dedup::MAX_ABSENCE_KEYS {
+            let Some(oldest) = self
+                .absence
+                .keys()
+                .min_by_key(|key| key.deadline())
+                .cloned()
+            else {
+                break;
+            };
+            self.absence.remove(&oldest);
+        }
+    }
+
+    /// Remove one retained sample and its finding uid, and shift the slots of
+    /// the samples after it.
+    fn withdraw_sample(&mut self, slot: SampleSlot) {
+        match slot {
+            SampleSlot::Ref(i) if i < self.refs.len() => {
+                self.refs.remove(i);
+                if i < self.ref_uids.len() {
+                    self.ref_uids.remove(i);
+                }
+            }
+            SampleSlot::Result(i) if i < self.results.len() => {
+                self.results.remove(i);
+                if i < self.result_uids.len() {
+                    self.result_uids.remove(i);
+                }
+            }
+            _ => return,
+        }
+        for contribution in self.absence.values_mut() {
+            contribution.sample = match contribution.sample {
+                Some(SampleSlot::Ref(j)) if matches!(slot, SampleSlot::Ref(i) if j > i) => {
+                    Some(SampleSlot::Ref(j - 1))
+                }
+                Some(SampleSlot::Result(j)) if matches!(slot, SampleSlot::Result(i) if j > i) => {
+                    Some(SampleSlot::Result(j - 1))
+                }
+                other => other,
+            };
+        }
+    }
+
+    /// Forget sample slots that a truncation of `refs` or `results` removed.
+    fn drop_truncated_slots(&mut self) {
+        let (refs, results) = (self.refs.len(), self.results.len());
+        for contribution in self.absence.values_mut() {
+            if match contribution.sample {
+                Some(SampleSlot::Ref(i)) => i >= refs,
+                Some(SampleSlot::Result(i)) => i >= results,
+                None => false,
+            } {
+                contribution.sample = None;
             }
         }
     }
@@ -948,6 +1160,7 @@ impl Incident {
                 last_seen: self.last_seen,
                 max_level: self.max_level.map(|l| l.as_str().to_string()),
                 result_count: self.result_count,
+                retracted_count: self.retracted_count,
                 rule_counts: self.rule_counts.clone(),
                 group_by,
                 entities,
@@ -977,6 +1190,66 @@ impl Incident {
             (true, false) => SampleMode::Results,
             (true, true) => SampleMode::None,
         }
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One absence alert an incident absorbed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AbsenceContribution {
+    rule: String,
+    level: Option<String>,
+    /// The sample it left in `refs` or `results`, `None` when the cap kept
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample: Option<SampleSlot>,
+}
+
+/// Position of a retained sample in an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SampleSlot {
+    Ref(usize),
+    Result(usize),
+}
+
+impl SampleSlot {
+    fn offset(self, refs: usize, results: usize) -> Self {
+        match self {
+            SampleSlot::Ref(i) => SampleSlot::Ref(i + refs),
+            SampleSlot::Result(i) => SampleSlot::Result(i + results),
+        }
+    }
+}
+
+/// Serde for an incident's absence contributions, persisted as `[key, value]`
+/// pairs because JSON object keys must be strings.
+mod absence_entries {
+    use std::collections::HashMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::AbsenceContribution;
+    use crate::alert_pipeline::dedup::AbsenceKey;
+
+    pub(super) fn serialize<S: Serializer>(
+        map: &HashMap<AbsenceKey, AbsenceContribution>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(map.iter())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<AbsenceKey, AbsenceContribution>, D::Error> {
+        Ok(
+            Vec::<(AbsenceKey, AbsenceContribution)>::deserialize(deserializer)?
+                .into_iter()
+                .collect(),
+        )
     }
 }
 
@@ -1060,6 +1333,191 @@ mod tests {
             enrichment_status: Default::default(),
             identity_digest: None,
         }
+    }
+
+    fn absence_alert(
+        rule: &str,
+        level: Level,
+        group: &[(&str, &str)],
+        window_start: i64,
+        status: Option<rsigma_eval::AbsenceStatus>,
+    ) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: rule.to_string(),
+                rule_id: Some(rule.to_string()),
+                tenant_id: None,
+                level: Some(level),
+                tags: vec![],
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(rsigma_eval::CorrelationBody {
+                correlation_type: rsigma_parser::CorrelationType::Temporal,
+                group_key: group
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                aggregated_value: 1.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(rsigma_eval::AbsenceDetail {
+                    missing: vec!["b".to_string()],
+                    window_start,
+                    deadline: window_start + 60,
+                    status,
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
+    fn absorb_with_uid(
+        store: &mut IncidentStore,
+        cfg: &GroupConfig,
+        result: &EvaluationResult,
+        uid: &str,
+        now: i64,
+    ) -> String {
+        store
+            .assign_with_finding_uid(
+                cfg,
+                result,
+                None,
+                Some(uid),
+                now,
+                &HashMap::new(),
+                |_| {},
+                TenantCap::none(),
+            )
+            .unwrap()
+    }
+
+    fn retract_key(result: &EvaluationResult) -> super::super::dedup::AbsenceKey {
+        super::super::dedup::AbsenceKey::of(result).unwrap()
+    }
+
+    #[test]
+    fn a_retraction_withdraws_its_own_sample_and_uid() {
+        let cfg = GroupConfig {
+            by: vec![Selector::parse("correlation.group_key.User").unwrap()],
+            ..group_by_cfg()
+        };
+        let mut store = IncidentStore::default();
+        let user = [("User", "alice")];
+        let a = absence_alert("a", Level::High, &user, 100, None);
+        let b = absence_alert("b", Level::Low, &user, 200, None);
+        let c = absence_alert("c", Level::Medium, &user, 300, None);
+        let id = absorb_with_uid(&mut store, &cfg, &a, "uid-a", 0);
+        absorb_with_uid(&mut store, &cfg, &b, "uid-b", 1);
+        absorb_with_uid(&mut store, &cfg, &c, "uid-c", 2);
+
+        let samples = |store: &IncidentStore| {
+            let inc = &store.incidents[&id];
+            let rules: Vec<String> = inc.refs.iter().map(|r| r.rule.clone()).collect();
+            let uids: Vec<String> = inc.ref_uids.iter().flatten().cloned().collect();
+            (rules, uids, inc.max_level)
+        };
+        assert!(store.retract(&retract_key(&a), &cfg).is_empty());
+        assert_eq!(
+            samples(&store),
+            (
+                vec!["b".to_string(), "c".to_string()],
+                vec!["uid-b".to_string(), "uid-c".to_string()],
+                Some(Level::Medium)
+            )
+        );
+        assert!(store.retract(&retract_key(&c), &cfg).is_empty());
+        assert_eq!(
+            samples(&store),
+            (
+                vec!["b".to_string()],
+                vec!["uid-b".to_string()],
+                Some(Level::Low)
+            )
+        );
+        assert_eq!(store.incidents[&id].retracted_count, 2);
+        assert_eq!(store.incidents[&id].result_count, 1);
+    }
+
+    #[test]
+    fn a_retracted_sample_the_cap_dropped_leaves_the_kept_ones() {
+        let mut cfg = GroupConfig {
+            by: vec![Selector::parse("correlation.group_key.User").unwrap()],
+            ..group_by_cfg()
+        };
+        cfg.caps.max_results_per_incident = 1;
+        let mut store = IncidentStore::default();
+        let user = [("User", "alice")];
+        let a = absence_alert("a", Level::High, &user, 100, None);
+        let b = absence_alert("b", Level::High, &user, 200, None);
+        let id = absorb_with_uid(&mut store, &cfg, &a, "uid-a", 0);
+        absorb_with_uid(&mut store, &cfg, &b, "uid-b", 1);
+        store.retract(&retract_key(&b), &cfg);
+        let inc = &store.incidents[&id];
+        assert_eq!(inc.refs.len(), 1);
+        assert_eq!(inc.refs[0].rule, "a");
+        assert_eq!(inc.ref_uids, vec![Some("uid-a".to_string())]);
+    }
+
+    #[test]
+    fn a_merge_keeps_the_victims_absence_alerts_retractable() {
+        let cfg = GroupConfig {
+            entities: vec![
+                Selector::parse("correlation.group_key.User").unwrap(),
+                Selector::parse("correlation.group_key.Host").unwrap(),
+            ],
+            ..entity_cfg()
+        };
+        let mut store = IncidentStore::default();
+        let a = absence_alert(
+            "a",
+            Level::Low,
+            &[("User", "alice"), ("Host", "h1")],
+            100,
+            None,
+        );
+        let b = absence_alert(
+            "b",
+            Level::High,
+            &[("User", "bob"), ("Host", "h2")],
+            100,
+            None,
+        );
+        let c = absence_alert(
+            "c",
+            Level::Low,
+            &[("User", "alice"), ("Host", "h2")],
+            100,
+            None,
+        );
+        absorb_with_uid(&mut store, &cfg, &a, "uid-a", 0);
+        absorb_with_uid(&mut store, &cfg, &b, "uid-b", 1);
+        let id = absorb_with_uid(&mut store, &cfg, &c, "uid-c", 2);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.incidents[&id].max_level, Some(Level::High));
+
+        assert!(store.retract(&retract_key(&b), &cfg).is_empty());
+        let inc = &store.incidents[&id];
+        assert_eq!(inc.result_count, 2);
+        assert_eq!(inc.retracted_count, 1);
+        assert_eq!(inc.max_level, Some(Level::Low));
+        let rules: Vec<&str> = inc.refs.iter().map(|r| r.rule.as_str()).collect();
+        assert_eq!(rules.len(), 2);
+        assert!(!rules.contains(&"b"));
+
+        store.retract(&retract_key(&a), &cfg);
+        let resolved = store.retract(&retract_key(&c), &cfg);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].trigger, "retracted");
+        assert_eq!(resolved[0].result.retracted_count, 3);
+        assert!(store.is_empty());
+        assert!(store.entity_index.is_empty(), "{:?}", store.entity_index);
+        assert!(store.value_counts.is_empty(), "{:?}", store.value_counts);
     }
 
     fn group_by_cfg() -> GroupConfig {

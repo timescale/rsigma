@@ -466,6 +466,114 @@ fn api_reads_are_scoped_to_the_token_tenant() {
     );
 }
 
+fn maintenance_window_for(id: &str, tenant: Option<&str>) -> String {
+    let ends_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let mut body = serde_json::json!({
+        "id": id,
+        "rules": ["many-logins"],
+        "ends_at": ends_at,
+    });
+    if let Some(tenant) = tenant {
+        body["tenant"] = tenant.into();
+    }
+    body.to_string()
+}
+
+#[test]
+fn maintenance_windows_are_scoped_to_the_token_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = spawn_tenancy(dir.path(), "");
+    let base = daemon.api_addr().to_string();
+    let url = format!("http://{base}/api/v1/maintenance");
+
+    let (status, body) = http_post_bearer(
+        &url,
+        A_OPERATOR,
+        &maintenance_window_for("a-window", Some("tenant-b")),
+    );
+    assert_eq!(
+        status, 403,
+        "a tenant token cannot write another tenant: {body}"
+    );
+    let (status, body) =
+        http_post_bearer(&url, A_OPERATOR, &maintenance_window_for("a-window", None));
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = http_post_bearer(&url, ADMIN, &maintenance_window_for("b-window", None));
+    assert_eq!(
+        status, 400,
+        "an all_tenants token must name a tenant: {body}"
+    );
+    let (status, body) = http_post_bearer(
+        &url,
+        ADMIN,
+        &maintenance_window_for("b-window", Some("tenant-b")),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    let (status, body) = http_get_bearer(&url, A_OPERATOR);
+    assert_eq!(status, 200);
+    let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed["count"], 1, "{body}");
+    assert_eq!(listed["windows"][0]["id"], "a-window");
+    assert_eq!(listed["windows"][0]["tenant"], "tenant-a");
+
+    let (status, body) = http_get_bearer(&url, ADMIN);
+    assert_eq!(status, 200);
+    let all: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(all["count"], 2, "{body}");
+
+    // A tenant token cannot delete another tenant's window.
+    let (status, _) = http_delete_bearer(&format!("{url}/b-window"), A_OPERATOR);
+    assert_eq!(status, 404);
+    let (status, body) = http_get_bearer(&url, ADMIN);
+    assert_eq!(status, 200);
+    let still: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(still["count"], 2, "{body}");
+
+    let (status, _) = http_delete_bearer(&format!("{url}/a-window"), A_OPERATOR);
+    assert_eq!(status, 200);
+    let (status, _) = http_delete_bearer(&format!("{url}/b-window"), ADMIN);
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn maintenance_window_ids_are_unique_per_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = spawn_tenancy(dir.path(), "");
+    let base = daemon.api_addr().to_string();
+    let url = format!("http://{base}/api/v1/maintenance");
+
+    let (status, body) =
+        http_post_bearer(&url, A_OPERATOR, &maintenance_window_for("shared", None));
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = http_post_bearer(
+        &url,
+        ADMIN,
+        &maintenance_window_for("shared", Some("tenant-b")),
+    );
+    assert_eq!(status, 201, "another tenant may reuse the id: {body}");
+    let (status, body) = http_post_bearer(
+        &url,
+        ADMIN,
+        &maintenance_window_for("shared", Some("tenant-b")),
+    );
+    assert_eq!(status, 409, "{body}");
+
+    let (status, body) = http_delete_bearer(&format!("{url}/shared"), ADMIN);
+    assert_eq!(status, 409, "an unscoped delete is ambiguous: {body}");
+    assert!(body.contains("?tenant="), "{body}");
+    let (status, body) = http_delete_bearer(&format!("{url}/shared?tenant=tenant-b"), ADMIN);
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = http_get_bearer(&url, ADMIN);
+    assert_eq!(status, 200);
+    let left: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(left["count"], 1, "{body}");
+    assert_eq!(left["windows"][0]["tenant"], "tenant-a");
+    let (status, body) = http_delete_bearer(&format!("{url}/shared"), ADMIN);
+    assert_eq!(status, 200, "one owner is left: {body}");
+}
+
 fn bounded_silence_for(tenant: &str) -> String {
     let ends_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     serde_json::json!({

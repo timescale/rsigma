@@ -847,8 +847,214 @@ impl RulesetEngines {
             total.refused_group_cap += counters.refused_group_cap;
             total.evicted_global_cap += counters.evicted_global_cap;
             total.late_negatives += counters.late_negatives;
+            total.held += counters.held;
+            total.retracted += counters.retracted;
+            total.restored += counters.restored;
+            total.maintenance_dropped += counters.maintenance_dropped;
+            total.maintenance_extended += counters.maintenance_extended;
         }
         total
+    }
+
+    /// Drain the correlation outcome counters, summed across units.
+    pub fn take_correlation_counters(&mut self) -> crate::CorrelationCounters {
+        let mut total = crate::CorrelationCounters::default();
+        for unit in &mut self.units {
+            let counters = match &mut unit.engine {
+                UnitEngine::Detection(_) => crate::CorrelationCounters::default(),
+                UnitEngine::Correlation(engine) => engine.take_correlation_counters(),
+                UnitEngine::Routed(router) => router.take_correlation_counters(),
+            };
+            total.maintenance_suppressed += counters.maintenance_suppressed;
+            total.reorder_late += counters.reorder_late;
+            total.reorder_forced += counters.reorder_forced;
+        }
+        total
+    }
+
+    /// Every tracked source clock for `tenant`, merged with the maximum per
+    /// source across units.
+    pub fn source_clocks(&self, tenant: Option<&TenantId>) -> Vec<(crate::LogSourceKey, i64)> {
+        let mut clocks: std::collections::BTreeMap<crate::LogSourceKey, i64> =
+            std::collections::BTreeMap::new();
+        for unit in &self.units {
+            let unit_clocks = match &unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.source_clocks(tenant),
+                UnitEngine::Routed(router) => router.source_clocks(tenant),
+            };
+            for (source, clock) in unit_clocks {
+                let entry = clocks.entry(source).or_insert(clock);
+                *entry = (*entry).max(clock);
+            }
+        }
+        clocks.into_iter().collect()
+    }
+
+    /// The tenant's reorder watermark: the minimum across units.
+    pub fn watermark(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        self.units
+            .iter()
+            .filter_map(|unit| match &unit.engine {
+                UnitEngine::Detection(_) => None,
+                UnitEngine::Correlation(engine) => engine.watermark(tenant),
+                UnitEngine::Routed(router) => router.watermark(tenant),
+            })
+            .min()
+    }
+
+    /// Tenants with correlation events held for reordering, across every
+    /// unit.
+    pub fn reorder_tenants(&self) -> Vec<Option<TenantId>> {
+        let mut tenants = Vec::new();
+        for unit in &self.units {
+            let unit_tenants = match &unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.reorder_tenants(),
+                UnitEngine::Routed(router) => router.reorder_tenants(),
+            };
+            for tenant in unit_tenants {
+                if !tenants.contains(&tenant) {
+                    tenants.push(tenant);
+                }
+            }
+        }
+        tenants
+    }
+
+    /// Whether any unit holds correlation input for reordering.
+    pub fn reorders(&self) -> bool {
+        self.units.iter().any(|unit| match &unit.engine {
+            UnitEngine::Detection(_) => false,
+            UnitEngine::Correlation(engine) => engine.reorders(),
+            UnitEngine::Routed(router) => router.reorders(),
+        })
+    }
+
+    /// Correlation events held for reordering, summed across units.
+    pub fn reorder_held(&self) -> usize {
+        self.units
+            .iter()
+            .map(|unit| match &unit.engine {
+                UnitEngine::Detection(_) => 0,
+                UnitEngine::Correlation(engine) => engine.reorder_held(),
+                UnitEngine::Routed(router) => router.reorder_held(),
+            })
+            .sum()
+    }
+
+    /// Replace every window of `origin` in every unit.
+    pub fn set_maintenance_windows(
+        &mut self,
+        origin: crate::MaintenanceOrigin,
+        windows: Vec<crate::MaintenanceWindow>,
+    ) {
+        for unit in &mut self.units {
+            match &mut unit.engine {
+                UnitEngine::Detection(_) => {}
+                UnitEngine::Correlation(engine) => {
+                    engine.set_maintenance_windows(origin, windows.clone());
+                }
+                UnitEngine::Routed(router) => {
+                    router.set_maintenance_windows(origin, windows.clone());
+                }
+            }
+        }
+    }
+
+    /// Add one window to every unit with correlations, rolling it back if
+    /// any unit rejects it.
+    pub fn add_maintenance_window(
+        &mut self,
+        window: crate::MaintenanceWindow,
+    ) -> std::result::Result<(), crate::MaintenanceError> {
+        window.validate()?;
+        let tenant = window.tenant.clone();
+        let mut added: Vec<usize> = Vec::new();
+        for (index, unit) in self.units.iter_mut().enumerate() {
+            let result = match &mut unit.engine {
+                UnitEngine::Detection(_) => continue,
+                UnitEngine::Correlation(engine) => engine.add_maintenance_window(window.clone()),
+                UnitEngine::Routed(router) => router.add_maintenance_window(window.clone()),
+            };
+            match result {
+                Ok(()) => added.push(index),
+                Err(crate::MaintenanceError::NoCorrelations) => {}
+                Err(error) => {
+                    for added_index in added {
+                        match &mut self.units[added_index].engine {
+                            UnitEngine::Detection(_) => {}
+                            UnitEngine::Correlation(engine) => {
+                                engine.remove_maintenance_window(tenant.as_ref(), &window.id);
+                            }
+                            UnitEngine::Routed(router) => {
+                                router.remove_maintenance_window(tenant.as_ref(), &window.id);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if added.is_empty() {
+            return Err(crate::MaintenanceError::NoCorrelations);
+        }
+        Ok(())
+    }
+
+    /// Remove `tenant`'s window with `id` from every unit, returning whether it
+    /// existed in any of them.
+    pub fn remove_maintenance_window(
+        &mut self,
+        tenant: Option<&crate::TenantId>,
+        id: &str,
+    ) -> bool {
+        let mut removed = false;
+        for unit in &mut self.units {
+            removed |= match &mut unit.engine {
+                UnitEngine::Detection(_) => false,
+                UnitEngine::Correlation(engine) => engine.remove_maintenance_window(tenant, id),
+                UnitEngine::Routed(router) => router.remove_maintenance_window(tenant, id),
+            };
+        }
+        removed
+    }
+
+    /// Every maintenance window, deduplicated by tenant and id across units.
+    pub fn maintenance_windows(&self) -> Vec<crate::MaintenanceWindow> {
+        let mut windows: Vec<crate::MaintenanceWindow> = Vec::new();
+        for unit in &self.units {
+            let unit_windows = match &unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.maintenance_windows(),
+                UnitEngine::Routed(router) => router.maintenance_windows(),
+            };
+            for window in unit_windows {
+                if !windows
+                    .iter()
+                    .any(|existing| existing.id == window.id && existing.tenant == window.tenant)
+                {
+                    windows.push(window);
+                }
+            }
+        }
+        windows
+    }
+
+    /// How many maintenance windows, deduplicated by tenant and id across units, came
+    /// from config and from the API, as `(static, api)`.
+    pub fn maintenance_window_counts(&self) -> (usize, usize) {
+        let mut seen = std::collections::HashSet::new();
+        let windows = self
+            .units
+            .iter()
+            .flat_map(|unit| match &unit.engine {
+                UnitEngine::Detection(_) => &[][..],
+                UnitEngine::Correlation(engine) => engine.maintenance_slice(),
+                UnitEngine::Routed(router) => router.maintenance_slice(),
+            })
+            .filter(|window| seen.insert((window.tenant.as_ref(), window.id.as_str())));
+        crate::correlation_engine::origin_counts(windows)
     }
 
     /// Export per-ruleset correlation state in one snapshot.
@@ -874,6 +1080,7 @@ impl RulesetEngines {
             event_ref_buffers: HashMap::new(),
             tenants: Vec::new(),
             rulesets,
+            maintenance: Vec::new(),
         }
     }
 
@@ -893,7 +1100,7 @@ impl RulesetEngines {
         &mut self,
         snapshot: &CorrelationSnapshot,
     ) -> Option<crate::ImportStats> {
-        if !matches!(snapshot.version, 1..=3) {
+        if !matches!(snapshot.version, 1..=4) {
             return None;
         }
         if snapshot.rulesets.is_empty() {
@@ -1943,5 +2150,72 @@ correlation:
         assert_eq!(engines.absence_pending(), 0);
         assert!(engines.finalize().is_empty());
         assert_eq!(engines.take_absence_counters().fired, 2);
+    }
+
+    #[test]
+    fn maintenance_windows_and_new_counters_forward_to_every_unit() {
+        let mut engines =
+            RulesetEngines::new(vec![absence_unit("a"), absence_unit("b")], None).unwrap();
+        let window = crate::MaintenanceWindow {
+            id: "w".into(),
+            tenant: None,
+            rules: vec!["Login without MFA".into()],
+            group: Vec::new(),
+            starts_at: Some(0),
+            ends_at: Some(10),
+            schedule: None,
+            comment: None,
+            created_by: None,
+            origin: crate::MaintenanceOrigin::Api,
+        };
+        engines.add_maintenance_window(window).unwrap();
+        assert_eq!(engines.maintenance_windows().len(), 1);
+        assert!(engines.remove_maintenance_window(None, "w"));
+        assert!(engines.maintenance_windows().is_empty());
+
+        engines.set_maintenance_windows(
+            crate::MaintenanceOrigin::Static,
+            vec![crate::MaintenanceWindow {
+                id: "s".into(),
+                tenant: None,
+                rules: vec!["Login without MFA".into()],
+                group: Vec::new(),
+                starts_at: Some(0),
+                ends_at: Some(10),
+                schedule: None,
+                comment: None,
+                created_by: None,
+                origin: crate::MaintenanceOrigin::Static,
+            }],
+        );
+        assert_eq!(engines.maintenance_windows().len(), 1);
+        assert_eq!(engines.reorder_held(), 0);
+        assert!(engines.source_clocks(None).is_empty());
+    }
+
+    #[test]
+    fn a_window_needs_a_unit_with_correlations() {
+        let window = crate::MaintenanceWindow {
+            id: "w".into(),
+            tenant: None,
+            rules: vec!["Login without MFA".into()],
+            group: Vec::new(),
+            starts_at: Some(0),
+            ends_at: Some(10),
+            schedule: None,
+            comment: None,
+            created_by: None,
+            origin: crate::MaintenanceOrigin::Api,
+        };
+        let mut detection = RulesetEngines::new(vec![detection_unit("d", &[])], None).unwrap();
+        assert_eq!(
+            detection.add_maintenance_window(window.clone()),
+            Err(crate::MaintenanceError::NoCorrelations)
+        );
+
+        let mut mixed =
+            RulesetEngines::new(vec![detection_unit("d", &[]), absence_unit("a")], None).unwrap();
+        mixed.add_maintenance_window(window).unwrap();
+        assert_eq!(mixed.maintenance_windows().len(), 1);
     }
 }

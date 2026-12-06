@@ -628,6 +628,7 @@ mod tests {
             last_seen: 1_767_225_600,
             max_level: Some("high".to_string()),
             result_count: 3,
+            retracted_count: 0,
             rule_counts: BTreeMap::from([
                 ("rule-whoami".to_string(), 2),
                 ("rule-retired".to_string(), 1),

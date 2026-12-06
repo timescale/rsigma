@@ -167,6 +167,29 @@ impl DistinctValues {
         seq.wrapping_sub(self.head) as usize
     }
 
+    /// Remove the value held at exactly `ts`. Returns whether it was present.
+    ///
+    /// Rebuilds the structure, so it is meant for the rare retraction path.
+    pub(crate) fn remove(&mut self, ts: i64, value: &str) -> bool {
+        let entries: Vec<(i64, String)> = self
+            .iter()
+            .map(|(entry_ts, entry)| (entry_ts, entry.to_string()))
+            .collect();
+        let Some(position) = entries
+            .iter()
+            .position(|(entry_ts, entry)| *entry_ts == ts && entry == value)
+        else {
+            return false;
+        };
+        self.clear();
+        for (index, (entry_ts, entry)) in entries.into_iter().enumerate() {
+            if index != position {
+                self.push(entry_ts, &entry);
+            }
+        }
+        true
+    }
+
     /// Record `value` at `ts`. A value already held keeps the newer of its
     /// two times.
     pub fn push(&mut self, ts: i64, value: &str) {

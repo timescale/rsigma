@@ -25,9 +25,25 @@ pub struct AlertPipelineState {
     pub silences: SilenceStore,
     /// Inhibition active-source index.
     pub inhibit: InhibitStore,
+    /// Dedup summaries resolved during the last process call.
+    pub(crate) resolved_dedup: Vec<serde_json::Value>,
+    /// Incidents resolved during the last process call.
+    pub(crate) resolved_incidents: Vec<(super::IncidentResult, crate::FindingLinks)>,
 }
 
 impl AlertPipelineState {
+    /// Take the summaries resolved by the last process call.
+    pub fn take_resolved(&mut self) -> super::TickOutput {
+        let (incidents, finding_links) = std::mem::take(&mut self.resolved_incidents)
+            .into_iter()
+            .unzip();
+        super::TickOutput {
+            dedup_lines: std::mem::take(&mut self.resolved_dedup),
+            incidents,
+            finding_links,
+        }
+    }
+
     /// Give silences and inhibition the map from each `inject_field` path to
     /// the ids of the enrichers that write it
     /// ([`EnrichmentPipeline::enrichment_fields`](crate::EnrichmentPipeline::enrichment_fields)),

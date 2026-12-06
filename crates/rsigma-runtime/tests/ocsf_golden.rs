@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsigma_eval::{
-    AbsenceDetail, CorrelationBody, DetectionBody, EvaluationResult, EventRef, EventSource,
-    FieldMatch, ResultBody, RuleHeader,
+    AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, EvaluationResult, EventRef,
+    EventSource, FieldMatch, ResultBody, RuleHeader,
 };
 use rsigma_parser::{CorrelationType, Level};
 use rsigma_runtime::RiskEvent;
@@ -337,6 +337,7 @@ fn incident(state: &'static str, trigger: &'static str) -> IncidentResult {
         last_seen: 1_767_225_600,
         max_level: Some("high".to_string()),
         result_count: 4,
+        retracted_count: 0,
         rule_counts: BTreeMap::from([("rule-1".to_string(), 3), ("rule-2".to_string(), 1)]),
         group_by: serde_json::Map::from_iter([("match.User".to_string(), json!("alice"))]),
         entities: serde_json::Map::new(),
@@ -493,6 +494,29 @@ fn risk_incident_carries_score_and_entity() {
     let incident = risk_incident();
     check_both_versions("risk_incident", |opts| {
         risk_incident_finding_with_opts(&incident, &FixedSource::new(), opts)
+    });
+}
+
+/// A retraction that takes the entity back under its thresholds closes the
+/// risk incident in both classes.
+#[test]
+fn a_retracted_risk_incident_is_a_close_finding() {
+    let incident = RiskIncidentResult {
+        trigger: "retracted",
+        score: 60,
+        ..risk_incident()
+    };
+    check_both_versions("risk_incident_retracted", |opts| {
+        risk_incident_finding_with_opts(&incident, &FixedSource::new(), opts)
+    });
+    check_both_versions("risk_incident_retracted_2005", |opts| {
+        risk_incident_finding_2005_with_opts(
+            &incident,
+            &rsigma_runtime::FindingLinks::default(),
+            &FixedSource::new(),
+            opts.with_incident_finding("soc").unwrap(),
+        )
+        .expect("assignee group")
     });
 }
 
@@ -764,8 +788,30 @@ fn risk_event_is_a_create_finding() {
             value: "203.0.113.4".to_string(),
         },
         tenant_id: None,
+        retracted: false,
     };
     check_both_versions("risk_event", |opts| {
+        risk_event_finding_with_opts(&event, &FixedSource::new(), opts)
+    });
+}
+
+#[test]
+fn a_retraction_risk_event_is_a_close_finding() {
+    let event = RiskEvent {
+        risk_event: true,
+        timestamp: 1234,
+        rule: "login-without-mfa".to_string(),
+        rule_title: "Login without MFA".to_string(),
+        level: Some("high".to_string()),
+        risk_score: -25,
+        risk_object: rsigma_runtime::RiskObject {
+            object_type: "user".to_string(),
+            value: "alice".to_string(),
+        },
+        tenant_id: None,
+        retracted: true,
+    };
+    check_both_versions("risk_event_retracted", |opts| {
         risk_event_finding_with_opts(&event, &FixedSource::new(), opts)
     });
 }
@@ -889,6 +935,7 @@ fn absence_correlation_detail_is_unmapped() {
                 missing: vec!["mfa_success".to_string()],
                 window_start: 1_735_689_600,
                 deadline: 1_735_689_900,
+                status: None,
             }),
         }),
         enrichment_status: Default::default(),
@@ -899,6 +946,93 @@ fn absence_correlation_detail_is_unmapped() {
         let finding = detection_finding_with_opts(&result, &FixedSource::new(), opts);
         assert_eq!(finding["unmapped"]["absence"]["missing"][0], "mfa_success");
         assert_eq!(finding["unmapped"]["absence"]["deadline"], 1_735_689_900);
+        finding
+    });
+}
+
+fn absence_with_status(status: Option<AbsenceStatus>) -> EvaluationResult {
+    EvaluationResult {
+        header: RuleHeader {
+            rule_title: "Login without MFA".to_string(),
+            rule_id: Some("corr-absence".to_string()),
+            tenant_id: None,
+            level: Some(Level::High),
+            tags: vec!["attack.credential_access".to_string()],
+            custom_attributes: Arc::new(HashMap::new()),
+            enrichments: None,
+            ruleset: None,
+        },
+        body: ResultBody::Correlation(CorrelationBody {
+            correlation_type: CorrelationType::TemporalOrdered,
+            group_key: vec![("user.name".to_string(), "alice".to_string())],
+            aggregated_value: 0.0,
+            timespan_secs: 300,
+            events: None,
+            event_refs: Some(vec![EventRef {
+                timestamp: 1_735_689_650,
+                id: None,
+            }]),
+            event_sources: Some(vec![EventSource {
+                rule: Some("mfa_success".to_string()),
+                via: None,
+            }]),
+            absence: Some(AbsenceDetail {
+                missing: vec!["mfa_success".to_string()],
+                window_start: 1_735_689_600,
+                deadline: 1_735_689_900,
+                status,
+            }),
+        }),
+        enrichment_status: Default::default(),
+        identity_digest: None,
+    }
+}
+
+#[test]
+fn a_retracted_absence_is_a_close_finding() {
+    let result = absence_with_status(Some(AbsenceStatus::Retracted));
+    check_both_versions("correlation_absence_retracted", |opts| {
+        let finding = detection_finding_with_opts(&result, &FixedSource::new(), opts);
+        assert_eq!(finding["activity_id"], 3);
+        assert_eq!(finding["status_id"], 4);
+        assert_eq!(finding["unmapped"]["absence"]["status"], "retracted");
+        finding
+    });
+}
+
+#[test]
+fn a_stalled_absence_is_a_create_finding() {
+    let result = absence_with_status(Some(AbsenceStatus::Stalled));
+    check_both_versions("correlation_absence_stalled", |opts| {
+        let finding = detection_finding_with_opts(&result, &FixedSource::new(), opts);
+        assert_eq!(finding["activity_id"], 1);
+        assert_eq!(finding["status_id"], 1);
+        assert_eq!(finding["unmapped"]["absence"]["status"], "stalled");
+        finding
+    });
+}
+
+#[test]
+fn a_resumed_absence_is_a_close_finding() {
+    let result = absence_with_status(Some(AbsenceStatus::Resumed));
+    check_both_versions("correlation_absence_resumed", |opts| {
+        let finding = detection_finding_with_opts(&result, &FixedSource::new(), opts);
+        assert_eq!(finding["activity_id"], 3);
+        assert_eq!(finding["status_id"], 4);
+        assert_eq!(finding["unmapped"]["absence"]["status"], "resumed");
+        finding
+    });
+}
+
+#[test]
+fn a_retracted_incident_is_a_close_finding() {
+    let mut incident = incident("resolved", "retracted");
+    incident.result_count = 0;
+    incident.retracted_count = 1;
+    check_both_versions("incident_retracted", |opts| {
+        let finding = incident_finding_with_opts(&incident, &FixedSource::new(), opts);
+        assert_eq!(finding["activity_id"], 3);
+        assert_eq!(finding["status_id"], 4);
         finding
     });
 }

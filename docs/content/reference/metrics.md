@@ -8,7 +8,7 @@ The `engine daemon` exposes Prometheus metrics on `GET /metrics` on the same `--
 
 The exact source of truth is the [`daemon/metrics`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-cli/src/daemon/metrics.rs) module.
 
-## Engine core (40 metrics)
+## Engine core (55 metrics)
 
 These always show up. They cover ingest, matches, queue depth, back-pressure, reloads, and resource usage.
 
@@ -29,6 +29,11 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_correlation_state_evictions_total` | counter | none | Correlation windows dropped because the state store hit `max_state_entries`: the stalest entries down to 90% of the cap. Pending absence groups are never dropped. A rising count means correlations can miss matches whose windows were dropped; raise the cap or shorten the windows. {{ added "0.29.0" }} |
 | `rsigma_correlation_window_truncated_total` | counter | none | Entries dropped from inside a correlation window because the group reached its per-group entry cap (`max_group_entries` or `rsigma.max_group_entries`): distinct values for `value_count`, seconds with hits for the temporal types, and events otherwise. The aggregate of a truncated group can fall short, and a warning naming the correlation is logged at most once a minute of event time. {{ added "0.29.0" }} |
 | `rsigma_correlation_future_events_skipped_total` | counter | none | Events that fed a correlation but were skipped for it because their timestamp was further ahead of the wall clock than `max_future_skew`. A rising count points at a source with a skewed clock or a timezone parsed wrong. {{ added "0.29.0" }} |
+| `rsigma_correlation_maintenance_total` | counter | `kind` (`obligation_dropped`, `deadman_extended`, `correlation_suppressed`) | Correlation outcomes changed by a matching maintenance window: `obligation_dropped` for an absence obligation whose interval overlapped a window and was dropped instead of firing, `deadman_extended` for a deadman re-armed to the end of a window plus its timespan, and `correlation_suppressed` for an alert of any other correlation type raised while a window was active. Every series is registered at startup. {{ added "unreleased" }} |
+| `rsigma_correlation_maintenance_windows` | gauge | `origin` (`static`, `api`) | Maintenance windows currently loaded: `static` from the `--maintenance` file, `api` from `POST /api/v1/maintenance`. Both series are registered at startup. {{ added "unreleased" }} |
+| `rsigma_correlation_reorder_held` | gauge | none | Correlation events held by the reorder buffer across all tenants, which is the quantity `--max-reorder-events` bounds. Zero without `--reorder-window`. {{ added "unreleased" }} |
+| `rsigma_correlation_reorder_late_total` | counter | none | Events applied to correlations at once because their timestamp was already behind the tenant's reorder watermark. A rising count means `--reorder-window` is shorter than the disorder in the input. {{ added "unreleased" }} |
+| `rsigma_correlation_reorder_forced_total` | counter | none | Held events released before the watermark reached them, or incoming events applied at once, because the reorder buffer was at `--max-reorder-events`. {{ added "unreleased" }} |
 | `rsigma_reloads_total` | counter | none | Total reload attempts (file watcher, SIGHUP, `POST /api/v1/reload`). |
 | `rsigma_reloads_failed_total` | counter | none | Reload attempts that were refused, for example a compile error, every rule failing to parse, any parse error under `--strict-rules`, or a rule with runtime placeholders under `--runtime-placeholders reject`. The previous rules stay active. {{ added "0.29.0" }} |
 | `rsigma_ruleset_rules_loaded` | gauge | `ruleset`, `kind` | Rules loaded per named ruleset, split into detection and correlation counts. Stays absent unless the daemon runs named rulesets. {{ added "0.28.0" }} |
@@ -65,9 +70,9 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_webhook_requests_total` | counter | `webhook_id`, `outcome` (`success`, `permanent_failure`, `rate_limited_wait`) | Webhook requests by outcome. `rate_limited_wait` counts token-bucket waits and can co-occur with a later `success` or `permanent_failure` on the same attempt. Queue depth, retries, drops, and DLQ routing are read from the shared per-sink series above, keyed by `sink=<webhook id>` (one-to-one with `webhook_id`). |
 | `rsigma_webhook_request_duration_seconds` | histogram | `webhook_id` | Per-webhook HTTP request latency. |
 
-## Absence correlations (6 metrics)
+## Absence correlations (12 metrics)
 
-Exposed unconditionally. The pending gauge and the `reason` label sets of the refused and evicted counters are pre-registered so they appear on the first scrape; the other counters surface after their first increment. See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities).
+Exposed unconditionally. The pending gauge and the `reason` label sets of the refused and evicted counters are pre-registered so they appear on the first scrape; the other counters surface after their first increment. The source lag gauge has one series per tracked source and drops the series of a source no longer tracked. {{ added "unreleased" }} See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities) and [Late and delayed events](../guide/correlations.md#late-and-delayed-events).
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -76,7 +81,13 @@ Exposed unconditionally. The pending gauge and the `reason` label sets of the re
 | `rsigma_correlation_absence_cancelled_total` | counter | none | Absence obligations cancelled by a negated hit. A deadman slide is not a cancellation, and an obligation never opened because of the pre-check is not counted. {{ added "0.29.0" }} |
 | `rsigma_correlation_absence_refused_total` | counter | `reason` (`global_cap`, `tenant_quota`, `group_cap`) | Absence hits refused because the global absence cap, a tenant's state quota, or the group's pending cap was reached. {{ added "0.29.0" }} |
 | `rsigma_correlation_absence_evicted_total` | counter | `reason` (`global_cap`) | Pending absence groups dropped at the global absence cap to make room for a group whose next deadline is sooner. The group that would fire last goes first. {{ added "0.29.0" }} |
-| `rsigma_correlation_absence_late_negatives_total` | counter | none | Negated hits that arrived after their obligation fired, and late deadman heartbeats. A rising count is how to size `rsigma.absence_grace`. {{ added "0.29.0" }} |
+| `rsigma_correlation_absence_late_negatives_total` | counter | none | Negated hits that arrived after their obligation fired, and deadman heartbeats that were late or retracted an alert. A rising count is how to size `rsigma.absence_grace`. {{ added "0.29.0" }} |
+| `rsigma_correlation_absence_held_total` | counter | none | Absence obligations that were already overdue on the tenant clock when they opened, because their positive hit arrived late, and were held for up to `rsigma.absence_max_lag` from that moment so their sources can catch up. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_retracted_total` | counter | none | Fired absence alerts retracted by a late negated hit or a late deadman heartbeat under `rsigma.absence_retract`. Each retraction is also emitted as a result with `absence.status: retracted`. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_restored_total` | counter | none | Absence obligations in a parent correlation restored because the chained child alert that had cancelled them was retracted. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_source_lag_seconds` | gauge | `source` (`product/category/service`) | For each source of a negated rule, the largest gap across tenants between the tenant clock and the source's clock, refreshed on the idle tick and at finalize. Sources are tracked only while an absence correlation has a nonzero `rsigma.absence_max_lag`, so the gauge has no series otherwise. A source that keeps lagging holds obligations for up to the max lag. {{ added "unreleased" }} |
+| `rsigma_input_stalls_total` | counter | none | Watched tenants that received no input for `--stall-after` and stalled. Each stall counts once and emits one `rsigma-input-stalled` result with `absence.status: stalled`. {{ added "unreleased" }} |
+| `rsigma_input_stalled_tenants` | gauge | none | Watched tenants currently stalled. Zero without `--stall-after`. {{ added "unreleased" }} |
 
 ## Per-rule labels (2 metrics)
 
@@ -144,7 +155,7 @@ DNS counters are per query, not per enrichment call: an `IP` lookup counts two q
 
 The `kind` label is carried even though `enricher_id` typically already encodes it (`asset_lookup_det` vs `asset_lookup_corr`), so dashboards can compute `sum by (kind)` without depending on a naming convention.
 
-## Alert pipeline (16 metrics)
+## Alert pipeline (18 metrics)
 
 Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_dedup_results_total`, `rsigma_incidents_emitted_total`, `rsigma_incident_overmerge_total`, and `rsigma_alert_identity_incomplete_total`, plus the `rsigma_dedup_store_entries`, `rsigma_incidents_open`, `rsigma_silences_active`, and `rsigma_inhibit_sources_active` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--alert-pipeline` is passed or any event fires. The `rsigma_inhibited_total{rule}` series appears once a rule first inhibits. See the [Alert Pipeline](../guide/alert-pipeline.md) guide.
 
@@ -165,10 +176,11 @@ Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_
 | `rsigma_inhibited_total` | counter | `rule` | Results muted by an inhibition rule, by rule name. |
 | `rsigma_inhibit_sources_active` | gauge | none | Currently-active inhibition sources. |
 | `rsigma_inhibit_sources_refused_total` | counter | `rule` | Results that would have opened a new inhibition source but were not tracked because `max_inhibit_sources` or the tenant's `daemon.tenancy.quotas.inhibition_sources` was reached, by rule name. Appears once a source is first refused. {{ added "0.25.0" }} |
+| `rsigma_alert_retraction_resolutions_total` | counter | `target` (`dedup`, `incident`) | Dedup alerts (`dedup`) and open incidents (`incident`) resolved because the absence alert they hold was retracted or its input stall resumed. Both series are registered at startup. {{ added "unreleased" }} |
 | `rsigma_alert_pipeline_duration_seconds` | histogram | none | Alert-pipeline stage duration in seconds. |
 | `rsigma_alert_pipeline_restore_skipped_total` | counter | `kind` (`dedup`, `incident`, `silence`, `inhibit_source`), `reason` (`unreadable`, `over_limit`) | Alert-pipeline snapshot entries left out on restore: `unreadable` for an entry that does not parse, `over_limit` for a silence over the API's size, regex, or count limits. The rest of the snapshot still restores. Every series is registered at startup. {{ added "0.29.0" }} |
 
-## Risk-based alerting (10 metrics)
+## Risk-based alerting (11 metrics)
 
 Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_risk_annotations_total`, `rsigma_risk_evictions_total`, and `rsigma_risk_incidents_emitted_total`, plus the `rsigma_risk_entities_open` and `rsigma_risk_state_entries` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--risk` is passed or any event fires. See the [Risk-Based Alerting](../guide/risk-based-alerting.md) guide.
 
@@ -180,10 +192,11 @@ Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_
 | `rsigma_risk_entities_open` | gauge | none | Entities currently tracked by the risk accumulator. |
 | `rsigma_risk_state_entries` | gauge | none | Sample contributions currently kept across all entities for embedding in incidents (at most `max_results_per_incident` per entity). |
 | `rsigma_risk_evictions_total` | counter | `reason` (`aged`, `cap`) | Entities dropped from the accumulator: `aged` when an entity's whole window elapsed, `cap` when a tracked entity was reclaimed to make room for a new one under `max_open_entities`. The `reason` label and both series are registered at startup. {{ added "0.29.0" }} |
-| `rsigma_risk_incidents_emitted_total` | counter | `trigger` (`score`, `tactic_count`) | Risk incidents emitted by trigger. |
+| `rsigma_risk_incidents_emitted_total` | counter | `trigger` (`score`, `tactic_count`, `retracted`) | Risk incidents emitted by trigger. `retracted` {{ added "unreleased" }} counts incidents emitted when a retraction or a resumed input stall drops an entity that had fired back below its thresholds; that series appears after the first one. |
 | `rsigma_risk_incident_results_total` | counter | none | Total risk incident records emitted. |
+| `rsigma_risk_retractions_total` | counter | none | Risk contributions withdrawn because the alert that added them was retracted or its input stall resumed: each ledger entry subtracted from an entity, or, without the incident accumulator, each negative risk event emitted for a retraction. {{ added "unreleased" }} |
 | `rsigma_risk_layer_duration_seconds` | histogram | none | Risk-layer stage duration in seconds. |
-| `rsigma_state_restore_skipped_total` | counter | `kind` (`risk_entity`, `risk_sample`) | Risk snapshot entries left out on restore because they do not parse: `risk_entity` for a whole entity, `risk_sample` for one sample contribution of an entity that otherwise restores with its window aggregates. The rest of the snapshot still restores. Both series are registered at startup. {{ added "0.29.0" }} |
+| `rsigma_state_restore_skipped_total` | counter | `kind` (`risk_entity`, `risk_sample`, `risk_ledger`) | Risk snapshot entries left out on restore because they do not parse: `risk_entity` for a whole entity, `risk_sample` for one sample contribution of an entity that otherwise restores with its window aggregates, and `risk_ledger` {{ added "unreleased" }} for one absence ledger entry, whose alert can then no longer be subtracted by a retraction. The rest of the snapshot still restores. Every series is registered at startup. {{ added "0.29.0" }} |
 
 ## OTLP (4 metrics)
 

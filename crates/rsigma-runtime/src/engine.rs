@@ -5,8 +5,9 @@ use arc_swap::ArcSwap;
 use rsigma_eval::event::Event;
 use rsigma_eval::pipeline::sources::DynamicSource;
 use rsigma_eval::{
-    AbsenceCounters, CorrelationConfig, CorrelationEngine, CorrelationSnapshot,
-    CorrelationStateSnapshot, Engine, LogSourceExtractor, MatchDetailLevel, Pipeline,
+    AbsenceCounters, CorrelationConfig, CorrelationCounters, CorrelationEngine,
+    CorrelationSnapshot, CorrelationStateSnapshot, Engine, LogSourceExtractor, LogSourceKey,
+    MaintenanceError, MaintenanceOrigin, MaintenanceWindow, MatchDetailLevel, Pipeline,
     ProcessResult, RoutingPlan, RuleFieldSet, RuleMetadataLookup, RulesetEngines, RulesetStats,
     RulesetUnit, SchemaClassifier, SchemaPruning, SchemaRouter, TenantId, UnitEngine,
     parse_pipeline_file,
@@ -577,6 +578,156 @@ impl RuntimeEngine {
             EngineVariant::WithCorrelations(engine) => engine.take_absence_counters(),
             EngineVariant::Routed(router) => router.take_absence_counters(),
             EngineVariant::Rulesets(engines) => engines.take_absence_counters(),
+        }
+    }
+
+    /// Drain the correlation outcome counters.
+    pub fn take_correlation_counters(&mut self) -> CorrelationCounters {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => CorrelationCounters::default(),
+            EngineVariant::WithCorrelations(engine) => engine.take_correlation_counters(),
+            EngineVariant::Routed(router) => router.take_correlation_counters(),
+            EngineVariant::Rulesets(engines) => engines.take_correlation_counters(),
+        }
+    }
+
+    /// Every tracked source clock for `tenant`.
+    pub fn source_clocks(&self, tenant: Option<&TenantId>) -> Vec<(LogSourceKey, i64)> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.source_clocks(tenant),
+            EngineVariant::Routed(router) => router.source_clocks(tenant),
+            EngineVariant::Rulesets(engines) => engines.source_clocks(tenant),
+        }
+    }
+
+    /// The tenant's reorder watermark.
+    pub fn watermark(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => None,
+            EngineVariant::WithCorrelations(engine) => engine.watermark(tenant),
+            EngineVariant::Routed(router) => router.watermark(tenant),
+            EngineVariant::Rulesets(engines) => engines.watermark(tenant),
+        }
+    }
+
+    /// Correlation events held for reordering.
+    pub fn reorder_held(&self) -> usize {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.reorder_held(),
+            EngineVariant::Routed(router) => router.reorder_held(),
+            EngineVariant::Rulesets(engines) => engines.reorder_held(),
+        }
+    }
+
+    /// Tenants with correlation events held for reordering.
+    pub fn reorder_tenants(&self) -> Vec<Option<TenantId>> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.reorder_tenants(),
+            EngineVariant::Routed(router) => router.reorder_tenants(),
+            EngineVariant::Rulesets(engines) => engines.reorder_tenants(),
+        }
+    }
+
+    /// Whether idle time moves this engine: it has an absence correlation, or
+    /// holds correlation input for reordering.
+    pub fn advances_when_idle(&self) -> bool {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => false,
+            EngineVariant::WithCorrelations(engine) => {
+                engine.has_absence_correlations() || engine.reorders()
+            }
+            EngineVariant::Routed(router) => router.has_absence_correlations() || router.reorders(),
+            EngineVariant::Rulesets(engines) => {
+                engines.has_absence_correlations() || engines.reorders()
+            }
+        }
+    }
+
+    /// The time a tenant's idle advance starts from: its event-time clock,
+    /// or its reorder watermark when no absence correlation keeps a clock.
+    pub fn idle_clock(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        self.clock(tenant).or_else(|| self.watermark(tenant))
+    }
+
+    /// Tenants idle time can move: those with absence deadlines or held
+    /// events.
+    pub fn idle_tenants(&self) -> Vec<Option<TenantId>> {
+        let mut tenants = self.absence_tenants();
+        for tenant in self.reorder_tenants() {
+            if !tenants.contains(&tenant) {
+                tenants.push(tenant);
+            }
+        }
+        tenants
+    }
+
+    /// Replace every window of `origin`.
+    pub fn set_maintenance_windows(
+        &mut self,
+        origin: MaintenanceOrigin,
+        windows: Vec<MaintenanceWindow>,
+    ) {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => {}
+            EngineVariant::WithCorrelations(engine) => {
+                engine.set_maintenance_windows(origin, windows);
+            }
+            EngineVariant::Routed(router) => {
+                router.set_maintenance_windows(origin, windows);
+            }
+            EngineVariant::Rulesets(engines) => {
+                engines.set_maintenance_windows(origin, windows);
+            }
+        }
+    }
+
+    /// Add one maintenance window.
+    pub fn add_maintenance_window(
+        &mut self,
+        window: MaintenanceWindow,
+    ) -> std::result::Result<(), MaintenanceError> {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => {
+                window.validate()?;
+                Err(MaintenanceError::NoCorrelations)
+            }
+            EngineVariant::WithCorrelations(engine) => engine.add_maintenance_window(window),
+            EngineVariant::Routed(router) => router.add_maintenance_window(window),
+            EngineVariant::Rulesets(engines) => engines.add_maintenance_window(window),
+        }
+    }
+
+    /// Remove `tenant`'s window with `id`.
+    pub fn remove_maintenance_window(&mut self, tenant: Option<&TenantId>, id: &str) -> bool {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => false,
+            EngineVariant::WithCorrelations(engine) => engine.remove_maintenance_window(tenant, id),
+            EngineVariant::Routed(router) => router.remove_maintenance_window(tenant, id),
+            EngineVariant::Rulesets(engines) => engines.remove_maintenance_window(tenant, id),
+        }
+    }
+
+    /// How many maintenance windows came from config and from the API, as
+    /// `(static, api)`.
+    pub fn maintenance_window_counts(&self) -> (usize, usize) {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => (0, 0),
+            EngineVariant::WithCorrelations(engine) => engine.maintenance_window_counts(),
+            EngineVariant::Routed(router) => router.maintenance_window_counts(),
+            EngineVariant::Rulesets(engines) => engines.maintenance_window_counts(),
+        }
+    }
+
+    /// Every maintenance window.
+    pub fn maintenance_windows(&self) -> Vec<MaintenanceWindow> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.maintenance_windows(),
+            EngineVariant::Routed(router) => router.maintenance_windows(),
+            EngineVariant::Rulesets(engines) => engines.maintenance_windows(),
         }
     }
 

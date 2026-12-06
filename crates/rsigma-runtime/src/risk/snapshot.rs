@@ -25,6 +25,26 @@ pub struct RiskStateSnapshot {
     pub version: u32,
     /// One entry per tracked entity.
     pub entities: Vec<EntitySnapshot>,
+    /// Absence-alert contributions, so a retraction can subtract them after a
+    /// restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absence: Vec<LedgerSnapshot>,
+}
+
+/// One risk contribution an absence alert made, kept so its retraction can
+/// subtract it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerSnapshot {
+    /// The absence alert that made the contribution.
+    pub key: crate::alert_pipeline::AbsenceKey,
+    /// Tenant that owns the entity, when tenancy is enabled.
+    pub tenant: Option<TenantId>,
+    /// The risk-object type.
+    pub entity_type: String,
+    /// The entity value.
+    pub entity_value: String,
+    /// The contribution to subtract.
+    pub contribution: Contribution,
 }
 
 /// Parts of a snapshot [`RiskStateSnapshot::from_json`] could not read.
@@ -34,12 +54,16 @@ pub struct RiskSnapshotSkips {
     pub entities: usize,
     /// Sample contributions left out of entities that otherwise restored.
     pub contributions: usize,
+    /// Absence ledger entries left out.
+    pub ledger: usize,
 }
 
 #[derive(Deserialize)]
 struct RawRiskSnapshot {
     version: u32,
     entities: Vec<Entry>,
+    #[serde(default)]
+    absence: Vec<Entry>,
 }
 
 impl RiskStateSnapshot {
@@ -67,6 +91,7 @@ impl RiskStateSnapshot {
         let mut snapshot = RiskStateSnapshot {
             version: raw.version,
             entities: Vec::new(),
+            absence: Vec::new(),
         };
         let mut skips = RiskSnapshotSkips::default();
         if !(1..=SNAPSHOT_VERSION).contains(&raw.version) {
@@ -83,6 +108,25 @@ impl RiskStateSnapshot {
                         "Skipping an unreadable risk snapshot entity"
                     );
                     skips.entities += 1;
+                }
+            }
+        }
+        snapshot.absence.reserve(raw.absence.len());
+        for (index, Entry(value)) in raw.absence.into_iter().enumerate() {
+            let parsed = value
+                .ok_or_else(|| format!("nested deeper than {MAX_ENTRY_DEPTH} levels"))
+                .and_then(|value| {
+                    serde_json::from_value::<LedgerSnapshot>(value).map_err(|e| e.to_string())
+                });
+            match parsed {
+                Ok(entry) => snapshot.absence.push(entry),
+                Err(error) => {
+                    tracing::warn!(
+                        index,
+                        error = %error,
+                        "Skipping an unreadable risk ledger entry"
+                    );
+                    skips.ledger += 1;
                 }
             }
         }

@@ -432,6 +432,7 @@ detection:
         event_ref_buffers: Default::default(),
         tenants: Vec::new(),
         rulesets: Default::default(),
+        maintenance: Vec::new(),
     };
     assert!(engine.import_state(snapshot));
     assert_eq!(engine.state_count(), 0);
@@ -1098,5 +1099,279 @@ fn snapshot_with_null_numeric_entry_restores_other_groups() {
     assert_eq!(
         sum(&process(&mut engine, upload("bob", 40), 1002)),
         Some(100.0)
+    );
+}
+
+// =========================================================================
+// Version 4
+// =========================================================================
+
+const ABSENCE_V4_YAML: &str = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Missing
+id: missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+rsigma.absence_retract: 1h
+"#;
+
+fn extracted_engine(yaml: &str, config: CorrelationConfig) -> rsigma_eval::CorrelationEngine {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = rsigma_eval::CorrelationEngine::with_logsource_extractor(
+        config,
+        rsigma_eval::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+fn tick(engine: &mut rsigma_eval::CorrelationEngine, product: &str, ts: i64) {
+    let value = json!({"product": product, "Action": "z", "User": "alice"});
+    let event = JsonEvent::borrow(&value);
+    engine.process_event_at(&event, ts);
+}
+
+#[test]
+fn source_clocks_round_trip_and_untracked_sources_are_dropped() {
+    let mut engine = extracted_engine(ABSENCE_V4_YAML, CorrelationConfig::default());
+    tick(&mut engine, "beta", 50);
+    let snapshot = engine.export_state();
+    assert_eq!(snapshot.version, 4);
+    let clocks = engine.source_clocks(None);
+    assert_eq!(clocks.len(), 1);
+
+    let mut restored = extracted_engine(ABSENCE_V4_YAML, CorrelationConfig::default());
+    assert!(restored.import_state(snapshot));
+    assert_eq!(restored.source_clocks(None), clocks);
+
+    let without_lag = ABSENCE_V4_YAML.replace("rsigma.absence_max_lag: 10m\n", "");
+    let mut untracked = extracted_engine(&without_lag, CorrelationConfig::default());
+    let snapshot = engine.export_state();
+    assert!(untracked.import_state(snapshot));
+    assert!(untracked.source_clocks(None).is_empty());
+}
+
+#[test]
+fn fired_records_and_held_obligations_round_trip() {
+    let mut engine = extracted_engine(ABSENCE_V4_YAML, CorrelationConfig::default());
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1_000);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 1_601);
+    let a = json!({"Action": "a", "User": "bob"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+
+    let snapshot = engine.export_state();
+    assert_eq!(snapshot.version, 4);
+    let mut restored = extracted_engine(ABSENCE_V4_YAML, CorrelationConfig::default());
+    assert!(restored.import_state(snapshot));
+
+    let groups = restored.introspect().groups;
+    let alice = groups
+        .iter()
+        .find(|g| g.group_key_display.contains("alice"))
+        .and_then(|g| g.window.fired_records())
+        .expect("alice keeps her fired record");
+    assert_eq!(alice.len(), 1);
+    let bob = groups
+        .iter()
+        .find(|g| g.group_key_display.contains("bob"))
+        .expect("bob is restored");
+    match &bob.window {
+        rsigma_eval::WindowState::Absence { obligations, .. } => {
+            assert_eq!(obligations.len(), 1);
+            assert_eq!(obligations[0].held_from, Some(1_601));
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+}
+
+#[test]
+fn api_maintenance_windows_survive_and_static_ones_do_not() {
+    let mut engine = corr_engine(ABSENCE_V4_YAML);
+    let mut api = rsigma_eval::MaintenanceWindow {
+        id: "api".into(),
+        tenant: None,
+        rules: vec!["Missing".into()],
+        group: Vec::new(),
+        starts_at: Some(0),
+        ends_at: Some(10),
+        schedule: None,
+        comment: None,
+        created_by: None,
+        origin: rsigma_eval::MaintenanceOrigin::Api,
+    };
+    engine.add_maintenance_window(api.clone()).unwrap();
+    api.id = "static".into();
+    api.origin = rsigma_eval::MaintenanceOrigin::Static;
+    engine.add_maintenance_window(api).unwrap();
+
+    let snapshot = engine.export_state();
+    let mut restored = corr_engine(ABSENCE_V4_YAML);
+    assert!(restored.import_state(snapshot));
+    let ids: Vec<_> = restored
+        .maintenance_windows()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(ids, vec!["api".to_string()]);
+}
+
+#[test]
+fn held_events_survive_and_release_in_order_after_import() {
+    let config = CorrelationConfig {
+        reorder_window: 100,
+        ..CorrelationConfig::default()
+    };
+    // Only 10, 40, 70 in order form one session; applied as they arrive, 70
+    // opens a session of its own.
+    let yaml = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Three in a session
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    window: session
+    gap: 30s
+    timespan: 3600s
+    condition:
+        gte: 3
+"#;
+    let mut engine = corr_engine_with_config(yaml, config.clone());
+    for ts in [10, 70, 40] {
+        let value = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&value), ts);
+    }
+    assert_eq!(engine.reorder_held(), 3);
+
+    let snapshot = engine.export_state();
+    assert_eq!(snapshot.version, 4);
+    let exported = serde_json::to_value(&snapshot).unwrap();
+    let mut restored = corr_engine_with_config(yaml, config);
+    assert!(restored.import_state(snapshot));
+    assert_eq!(restored.reorder_held(), 3);
+    assert_eq!(
+        serde_json::to_value(restored.export_state()).unwrap(),
+        exported,
+        "held events keep their arrival sequence"
+    );
+    let results = restored.advance_clock(None, 200);
+    assert_eq!(results.correlations().count(), 1);
+    assert_eq!(restored.reorder_held(), 0);
+}
+
+#[test]
+fn a_snapshot_without_new_state_stays_three_or_two() {
+    let mut plain = corr_engine(EVENT_COUNT_YAML);
+    let value = json!({"EventType": "login", "User": "admin"});
+    process(&mut plain, value, 1_000);
+    assert_eq!(plain.export_state().version, 2);
+
+    let mut absence = corr_engine(ABSENCE_V4_YAML);
+    let value = json!({"Action": "a", "User": "alice"});
+    process(&mut absence, value, 1_000);
+    assert_eq!(absence.export_state().version, 3);
+}
+
+const CHAINED_ABSENCE_YAML: &str = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: C
+id: c
+logsource:
+    product: gamma
+detection:
+    selection:
+        Action: c
+    condition: selection
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: b and not c
+rsigma.absence_retract: 1h
+---
+title: Parent
+id: parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_retract: 1h
+"#;
+
+#[test]
+fn a_cancelled_by_child_record_survives_a_reload() {
+    let mut engine = extracted_engine(CHAINED_ABSENCE_YAML, CorrelationConfig::default());
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 111);
+
+    let snapshot = engine.export_state();
+    let mut restored = extracted_engine(CHAINED_ABSENCE_YAML, CorrelationConfig::default());
+    assert!(restored.import_state(snapshot));
+
+    let c = json!({"Action": "c", "User": "alice"});
+    restored.process_event_at(&JsonEvent::borrow(&c), 70);
+    let results = restored.advance_clock(None, 161);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Parent"),
+        "the restored obligation fires after the reload"
     );
 }

@@ -39,7 +39,7 @@ The command is gated behind the opt-in `mcp` Cargo feature: build from source wi
 | `--daemon-url <URL>` | none | Base URL of a running rsigma daemon (`http://127.0.0.1:9090`). Registers the Operate-cycle read tools against that API. Unix-socket URLs are unsupported; use TCP loopback. Config key: `mcp.daemon_url`. {{ added "0.22.0" }} |
 | `--daemon-ca <PATH>` | none | Extra root CA (PEM) for a self-signed daemon TLS listener. Config key: `mcp.daemon_ca`. {{ added "0.22.0" }} |
 | `--daemon-token <TOKEN>` | none | Bearer token sent to the daemon as `Authorization: Bearer <token>`. Also read from `RSIGMA_MCP_DAEMON_TOKEN`. Flag/env only: secrets are never read from config files. {{ added "0.22.0" }} |
-| `--allow-operate-writes` | off | Register `create_silence` and `post_disposition`. Requires `--daemon-url`. Config key: `mcp.allow_operate_writes`. {{ added "0.22.0" }} |
+| `--allow-operate-writes` | off | Register `create_silence` and `post_disposition`. Requires `--daemon-url`. Config key: `mcp.allow_operate_writes`. {{ added "0.22.0" }} Also registers `create_maintenance_window`. {{ added "unreleased" }} |
 | `--http <ADDR>` | stdio | Serve over the Streamable HTTP transport on this address (e.g. `127.0.0.1:9100`) instead of stdio. The MCP endpoint is mounted at `/mcp`. Config key: `mcp.http_addr`. |
 | `--auth-token <TOKEN>` | none | Require this static bearer token on every HTTP request (`Authorization: Bearer <token>`); requests without it get `401`. Also read from `RSIGMA_MCP_AUTH_TOKEN`. Flag/env only: secrets are never read from config files. |
 | `--allow-unauthenticated` | off | Serve `--http` on a non-loopback address without `--auth-token`. Without it, such a bind refuses to start, because anyone who can reach the port could call every tool. Loopback binds never need it. Flag only. {{ added "0.27.0" }} |
@@ -82,7 +82,9 @@ The global flags (`--log-format`, `--quiet`, …) are accepted but stdout stays 
 | `list_risk_entities` | List open risk entities. {{ added "0.22.0" }} |
 | `get_rule_quality` | Fetch the per-rule quality view. {{ added "0.22.0" }} |
 | `list_silences` | List operator silences. {{ added "0.22.0" }} |
+| `list_maintenance_windows` | List correlation maintenance windows, static and API. {{ added "unreleased" }} |
 | `create_silence` | Create a TTL-bounded silence (`--allow-operate-writes`). {{ added "0.22.0" }} |
+| `create_maintenance_window` | Create a [maintenance window](../../reference/http-api-state.md#post-apiv1maintenance) that suppresses correlation alerts for named rules or group values; `ends_at` is required (`--allow-operate-writes`). {{ added "unreleased" }} |
 | `post_disposition` | Record an analyst verdict (`--allow-operate-writes`). {{ added "0.22.0" }} |
 
 Plus four read-only resources: `rsigma://lint/catalogue`, `rsigma://ads/schema`, `rsigma://reference/modifiers`, and `rsigma://reference/mitre-tactics`. See the [MCP server guide](../../guide/mcp-server.md#operate-cycle) for the three-tier registration model.

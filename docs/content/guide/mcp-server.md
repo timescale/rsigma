@@ -51,7 +51,7 @@ Either way the client launches `rsigma mcp serve` as a subprocess and talks to i
 
 ## Tool reference
 
-Sixteen Engineer-cycle tools always register. When `--daemon-url` (or `mcp.daemon_url`) points at a running daemon, six Operate-cycle read tools join `tools/list`; `--allow-operate-writes` adds the two mutating tools. Content-bearing Engineer tools accept **either** inline content (`yaml`, `condition`, `events`, `query`), a file `path`, or, for the rule-loading tools, a named `ruleset` from the server's configuration, never more than one. Path arguments resolve against `--rules-dir` when relative (and `tune_rules` and `test_exemplars` path inputs stay confined to that root when it is set). {{ added "0.28.0" }} A `ruleset` input resolves through the server's `rsigma.yaml`; every source, overlay file or directory, and pipeline file must stay inside `--rules-dir` when one is set, and builtin pipeline names are allowed. Outputs are JSON with an `ok` flag plus tool-specific fields. Content errors (a rule that fails to parse, a backend that cannot represent a rule, or a daemon that returns non-2xx) come back inside a successful response as `{ "ok": false, ... }` so the agent can read and act on them; only malformed requests return MCP errors.
+Sixteen Engineer-cycle tools always register. When `--daemon-url` (or `mcp.daemon_url`) points at a running daemon, seven Operate-cycle read tools join `tools/list`; `--allow-operate-writes` adds the three mutating tools. Content-bearing Engineer tools accept **either** inline content (`yaml`, `condition`, `events`, `query`), a file `path`, or, for the rule-loading tools, a named `ruleset` from the server's configuration, never more than one. Path arguments resolve against `--rules-dir` when relative (and `tune_rules` and `test_exemplars` path inputs stay confined to that root when it is set). {{ added "0.28.0" }} A `ruleset` input resolves through the server's `rsigma.yaml`; every source, overlay file or directory, and pipeline file must stay inside `--rules-dir` when one is set, and builtin pipeline names are allowed. Outputs are JSON with an `ok` flag plus tool-specific fields. Content errors (a rule that fails to parse, a backend that cannot represent a rule, or a daemon that returns non-2xx) come back inside a successful response as `{ "ok": false, ... }` so the agent can read and act on them; only malformed requests return MCP errors.
 
 | Tool | Input | Output |
 |------|-------|--------|
@@ -77,20 +77,22 @@ Sixteen Engineer-cycle tools always register. When `--daemon-url` (or `mcp.daemo
 | `list_risk_entities` | (none) | Open risk entities from `GET /api/v1/risk`. Empty responses include a note so a disabled accumulator is not mistaken for a clean estate. {{ added "0.22.0" }} |
 | `get_rule_quality` | optional `rule_id` | Per-rule quality view from `GET /api/v1/dispositions`. {{ added "0.22.0" }} |
 | `list_silences` | (none) | Operator silences from `GET /api/v1/silences`, with `origin` and `state`. {{ added "0.22.0" }} |
+| `list_maintenance_windows` | (none) | Correlation maintenance windows from `GET /api/v1/maintenance`, each with its `origin` (`static` or `api`), rules, group-key fields, time bounds, and schedule. {{ added "unreleased" }} |
 | `create_silence` | `matchers`, exactly one of `ends_at` or `duration`, optional `id`/`starts_at`/`comment`/`created_by`/`tenant` | Write-gated. Creates a TTL-bounded silence; a retried client `id` returns the existing entry. {{ added "0.22.0" }} |
+| `create_maintenance_window` | `ends_at`, at least one of `rules` or `group`, optional `id`/`starts_at`/`schedule` (`cron`, `duration`, `timezone`)/`comment`/`created_by`/`tenant` | Write-gated. Creates an API maintenance window through `POST /api/v1/maintenance` and returns its `id`. A duplicate `id` comes back as `{ "ok": false }` with the daemon's `409`. {{ added "unreleased" }} |
 | `post_disposition` | `verdict` plus `fingerprint` or `incident_id`, optional `rule_id`/`scope`/`timestamp`/`analyst`/`note`/`tenant` | Write-gated. Returns the ingest summary; a redelivered identity is `duplicate`, not an error. {{ added "0.22.0" }} |
 
 ## Operate cycle
 
 {{ added "0.22.0" }}
 
-The operate tools are thin wrappers over the daemon control-plane API. They register only when the MCP server is pointed at a daemon, and the two mutating tools take a second explicit gate. An agent discovers what it is allowed to do from `tools/list`.
+The operate tools are thin wrappers over the daemon control-plane API. They register only when the MCP server is pointed at a daemon, and the three mutating tools take a second explicit gate. An agent discovers what it is allowed to do from `tools/list`.
 
 ```bash
 # Read-only triage against a loopback daemon
 rsigma mcp serve --rules-dir /path/to/rules --daemon-url http://127.0.0.1:9090
 
-# Same, plus silences and dispositions
+# Same, plus silences, maintenance windows, and dispositions
 rsigma mcp serve --rules-dir /path/to/rules \
   --daemon-url http://127.0.0.1:9090 \
   --allow-operate-writes
@@ -101,17 +103,17 @@ Three registration tiers:
 | Configuration | Tools in `tools/list` |
 |---------------|----------------------|
 | No daemon URL | The 16 Engineer-cycle tools. |
-| `--daemon-url` set | Those 16 plus the six read tools. |
-| `--daemon-url` and `--allow-operate-writes` | Those 22 plus `create_silence` and `post_disposition`. |
+| `--daemon-url` set | Those 16 plus the seven read tools. |
+| `--daemon-url` and `--allow-operate-writes` | Those 23 plus `create_silence`, `create_maintenance_window`, and `post_disposition`. |
 
-`--allow-operate-writes` mirrors `--allow-sigma-cli`: default off, flag beats config (`mcp.allow_operate_writes`). A daemon running API authentication needs `--daemon-token` (or `RSIGMA_MCP_DAEMON_TOKEN`); the token is flag/env-only. The six read tools need only `incidents:read`, `incident-bundles:read`, `risk:read`, `dispositions:read`, and `silences:read`, so give a read-only bridge a custom role with exactly those rather than the built-in `reader` (`*:read`), which also reads metrics, status, rules, the audit log, the tap, and the detection stream. The write tools add `silences:write` and `dispositions:write` (and `capture:write` when capture is enabled). {{ added "0.29.0" }} 401/403 come back as `{ "ok": false }` with a hint naming the flag, the required permission, and the minimal read set.
+`--allow-operate-writes` mirrors `--allow-sigma-cli`: default off, flag beats config (`mcp.allow_operate_writes`). A daemon running API authentication needs `--daemon-token` (or `RSIGMA_MCP_DAEMON_TOKEN`); the token is flag/env-only. The read tools need only `incidents:read`, `incident-bundles:read`, `risk:read`, `dispositions:read`, and `silences:read`, plus `maintenance:read`, so give a read-only bridge a custom role with exactly those rather than the built-in `reader` (`*:read`), which also reads metrics, status, rules, the audit log, the tap, and the detection stream. The read tools gained `maintenance:read` with the maintenance window tools. {{ added "unreleased" }} The write tools add `silences:write` and `dispositions:write` (and `capture:write` when capture is enabled). {{ added "0.29.0" }} `create_maintenance_window` adds `maintenance:write`, which can mute correlation rules for the window's span; leave it out of a role that does not need it. {{ added "unreleased" }} 401/403 come back as `{ "ok": false }` with a hint naming the flag, the required permission, and the minimal read set.
 
 ```yaml
 daemon:
   api:
     auth:
       roles:
-        mcp-bridge: ["incidents:read", "incident-bundles:read", "risk:read", "dispositions:read", "silences:read"]
+        mcp-bridge: ["incidents:read", "incident-bundles:read", "risk:read", "dispositions:read", "silences:read", "maintenance:read"]
       tokens:
         - name: mcp
           role: mcp-bridge
@@ -124,9 +126,11 @@ daemon:
 
 `create_silence` refuses an unbounded window: supply `ends_at` (RFC 3339) or `duration` (humantime, converted at call time). The daemon also applies its silence limits, so a window past `max_silence_duration` or a silence without a scoped `=` matcher comes back as `{ "ok": false }` with the daemon's hint. {{ added "0.27.0" }} An optional client `id` is checked against `GET /api/v1/silences` first so a retried create is a no-op. `post_disposition` requires `fingerprint` or `incident_id` so the disposition store's redelivery key engages; without an identity a retry would double-count.
 
-Against a daemon with tenancy enabled, both write tools take an optional `tenant`. {{ added "0.28.0" }} An `all_tenants` daemon token must send it, or the daemon returns `400`. A tenant-bound token may omit it or send its own tenant; naming another tenant comes back as `{ "ok": false }` with the daemon's `403`.
+`create_maintenance_window` refuses a window with neither `rules` nor `group`; with both, the window covers only those groups of those rules. `starts_at` defaults to the call time, and a `schedule` repeats the window on a five- or six-field `cron` expression for `duration` each time, in `timezone` (UTC by default). Unlike `create_silence`, a retried client `id` is not checked first, so the daemon answers a second create with `409`. The daemon caps `ends_at` at `max_maintenance_duration` and the number of API windows at `max_maintenance_windows`, and returns its hint as `{ "ok": false }` past either. There is no delete tool; remove an API window with `DELETE /api/v1/maintenance/{id}`. See [HTTP API: maintenance windows](../reference/http-api-state.md#maintenance-windows). {{ added "unreleased" }}
 
-A bridge acts with the reach of its daemon token, and incident content includes event fields that the monitored sources control, so treat it as untrusted input to the agent. Run one bridge per tenant with a tenant-bound token. A bridge that holds an `all_tenants` token should stay read-only (a token with only the read permissions above and no `--allow-operate-writes`), so text injected through one tenant's events cannot lead the agent to silence alerts or post verdicts for another tenant. See [Multi-tenancy](multi-tenancy.md#api-scoping).
+Against a daemon with tenancy enabled, the write tools take an optional `tenant`. {{ added "0.28.0" }} `create_maintenance_window` takes it too and binds the window to that tenant. {{ added "unreleased" }} An `all_tenants` daemon token must send it, or the daemon returns `400`. A tenant-bound token may omit it or send its own tenant; naming another tenant comes back as `{ "ok": false }` with the daemon's `403`.
+
+A bridge acts with the reach of its daemon token, and incident content includes event fields that the monitored sources control, so treat it as untrusted input to the agent. Run one bridge per tenant with a tenant-bound token. A bridge that holds an `all_tenants` token should stay read-only (a token with only the read permissions above and no `--allow-operate-writes`), so text injected through one tenant's events cannot lead the agent to silence alerts, open maintenance windows, or post verdicts for another tenant. See [Multi-tenancy](multi-tenancy.md#api-scoping).
 
 A typical triage loop calls `list_incidents` (optionally with `min_level` or `limit`), then `get_incident` or `get_incident_bundle`, then `list_risk_entities` and `get_rule_quality`, then `create_silence` with a TTL and `post_disposition`, and finally `tune_rules` if the verdict is a false positive.
 

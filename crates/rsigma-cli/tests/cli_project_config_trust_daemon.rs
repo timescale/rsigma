@@ -230,7 +230,7 @@ const SUBJECT_OVERRIDE: &str =
     "group:\n  by: [rule]\n  nats_subject: rsigma.incidents.redirected\n";
 
 #[test]
-fn project_config_cannot_select_alert_pipeline_or_risk_files() {
+fn project_config_cannot_select_alert_pipeline_risk_or_maintenance_files() {
     let dir = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("rule.yml"), RULE).unwrap();
@@ -241,14 +241,23 @@ fn project_config_cannot_select_alert_pipeline_or_risk_files() {
     )
     .unwrap();
     std::fs::write(
+        dir.path().join("maintenance.yml"),
+        "max_maintenance_windows: 1\n",
+    )
+    .unwrap();
+    std::fs::write(
         dir.path().join(".rsigmarc"),
-        "daemon:\n  alert_pipeline: alert-pipeline.yml\n  risk: risk.yml\n",
+        "daemon:\n  alert_pipeline: alert-pipeline.yml\n  risk: risk.yml\n  correlation:\n    maintenance: maintenance.yml\n",
     )
     .unwrap();
 
     let daemon = detect_once(dir.path(), xdg.path(), &[]);
     let stderr = daemon.stderr_lines().join("\n");
-    for key in ["daemon.alert_pipeline", "daemon.risk"] {
+    for key in [
+        "daemon.alert_pipeline",
+        "daemon.risk",
+        "daemon.correlation.maintenance",
+    ] {
         assert!(
             stderr.contains(&format!("warning: ignoring '{key}' from project config")),
             "{stderr}"

@@ -804,6 +804,42 @@ fn render_correlation_path(path: &str, result: &EvaluationResult) -> String {
         }
         return String::new();
     }
+    if path == "absence.status" {
+        return body
+            .absence
+            .as_ref()
+            .and_then(|absence| absence.status)
+            .map(|status| {
+                match status {
+                    rsigma_eval::AbsenceStatus::Retracted => "retracted",
+                    rsigma_eval::AbsenceStatus::Stalled => "stalled",
+                    rsigma_eval::AbsenceStatus::Resumed => "resumed",
+                }
+                .to_string()
+            })
+            .unwrap_or_else(|| "fired".to_string());
+    }
+    if path == "absence.missing" {
+        return body
+            .absence
+            .as_ref()
+            .map(|absence| absence.missing.join(","))
+            .unwrap_or_default();
+    }
+    if path == "absence.window_start" {
+        return body
+            .absence
+            .as_ref()
+            .map(|absence| absence.window_start.to_string())
+            .unwrap_or_default();
+    }
+    if path == "absence.deadline" {
+        return body
+            .absence
+            .as_ref()
+            .map(|absence| absence.deadline.to_string())
+            .unwrap_or_default();
+    }
     String::new()
 }
 
@@ -972,7 +1008,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use rsigma_eval::result::{DetectionBody, FieldMatch, ResultBody, RuleHeader};
+    use rsigma_eval::result::{
+        AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, FieldMatch, ResultBody,
+        RuleHeader,
+    };
+    use rsigma_parser::CorrelationType;
 
     fn detection(title: &str, field: &str, value: serde_json::Value) -> EvaluationResult {
         EvaluationResult {
@@ -1266,5 +1306,80 @@ mod tests {
             validate_url_tenant_position("${RSIGMA_TEST_TENANT_URL_HOST}/${detection.tenant}")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn absence_template_variables_render() {
+        let result = EvaluationResult {
+            header: RuleHeader {
+                rule_title: "Login without MFA".to_string(),
+                rule_id: Some("corr-1".to_string()),
+                tenant_id: None,
+                level: Some(Level::High),
+                tags: vec![],
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: CorrelationType::TemporalOrdered,
+                group_key: vec![("User".to_string(), "alice".to_string())],
+                aggregated_value: 0.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(AbsenceDetail {
+                    missing: vec!["mfa".to_string()],
+                    window_start: 100,
+                    deadline: 160,
+                    status: Some(AbsenceStatus::Retracted),
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        };
+        assert_eq!(
+            render_correlation_path("absence.status", &result),
+            "retracted"
+        );
+        assert_eq!(render_correlation_path("absence.missing", &result), "mfa");
+        assert_eq!(
+            render_correlation_path("absence.window_start", &result),
+            "100"
+        );
+        assert_eq!(render_correlation_path("absence.deadline", &result), "160");
+
+        let mut fired = result.clone();
+        if let ResultBody::Correlation(body) = &mut fired.body
+            && let Some(absence) = body.absence.as_mut()
+        {
+            absence.status = None;
+        }
+        assert_eq!(render_correlation_path("absence.status", &fired), "fired");
+
+        for (status, name) in [
+            (AbsenceStatus::Stalled, "stalled"),
+            (AbsenceStatus::Resumed, "resumed"),
+        ] {
+            let mut notice = result.clone();
+            if let ResultBody::Correlation(body) = &mut notice.body
+                && let Some(absence) = body.absence.as_mut()
+            {
+                absence.status = Some(status);
+            }
+            assert_eq!(render_correlation_path("absence.status", &notice), name);
+        }
+
+        for path in ["status", "missing", "window_start", "deadline"] {
+            let text = format!("${{correlation.absence.{path}}}");
+            assert!(
+                validate_template_namespace(&text, EnricherKind::Detection, "e", "url").is_err(),
+                "{text} is refused on a detection enricher"
+            );
+            assert!(
+                validate_template_namespace(&text, EnricherKind::Correlation, "e", "url").is_ok()
+            );
+        }
     }
 }

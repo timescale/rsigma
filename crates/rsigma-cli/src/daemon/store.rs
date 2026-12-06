@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS rsigma_risk_state (
     snapshot TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rsigma_input_stall (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    stalls TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rsigma_audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -528,6 +533,48 @@ impl SqliteStateStore {
             }
             tx.commit().map_err(|e| format!("commit state save: {e}"))?;
             Ok(bytes)
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Persist the input stall records as JSON.
+    pub async fn save_input_stalls(&self, stalls: &str) -> Result<(), String> {
+        let conn = self.conn.clone();
+        let stalls = stalls.to_string();
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        tokio::task::spawn_blocking(move || {
+            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            c.execute(
+                "INSERT INTO rsigma_input_stall (id, stalls, updated_at)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET stalls = ?1, updated_at = ?2",
+                rusqlite::params![stalls, updated_at],
+            )
+            .map_err(|e| format!("save input stalls: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Load the persisted input stall records.
+    pub async fn load_input_stalls(&self) -> Result<Option<String>, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let mut stmt = c
+                .prepare("SELECT stalls FROM rsigma_input_stall WHERE id = 1")
+                .map_err(|e| format!("prepare input stalls: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("query: {e}"))?;
+            let Some(row) = rows.next().map_err(|e| format!("next: {e}"))? else {
+                return Ok(None);
+            };
+            let json: String = row.get(0).map_err(|e| format!("get stalls: {e}"))?;
+            Ok(Some(json))
         })
         .await
         .map_err(|e| format!("spawn_blocking: {e}"))?
@@ -1099,6 +1146,7 @@ mod tests {
             event_ref_buffers: HashMap::new(),
             tenants: Vec::new(),
             rulesets: BTreeMap::new(),
+            maintenance: Vec::new(),
         }
     }
 

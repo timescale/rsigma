@@ -301,6 +301,40 @@ pub trait MetricsHook: Send + Sync {
     /// `count` negated hits arrived after their obligation fired, or late
     /// deadman heartbeats arrived.
     fn on_correlation_absence_late_negatives(&self, _count: u64) {}
+    /// `count` overdue absence obligations were held for their sources to
+    /// catch up.
+    fn on_correlation_absence_held(&self, _count: u64) {}
+    /// `count` absence alerts were retracted by a late negated hit.
+    fn on_correlation_absence_retracted(&self, _count: u64) {}
+    /// `count` absence obligations were restored after a parent's chained child
+    /// retracted.
+    fn on_correlation_absence_restored(&self, _count: u64) {}
+    /// `count` maintenance outcomes. `kind` is `obligation_dropped`,
+    /// `deadman_extended`, or `correlation_suppressed`.
+    fn on_correlation_maintenance(&self, _kind: &'static str, _count: u64) {}
+    /// Report the loaded maintenance window count for `origin` (`static` or
+    /// `api`).
+    fn set_correlation_maintenance_windows(&self, _origin: &'static str, _count: u64) {}
+    /// Report the largest `tenant clock - source clock` for `source`, labeled
+    /// `product/category/service`.
+    fn set_correlation_absence_source_lag(&self, _source: &str, _seconds: f64) {}
+    /// Drop the source lag for a `source` no longer tracked.
+    fn remove_correlation_absence_source_lag(&self, _source: &str) {}
+    /// Report the number of correlation events held for reordering.
+    fn set_correlation_reorder_held(&self, _count: u64) {}
+    /// `count` events were behind the reorder watermark and applied at once.
+    fn on_correlation_reorder_late(&self, _count: u64) {}
+    /// `count` held events were released early at the reorder cap.
+    fn on_correlation_reorder_forced(&self, _count: u64) {}
+    /// `count` watched tenants stalled.
+    fn on_input_stall(&self, _count: u64) {}
+    /// Report the number of currently stalled watched tenants.
+    fn set_input_stalled_tenants(&self, _count: u64) {}
+    /// `count` alerts were resolved by a retraction or resume. `target` is
+    /// `dedup` or `incident`.
+    fn on_alert_retraction_resolution(&self, _target: &'static str, _count: u64) {}
+    /// `count` risk contributions were subtracted by a retraction.
+    fn on_risk_retraction(&self, _count: u64) {}
     /// `tenant` produced a detection or correlation match. Tenants outside the
     /// operator allowlist arrive as `other`.
     fn on_tenant_match(&self, _tenant: &str) {}

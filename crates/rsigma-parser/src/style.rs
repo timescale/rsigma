@@ -588,6 +588,8 @@ pub(crate) const RSIGMA_ORDER: &[&str] = &[
     "rsigma.max_correlation_events",
     "rsigma.max_group_entries",
     "rsigma.absence_grace",
+    "rsigma.absence_max_lag",
+    "rsigma.absence_retract",
     "rsigma.include_event",
     "rsigma.risk_score",
     "rsigma.exemplars",
@@ -864,6 +866,25 @@ mod order_tests {
     fn rsigma_order() {
         let keys = shuffled(RSIGMA_ORDER);
         assert_eq!(sort_by_table(&keys, RSIGMA_ORDER), RSIGMA_ORDER);
+    }
+
+    #[test]
+    fn absence_attributes_sort_together() {
+        let keys = [
+            "rsigma.ads.exempt",
+            "rsigma.absence_retract",
+            "rsigma.absence_max_lag",
+            "rsigma.absence_grace",
+        ];
+        assert_eq!(
+            sort_by_table(&keys, RSIGMA_ORDER),
+            [
+                "rsigma.absence_grace",
+                "rsigma.absence_max_lag",
+                "rsigma.absence_retract",
+                "rsigma.ads.exempt",
+            ]
+        );
     }
 
     #[test]

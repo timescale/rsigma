@@ -798,3 +798,46 @@ fn config_template_and_schema_include_max_absence_entries() {
     let schema = String::from_utf8(output).unwrap();
     assert!(schema.contains("max_absence_entries"), "{schema}");
 }
+
+#[cfg(feature = "daemon")]
+#[test]
+fn late_event_keys_validate_and_report_the_file_as_their_source() {
+    let cfg = temp_file(
+        ".yaml",
+        "daemon:\n  stall_after: 2m\n  correlation:\n    absence_max_lag: 5m\n    absence_retract: 1h\n    reorder_window: 30s\n    max_reorder_events: 500\n    maintenance: /etc/rsigma/maintenance.yml\n  tenancy:\n    quotas:\n      maintenance: 4\n",
+    );
+    let path = cfg.path().to_str().unwrap();
+    rsigma()
+        .args(["config", "validate", "-c", path])
+        .assert()
+        .success();
+    let output = rsigma()
+        .args([
+            "config", "show", "-c", path, "--for", "daemon", "--format", "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let correlation = &v["config"]["daemon"]["correlation"];
+    assert_eq!(correlation["absence_max_lag"], "5m");
+    assert_eq!(correlation["absence_retract"], "1h");
+    assert_eq!(correlation["reorder_window"], "30s");
+    assert_eq!(correlation["max_reorder_events"], 500);
+    assert_eq!(correlation["maintenance"], "/etc/rsigma/maintenance.yml");
+    assert_eq!(v["config"]["daemon"]["stall_after"], "2m");
+    assert_eq!(v["config"]["daemon"]["tenancy"]["quotas"]["maintenance"], 4);
+    for key in [
+        "daemon.stall_after",
+        "daemon.correlation.absence_max_lag",
+        "daemon.correlation.absence_retract",
+        "daemon.correlation.reorder_window",
+        "daemon.correlation.max_reorder_events",
+        "daemon.correlation.maintenance",
+        "daemon.tenancy.quotas.maintenance",
+    ] {
+        assert_eq!(v["sources"][key], "file", "{key}");
+    }
+}

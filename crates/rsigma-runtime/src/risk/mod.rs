@@ -35,8 +35,8 @@ pub use object::RiskObject;
 pub(crate) use object::scalar_to_string;
 pub use score::DEFAULT_SCORE_ATTRIBUTE;
 pub use snapshot::{
-    BucketSnapshot, EntitySnapshot, RiskSnapshotSkips, RiskStateSnapshot, SNAPSHOT_VERSION,
-    SliceSnapshot,
+    BucketSnapshot, EntitySnapshot, LedgerSnapshot, RiskSnapshotSkips, RiskStateSnapshot,
+    SNAPSHOT_VERSION, SliceSnapshot,
 };
 
 use std::collections::HashMap;
@@ -71,6 +71,9 @@ pub struct RiskEvent {
     pub risk_object: RiskObject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<rsigma_eval::TenantId>,
+    /// Whether this event subtracts risk because an alert was retracted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retracted: bool,
 }
 
 /// Output of [`RiskLayer::process`]: the annotated pass-through results and the
@@ -207,6 +210,75 @@ impl RiskLayer {
                 continue;
             }
 
+            let absence_status = result
+                .as_correlation()
+                .and_then(|body| body.absence.as_ref())
+                .and_then(|absence| absence.status);
+            if let Some(status) = absence_status {
+                let retraction_event = |score: i64, object: RiskObject| {
+                    serde_json::to_value(RiskEvent {
+                        risk_event: true,
+                        timestamp: now,
+                        rule: result
+                            .header
+                            .rule_id
+                            .clone()
+                            .unwrap_or_else(|| result.header.rule_title.clone()),
+                        rule_title: result.header.rule_title.clone(),
+                        level: result.header.level.map(|l| l.as_str().to_string()),
+                        risk_score: score.saturating_neg(),
+                        risk_object: object,
+                        tenant_id: result.header.tenant_id.clone(),
+                        retracted: true,
+                    })
+                    .unwrap_or(Value::Null)
+                };
+                if matches!(
+                    status,
+                    rsigma_eval::AbsenceStatus::Retracted | rsigma_eval::AbsenceStatus::Resumed
+                ) && let Some(key) = crate::alert_pipeline::AbsenceKey::of(&result)
+                    && let Some(cfg) = self.incident.as_ref()
+                {
+                    let (entries, incidents) = state.subtract_absence(cfg, &key);
+                    for entry in &entries {
+                        metrics.on_risk_retraction(1);
+                        if self.emit_risk_events {
+                            out.risk_events.push(retraction_event(
+                                entry.contribution.score,
+                                RiskObject {
+                                    object_type: entry.entity_type.clone(),
+                                    value: entry.entity_value.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    for (incident, links) in incidents {
+                        metrics.on_risk_incident_emitted(incident.trigger);
+                        out.incidents.push(incident);
+                        out.finding_links.push(links);
+                    }
+                } else if status == rsigma_eval::AbsenceStatus::Retracted
+                    && self.incident.is_none()
+                    && self.emit_risk_events
+                {
+                    // Without the accumulator there is no ledger, so the
+                    // retracted alert's score and objects are resolved again
+                    // from the retraction, which carries its rule, level,
+                    // tags, and group key.
+                    let score = self.score.resolve(&result);
+                    for object in object::extract(&result, &self.objects) {
+                        metrics.on_risk_retraction(1);
+                        out.risk_events.push(retraction_event(score, object));
+                    }
+                }
+                if self.strip_event {
+                    crate::record_identity_digest(&mut result);
+                    strip_event_payloads(&mut result);
+                }
+                out.kept.push(result);
+                continue;
+            }
+
             let score = self.score.resolve(&result);
             let unenriched = |o: &ObjectSelector| {
                 !result.enrichment_status.is_empty()
@@ -307,6 +379,7 @@ impl RiskLayer {
             None
         };
 
+        let ledger_key = crate::alert_pipeline::AbsenceKey::of(result);
         for object in objects {
             let contribution = Contribution {
                 ts: now,
@@ -322,9 +395,20 @@ impl RiskLayer {
                 result.header.tenant_id.as_ref(),
                 &object.object_type,
                 &object.value,
-                contribution,
+                contribution.clone(),
                 now,
             );
+            if let Some(key) = &ledger_key {
+                state.record_absence(
+                    key.clone(),
+                    accumulator::LedgerEntry {
+                        tenant: result.header.tenant_id.clone(),
+                        entity_type: object.object_type.clone(),
+                        entity_value: object.value.clone(),
+                        contribution: contribution.clone(),
+                    },
+                );
+            }
             if outcome.quota_evicted {
                 metrics.on_tenant_quota_eviction("risk_entities");
             }
@@ -457,6 +541,7 @@ fn risk_event(result: &EvaluationResult, score: i64, object: &RiskObject, now: i
         risk_score: score,
         risk_object: object.clone(),
         tenant_id: result.header.tenant_id.clone(),
+        retracted: false,
     }
 }
 
@@ -464,8 +549,11 @@ fn risk_event(result: &EvaluationResult, score: i64, object: &RiskObject, now: i
 mod tests {
     use super::*;
     use crate::NoopMetrics;
-    use rsigma_eval::{DetectionBody, FieldMatch, ResultBody, RuleHeader};
-    use rsigma_parser::Level;
+    use rsigma_eval::{
+        AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, FieldMatch, ResultBody,
+        RuleHeader,
+    };
+    use rsigma_parser::{CorrelationType, Level};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -824,5 +912,348 @@ mod tests {
         let correlation = result.as_correlation().unwrap();
         assert!(correlation.events.is_none());
         assert!(correlation.event_sources.is_none());
+    }
+
+    fn absence(status: Option<AbsenceStatus>) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: "Login without MFA".to_string(),
+                rule_id: Some("login-without-mfa".to_string()),
+                tenant_id: None,
+                level: Some(Level::High),
+                tags: vec!["attack.initial_access".to_string()],
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: CorrelationType::TemporalOrdered,
+                group_key: vec![("User".to_string(), "alice".to_string())],
+                aggregated_value: 1.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(AbsenceDetail {
+                    missing: vec!["mfa".to_string()],
+                    window_start: 100,
+                    deadline: 160,
+                    status,
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
+    #[test]
+    fn status_results_never_add_risk() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(out.kept.len(), 1);
+        assert!(out.risk_events.is_empty());
+        assert!(st.is_empty());
+        assert!(out.kept[0].header.enrichments.is_none());
+    }
+
+    #[test]
+    fn a_retraction_subtracts_the_risk_a_fired_absence_alert_added() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nemit_risk_events: true\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        let fired = p.process(vec![absence(None), absence(None)], &mut st, 0, &NoopMetrics);
+        assert_eq!(fired.incidents.len(), 1, "two contributions cross 100");
+
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(out.kept.len(), 1);
+        assert_eq!(out.risk_events.len(), 2);
+        let event: RiskEvent = serde_json::from_value(out.risk_events[0].clone()).unwrap();
+        assert!(event.retracted);
+        assert_eq!(event.risk_score, -60);
+        assert_eq!(event.risk_object.value, "alice");
+        assert_eq!(out.incidents.len(), 1);
+        assert_eq!(out.incidents[0].trigger, "retracted");
+        assert_eq!(out.incidents[0].score, 0);
+        for event in &out.risk_events {
+            assert_eq!(
+                *event,
+                serde_json::json!({
+                    "risk_event": true,
+                    "timestamp": 10,
+                    "rule": "login-without-mfa",
+                    "rule_title": "Login without MFA",
+                    "level": "high",
+                    "risk_score": -60,
+                    "risk_object": {"type": "user", "value": "alice"},
+                    "retracted": true
+                })
+            );
+        }
+        let mut incident = serde_json::to_value(&out.incidents[0]).unwrap();
+        let id = incident["risk_incident_id"].take();
+        assert!(
+            id.as_str()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        );
+        assert_eq!(
+            incident,
+            serde_json::json!({
+                "risk_incident_id": null,
+                "entity_type": "user",
+                "entity_value": "alice",
+                "trigger": "retracted",
+                "score": 0,
+                "score_threshold": 100,
+                "tactic_count": 0,
+                "tactics": [],
+                "sources": [],
+                "source_count": 0,
+                "window_start": 0,
+                "window_end": 0,
+                "result_count": 0,
+                "refs": []
+            })
+        );
+    }
+
+    #[test]
+    fn the_absence_ledger_survives_a_snapshot_round_trip() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        p.process(vec![absence(None), absence(None)], &mut st, 0, &NoopMetrics);
+        let snap = p.snapshot(&st);
+        assert_eq!(snap.absence.len(), 2);
+        let json = serde_json::to_string(&snap).unwrap();
+        let (parsed, skips) = RiskStateSnapshot::from_json(&json).unwrap();
+        assert_eq!(skips, RiskSnapshotSkips::default());
+        assert_eq!(parsed.absence.len(), 2);
+        let mut restored = RiskState::default();
+        assert!(p.restore(&mut restored, parsed, 1, false));
+
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut restored,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(out.incidents.len(), 1);
+        assert_eq!(out.incidents[0].trigger, "retracted");
+        assert_eq!(out.incidents[0].score, 0);
+    }
+
+    fn absence_for(
+        rule: &str,
+        tag: &str,
+        window_start: i64,
+        status: Option<AbsenceStatus>,
+    ) -> EvaluationResult {
+        let mut result = absence(status);
+        result.header.rule_id = Some(rule.to_string());
+        result.header.tags = vec![tag.to_string()];
+        if let ResultBody::Correlation(body) = &mut result.body
+            && let Some(detail) = body.absence.as_mut()
+        {
+            detail.window_start = window_start;
+            detail.deadline = window_start + 60;
+        }
+        result
+    }
+
+    #[test]
+    fn a_retraction_drops_only_the_tactics_and_sources_it_carried() {
+        let p = layer(
+            "score:\n  default_score: 10\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  tactic_count_threshold: 2\n",
+        );
+        let mut st = RiskState::default();
+        let mut fired = p.process(
+            vec![
+                absence_for("r1", "attack.initial_access", 100, None),
+                absence_for("r1", "attack.initial_access", 200, None),
+            ],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        fired.incidents.extend(
+            p.process(
+                vec![absence_for("r2", "attack.execution", 100, None)],
+                &mut st,
+                1,
+                &NoopMetrics,
+            )
+            .incidents,
+        );
+        assert_eq!(fired.incidents.len(), 1);
+        assert_eq!(fired.incidents[0].tactic_count, 2);
+
+        let out = p.process(
+            vec![absence_for(
+                "r1",
+                "attack.initial_access",
+                100,
+                Some(AbsenceStatus::Retracted),
+            )],
+            &mut st,
+            2,
+            &NoopMetrics,
+        );
+        assert!(out.incidents.is_empty(), "both tactics are still present");
+
+        let out = p.process(
+            vec![absence_for(
+                "r2",
+                "attack.execution",
+                100,
+                Some(AbsenceStatus::Retracted),
+            )],
+            &mut st,
+            3,
+            &NoopMetrics,
+        );
+        assert_eq!(out.incidents.len(), 1);
+        let incident = &out.incidents[0];
+        assert_eq!(incident.trigger, "retracted");
+        assert_eq!(incident.score, 10);
+        assert_eq!(incident.tactic_count, 1);
+        assert_eq!(incident.sources, vec!["r1".to_string()]);
+        assert_eq!(st.total_entries(), 1);
+    }
+
+    #[test]
+    fn a_retraction_subtracts_a_contribution_whose_sample_was_trimmed() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n  caps:\n    max_results_per_incident: 1\n",
+        );
+        let mut st = RiskState::default();
+        p.process(
+            vec![absence_for("r1", "attack.initial_access", 100, None)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        let fired = p.process(
+            vec![absence_for("r2", "attack.initial_access", 100, None)],
+            &mut st,
+            1,
+            &NoopMetrics,
+        );
+        assert_eq!(fired.incidents.len(), 1);
+        assert_eq!(st.total_entries(), 1, "the first sample was trimmed");
+
+        let out = p.process(
+            vec![absence_for(
+                "r1",
+                "attack.initial_access",
+                100,
+                Some(AbsenceStatus::Retracted),
+            )],
+            &mut st,
+            2,
+            &NoopMetrics,
+        );
+        assert_eq!(out.incidents.len(), 1);
+        assert_eq!(out.incidents[0].trigger, "retracted");
+        assert_eq!(out.incidents[0].score, 60);
+    }
+
+    #[test]
+    fn an_entity_crosses_again_after_a_retracted_incident() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        p.process(vec![absence(None), absence(None)], &mut st, 0, &NoopMetrics);
+        p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut st,
+            1,
+            &NoopMetrics,
+        );
+        let again = p.process(
+            vec![
+                absence_for("r1", "attack.initial_access", 300, None),
+                absence_for("r1", "attack.initial_access", 400, None),
+            ],
+            &mut st,
+            2,
+            &NoopMetrics,
+        );
+        assert_eq!(again.incidents.len(), 1);
+        assert_eq!(again.incidents[0].trigger, "score");
+    }
+
+    #[test]
+    fn the_absence_ledger_prunes_with_the_window() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  window: 1m\n  score_threshold: 1000\n",
+        );
+        let mut st = RiskState::default();
+        p.process(vec![absence(None)], &mut st, 0, &NoopMetrics);
+        p.tick(&mut st, 30, &NoopMetrics);
+        assert_eq!(p.snapshot(&st).absence.len(), 1);
+        p.tick(&mut st, 61, &NoopMetrics);
+        assert!(st.is_empty());
+        assert!(p.snapshot(&st).absence.is_empty());
+    }
+
+    #[test]
+    fn risk_events_alone_still_subtract_a_retraction() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nemit_risk_events: true\n",
+        );
+        let mut st = RiskState::default();
+        let fired = p.process(vec![absence(None)], &mut st, 0, &NoopMetrics);
+        assert_eq!(fired.risk_events.len(), 1);
+
+        let out = p.process(
+            vec![absence(Some(AbsenceStatus::Retracted))],
+            &mut st,
+            1,
+            &NoopMetrics,
+        );
+        assert_eq!(out.risk_events.len(), 1);
+        let event: RiskEvent = serde_json::from_value(out.risk_events[0].clone()).unwrap();
+        assert!(event.retracted);
+        assert_eq!(event.risk_score, -60);
+        assert_eq!(event.risk_object.value, "alice");
+
+        let resumed = p.process(
+            vec![absence(Some(AbsenceStatus::Resumed))],
+            &mut st,
+            2,
+            &NoopMetrics,
+        );
+        assert!(resumed.risk_events.is_empty(), "a stall never added risk");
+    }
+
+    #[test]
+    fn an_unreadable_ledger_entry_is_skipped() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: user\n    selector: correlation.group_key.User\nincident:\n  score_threshold: 100\n",
+        );
+        let mut st = RiskState::default();
+        p.process(vec![absence(None), absence(None)], &mut st, 0, &NoopMetrics);
+        let mut json = serde_json::to_value(p.snapshot(&st)).unwrap();
+        json["absence"][0]["contribution"] = Value::from("broken");
+        let (parsed, skips) = RiskStateSnapshot::from_json(&json.to_string()).unwrap();
+        assert_eq!(skips.ledger, 1);
+        assert_eq!(parsed.absence.len(), 1);
+        assert_eq!(parsed.entities.len(), 1);
     }
 }

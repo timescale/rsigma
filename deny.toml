@@ -11,6 +11,8 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained replacement; remove when one exists or chrono is maintained again" },
     # humantime is listed only because it wraps chrono.
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained because it wraps chrono; remove with RUSTSEC-2026-0543" },
+    # chrono-tz is unmaintained with chrono and is the IANA time zone source for croner schedules.
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained with chrono and croner needs a chrono time zone; remove with RUSTSEC-2026-0543" },
     # curve25519-dalek 4.1.3, through async-nats and nkeys 0.4.5 (the newest
     # release). It compiles the affected AVX-512 backend only on nightly, and
     # nkeys only signs with the fixed base point. Keep in step with

@@ -24,6 +24,8 @@ All bodies are JSON unless otherwise noted. All responses include a `Content-Typ
 | `/api/v1/risk` | GET | `risk:read` | Open entities tracked by the risk accumulator, with their window score, tactic count, source count, and window bounds. |
 | `/api/v1/silences` | GET, POST | `silences:read`, `silences:write` | List silences, or create one (returns its id). |
 | `/api/v1/silences/{id}` | DELETE | `silences:write` | Remove a silence by id. |
+| `/api/v1/maintenance` | GET, POST | `maintenance:read`, `maintenance:write` | List maintenance windows from the maintenance file and the API, or create an API window (returns `201` with its id). Creation needs at least one correlation rule loaded (`409` otherwise) and is audited; see [Security: Daemon API authentication](security.md#daemon-api-authentication) for the size, duration, and count limits. {{ added "unreleased" }} |
+| `/api/v1/maintenance/{id}` | DELETE | `maintenance:write` | Remove an API maintenance window by id in the caller's tenant scope; windows from the maintenance file cannot be removed. Audited. {{ added "unreleased" }} |
 | `/api/v1/dispositions` | GET, POST | `dispositions:read`, `dispositions:write` | Ingest analyst dispositions, or read the per-rule false-positive ratio. Disabled by default; enable with `daemon.dispositions.enabled: true` or `--enable-dispositions`. When capture is enabled, POST also requires `capture:write`. There is no read endpoint for the capture ring or spool. |
 | `/api/v1/rules` | GET | `rules:read` | Rule counts and rules-directory path, or per-ruleset counts in ruleset mode. {{ added "0.28.0" }} |
 | `/api/v1/reload` | POST | `reload:execute` | Trigger an immediate rules + pipelines reload. |
@@ -54,7 +56,7 @@ The Permission column applies only when authentication is enabled; without it ev
 Endpoint details are split across three pages:
 
 - This page: probes, authentication, reload, event ingest, dynamic sources, and OTLP ingest.
-- [HTTP API: Detection State](http-api-state.md): status and counters, correlations, incidents and incident bundles, risk, silences, the audit trail, dispositions, and rules.
+- [HTTP API: Detection State](http-api-state.md): status and counters, correlations, incidents and incident bundles, risk, silences, maintenance windows, the audit trail, dispositions, and rules.
 - [HTTP API: Live Observability](http-api-observability.md): field and schema observability, the live event tap, and the live detection tail.
 
 ## Host and Origin checks
@@ -94,7 +96,7 @@ Failure semantics: a missing or unrecognized token gets `401 Unauthorized` (with
 
 With `daemon.tenancy.enabled`, every route has a tenancy class and the token's binding decides what it can see. {{ added "0.28.0" }} `GET /healthz` and `GET /readyz` are open. Ingest routes require a token bound to exactly one tenant; an `all_tenants` token gets `403` because it has no tenant to bind. Operator-only routes (`GET /metrics`, `GET /api/v1/status`, `POST /api/v1/reload`, the field and schema observers, dynamic sources, watchlists, STIX sources) span tenants, so a tenant token gets `403`.
 
-Tenant-scoped reads are filtered to the token's tenant: rules, correlations and correlation state, incidents and their bundles, risk entities, silences, dispositions, audit rows, the tap, and the detection stream. `?tenant=` may only narrow. A tenant token naming another tenant is `403`; an `all_tenants` token sees every tenant or one with `?tenant=`. A resource id owned by another tenant is `404`, never `403`, so ids do not leak existence. With tenancy disabled, `?tenant=` is `400`.
+Tenant-scoped reads are filtered to the token's tenant: rules, correlations and correlation state, incidents and their bundles, risk entities, silences, maintenance windows (a tenant also sees the windows that apply to every tenant), dispositions, audit rows, the tap, and the detection stream. `?tenant=` may only narrow. A tenant token naming another tenant is `403`; an `all_tenants` token sees every tenant or one with `?tenant=`. A resource id owned by another tenant is `404`, never `403`, so ids do not leak existence. With tenancy disabled, `?tenant=` is `400`.
 
 Writes bind to the token's tenant. A tenant token's silence or disposition gets its tenant; a body `tenant` naming another tenant is `403`. An `all_tenants` token must send `tenant` on a write, or it is `400`. See [Multi-tenancy](../guide/multi-tenancy.md).
 

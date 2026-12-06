@@ -6809,6 +6809,35 @@ correlation:
 }
 
 #[test]
+fn finalize_fires_obligations_that_a_finalized_child_opens() {
+    let yaml = r#"---
+title: Missing
+name: missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+---
+title: Missing without C
+correlation:
+    type: temporal
+    rules: [missing, c]
+    group-by: [User]
+    timespan: 5m
+    condition: missing and not c
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let fired = engine.finalize();
+    let titles: Vec<&str> = fired.iter().map(|r| r.header.rule_title.as_str()).collect();
+    assert_eq!(titles, ["Missing without C"]);
+    assert_eq!(engine.absence_pending(), 0);
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
 fn absence_index_stays_consistent() {
     let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
     engine.assert_absence_index_consistent();
@@ -7782,4 +7811,1766 @@ correlation:
     assert_eq!(total("NaN", 1001), None);
     assert_eq!(total("inf", 1002), None);
     assert_eq!(total("50", 1003), Some(110.0));
+}
+
+// =========================================================================
+// Rule source keys
+// =========================================================================
+
+#[test]
+fn a_source_key_is_derived_from_the_post_pipeline_logsource() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Linux whoami
+id: whoami
+logsource:
+    product: linux
+    category: process_creation
+detection:
+    selection:
+        CommandLine: whoami
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let pipeline = crate::pipeline::parse_pipeline(
+        r#"
+name: to windows
+priority: 20
+transformations:
+  - type: change_logsource
+    product: windows
+"#,
+    )
+    .unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_pipeline(pipeline);
+    engine.add_collection(&collection).unwrap();
+
+    let compiled = &engine.engine().rules()[0];
+    assert_eq!(
+        engine.rule_ids[0].3,
+        SourceKey::of(&compiled.logsource),
+        "the side table must carry the post-pipeline logsource"
+    );
+    assert_ne!(
+        engine.rule_ids[0].3,
+        SourceKey::of(&collection.rules[0].logsource)
+    );
+}
+
+#[test]
+fn both_identity_paths_carry_the_same_source_key() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Linux whoami
+id: whoami
+logsource:
+    product: linux
+    category: process_creation
+detection:
+    selection:
+        CommandLine: whoami
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+
+    let event = json!({"CommandLine": "whoami", "@timestamp": "2025-01-01T00:00:00Z"});
+    let event = JsonEvent::borrow(&event);
+    let (results, identities) = split_identified(engine.engine().evaluate_identified(&event).0);
+    let found = engine.find_rule_identity(&results[0]);
+
+    let expected = SourceKey::of(&engine.engine().rules()[0].logsource);
+    assert_eq!(identities[0].source, Some(expected));
+    assert_eq!(found.source, Some(expected));
+}
+
+// =========================================================================
+// Per-source clocks
+// =========================================================================
+
+fn source_clock_rules() -> &'static str {
+    r#"
+title: A
+id: a
+logsource:
+    product: alpha
+    category: test
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+    category: test
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: C
+id: c
+logsource:
+    product: gamma
+    category: test
+detection:
+    selection:
+        Action: c
+    condition: selection
+---
+title: D
+id: d
+logsource:
+    product: delta
+    category: test
+detection:
+    selection:
+        Action: d
+    condition: selection
+"#
+}
+
+fn source_clock_engine(max_lag: &str) -> CorrelationEngine {
+    let correlation = format!(
+        r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: {max_lag}
+"#
+    );
+    let yaml = format!("{}{correlation}", source_clock_rules());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+#[test]
+fn source_clocks_advance_only_for_tracked_sources() {
+    let mut engine = source_clock_engine("10m");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    assert!(
+        engine.source_clocks(None).is_empty(),
+        "a detection hit from an untracked source must not create a clock"
+    );
+
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 120);
+    let clocks = engine.source_clocks(None);
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0].0.to_string(), "beta/test/");
+    assert_eq!(clocks[0].1, 120);
+}
+
+#[test]
+fn source_clocks_are_per_tenant() {
+    let mut engine = source_clock_engine("10m");
+    let tenant = TenantId::new("acme").unwrap();
+    let b = json!({"Action": "b", "User": "alice"});
+    engine
+        .process_event_at_for_tenant(&JsonEvent::borrow(&b), 100, Some(&tenant))
+        .len();
+    engine.process_event_at(&JsonEvent::borrow(&b), 200);
+
+    assert_eq!(engine.source_clocks(Some(&tenant))[0].1, 100);
+    assert_eq!(engine.source_clocks(None)[0].1, 200);
+}
+
+#[test]
+fn a_wall_clock_fallback_does_not_advance_source_clocks() {
+    let mut engine = source_clock_engine("10m");
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event(&JsonEvent::borrow(&b));
+    assert!(engine.source_clocks(None).is_empty());
+}
+
+#[test]
+fn source_clocks_are_clamped_to_the_wall_clock() {
+    let mut engine = source_clock_engine("10m");
+    let b = json!({"Action": "b", "User": "alice"});
+    let ahead = chrono::Utc::now().timestamp() + 100;
+    engine.process_event_at(&JsonEvent::borrow(&b), ahead);
+    let clock = engine.source_clocks(None)[0].1;
+    assert!(clock <= chrono::Utc::now().timestamp());
+}
+
+#[test]
+fn a_chained_negated_ref_yields_no_source_set() {
+    let yaml = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [a]
+    timespan: 60s
+    condition:
+        gte: 1
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_max_lag: 10m
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    let parent = engine
+        .correlations
+        .iter()
+        .find(|c| c.title == "Parent")
+        .unwrap();
+    assert!(parent.absence.as_ref().unwrap().negated_sources.is_none());
+    assert!(engine.tracked_sources.is_empty());
+}
+
+#[test]
+fn registered_schema_copies_replace_the_inner_engine_sources() {
+    let mut engine = source_clock_engine("10m");
+    let copy = |product: &str| {
+        let display = LogSourceKey {
+            product: product.into(),
+            category: "test".into(),
+            service: String::new(),
+        };
+        let key = SourceKey::of(&rsigma_parser::LogSource {
+            product: Some(product.into()),
+            category: Some("test".into()),
+            ..rsigma_parser::LogSource::default()
+        });
+        (Some("b".to_string()), None, key, display)
+    };
+    let before = &engine.introspect().correlations[0].negated_sources;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].product, "beta");
+
+    // The routed copies are the only rules that produce hits, so the inner
+    // engine's own copy of `b` no longer counts.
+    engine.register_rule_sources(vec![copy("gamma"), copy("delta"), copy("gamma")]);
+    let sources = &engine.introspect().correlations[0].negated_sources;
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().any(|s| s.product == "gamma"));
+    assert!(sources.iter().any(|s| s.product == "delta"));
+}
+
+#[test]
+fn zero_max_lag_tracks_no_source_clocks() {
+    let mut engine = source_clock_engine("0s");
+    for action in ["a", "b"] {
+        let event = json!({"Action": action, "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&event), 100);
+    }
+    assert!(engine.source_clocks(None).is_empty());
+    assert!(engine.tracked_sources.is_empty());
+}
+
+#[test]
+fn an_invalid_absence_max_lag_fails_to_compile() {
+    let yaml = format!(
+        r#"{}
+---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: nonsense
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    assert!(engine.add_collection(&collection).is_err());
+}
+
+#[test]
+fn an_event_matching_no_rule_advances_a_compatible_source_clock() {
+    let correlation = r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+    let yaml = format!("{}{correlation}", source_clock_rules());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let compatible = json!({"product": "beta", "Action": "z"});
+    engine.process_event_at(&JsonEvent::borrow(&compatible), 100);
+    assert_eq!(engine.source_clocks(None)[0].1, 100);
+
+    let incompatible = json!({"product": "gamma", "Action": "z"});
+    engine.process_event_at(&JsonEvent::borrow(&incompatible), 200);
+    assert_eq!(
+        engine.source_clocks(None)[0].1,
+        100,
+        "an incompatible extracted logsource must not advance the source"
+    );
+}
+
+#[test]
+fn without_an_extractor_only_matches_advance_source_clocks() {
+    let mut engine = source_clock_engine("10m");
+    let unmatched = json!({"product": "beta", "Action": "z"});
+    engine.process_event_at(&JsonEvent::borrow(&unmatched), 100);
+    assert!(engine.source_clocks(None).is_empty());
+}
+
+// =========================================================================
+// Two-gate firing
+// =========================================================================
+
+fn gated_engine(correlation: &str) -> CorrelationEngine {
+    let yaml = format!("{}{correlation}", source_clock_rules());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+fn gated_correlation(max_lag: &str) -> String {
+    format!(
+        r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: {max_lag}
+"#
+    )
+}
+
+fn tick(engine: &mut CorrelationEngine, product: &str, ts: i64) -> Vec<EvaluationResult> {
+    let event = json!({"product": product, "Action": "z", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&event), ts)
+}
+
+#[test]
+fn a_lagging_negated_source_holds_until_it_passes_the_deadline() {
+    let mut engine = gated_engine(&gated_correlation("10m"));
+    tick(&mut engine, "beta", 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let results = tick(&mut engine, "alpha", 200);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Missing"),
+        "a lagging source must hold past the deadline"
+    );
+
+    let results = tick(&mut engine, "beta", 300);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the source gate must fire once the source passes the deadline"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn the_tenant_gate_fires_a_held_deadline_when_its_source_never_catches_up() {
+    let mut engine = gated_engine(&gated_correlation("10m"));
+    tick(&mut engine, "beta", 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+
+    let results = tick(&mut engine, "alpha", 761);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the tenant gate must fire after the deadline plus max lag"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_deadman_held_by_a_lagging_heartbeat_source_fires_at_the_tenant_gate() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+rsigma.absence_max_lag: 10m
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    let results = tick(&mut engine, "alpha", 111);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Stopped"),
+        "the lagging heartbeat source must hold the deadman"
+    );
+    let results = tick(&mut engine, "alpha", 711);
+    assert!(results.iter().any(|r| r.header.rule_title == "Stopped"));
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_source_less_negated_set_falls_back_to_the_tenant_gate() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [b]
+    timespan: 60s
+    condition:
+        gte: 1
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_max_lag: 10m
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    let a = json!({"Action": "a", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Parent"));
+    let results = tick(&mut engine, "alpha", 761);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Parent"),
+        "an unavailable source gate must fall back to the tenant gate"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+// =========================================================================
+// Catch-up
+// =========================================================================
+
+fn backlog_engine(max_lag: &str) -> CorrelationEngine {
+    gated_engine(&gated_correlation(max_lag))
+}
+
+fn late_a(engine: &mut CorrelationEngine, ts: i64) -> Vec<EvaluationResult> {
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), ts)
+}
+
+#[test]
+fn a_backlog_obligation_does_not_fire_before_a_late_negated_hit_cancels_it() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1000);
+    let results = late_a(&mut engine, 100);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the late negated hit must cancel the held obligation"
+    );
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+    assert_eq!(engine.take_absence_counters().held, 1);
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_held_obligation_fires_when_its_source_passes_the_deadline() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1000);
+    late_a(&mut engine, 100);
+
+    let results = tick(&mut engine, "beta", 200);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Missing"),
+        "the source gate must fire the held obligation once the backlog passes"
+    );
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_late_positive_hit_fires_at_once_when_its_negated_source_is_current() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 500);
+    let results = late_a(&mut engine, 100);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert_eq!(engine.take_absence_counters().held, 1);
+}
+
+#[test]
+fn the_tenant_gate_fires_a_held_obligation_whose_source_never_catches_up() {
+    let mut engine = backlog_engine("10m");
+    tick(&mut engine, "beta", 50);
+    tick(&mut engine, "alpha", 1000);
+    late_a(&mut engine, 100);
+    let results = tick(&mut engine, "alpha", 1601);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_zero_max_lag_keeps_the_immediate_fire_of_an_overdue_hit() {
+    let mut engine = backlog_engine("0s");
+    tick(&mut engine, "alpha", 1000);
+    let results = late_a(&mut engine, 100);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert_eq!(engine.take_absence_counters().held, 0);
+}
+
+// =========================================================================
+// Retraction
+// =========================================================================
+
+fn retract_engine(attributes: &str) -> CorrelationEngine {
+    let correlation = format!("{}{attributes}", gated_correlation("0s"));
+    gated_engine(&correlation)
+}
+
+fn retraction_results(results: &[EvaluationResult]) -> Vec<&EvaluationResult> {
+    results
+        .iter()
+        .filter(|r| {
+            r.as_correlation()
+                .and_then(|c| c.absence.as_ref())
+                .and_then(|a| a.status)
+                == Some(AbsenceStatus::Retracted)
+        })
+        .collect()
+}
+
+#[test]
+fn a_late_negated_hit_retracts_a_fired_obligation() {
+    let mut engine = retract_engine("rsigma.absence_retract: 1h");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let fired = tick(&mut engine, "alpha", 161);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    let retracted = retraction_results(&results);
+    assert_eq!(retracted.len(), 1);
+    let absence = retracted[0]
+        .as_correlation()
+        .unwrap()
+        .absence
+        .as_ref()
+        .unwrap();
+    assert_eq!(absence.window_start, 40);
+    assert_eq!(absence.deadline, 160);
+    let counters = engine.take_absence_counters();
+    assert_eq!(counters.retracted, 1);
+    assert_eq!(counters.late_negatives, 1);
+}
+
+#[test]
+fn a_late_heartbeat_retracts_a_fired_deadman_and_re_arms_it() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    let fired = tick(&mut engine, "alpha", 111);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Stopped"));
+
+    let late = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&late), 100);
+    assert_eq!(retraction_results(&results).len(), 1);
+    let armed = deadman(&engine, "Stopped", "alice").expect("re-armed");
+    assert_eq!(armed.last_heartbeat, 100);
+    assert_eq!(armed.deadline, 160);
+    let counters = engine.take_absence_counters();
+    assert_eq!(counters.retracted, 1);
+    assert_eq!(
+        counters.late_negatives, 1,
+        "a retracting heartbeat counts as late"
+    );
+}
+
+#[test]
+fn a_fired_deadman_stays_retractable_after_a_restore() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let new_engine = || {
+        let mut engine = CorrelationEngine::with_logsource_extractor(
+            CorrelationConfig::default(),
+            crate::LogSourceExtractor::new(),
+        );
+        engine.add_collection(&collection).unwrap();
+        engine
+    };
+    let mut engine = new_engine();
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    let fired = tick(&mut engine, "alpha", 111);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Stopped"));
+    assert!(deadman(&engine, "Stopped", "alice").is_none());
+
+    let mut restored = new_engine();
+    let stats = restored
+        .import_state_detailed(engine.export_state())
+        .expect("snapshot restores");
+    assert_eq!(stats.discarded_future, 0);
+    let late = json!({"Action": "b", "User": "alice"});
+    let results = restored.process_event_at(&JsonEvent::borrow(&late), 100);
+    assert_eq!(retraction_results(&results).len(), 1);
+}
+
+#[test]
+fn one_late_negated_hit_retracts_every_fired_alert_it_covers() {
+    let mut engine = retract_engine("rsigma.absence_retract: 1h");
+    for a_ts in [100, 200] {
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), a_ts);
+        tick(&mut engine, "alpha", a_ts + 61);
+    }
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 150);
+    assert_eq!(retraction_results(&results).len(), 2);
+    assert_eq!(engine.take_absence_counters().retracted, 2);
+}
+
+#[test]
+fn a_suppressed_fire_is_not_recorded_for_retraction() {
+    let mut engine = retract_engine("rsigma.absence_retract: 1h\nrsigma.suppress: 1h");
+    for a_ts in [100, 200] {
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), a_ts);
+        tick(&mut engine, "alpha", a_ts + 61);
+    }
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 150);
+    assert_eq!(retraction_results(&results).len(), 1);
+}
+
+#[test]
+fn retractions_bypass_suppression_and_survive_reset() {
+    let mut engine =
+        retract_engine("rsigma.absence_retract: 1h\nrsigma.suppress: 1h\nrsigma.action: reset");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 161);
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert_eq!(retraction_results(&results).len(), 1);
+}
+
+#[test]
+fn a_fired_record_expires_after_its_horizon() {
+    let mut engine = retract_engine("rsigma.absence_retract: 1h");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 161);
+    tick(&mut engine, "alpha", 3761);
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert!(retraction_results(&results).is_empty());
+}
+
+#[test]
+fn the_horizon_holds_between_reclaim_scans() {
+    let mut engine = retract_engine("rsigma.absence_retract: 30s");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let fired = tick(&mut engine, "alpha", 161);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Missing"));
+    // 191 passes the 30s horizon of the deadline 160 but is within one reclaim
+    // step of the scan at 161, so only the lookup itself can refuse it.
+    tick(&mut engine, "alpha", 200);
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert!(retraction_results(&results).is_empty());
+}
+
+#[test]
+fn retraction_off_keeps_no_fired_records() {
+    let mut engine = retract_engine("");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 161);
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert!(retraction_results(&results).is_empty());
+}
+
+#[test]
+fn the_record_cap_keeps_only_the_newest_fired_alerts() {
+    let mut engine = retract_engine("rsigma.absence_retract: 1h\nrsigma.max_group_entries: \"1\"");
+    for a_ts in [100, 200] {
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), a_ts);
+        tick(&mut engine, "alpha", a_ts + 61);
+    }
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 150);
+    assert_eq!(retraction_results(&results).len(), 1);
+}
+
+#[test]
+fn a_deadman_group_holding_only_records_is_not_pending_and_is_dropped_on_expiry() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    tick(&mut engine, "alpha", 111);
+    assert_eq!(engine.absence_pending(), 0);
+    assert!(absence_state(&engine, "Stopped", "alice").is_some());
+    tick(&mut engine, "alpha", 3711);
+    assert!(absence_state(&engine, "Stopped", "alice").is_none());
+}
+
+// =========================================================================
+// Retraction propagation
+// =========================================================================
+
+fn parent_state<'a>(
+    engine: &'a CorrelationEngine,
+    title: &str,
+    user: &str,
+) -> Option<&'a WindowState> {
+    let corr_idx = engine.correlations.iter().position(|c| c.title == title)?;
+    let key = StateKey {
+        tenant: None,
+        corr_idx,
+        group_key: GroupKey(vec![Some(user.to_string())]),
+    };
+    engine.state.get(&key)
+}
+
+#[test]
+fn an_event_count_parent_stops_counting_a_retracted_child() {
+    for generate in [false, true] {
+        let yaml = format!(
+            r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_retract: 1h
+---
+title: Parent
+correlation:
+    type: event_count
+    rules: [child]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 1
+    generate: {generate}
+"#,
+            source_clock_rules()
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        let mut engine = CorrelationEngine::with_logsource_extractor(
+            CorrelationConfig::default(),
+            crate::LogSourceExtractor::new(),
+        );
+        engine.add_collection(&collection).unwrap();
+
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), 100);
+        let fired = tick(&mut engine, "alpha", 161);
+        assert!(fired.iter().any(|r| r.header.rule_title == "Parent"));
+        assert_eq!(
+            fired.iter().any(|r| r.header.rule_title == "Child"),
+            generate
+        );
+
+        let b = json!({"Action": "b", "User": "alice"});
+        let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+        assert_eq!(
+            retraction_results(&results).len(),
+            usize::from(generate),
+            "a correlation-only child's retraction is hidden like its alert"
+        );
+        assert_eq!(engine.take_absence_counters().retracted, 1);
+        match parent_state(&engine, "Parent", "alice") {
+            Some(WindowState::EventCount { timestamps }) => assert!(timestamps.is_empty()),
+            other => panic!("unexpected parent state: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_absence_parent_with_retraction_retracts_its_alert() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_retract: 1h
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [child, d]
+    group-by: [User]
+    timespan: 60s
+    condition: child and not d
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 161);
+    let fired = tick(&mut engine, "alpha", 221);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Parent"));
+
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    let parent_retractions: Vec<_> = retraction_results(&results)
+        .into_iter()
+        .filter(|r| r.header.rule_title == "Parent")
+        .collect();
+    assert_eq!(parent_retractions.len(), 1);
+}
+
+#[test]
+fn an_absence_parent_without_retraction_keeps_its_alert_but_drops_the_hit() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_retract: 1h
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [child, d]
+    group-by: [User]
+    timespan: 60s
+    condition: child and not d
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 161);
+    tick(&mut engine, "alpha", 221);
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Parent"
+        && retraction_results(std::slice::from_ref(r)).len() == 1));
+    match parent_state(&engine, "Parent", "alice") {
+        Some(WindowState::Absence { positive_hits, .. }) => {
+            assert!(!positive_hits.contains_key("child"));
+        }
+        other => panic!("unexpected parent state: {other:?}"),
+    }
+}
+
+#[test]
+fn a_restored_obligation_fires_once_its_child_retracts() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: b and not c
+rsigma.absence_retract: 1h
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 111);
+    assert!(obligations(&engine, "Parent", "alice").is_empty());
+    tick(&mut engine, "alpha", 161);
+
+    let c = json!({"Action": "c", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&c), 70);
+    assert!(
+        results.iter().any(|r| r.header.rule_title == "Parent"),
+        "the restored obligation is already due and fires at once"
+    );
+    assert_eq!(engine.take_absence_counters().restored, 1);
+}
+
+fn restore_engine(parent_rules: &str, extra: &str) -> CorrelationEngine {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: b and not c
+rsigma.absence_retract: 1h
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [{parent_rules}]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not child{extra}
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let yaml = yaml.replace("{parent_rules}", parent_rules);
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+#[test]
+fn a_restored_obligation_stays_cancelled_by_another_negated_hit() {
+    let mut engine = restore_engine("a, child, d", " and not d");
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 111);
+    assert!(obligations(&engine, "Parent", "alice").is_empty());
+    let d = json!({"Action": "d", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&d), 120);
+    tick(&mut engine, "alpha", 161);
+
+    let c = json!({"Action": "c", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&c), 70);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Parent"
+            && r.as_correlation()
+                .is_some_and(|c| c.absence.as_ref().is_some_and(|a| a.status.is_none()))),
+        "d at 120 still cancels the obligation the child no longer does"
+    );
+    assert_eq!(engine.take_absence_counters().restored, 0);
+}
+
+#[test]
+fn a_withdrawn_child_alert_no_longer_cancels_new_obligations() {
+    let mut engine = restore_engine("a, child", "");
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    tick(&mut engine, "alpha", 111);
+    let c = json!({"Action": "c", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&c), 70);
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 105);
+    assert_eq!(
+        obligations(&engine, "Parent", "alice").len(),
+        1,
+        "the retracted child alert at 110 must not pre-empt the obligation"
+    );
+}
+
+#[test]
+fn a_restored_obligation_respects_the_group_cap() {
+    let mut engine = restore_engine("a, child", "\nrsigma.max_group_entries: '1'");
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 111);
+    let later = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&later), 175);
+    assert_eq!(obligations(&engine, "Parent", "alice").len(), 1);
+
+    let c = json!({"Action": "c", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&c), 70);
+    let counters = engine.take_absence_counters();
+    assert_eq!(counters.restored, 0);
+    assert_eq!(counters.refused_group_cap, 1);
+    assert_eq!(obligations(&engine, "Parent", "alice").len(), 1);
+}
+
+#[test]
+fn a_late_child_alert_retracts_its_absence_parent() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [d]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 1
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let mut fired = tick(&mut engine, "alpha", 161);
+    fired.extend(tick(&mut engine, "alpha", 221));
+    assert!(fired.iter().any(|r| r.header.rule_title == "Parent"));
+
+    let d = json!({"Action": "d", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&d), 130);
+    let parent_retractions: Vec<_> = retraction_results(&results)
+        .into_iter()
+        .filter(|r| r.header.rule_title == "Parent")
+        .collect();
+    assert_eq!(parent_retractions.len(), 1);
+}
+
+#[test]
+fn a_restored_alert_feeds_its_own_parent_once() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: b and not c
+rsigma.absence_retract: 1h
+---
+title: Parent
+id: parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_retract: 1h
+---
+title: Top
+correlation:
+    type: event_count
+    rules: [parent]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 1
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        emit_every_hop(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 111);
+    tick(&mut engine, "alpha", 161);
+
+    let c = json!({"Action": "c", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&c), 70);
+    let count = |title: &str| {
+        results
+            .iter()
+            .filter(|r| r.header.rule_title == title)
+            .count()
+    };
+    assert_eq!(count("Parent"), 1);
+    assert_eq!(count("Top"), 1);
+    match parent_state(&engine, "Top", "alice") {
+        Some(WindowState::EventCount { timestamps }) => assert_eq!(timestamps.len(), 1),
+        other => panic!("unexpected top state: {other:?}"),
+    }
+}
+
+#[test]
+fn a_cancelled_record_expires_with_its_child_horizon() {
+    let yaml = format!(
+        r#"{}
+---
+title: Child
+id: child
+correlation:
+    type: temporal
+    rules: [b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: b and not c
+rsigma.absence_retract: 10s
+---
+title: Parent
+correlation:
+    type: temporal
+    rules: [a, child]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not child
+rsigma.absence_retract: 1h
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let b = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&b), 50);
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    tick(&mut engine, "alpha", 111);
+    tick(&mut engine, "alpha", 121);
+    let c = json!({"Action": "c", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&c), 70);
+    assert!(
+        !results.iter().any(|r| r.header.rule_title == "Parent"),
+        "an expired cancellation is not restored"
+    );
+}
+
+// =========================================================================
+// Maintenance windows
+// =========================================================================
+
+fn maintenance_window(
+    id: &str,
+    rules: &[&str],
+    starts_at: i64,
+    ends_at: i64,
+    origin: MaintenanceOrigin,
+) -> MaintenanceWindow {
+    MaintenanceWindow {
+        id: id.to_string(),
+        tenant: None,
+        rules: rules.iter().map(|rule| rule.to_string()).collect(),
+        group: Vec::new(),
+        starts_at: Some(starts_at),
+        ends_at: Some(ends_at),
+        schedule: None,
+        comment: None,
+        created_by: None,
+        origin,
+    }
+}
+
+#[test]
+fn a_maintenance_window_drops_an_overlapping_obligation() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+    assert_eq!(engine.take_absence_counters().maintenance_dropped, 1);
+}
+
+#[test]
+fn a_maintenance_window_re_arms_a_deadman_past_its_end() {
+    let yaml = format!(
+        r#"{}
+---
+title: Stopped
+correlation:
+    type: temporal
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition: not b
+"#,
+        source_clock_rules()
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Stopped"],
+            50,
+            200,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+
+    let heartbeat = json!({"Action": "b", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&heartbeat), 50);
+    let results = tick(&mut engine, "alpha", 111);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Stopped"));
+    let armed = deadman(&engine, "Stopped", "alice").expect("re-armed");
+    assert_eq!(armed.deadline, 260);
+    assert_eq!(engine.take_absence_counters().maintenance_extended, 1);
+
+    let results = tick(&mut engine, "alpha", 261);
+    assert!(results.iter().any(|r| r.header.rule_title == "Stopped"));
+}
+
+#[test]
+fn a_maintenance_window_suppresses_another_correlation_type_without_reset() {
+    let yaml = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Many
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 2
+rsigma.action: reset
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig::default(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Many"],
+            100,
+            115,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+
+    for ts in [100, 110] {
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), ts);
+    }
+    match parent_state(&engine, "Many", "alice") {
+        Some(WindowState::EventCount { timestamps }) => assert_eq!(timestamps.len(), 2),
+        other => panic!("unexpected state: {other:?}"),
+    }
+    assert_eq!(engine.take_correlation_counters().maintenance_suppressed, 1);
+
+    let a = json!({"Action": "a", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&a), 120);
+    assert!(results.iter().any(|r| r.header.rule_title == "Many"));
+}
+
+#[test]
+fn a_window_added_after_an_obligation_opened_still_applies() {
+    let mut engine = backlog_engine("0s");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Static,
+        ))
+        .unwrap();
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(!results.iter().any(|r| r.header.rule_title == "Missing"));
+}
+
+#[test]
+fn a_tenant_window_only_applies_to_that_tenant() {
+    let mut engine = backlog_engine("0s");
+    let tenant = TenantId::new("acme").unwrap();
+    let mut window = maintenance_window("w", &["Missing"], 50, 170, MaintenanceOrigin::Api);
+    window.tenant = Some(tenant.clone());
+    engine.add_maintenance_window(window).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&a), 100, Some(&tenant));
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    engine.advance_clock(Some(&tenant), 161);
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+    assert_eq!(engine.take_absence_counters().maintenance_dropped, 1);
+}
+
+#[test]
+fn windows_match_by_id_name_and_title() {
+    for (label, matcher) in [
+        ("Missing", "Missing"),
+        ("missing-id", "missing-id"),
+        ("missing-name", "missing-name"),
+    ] {
+        let yaml = format!(
+            r#"{}
+---
+title: Missing
+id: missing-id
+name: missing-name
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+"#,
+            source_clock_rules()
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        let mut engine = CorrelationEngine::with_logsource_extractor(
+            CorrelationConfig::default(),
+            crate::LogSourceExtractor::new(),
+        );
+        engine.add_collection(&collection).unwrap();
+        engine
+            .add_maintenance_window(maintenance_window(
+                "w",
+                &[matcher],
+                50,
+                170,
+                MaintenanceOrigin::Static,
+            ))
+            .unwrap();
+        let a = json!({"Action": "a", "User": "alice"});
+        engine.process_event_at(&JsonEvent::borrow(&a), 100);
+        let results = tick(&mut engine, "alpha", 161);
+        assert!(
+            !results.iter().any(|r| r.header.rule_title == label),
+            "window naming {matcher} must match"
+        );
+    }
+}
+
+#[test]
+fn replacing_static_windows_keeps_api_windows() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "api",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    engine.set_maintenance_windows(
+        MaintenanceOrigin::Static,
+        vec![maintenance_window(
+            "static",
+            &["Missing"],
+            0,
+            10,
+            MaintenanceOrigin::Static,
+        )],
+    );
+    let ids: Vec<_> = engine
+        .maintenance_windows()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    assert!(ids.contains(&"api".to_string()));
+    assert!(ids.contains(&"static".to_string()));
+
+    assert!(engine.remove_maintenance_window(None, "api"));
+    assert_eq!(engine.maintenance_windows().len(), 1);
+}
+
+#[test]
+fn removing_an_api_window_keeps_a_static_window_with_the_same_id() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    engine.set_maintenance_windows(
+        MaintenanceOrigin::Static,
+        vec![maintenance_window(
+            "w",
+            &["Missing"],
+            0,
+            10,
+            MaintenanceOrigin::Static,
+        )],
+    );
+
+    assert!(engine.remove_maintenance_window(None, "w"));
+    let left = engine.maintenance_windows();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].origin, MaintenanceOrigin::Static);
+    assert!(!engine.remove_maintenance_window(None, "w"));
+}
+
+#[test]
+fn window_ids_are_unique_per_tenant() {
+    let mut engine = backlog_engine("0s");
+    let acme = TenantId::new("acme").unwrap();
+    let mut tenanted = maintenance_window("w", &["Missing"], 0, 10, MaintenanceOrigin::Api);
+    tenanted.tenant = Some(acme.clone());
+    engine.add_maintenance_window(tenanted.clone()).unwrap();
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            0,
+            10,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    assert_eq!(
+        engine.add_maintenance_window(tenanted),
+        Err(MaintenanceError::DuplicateId("w".into()))
+    );
+
+    assert!(engine.remove_maintenance_window(Some(&acme), "w"));
+    let left: Vec<_> = engine
+        .maintenance_windows()
+        .into_iter()
+        .map(|w| w.tenant)
+        .collect();
+    assert_eq!(left, vec![None], "the untenanted window stays");
+}
+
+#[test]
+fn a_removed_window_no_longer_applies() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    engine.remove_maintenance_window(None, "w");
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let results = tick(&mut engine, "alpha", 161);
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+}
+
+#[test]
+fn adding_a_rule_that_renumbers_source_sets_reindexes_pending_groups() {
+    let yaml = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: First
+correlation:
+    type: temporal
+    rules: [a, e]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not e
+rsigma.absence_max_lag: 10m
+---
+title: Second
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+    let late = r#"
+title: E
+id: e
+logsource:
+    product: epsilon
+detection:
+    selection:
+        Action: e
+    condition: selection
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    for rule in &collection.rules {
+        engine.add_rule(rule).unwrap();
+    }
+    for corr in &collection.correlations {
+        engine.add_correlation(corr).unwrap();
+    }
+    hit(&mut engine, "a", "alice", 100);
+    engine.assert_absence_index_consistent();
+
+    let late = parse_sigma_yaml(late).unwrap();
+    engine.add_rule(&late.rules[0]).unwrap();
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_retraction_unchains_a_chain_up_to_the_depth_cap() {
+    let mut yaml = format!(
+        r#"{}
+---
+title: level 0
+id: corr-0
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_retract: 1d
+"#,
+        source_clock_rules()
+    );
+    let levels = MAX_CHAIN_DEPTH + 3;
+    for i in 1..levels {
+        let child = i - 1;
+        yaml.push_str(&format!(
+            r#"---
+title: level {i}
+id: corr-{i}
+correlation:
+    type: temporal
+    rules: [corr-{child}, b]
+    group-by: [User]
+    timespan: 60s
+    condition: corr-{child} and not b
+rsigma.absence_retract: 1d
+"#
+        ));
+    }
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        emit_every_hop(),
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let mut fired = Vec::new();
+    for ts in (161..4_000).step_by(30) {
+        fired.extend(tick(&mut engine, "alpha", ts));
+    }
+    let fired: Vec<&str> = fired
+        .iter()
+        .filter(|r| r.is_correlation())
+        .map(|r| r.header.rule_title.as_str())
+        .collect();
+    let titles = |range: std::ops::Range<usize>| -> Vec<String> {
+        range.map(|i| format!("level {i}")).collect()
+    };
+    assert_eq!(fired, titles(0..levels));
+
+    let b = json!({"Action": "b", "User": "alice"});
+    let results = engine.process_event_at(&JsonEvent::borrow(&b), 130);
+    let retracted: Vec<&str> = retraction_results(&results)
+        .iter()
+        .map(|r| r.header.rule_title.as_str())
+        .collect();
+    assert_eq!(
+        retracted,
+        titles(0..MAX_CHAIN_DEPTH + 1),
+        "the direct retraction and {MAX_CHAIN_DEPTH} parent hops"
+    );
 }

@@ -168,6 +168,31 @@ pub(crate) struct EvalArgs {
     #[arg(long = "max-absence-entries", default_value_t = crate::config::defaults::MAX_ABSENCE_ENTRIES, value_parser = clap::value_parser!(usize))]
     pub max_absence_entries: usize,
 
+    /// How long an absence deadline may be held while its negated source lags
+    /// (e.g. 10m). 0s never holds a deadline. Equivalent to
+    /// `rsigma.absence_max_lag`.
+    #[arg(long = "absence-max-lag", default_value = "0s")]
+    pub absence_max_lag: String,
+
+    /// How long after its deadline a fired absence alert can be retracted by a
+    /// late negated hit (e.g. 1h). Unset disables retraction. Equivalent to
+    /// `rsigma.absence_retract`.
+    #[arg(long = "absence-retract")]
+    pub absence_retract: Option<String>,
+
+    /// Event-time reorder window for correlation input (e.g. 30s). 0s applies
+    /// correlation input immediately.
+    #[arg(long = "reorder-window", default_value = "0s")]
+    pub reorder_window: String,
+
+    /// Maximum correlation events held for reordering, across all tenants.
+    #[arg(long = "max-reorder-events", default_value_t = 100_000, value_parser = clap::value_parser!(usize))]
+    pub max_reorder_events: usize,
+
+    /// Maintenance window file (`windows:` plus API limits).
+    #[arg(long = "maintenance")]
+    pub maintenance: Option<std::path::PathBuf>,
+
     /// Cap on retained entries within a single correlation group's window
     /// state (timestamps, value pairs, or per-rule hits). Bounds the
     /// within-window growth of chatty groups; oldest entries are dropped
@@ -591,6 +616,11 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_correlation_events,
         max_state_entries,
         max_absence_entries,
+        absence_max_lag,
+        absence_retract,
+        reorder_window,
+        max_reorder_events,
+        maintenance,
         max_group_entries,
         max_future_skew,
         timestamp_fields,
@@ -639,6 +669,10 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
     }
 
     let has_correlations = !collection.correlations.is_empty();
+    let maintenance = load_maintenance_windows(maintenance.as_deref());
+    if maintenance.is_some() && !has_correlations {
+        eprintln!("warning: --maintenance applies to correlation rules, and none are loaded");
+    }
 
     if dump_correlation_state && (schema_routing || !has_correlations) {
         eprintln!(
@@ -698,6 +732,10 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         &max_future_skew,
         timestamp_fields,
         "wallclock",
+        &absence_max_lag,
+        absence_retract.as_deref(),
+        &reorder_window,
+        max_reorder_events,
     );
 
     // Field observability context, built once before evaluation and
@@ -787,6 +825,9 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             schema_partition_rules,
         );
         engine_options.apply_to_router(&mut router);
+        if let Some(windows) = &maintenance {
+            router.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
+        }
         engine_options.report_runtime_placeholders(&router.rules_with_runtime_placeholders());
         let had_matches = cmd_eval_routed(
             event_source,
@@ -821,6 +862,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             syslog_strip_bom,
             observe_ref,
             dump_correlation_state,
+            maintenance,
         )
     } else {
         cmd_eval_detection_only(
@@ -875,6 +917,11 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_correlation_events,
         max_state_entries,
         max_absence_entries,
+        absence_max_lag,
+        absence_retract,
+        reorder_window,
+        max_reorder_events,
+        maintenance,
         max_group_entries,
         max_future_skew,
         timestamp_fields,
@@ -900,6 +947,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         event_logsource,
         dump_correlation_state,
     } = args;
+    let maintenance = load_maintenance_windows(maintenance.as_deref());
 
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
@@ -992,6 +1040,10 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         &max_future_skew,
         timestamp_fields,
         "wallclock",
+        &absence_max_lag,
+        absence_retract.as_deref(),
+        &reorder_window,
+        max_reorder_events,
     );
     let finding_ocsf = finding_format.as_deref() == Some("ocsf");
     if finding_ocsf
@@ -1082,6 +1134,9 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             schema_partition_rules,
         );
         engine_options.apply_to_router(&mut router);
+        if let Some(windows) = &maintenance {
+            router.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
+        }
         let field_set = RuleFieldSet::collect(&collection, &[], true);
         observe_field_set.extend(field_set.clone());
         units.push(RulesetUnit {
@@ -1118,6 +1173,12 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                 if let Err(e) = engine.add_collection(&collection) {
                     eprintln!("Error compiling rules for ruleset '{name}': {e}");
                     process::exit(exit_code::RULE_ERROR);
+                }
+                if let Some(windows) = &maintenance {
+                    engine.set_maintenance_windows(
+                        rsigma_eval::MaintenanceOrigin::Static,
+                        windows.clone(),
+                    );
                 }
                 UnitEngine::Correlation(Box::new(engine))
             } else {
@@ -1697,6 +1758,20 @@ impl EngineOptions {
     }
 }
 
+/// Load and validate `--maintenance`, exiting on a bad file.
+fn load_maintenance_windows(
+    path: Option<&std::path::Path>,
+) -> Option<Vec<rsigma_eval::MaintenanceWindow>> {
+    path.map(|path| {
+        crate::maintenance_file::load_maintenance_file(path)
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                process::exit(crate::exit_code::CONFIG_ERROR);
+            })
+            .windows
+    })
+}
+
 /// Evaluation with correlations (stateful). Returns `true` if any match fired.
 #[allow(clippy::too_many_arguments)]
 fn cmd_eval_with_correlations(
@@ -1713,6 +1788,7 @@ fn cmd_eval_with_correlations(
     syslog_strip_bom: bool,
     observe: Option<&ObserveContext>,
     dump_correlation_state: bool,
+    maintenance: Option<Vec<rsigma_eval::MaintenanceWindow>>,
 ) -> bool {
     let mut engine = CorrelationEngine::new(config);
     options.apply_to_correlation(&mut engine);
@@ -1722,6 +1798,9 @@ fn cmd_eval_with_correlations(
     if let Err(e) = engine.add_collection(&collection) {
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
+    }
+    if let Some(windows) = maintenance {
+        engine.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows);
     }
     options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
@@ -1886,7 +1965,25 @@ fn cmd_eval_with_correlations(
 /// fire. Goes to stderr to keep detection output on stdout machine-consumable.
 fn dump_correlation_snapshot(engine: &CorrelationEngine) {
     let snapshot = engine.introspect();
-    match serde_json::to_string_pretty(&snapshot) {
+    let clocks = engine.clocks();
+    let source_clocks: Vec<_> = clocks
+        .iter()
+        .map(|(tenant, _)| {
+            serde_json::json!({
+                "tenant": tenant.as_ref().map(|t| t.as_str()),
+                "sources": engine.source_clocks(tenant.as_ref()),
+                "watermark": engine.watermark(tenant.as_ref()),
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "correlations": snapshot.correlations,
+        "groups": snapshot.groups,
+        "source_clocks": source_clocks,
+        "reorder_held": engine.reorder_held(),
+        "maintenance": engine.maintenance_windows(),
+    });
+    match serde_json::to_string_pretty(&value) {
         Ok(json) => eprintln!("--- correlation state snapshot ---\n{json}"),
         Err(e) => eprintln!("failed to serialize correlation state snapshot: {e}"),
     }

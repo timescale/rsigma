@@ -183,8 +183,31 @@ At the end of the input, eval fires every pending absence obligation, regardless
 | `--max-absence-entries N` | Hard cap on absence groups with a pending deadline. Default 100,000; a hit that would make a group pending at the cap is refused. {{ added "0.29.0" }} Must not be larger than `--max-state-entries`; left at its default, it follows a lower one. {{ added "0.29.0" }} |
 | `--max-future-skew DURATION` | How far an event timestamp may be ahead of the wall clock before the event is skipped for correlation. Default `5m`; a smaller lead is clamped to the wall clock. {{ added "0.29.0" }} |
 | `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`). The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "0.29.0" }} |
+| `--absence-max-lag DURATION` | Default max lag for absence correlations: how long a due deadline may be held while a negated source lags. Default `0s`, which never holds one. `rsigma.absence_max_lag` on a rule overrides it. {{ added "unreleased" }} |
+| `--absence-retract DURATION` | Default retraction horizon for absence correlations: how long after its deadline a fired alert can be retracted by a late negated hit. Unset disables retraction. `rsigma.absence_retract` on a rule overrides it. {{ added "unreleased" }} |
+| `--reorder-window DURATION` | Hold correlation input until the tenant watermark, the newest event time minus this window, passes it, then apply it in timestamp order. Default `0s`, which applies it as it arrives. {{ added "unreleased" }} |
+| `--max-reorder-events N` | Cap on events held for reordering, across all tenants. Default 100,000; at the cap the oldest held event is released early. {{ added "unreleased" }} |
+| `--maintenance PATH` | Maintenance window file whose `windows:` drop or suppress matching correlation alerts. {{ added "unreleased" }} |
 
 For continuous correlation, see [streaming detection](streaming-detection.md).
+
+### Late events and maintenance in replays
+
+{{ added "unreleased" }}
+
+A replay takes the same late-event settings as the daemon, and every decision they make is on event time, so the output stays deterministic for the same input file. [Late and delayed events](correlations.md#late-and-delayed-events) explains each one.
+
+```bash
+rsigma engine eval -r rules/ --reorder-window 30s --absence-max-lag 10m \
+    --absence-retract 1h --maintenance maintenance.yml < events.ndjson
+```
+
+- `--reorder-window` holds correlation input until the watermark, the newest event time minus the window, passes it, so a file whose lines are slightly out of order correlates as if it were sorted. Detections still print as each line is read. At the end of the input, every held event is applied before the finalization.
+- `--absence-max-lag` holds an absence deadline while a negated source lags behind the rest of the file. The finalization at the end of the input fires every obligation still pending, whatever it was waiting for, so the max lag only changes when a deadline fires inside the file.
+- `--absence-retract` lets a negated hit later in the file retract an alert already printed, as a result with `absence.status: retracted`. An alert fired by the finalization has no later input that could retract it.
+- `--maintenance` loads a maintenance file. Windows are compared with event time, so a replay of last month's logs honors last month's windows. Only the `windows:` list matters here: the limits on API windows have no effect, and eval warns when no correlation rule is loaded.
+
+With these settings, `--dump-correlation-state` also prints each tenant's source clocks and reorder watermark and the loaded maintenance windows.
 
 ## Detection output
 

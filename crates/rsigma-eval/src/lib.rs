@@ -116,6 +116,7 @@ pub mod rule_tune;
 pub mod rulesets;
 pub mod schema;
 pub mod schema_discovery;
+pub mod source_key;
 pub mod tenant;
 mod timestamp;
 mod witness;
@@ -126,14 +127,17 @@ pub use compiler::{
     RuntimePlaceholderRule, compile_rule, compile_to_compiled, evaluate_rule,
 };
 pub use correlation::{
-    CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,
-    GroupByField, GroupKey, Obligation, WindowState,
+    CancelledRecord, CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef,
+    EventRefBuffer, FiredRecord, GroupByField, GroupKey, Obligation, WindowState,
 };
 pub use correlation_engine::{
-    AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode,
-    CorrelationInfo, CorrelationSnapshot, CorrelationStateSnapshot, DEFAULT_MAX_FUTURE_SKEW_SECS,
-    DEFAULT_MAX_GROUP_ENTRIES, GroupKeyPart, GroupStateInfo, ImportStats, ProcessResult,
-    TenantStateSnapshot, TimestampFallback,
+    AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationCounters, CorrelationEngine,
+    CorrelationEventMode, CorrelationInfo, CorrelationSnapshot, CorrelationStateSnapshot,
+    DEFAULT_MAX_FUTURE_SKEW_SECS, DEFAULT_MAX_GROUP_ENTRIES, DEFAULT_MAX_MAINTENANCE_DURATION,
+    DEFAULT_MAX_MAINTENANCE_WINDOWS, GroupKeyPart, GroupStateInfo, ImportStats,
+    MAX_MAINTENANCE_REQUEST_BYTES, MaintenanceError, MaintenanceFile, MaintenanceOrigin,
+    MaintenanceRequest, MaintenanceRequestError, MaintenanceSchedule, MaintenanceWindow,
+    ProcessResult, TenantStateSnapshot, TimestampFallback, parse_maintenance_file,
 };
 pub use engine::{Engine, MAX_FILTERS_PER_RULE, apply_filters};
 pub use error::{EvalError, Result};
@@ -164,8 +168,9 @@ pub use pipeline::{
     transform_rule, validate_source_refs,
 };
 pub use result::{
-    AbsenceDetail, CorrelationBody, DetectionBody, Evaluation, EvaluationResult, EventSource,
-    FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
+    AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, Evaluation, EvaluationResult,
+    EventSource, FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody,
+    RuleHeader,
 };
 pub use router::{RouteOutcome, RouteResult, SchemaPruning, SchemaRouter};
 pub use rule_draft::{
@@ -193,4 +198,5 @@ pub use schema_discovery::{
     CandidateSource, DiscoveryCandidate, DiscoveryConfig, DiscoveryReport, DiscoveryStats,
     FieldProfile, cluster_count, mine_events, mine_shapes,
 };
+pub use source_key::{LogSourceKey, SourceKey};
 pub use tenant::{TenantId, TenantIdError, tenant_at};

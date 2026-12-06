@@ -904,6 +904,18 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
         key: "daemon.risk",
         strip: |c, _| take(daemon(c).map(|d| &mut d.risk)),
     },
+    // The maintenance file suppresses correlations and sets the limits on
+    // API maintenance windows.
+    ProtectedKey {
+        key: "daemon.correlation.maintenance",
+        strip: |c, _| {
+            take(
+                daemon(c)
+                    .and_then(|d| d.correlation.as_mut())
+                    .map(|c| &mut c.maintenance),
+            )
+        },
+    },
     // The listener's certificate and key: a key pair shipped in a checkout
     // is known to whoever wrote it.
     ProtectedKey {
@@ -1010,6 +1022,7 @@ const PROJECT_PATH_KEYS: &[&str] = &[
     "daemon.stix_store",
     "daemon.alert_pipeline",
     "daemon.risk",
+    "daemon.correlation.maintenance",
     "daemon.schema.config",
     "daemon.input.source",
     "daemon.input.nats_tenants.*.credentials_file",
@@ -1679,6 +1692,9 @@ daemon:
   enrichers: enrich.yml
   alert_pipeline: alert-pipeline.yml
   risk: risk.yml
+  correlation:
+    maintenance: maintenance.yml
+    reorder_window: 30s
   stix_store: stix/
   stix_store_allow_custom: true
   dispositions:
@@ -1763,6 +1779,9 @@ daemon:
         assert!(tls.cert.is_none() && tls.key.is_none());
         assert_eq!(tls.min_version.as_deref(), Some("1.3"));
         assert!(daemon.alert_pipeline.is_none() && daemon.risk.is_none());
+        let correlation = daemon.correlation.unwrap();
+        assert!(correlation.maintenance.is_none());
+        assert_eq!(correlation.reorder_window.as_deref(), Some("30s"));
         assert!(daemon.stix_store.is_none() && !daemon.stix_store_allow_custom);
         assert!(daemon.tap.unwrap().enabled.is_none());
         assert!(daemon.tail.unwrap().enabled.is_none());
@@ -2334,6 +2353,10 @@ daemon:
         let daemon = loaded.config.daemon.unwrap();
         assert_eq!(daemon.enrichers, Some(PathBuf::from("enrich.yml")));
         assert_eq!(daemon.api.unwrap().allow_unauthenticated, Some(true));
+        assert_eq!(
+            daemon.correlation.unwrap().maintenance,
+            Some(PathBuf::from("maintenance.yml"))
+        );
         assert!(loaded.ignored_keys.is_empty());
     }
 

@@ -175,6 +175,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             stix_store_allow_custom: false,
             alert_pipeline: None,
             risk: None,
+            stall_after: None,
             api: Some(ApiPartial {
                 addr: Some(API_ADDR.to_string()),
                 tls: None,
@@ -225,6 +226,11 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 timestamp_fallback: Some(TIMESTAMP_FALLBACK.to_string()),
                 emit_detections: Some(false),
                 no_detections: None,
+                absence_max_lag: Some("0s".to_string()),
+                absence_retract: None,
+                reorder_window: Some("0s".to_string()),
+                max_reorder_events: Some(100_000),
+                maintenance: None,
             }),
             state: Some(StatePartial {
                 db: None,

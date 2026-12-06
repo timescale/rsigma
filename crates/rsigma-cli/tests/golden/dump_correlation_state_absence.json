@@ -1,0 +1,308 @@
+{
+  "correlations": [
+    {
+      "index": 0,
+      "id": "login-without-mfa",
+      "title": "Login without MFA",
+      "type": "temporal_ordered",
+      "timespan_secs": 300,
+      "group_by": [
+        "User"
+      ],
+      "rule_refs": [
+        "login-rule",
+        "mfa-rule"
+      ],
+      "negated_sources": [
+        {
+          "product": "",
+          "category": "mfa",
+          "service": ""
+        }
+      ],
+      "threshold": "(login-rule and not mfa-rule)",
+      "active_groups": 5
+    }
+  ],
+  "groups": [
+    {
+      "correlation_index": 0,
+      "correlation_id": "login-without-mfa",
+      "correlation_title": "Login without MFA",
+      "type": "temporal_ordered",
+      "group_key": [
+        {
+          "field": "User",
+          "value": "alice"
+        }
+      ],
+      "group_key_display": "User=alice",
+      "threshold": "(login-rule and not mfa-rule)",
+      "met": false,
+      "entries": 2,
+      "earliest": 1767225600,
+      "latest": 1767225600,
+      "timespan_secs": 300,
+      "last_alert": 1767225900,
+      "window": {
+        "Absence": {
+          "positive_hits": {
+            "login-rule": [
+              1767225600
+            ]
+          },
+          "last_negative": {},
+          "obligations": [],
+          "deadman": null,
+          "last_fired": [
+            1767225601,
+            1767225900
+          ],
+          "fired": [
+            {
+              "key": 1767225600,
+              "s_min": 1767225600,
+              "s_max": 1767225600,
+              "window_start": 1767225600,
+              "cancel_lo": 1767225601,
+              "deadline": 1767225900,
+              "deadman": false,
+              "hits": [
+                1767225600
+              ]
+            }
+          ],
+          "cancelled_by_child": []
+        }
+      },
+      "absence": {
+        "pending": 0,
+        "clock": 1767225660,
+        "source_clock": 1767225630
+      }
+    },
+    {
+      "correlation_index": 0,
+      "correlation_id": "login-without-mfa",
+      "correlation_title": "Login without MFA",
+      "type": "temporal_ordered",
+      "group_key": [
+        {
+          "field": "User",
+          "value": "bob"
+        }
+      ],
+      "group_key_display": "User=bob",
+      "threshold": "(login-rule and not mfa-rule)",
+      "met": false,
+      "entries": 1,
+      "earliest": 1767225610,
+      "latest": 1767225610,
+      "timespan_secs": 300,
+      "window": {
+        "Absence": {
+          "positive_hits": {
+            "login-rule": [
+              1767225610
+            ]
+          },
+          "last_negative": {},
+          "obligations": [],
+          "deadman": null,
+          "last_fired": null,
+          "fired": [],
+          "cancelled_by_child": []
+        }
+      },
+      "absence": {
+        "pending": 0,
+        "clock": 1767225660,
+        "source_clock": 1767225630
+      }
+    },
+    {
+      "correlation_index": 0,
+      "correlation_id": "login-without-mfa",
+      "correlation_title": "Login without MFA",
+      "type": "temporal_ordered",
+      "group_key": [
+        {
+          "field": "User",
+          "value": "carol"
+        }
+      ],
+      "group_key_display": "User=carol",
+      "threshold": "(login-rule and not mfa-rule)",
+      "met": false,
+      "entries": 1,
+      "earliest": 1767225630,
+      "latest": 1767225630,
+      "timespan_secs": 300,
+      "window": {
+        "Absence": {
+          "positive_hits": {},
+          "last_negative": {
+            "mfa-rule": 1767225630
+          },
+          "obligations": [],
+          "deadman": null,
+          "last_fired": null,
+          "fired": [],
+          "cancelled_by_child": []
+        }
+      },
+      "absence": {
+        "pending": 0,
+        "clock": 1767225660,
+        "source_clock": 1767225630
+      }
+    },
+    {
+      "correlation_index": 0,
+      "correlation_id": "login-without-mfa",
+      "correlation_title": "Login without MFA",
+      "type": "temporal_ordered",
+      "group_key": [
+        {
+          "field": "User",
+          "value": "dave"
+        }
+      ],
+      "group_key_display": "User=dave",
+      "threshold": "(login-rule and not mfa-rule)",
+      "met": false,
+      "entries": 2,
+      "earliest": 1767225660,
+      "latest": 1767225660,
+      "timespan_secs": 300,
+      "last_alert": 1767225960,
+      "window": {
+        "Absence": {
+          "positive_hits": {
+            "login-rule": [
+              1767225660
+            ]
+          },
+          "last_negative": {},
+          "obligations": [],
+          "deadman": null,
+          "last_fired": [
+            1767225661,
+            1767225960
+          ],
+          "fired": [
+            {
+              "key": 1767225660,
+              "s_min": 1767225660,
+              "s_max": 1767225660,
+              "window_start": 1767225660,
+              "cancel_lo": 1767225661,
+              "deadline": 1767225960,
+              "deadman": false,
+              "hits": [
+                1767225660
+              ]
+            }
+          ],
+          "cancelled_by_child": []
+        }
+      },
+      "absence": {
+        "pending": 0,
+        "clock": 1767225660,
+        "source_clock": 1767225630
+      }
+    },
+    {
+      "correlation_index": 0,
+      "correlation_id": "login-without-mfa",
+      "correlation_title": "Login without MFA",
+      "type": "temporal_ordered",
+      "group_key": [
+        {
+          "field": "User",
+          "value": "erin"
+        }
+      ],
+      "group_key_display": "User=erin",
+      "threshold": "(login-rule and not mfa-rule)",
+      "met": false,
+      "entries": 2,
+      "earliest": 1767225650,
+      "latest": 1767225650,
+      "timespan_secs": 300,
+      "last_alert": 1767225950,
+      "window": {
+        "Absence": {
+          "positive_hits": {
+            "login-rule": [
+              1767225650
+            ]
+          },
+          "last_negative": {},
+          "obligations": [],
+          "deadman": null,
+          "last_fired": [
+            1767225651,
+            1767225950
+          ],
+          "fired": [
+            {
+              "key": 1767225650,
+              "s_min": 1767225650,
+              "s_max": 1767225650,
+              "window_start": 1767225650,
+              "cancel_lo": 1767225651,
+              "deadline": 1767225950,
+              "deadman": false,
+              "hits": [
+                1767225650
+              ]
+            }
+          ],
+          "cancelled_by_child": []
+        }
+      },
+      "absence": {
+        "pending": 0,
+        "clock": 1767225660,
+        "source_clock": 1767225630
+      }
+    }
+  ],
+  "source_clocks": [
+    {
+      "tenant": null,
+      "sources": [
+        [
+          {
+            "product": "",
+            "category": "mfa",
+            "service": ""
+          },
+          1767225630
+        ]
+      ],
+      "watermark": 1767225630
+    }
+  ],
+  "reorder_held": 0,
+  "maintenance": [
+    {
+      "id": "patch-tuesday",
+      "rules": [
+        "Login without MFA"
+      ],
+      "group": [
+        [
+          "User",
+          "bob"
+        ]
+      ],
+      "starts_at": 1767225600,
+      "ends_at": 1767312000,
+      "comment": "patching",
+      "origin": "static"
+    }
+  ]
+}

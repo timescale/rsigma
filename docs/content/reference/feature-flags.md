@@ -157,3 +157,9 @@ rsigma --help
 - [Installation](../getting-started/installation.md) for prebuilt binaries (which use `--all-features`) and source builds.
 - [Performance Tuning](../guide/performance-tuning.md) for when `daachorse-index` actually pays off.
 - [NATS Streaming](../guide/nats-streaming.md), [OTLP Integration](../guide/otlp-integration.md), [Input Formats](../guide/input-formats.md) for what each feature gates in practice.
+
+## `maintenance-schedules`
+
+{{ added "unreleased" }}
+
+Recurring maintenance windows use `croner` and `chrono-tz` behind the `maintenance-schedules` feature, enabled by the `rsigma` CLI's default features. Without it, a window with a `schedule` is rejected with an error naming the feature.

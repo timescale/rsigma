@@ -327,12 +327,22 @@ fn run_correlation(
     engine.add_collection(collection)?;
     let owned: Vec<serde_json::Value> = events.iter().map(|e| yaml_to_json(&e.event)).collect();
     let mut first_fire: Option<(usize, String)> = None;
+    let mut retracted_at: Option<(usize, String)> = None;
     for (index, (timed, json)) in events.iter().zip(owned.iter()).enumerate() {
         let je = JsonEvent::borrow(json);
         let ts = BASE_TIMESTAMP.saturating_add(timed.offset.seconds as i64);
         let results = engine.process_event_at(&je, ts);
         if first_fire.is_none() && results.iter().any(|r| identity.matches(r)) {
             first_fire = Some((index, timed.offset.original.clone()));
+        }
+        if results.iter().any(|r| {
+            identity.matches(r)
+                && r.as_correlation()
+                    .and_then(|body| body.absence.as_ref())
+                    .and_then(|absence| absence.status)
+                    == Some(crate::result::AbsenceStatus::Retracted)
+        }) {
+            retracted_at = Some((index, timed.offset.original.clone()));
         }
     }
     // A finite exemplar is the whole observation, so an absence obligation that
@@ -349,19 +359,25 @@ fn run_correlation(
         }
     }
     let fired = first_fire.is_some();
-    let diagnostic = match (first_fire, exemplar.expect) {
-        (Some((index, offset)), Expect::NoMatch) => Some(match finalize_missing {
-            Some(missing) => format!(
-                "the correlation fired at the end of the events, because no {} arrived by the deadline",
-                missing.join(", ")
-            ),
-            None => format!("the correlation fired at event index {index} (offset {offset})"),
-        }),
-        (None, Expect::Match) => Some(format!(
-            "the correlation never fired across {} events",
-            events.len()
-        )),
-        _ => None,
+    let diagnostic = if let Some((index, offset)) = retracted_at {
+        Some(format!(
+            "the correlation was retracted at event index {index} (offset {offset})"
+        ))
+    } else {
+        match (first_fire, exemplar.expect) {
+            (Some((index, offset)), Expect::NoMatch) => Some(match finalize_missing {
+                Some(missing) => format!(
+                    "the correlation fired at the end of the events, because no {} arrived by the deadline",
+                    missing.join(", ")
+                ),
+                None => format!("the correlation fired at event index {index} (offset {offset})"),
+            }),
+            (None, Expect::Match) => Some(format!(
+                "the correlation never fired across {} events",
+                events.len()
+            )),
+            _ => None,
+        }
     };
     Ok(outcome(identity, exemplar, fired, diagnostic))
 }

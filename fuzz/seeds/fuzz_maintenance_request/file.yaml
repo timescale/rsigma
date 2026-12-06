@@ -1,0 +1,15 @@
+1max_maintenance_duration: 0
+max_maintenance_windows: 5
+windows:
+  - id: db-patching
+    rules: ["Host stopped sending heartbeats"]
+    group:
+      host.id: db-01
+    starts_at: 2026-12-12T02:00:00Z
+    ends_at: 2026-12-12T04:00:00Z
+  - id: weekly
+    rules: [r]
+    schedule:
+      cron: "0 1 * * SUN"
+      duration: 2h
+      timezone: Europe/Berlin

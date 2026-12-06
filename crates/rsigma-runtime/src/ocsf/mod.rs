@@ -260,8 +260,8 @@ fn detection_finding_with_inner(
 
     let mut finding = base_finding(
         src,
-        Activity::Create,
-        Status::New,
+        subject.activity(),
+        subject.status(),
         subject.severity_id(),
         // `EvaluationResult` carries no event timestamp, so the honest value
         // is the serialization clock. Consumers needing event time enable
@@ -301,6 +301,12 @@ trait FindingSubject {
     fn enrichments(&self) -> Option<&Map<String, Value>>;
     fn ruleset(&self) -> Option<&str>;
     fn write_body(&self, unmapped: &mut Map<String, Value>) -> Option<Value>;
+    fn activity(&self) -> Activity {
+        Activity::Create
+    }
+    fn status(&self) -> Status {
+        Status::New
+    }
 }
 
 impl FindingSubject for EvaluationResult {
@@ -331,6 +337,30 @@ impl FindingSubject for EvaluationResult {
 
     fn ruleset(&self) -> Option<&str> {
         self.header.ruleset.as_deref()
+    }
+
+    fn activity(&self) -> Activity {
+        match self
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .and_then(|absence| absence.status)
+        {
+            Some(rsigma_eval::AbsenceStatus::Retracted)
+            | Some(rsigma_eval::AbsenceStatus::Resumed) => Activity::Close,
+            _ => Activity::Create,
+        }
+    }
+
+    fn status(&self) -> Status {
+        match self
+            .as_correlation()
+            .and_then(|body| body.absence.as_ref())
+            .and_then(|absence| absence.status)
+        {
+            Some(rsigma_eval::AbsenceStatus::Retracted)
+            | Some(rsigma_eval::AbsenceStatus::Resumed) => Status::Resolved,
+            _ => Status::New,
+        }
     }
 
     fn write_body(&self, unmapped: &mut Map<String, Value>) -> Option<Value> {
@@ -599,10 +629,11 @@ pub fn risk_incident_finding_with_opts(
 
     // A risk incident has no rule level: its severity is the accumulated score
     // crossing a configured threshold, which OCSF carries as `risk_score`.
+    let (activity, status) = risk_incident_lifecycle(incident.trigger);
     let mut finding = base_finding(
         src,
-        Activity::Create,
-        Status::New,
+        activity,
+        status,
         0,
         incident.window_end * 1000,
         &title,
@@ -854,11 +885,12 @@ pub fn risk_incident_finding_2005_with_opts(
     );
 
     // As in the class-2004 mapping, a risk incident has no rule level.
+    let (activity, status) = risk_incident_lifecycle(incident.trigger);
     let mut finding = base_finding_of(
         FindingClass::Incident,
         src,
-        Activity::Create,
-        Status::New,
+        activity,
+        status,
         0,
         incident.window_end * 1000,
         &title,
@@ -1060,11 +1092,18 @@ pub fn risk_event_finding_with_opts(
     let mut unmapped = Map::new();
     unmapped.insert("risk_event".to_string(), json!(true));
     unmapped.insert("timestamp".to_string(), json!(event.timestamp));
+    // A retraction subtracts the contribution an earlier risk event added.
+    let (activity, status) = if event.retracted {
+        unmapped.insert("retracted".to_string(), json!(true));
+        (Activity::Close, Status::Resolved)
+    } else {
+        (Activity::Create, Status::New)
+    };
 
     let mut finding = base_finding(
         src,
-        Activity::Create,
-        Status::New,
+        activity,
+        status,
         severity_from_name(event.level.as_deref()),
         time_ms,
         title,
@@ -1403,7 +1442,7 @@ fn wire_correlation_evidences(wire: &Value) -> Option<Value> {
 fn incident_activity(trigger: &str) -> Activity {
     match trigger {
         "group_wait" => Activity::Create,
-        "resolved" => Activity::Close,
+        "resolved" | "retracted" => Activity::Close,
         _ => Activity::Update,
     }
 }
@@ -1472,10 +1511,20 @@ fn incident_title(incident: &IncidentResult) -> String {
     }
 }
 
+/// A risk incident opens when its entity crosses a threshold and closes when
+/// a retraction takes the entity back under every threshold.
+fn risk_incident_lifecycle(trigger: &str) -> (Activity, Status) {
+    match trigger {
+        "retracted" => (Activity::Close, Status::Resolved),
+        _ => (Activity::Create, Status::New),
+    }
+}
+
 /// A title for a risk incident, whose identity is its entity and what crossed.
 fn risk_incident_title(incident: &RiskIncidentResult) -> String {
     let crossed = match incident.trigger {
         "tactic_count" => "tactic-count threshold crossed",
+        "retracted" => "risk threshold no longer crossed",
         _ => "risk threshold crossed",
     };
     format!(
@@ -1532,6 +1581,7 @@ mod tests {
             last_seen: 20,
             max_level: Some("medium".to_string()),
             result_count: 1,
+            retracted_count: 0,
             rule_counts,
             group_by,
             entities: Map::new(),
