@@ -626,15 +626,19 @@ mod tests {
     }
 
     #[test]
-    fn deepest_document_decodes_and_encodes_on_a_small_stack() {
+    fn deepest_document_decodes_formats_and_encodes_on_a_small_stack() {
         let text = super::super::encode_document_json(&deepest_document(), false).unwrap();
         let stream = format!("{text}\n{text}");
         on_small_stack(move || {
             assert_eq!(decode_document_json(&text).unwrap().rules.len(), 2);
             let merged = decode_document_stream(&stream).unwrap();
             assert_eq!(merged.rules.len(), 1);
-            let encoded = super::super::encode_document_json(&merged, true).unwrap();
-            assert_eq!(decode_document_json(&encoded).unwrap(), merged);
+            let mut encoded = super::super::encode_document_json(&merged, true).unwrap();
+            encoded.push('\n');
+            assert_eq!(
+                super::super::format_document(&stream).unwrap().text,
+                encoded
+            );
         });
     }
 

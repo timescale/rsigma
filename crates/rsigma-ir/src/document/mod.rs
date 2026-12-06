@@ -16,6 +16,9 @@ pub use load::{
     parse_rules_text,
 };
 pub use sniff::{is_ir_document_file, is_rule_file, looks_like_ir_document};
+#[cfg(feature = "fix")]
+pub use source::{FixedDocument, fix_document};
+pub use source::{FormattedDocument, format_document, set_rule_custom_attributes};
 pub use source::{RuleSources, SourceEntry};
 #[cfg(feature = "schema")]
 mod schema;

@@ -92,6 +92,7 @@ mod cli_reverse;
 mod cli_rule_commands_ir;
 mod cli_rule_loading_limits;
 mod cli_rule_lower;
+mod cli_rule_source_commands_ir;
 mod cli_ruleset;
 mod cli_ruleset_wiring;
 mod cli_runtime_placeholders;
