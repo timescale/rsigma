@@ -447,6 +447,7 @@ static KEY_CACHE: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         "rsigma.absence_grace",
         "rsigma.absence_max_lag",
         "rsigma.absence_retract",
+        "rsigma.pipeline_state",
         "rules",
         "scope",
         "selection",

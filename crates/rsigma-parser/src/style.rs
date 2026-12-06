@@ -590,6 +590,7 @@ pub(crate) const RSIGMA_ORDER: &[&str] = &[
     "rsigma.absence_grace",
     "rsigma.absence_max_lag",
     "rsigma.absence_retract",
+    "rsigma.pipeline_state",
     "rsigma.include_event",
     "rsigma.risk_score",
     "rsigma.exemplars",

@@ -159,7 +159,8 @@ pub use matcher::{CompiledMatcher, MatchDescriptor};
 pub use pipeline::{
     MAX_PIPELINE_FILE_BYTES, MAX_PLACEHOLDER_COMBINATIONS, MAX_PLACEHOLDER_VALUES_PER_RULE,
     Pipeline, PipelineState, TransformationItem, TransformedRule, apply_pipelines,
-    apply_pipelines_with_state,
+    apply_pipelines_to_correlation_from, apply_pipelines_with_state,
+    apply_pipelines_with_state_from,
     builtin::{
         builtin_names as builtin_pipeline_names, builtin_yaml,
         resolve_builtin as resolve_builtin_pipeline,

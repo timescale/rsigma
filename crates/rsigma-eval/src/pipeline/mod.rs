@@ -485,7 +485,45 @@ pub fn apply_pipelines_with_state(
     pipelines: &[Pipeline],
     rule: &mut SigmaRule,
 ) -> Result<PipelineState> {
-    let mut merged = PipelineState::default();
+    apply_pipelines_with_state_from(pipelines, rule, PipelineState::default())
+}
+
+/// Apply multiple pipelines to a rule over a pre-seeded [`PipelineState`],
+/// returning the merged state.
+///
+/// Runs the pipelines in slice order, like [`apply_pipelines`]. Keys already
+/// in `seed` are kept unless a pipeline sets them, in which case the pipeline
+/// value wins.
+///
+/// # Example
+///
+/// ```rust
+/// use rsigma_eval::pipeline::{
+///     PipelineState, apply_pipelines_with_state_from, parse_pipeline,
+/// };
+/// use rsigma_parser::parse_sigma_yaml;
+///
+/// let mut collection = parse_sigma_yaml(
+///     "title: Rule\nlogsource:\n    product: windows\ndetection:\n    selection:\n        CommandLine|contains: whoami\n    condition: selection\n",
+/// )
+/// .unwrap();
+/// let mut rule = collection.rules.remove(0);
+/// let pipeline = parse_pipeline(
+///     "name: state\ntransformations:\n  - type: set_state\n    key: table\n    value: from_pipeline\n",
+/// )
+/// .unwrap();
+/// let mut seed = PipelineState::default();
+/// seed.state
+///     .insert("table".to_string(), serde_json::json!("seeded"));
+/// let state = apply_pipelines_with_state_from(&[pipeline], &mut rule, seed).unwrap();
+/// assert_eq!(state.state["table"], serde_json::json!("from_pipeline"));
+/// ```
+pub fn apply_pipelines_with_state_from(
+    pipelines: &[Pipeline],
+    rule: &mut SigmaRule,
+    seed: PipelineState,
+) -> Result<PipelineState> {
+    let mut merged = seed;
     for pipeline in pipelines {
         let mut state = PipelineState::new(pipeline.vars.clone());
         pipeline.apply(rule, &mut state)?;
@@ -626,7 +664,22 @@ pub fn apply_pipelines_to_correlation(
     pipelines: &[Pipeline],
     corr: &mut CorrelationRule,
 ) -> Result<PipelineState> {
-    let mut merged = PipelineState::default();
+    apply_pipelines_to_correlation_from(pipelines, corr, PipelineState::default())
+}
+
+/// Apply multiple pipelines to a correlation rule over a pre-seeded
+/// [`PipelineState`], returning the merged state.
+///
+/// Runs the pipelines in slice order. Keys already in `seed` are kept unless a
+/// pipeline sets them, in which case the pipeline value wins. The window is
+/// resolved once all pipelines have run, as for
+/// [`apply_pipelines_to_correlation`].
+pub fn apply_pipelines_to_correlation_from(
+    pipelines: &[Pipeline],
+    corr: &mut CorrelationRule,
+    seed: PipelineState,
+) -> Result<PipelineState> {
+    let mut merged = seed;
     for pipeline in pipelines {
         let mut state = PipelineState::new(pipeline.vars.clone());
         pipeline.apply_to_correlation(corr, &mut state)?;

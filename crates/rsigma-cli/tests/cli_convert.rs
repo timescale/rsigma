@@ -816,3 +816,38 @@ fn delegated_convert_warns_about_fieldref() {
             "warning: rule 'Same User' uses fieldref; the loki backend's own field comparison applies, which may not match array elements as rsigma does",
         ));
 }
+
+#[test]
+fn convert_reads_pipeline_state_attribute() {
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: State rule
+id: 00000000-0000-0000-0000-000000000300
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+custom_attributes:
+    rsigma.pipeline_state:
+        table: logs
+"#,
+    );
+    let output = rsigma()
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "--target",
+            "postgres",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("FROM logs"), "{stdout}");
+    assert!(!stdout.contains("security_events"), "{stdout}");
+}

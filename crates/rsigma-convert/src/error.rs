@@ -51,6 +51,9 @@ pub enum ConvertError {
     #[error("pipeline error: {0}")]
     Pipeline(#[from] rsigma_eval::error::EvalError),
 
+    #[error("rule '{rule}': rsigma.pipeline_state must be a mapping of state keys, found {found}")]
+    InvalidPipelineState { rule: String, found: String },
+
     /// `expand` placeholders the pipelines left unresolved. Conversion
     /// cannot fill them from event fields at match time.
     #[error(
