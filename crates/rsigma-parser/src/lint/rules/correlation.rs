@@ -1316,4 +1316,122 @@ rsigma.absence_retract: 1h
         assert!(has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence));
         assert!(!has_rule(&w, LintRule::InvalidAbsenceRetract));
     }
+
+    #[test]
+    fn invalid_absence_retract_is_reported_at_its_winning_spelling() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+rsigma.absence_retract: 1hour
+custom_attributes:
+    rsigma.absence_retract: 1hour
+"#,
+        );
+        let invalid = w
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidAbsenceRetract)
+            .expect("invalid retract");
+        assert_eq!(invalid.path, "/custom_attributes/rsigma.absence_retract");
+    }
+
+    #[test]
+    fn a_top_level_absence_attribute_is_reported_at_the_top_level() {
+        for (key, rule) in [
+            ("rsigma.absence_max_lag", LintRule::InvalidAbsenceMaxLag),
+            ("rsigma.absence_retract", LintRule::InvalidAbsenceRetract),
+        ] {
+            let w = lint(&format!(
+                r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+{key}: bogus
+"#
+            ));
+            let invalid = w
+                .iter()
+                .find(|w| w.rule == rule)
+                .unwrap_or_else(|| panic!("invalid {key}"));
+            assert_eq!(invalid.path, format!("/{key}"));
+        }
+    }
+
+    #[test]
+    fn an_invalid_absence_attribute_is_an_error_on_any_correlation() {
+        for (key, rule) in [
+            ("rsigma.absence_max_lag", LintRule::InvalidAbsenceMaxLag),
+            ("rsigma.absence_retract", LintRule::InvalidAbsenceRetract),
+        ] {
+            let w = lint(&format!(
+                r#"
+title: Test
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 3
+{key}: bogus
+"#
+            ));
+            assert!(has_rule(&w, rule), "{key}");
+            assert!(
+                !has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_string_absence_attribute_is_invalid() {
+        for (key, rule) in [
+            ("rsigma.absence_max_lag", LintRule::InvalidAbsenceMaxLag),
+            ("rsigma.absence_retract", LintRule::InvalidAbsenceRetract),
+        ] {
+            for value in ["3600", "true", "[1h]"] {
+                let w = lint(&format!(
+                    r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+{key}: {value}
+"#
+                ));
+                assert!(has_rule(&w, rule), "{key}: {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_valid_absence_retract_on_an_absence_correlation_is_silent() {
+        let w = lint(
+            r#"
+title: Test
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+rsigma.absence_retract: 1h
+"#,
+        );
+        assert!(!has_rule(&w, LintRule::InvalidAbsenceRetract));
+        assert!(!has_rule(&w, LintRule::AbsenceAttributeWithoutAbsence));
+    }
 }
