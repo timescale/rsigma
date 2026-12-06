@@ -4,8 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use rsigma::embed::{DaemonHandle, EmbedOptions, start};
-use rsigma_runtime::io::embedded::RawEvent;
+use rsigma::embed::{DaemonHandle, EmbedOptions, EmbeddedEvent, start};
 
 const RULE: &str = "title: Embedded whoami\nid: 11111111-1111-4111-8111-111111111111\nlogsource:\n    product: windows\n    category: process_creation\ndetection:\n    selection:\n        CommandLine|contains: whoami\n    condition: selection\nlevel: medium\n";
 
@@ -18,8 +17,8 @@ fn rules_file(dir: &std::path::Path) -> std::path::PathBuf {
     path
 }
 
-fn event(data: &str) -> RawEvent {
-    RawEvent {
+fn event(data: &str) -> EmbeddedEvent {
+    EmbeddedEvent {
         data: data.as_bytes().to_vec(),
         event_id: None,
     }
@@ -142,7 +141,7 @@ fn embedded_daemon_correlates_with_event_ids() {
     let mut daemon = start(daemon_args, EmbedOptions::default()).unwrap();
     for id in ["h1", "h2"] {
         daemon
-            .push_blocking(RawEvent {
+            .push_blocking(EmbeddedEvent {
                 data: br#"{"EventID":4625,"User":"alice","product":"windows","id":"theirs"}"#
                     .to_vec(),
                 event_id: Some(id.to_string()),

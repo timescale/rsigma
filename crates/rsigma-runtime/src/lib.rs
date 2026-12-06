@@ -135,7 +135,7 @@ pub use io::webhook::{
 };
 pub use io::{
     AckToken, DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope,
-    DeliverySink, Dispatcher, EmbeddedSink, EmbeddedSource, EventSource, FileSink,
+    DeliverySink, Dispatcher, EmbeddedEvent, EmbeddedSink, EmbeddedSource, EventSource, FileSink,
     FormattedIncidentEnvelope, FramedLine, IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull,
     RawEvent, Sink, SinkFormat, StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
     validate_nats_subject_template,

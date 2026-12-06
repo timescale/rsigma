@@ -7,9 +7,9 @@ use clap::FromArgMatches;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::{DaemonArgs, run_daemon_blocking};
-use crate::daemon::DaemonExit;
+pub use crate::daemon::DaemonExit;
 use crate::daemon::server::{EmbeddedChannels, ShutdownSource};
-use rsigma_runtime::io::embedded::RawEvent;
+pub use rsigma_runtime::EmbeddedEvent;
 
 /// Capacities for the in-process event and result channels.
 #[derive(Debug, Clone)]
@@ -48,7 +48,7 @@ impl EmbedOptions {
 /// Pushes events into an embedded daemon from any thread. Cheap to clone,
 /// and holds no lock on the [`DaemonHandle`] while a push waits for room.
 #[derive(Debug, Clone)]
-pub struct EventPusher(mpsc::Sender<RawEvent>);
+pub struct EventPusher(mpsc::Sender<EmbeddedEvent>);
 
 impl EventPusher {
     /// Push one event, blocking while the input queue is full.
@@ -56,7 +56,7 @@ impl EventPusher {
     /// # Panics
     ///
     /// When called from inside a tokio runtime.
-    pub fn push_blocking(&self, event: RawEvent) -> Result<(), DaemonExit> {
+    pub fn push_blocking(&self, event: EmbeddedEvent) -> Result<(), DaemonExit> {
         self.0.blocking_send(event).map_err(|_| {
             DaemonExit::new(
                 crate::exit_code::RUNTIME_ERROR,
@@ -77,7 +77,7 @@ pub struct DaemonHandle {
     /// Sends events to the daemon's `embedded://` input. Clone it to push
     /// from several threads. Sends fail once the daemon stopped, or right
     /// away when it reads another input.
-    pub push: mpsc::Sender<RawEvent>,
+    pub push: mpsc::Sender<EmbeddedEvent>,
     /// Receives one message per result line of the `embedded://` output.
     pub results: mpsc::Receiver<Vec<u8>>,
     /// The bound API address, or `None` without `--api-addr` (or
@@ -104,7 +104,7 @@ impl DaemonHandle {
     /// # Panics
     ///
     /// When called from inside a tokio runtime.
-    pub fn push_blocking(&self, event: RawEvent) -> Result<(), DaemonExit> {
+    pub fn push_blocking(&self, event: EmbeddedEvent) -> Result<(), DaemonExit> {
         self.pusher().push_blocking(event)
     }
 
@@ -220,8 +220,7 @@ impl Drop for DaemonHandle {
 ///
 /// ```rust,no_run
 /// use std::time::Duration;
-/// use rsigma::embed::{EmbedOptions, start};
-/// use rsigma_runtime::io::embedded::RawEvent;
+/// use rsigma::embed::{EmbedOptions, EmbeddedEvent, start};
 ///
 /// let mut daemon = start(
 ///     vec!["--rules".to_string(), "rules/".to_string()],
@@ -229,7 +228,7 @@ impl Drop for DaemonHandle {
 /// )
 /// .unwrap();
 /// daemon
-///     .push_blocking(RawEvent {
+///     .push_blocking(EmbeddedEvent {
 ///         data: br#"{"EventID":4625}"#.to_vec(),
 ///         event_id: None,
 ///     })

@@ -6,6 +6,8 @@ use pyo3::types::PyFrozenSet;
 mod convert;
 mod convert_py;
 mod correlation;
+#[cfg(feature = "daemon")]
+mod daemon;
 mod engine;
 mod errors;
 mod lint;
@@ -67,5 +69,7 @@ fn _rsigma(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert::backends, m)?)?;
     m.add_function(wrap_pyfunction!(convert::convert, m)?)?;
     m.add_function(wrap_pyfunction!(convert::convert_ir, m)?)?;
+    #[cfg(feature = "daemon")]
+    m.add_class::<daemon::_DaemonCore>()?;
     Ok(())
 }

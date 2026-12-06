@@ -17,7 +17,7 @@ use crate::ocsf::OcsfOptions;
 /// An event pushed by an embedded host: one or more newline-separated lines,
 /// and an optional id that correlation event references report for each of
 /// them instead of an id read from the event.
-pub struct RawEvent {
+pub struct EmbeddedEvent {
     pub data: Vec<u8>,
     pub event_id: Option<String>,
 }
@@ -29,14 +29,14 @@ pub struct RawEvent {
 /// than [`MAX_LINE_BYTES`] is dropped, and bytes that are not valid UTF-8 are
 /// replaced with U+FFFD, like the stdin source.
 pub struct EmbeddedSource {
-    receiver: mpsc::Receiver<RawEvent>,
-    current: Option<(RawEvent, usize)>,
+    receiver: mpsc::Receiver<EmbeddedEvent>,
+    current: Option<(EmbeddedEvent, usize)>,
     metrics: Option<Arc<dyn MetricsHook>>,
     too_long_log: WarnThrottle,
 }
 
 impl EmbeddedSource {
-    pub fn new(receiver: mpsc::Receiver<RawEvent>) -> Self {
+    pub fn new(receiver: mpsc::Receiver<EmbeddedEvent>) -> Self {
         EmbeddedSource {
             receiver,
             current: None,
@@ -242,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn source_carries_the_event_id_without_changing_the_payload() {
         let (tx, rx) = mpsc::channel(1);
-        tx.send(RawEvent {
+        tx.send(EmbeddedEvent {
             data: br#"{"EventID":1,"event_id":"theirs"}"#.to_vec(),
             event_id: Some("h1".to_string()),
         })
@@ -258,7 +258,7 @@ mod tests {
     #[tokio::test]
     async fn source_splits_ndjson_and_skips_blank_lines() {
         let (tx, rx) = mpsc::channel(1);
-        tx.send(RawEvent {
+        tx.send(EmbeddedEvent {
             data: b"{\"a\":1}\r\n\n  \n{\"a\":2}".to_vec(),
             event_id: Some("h2".to_string()),
         })
@@ -277,7 +277,7 @@ mod tests {
         data.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 1));
         data.extend_from_slice(b"\n{\"b\":2}\n");
         let (tx, rx) = mpsc::channel(1);
-        tx.send(RawEvent {
+        tx.send(EmbeddedEvent {
             data,
             event_id: None,
         })

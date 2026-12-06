@@ -65,3 +65,8 @@ __all__ = [
     "parse_directory",
     "parse_file",
 ]
+
+if "daemon" in __features__:
+    from ._daemon import Daemon as Daemon
+
+    __all__.append("Daemon")

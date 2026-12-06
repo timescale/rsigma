@@ -25,7 +25,7 @@ pub use delivery::{
     DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope, DeliverySink,
     Dispatcher, OnFull,
 };
-pub use embedded::{EmbeddedSink, EmbeddedSource};
+pub use embedded::{EmbeddedEvent, EmbeddedSink, EmbeddedSource};
 pub use file::FileSink;
 pub use line_framer::{FramedLine, LineFramer, MAX_LINE_BYTES};
 #[cfg(feature = "nats")]

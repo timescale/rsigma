@@ -332,7 +332,7 @@ pub struct DaemonReady {
 /// In-process channels an embedded daemon uses for `embedded://` input and
 /// output.
 pub struct EmbeddedChannels {
-    pub input: Option<tokio::sync::mpsc::Receiver<rsigma_runtime::io::embedded::RawEvent>>,
+    pub input: Option<tokio::sync::mpsc::Receiver<rsigma_runtime::EmbeddedEvent>>,
     pub output: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 }
 
