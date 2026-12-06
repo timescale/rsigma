@@ -86,6 +86,9 @@ pub enum SigmaParserError {
 
     #[error("Condition string too long ({0} bytes, max {1})")]
     ConditionTooLong(usize, usize),
+
+    #[error("{}", format_with_location(.0, .1))]
+    IrDocument(String, Option<SourceLocation>),
 }
 
 /// The variant of a [`SigmaParserError`], without its payload.
@@ -111,6 +114,7 @@ pub enum SigmaParserErrorKind {
     Io,
     MergeTooDeep,
     ConditionTooLong,
+    IrDocument,
 }
 
 impl SigmaParserError {
@@ -118,6 +122,7 @@ impl SigmaParserError {
     pub fn location(&self) -> Option<SourceLocation> {
         match self {
             SigmaParserError::Condition(_, loc) => *loc,
+            SigmaParserError::IrDocument(_, loc) => *loc,
             _ => None,
         }
     }
@@ -144,6 +149,7 @@ impl SigmaParserError {
             SigmaParserError::Io(_) => K::Io,
             SigmaParserError::MergeTooDeep(_) => K::MergeTooDeep,
             SigmaParserError::ConditionTooLong(..) => K::ConditionTooLong,
+            SigmaParserError::IrDocument(..) => K::IrDocument,
         }
     }
 }
@@ -156,3 +162,25 @@ fn format_with_location(msg: &str, loc: &Option<SourceLocation>) -> String {
 }
 
 pub type Result<T> = std::result::Result<T, SigmaParserError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ir_document_error_kind_and_location() {
+        let error = SigmaParserError::IrDocument(
+            "invalid IR document JSON: expected value".to_string(),
+            Some(SourceLocation { line: 3, col: 7 }),
+        );
+        assert_eq!(error.kind(), SigmaParserErrorKind::IrDocument);
+        assert_eq!(error.location(), Some(SourceLocation { line: 3, col: 7 }));
+        let message = error.to_string();
+        assert!(message.contains("invalid IR document JSON"), "{message}");
+        assert!(message.contains("3:7"), "{message}");
+
+        let without_location = SigmaParserError::IrDocument("no position".to_string(), None);
+        assert_eq!(without_location.location(), None);
+        assert!(without_location.to_string().contains("no position"));
+    }
+}

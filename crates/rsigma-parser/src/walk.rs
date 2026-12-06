@@ -9,6 +9,10 @@
 //! [`Walk::skipped`] and neither opened nor descended into, unless
 //! [`WalkOptions::follow_external_links`] is set.
 //!
+//! A file is accepted in two steps: [`WalkOptions::accept`] judges the path
+//! alone and runs before the boundary check, and [`WalkOptions::sniff`] may
+//! read the file and runs only on files the boundary check let through.
+//!
 //! # Example
 //!
 //! ```rust
@@ -102,7 +106,8 @@ pub struct WalkOptions<'a> {
     skip_hidden_dirs: bool,
     skip_hidden_files: bool,
     max_depth: Option<usize>,
-    accept: fn(&Path) -> bool,
+    pub(crate) accept: fn(&Path) -> bool,
+    pub(crate) sniff: fn(&WalkedFile) -> bool,
     pub(crate) exclude: Option<&'a globset::GlobSet>,
 }
 
@@ -115,6 +120,7 @@ impl Default for WalkOptions<'_> {
             skip_hidden_files: false,
             max_depth: None,
             accept: has_yaml_extension,
+            sniff: any_walked_file,
             exclude: None,
         }
     }
@@ -178,8 +184,22 @@ impl<'a> WalkOptions<'a> {
 
     /// Return the files `accept` holds for, judged by the path as reached
     /// from the walk root. The default is [`has_yaml_extension`].
+    ///
+    /// `accept` runs before the boundary check, so it must not read the file.
+    /// Put checks that read it in [`sniff`](Self::sniff).
     pub fn accept(mut self, accept: fn(&Path) -> bool) -> Self {
         self.accept = accept;
+        self
+    }
+
+    /// Of the files `accept` holds for, return those `sniff` also holds for.
+    /// The default accepts every file.
+    ///
+    /// `sniff` runs only after the boundary check passed, so it may read the
+    /// file at [`WalkedFile::real_path`]: that is inside the boundary unless
+    /// external links are followed.
+    pub fn sniff(mut self, sniff: fn(&WalkedFile) -> bool) -> Self {
+        self.sniff = sniff;
         self
     }
 
@@ -199,6 +219,11 @@ pub fn has_yaml_extension(path: &Path) -> bool {
 
 /// Accept every file.
 pub fn any_file(_: &Path) -> bool {
+    true
+}
+
+/// Accept every walked file without reading it.
+pub fn any_walked_file(_: &WalkedFile) -> bool {
     true
 }
 
@@ -300,11 +325,16 @@ pub fn walk_files(root: &Path, options: &WalkOptions<'_>) -> io::Result<Walk> {
                 });
                 continue;
             }
-            if seen_files.insert(real.clone()) {
-                walk.files.push(WalkedFile {
-                    path: entry.path,
-                    real_path: real,
-                });
+            if seen_files.contains(&real) {
+                continue;
+            }
+            let file = WalkedFile {
+                path: entry.path,
+                real_path: real,
+            };
+            if (options.sniff)(&file) {
+                seen_files.insert(file.real_path.clone());
+                walk.files.push(file);
             }
         }
     }

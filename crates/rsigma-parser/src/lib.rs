@@ -71,6 +71,7 @@ pub mod fieldpath;
 pub mod fmt;
 pub mod lint;
 pub mod parser;
+pub mod reader;
 pub mod reference;
 pub mod ruleset;
 pub mod selector;
@@ -115,15 +116,17 @@ pub use lint::catalogue::{LintRuleInfo, catalogue};
 pub use lint::fix::{SourceFixOutcome, apply_fixes_to_source};
 pub use lint::{
     AdsConfig, FileLintResult, Fix, FixDisposition, FixPatch, InlineSuppressions, LintConfig,
-    LintRule, LintWarning, Severity, Span, apply_suppressions, finalize_external_warnings,
-    lint_yaml_directory, lint_yaml_directory_with_config, lint_yaml_directory_with_options,
-    lint_yaml_file, lint_yaml_file_with_config, lint_yaml_str, lint_yaml_str_with_config,
-    lint_yaml_value, parse_inline_suppressions,
+    LintRule, LintSource, LintWarning, Severity, Span, apply_suppressions,
+    finalize_external_warnings, lint_file_with_reader, lint_str_with_reader, lint_yaml_directory,
+    lint_yaml_directory_with_config, lint_yaml_directory_with_options,
+    lint_yaml_directory_with_reader, lint_yaml_file, lint_yaml_file_with_config, lint_yaml_str,
+    lint_yaml_str_with_config, lint_yaml_value, parse_inline_suppressions,
 };
 pub use parser::{
-    is_reserved_attribute_name, parse_field_spec, parse_sigma_directory,
-    parse_sigma_directory_with, parse_sigma_file, parse_sigma_yaml,
+    is_reserved_attribute_name, parse_field_spec, parse_rules_directory_with,
+    parse_sigma_directory, parse_sigma_directory_with, parse_sigma_file, parse_sigma_yaml,
 };
+pub use reader::{LintSourceFn, RuleFileReader};
 pub use selector::detection_name_matches;
 pub use value::{SigmaString, SigmaValue, SpecialChar, StringPart, Timespan};
 pub use version::{

@@ -34,6 +34,7 @@ use yaml_serde::Value;
 use crate::ast::*;
 use crate::diagnostic::{CollectionDiagnostic, DiagnosticKind};
 use crate::error::{Result, SigmaParserError, SourceLocation};
+use crate::reader::RuleFileReader;
 use crate::walk::{WalkOptions, walk_files};
 
 // =============================================================================
@@ -187,9 +188,16 @@ pub fn parse_sigma_file(path: &Path) -> Result<SigmaCollection> {
 /// Read `real_path` and label its diagnostics with `path`.
 fn parse_sigma_file_as(real_path: &Path, path: &Path) -> Result<SigmaCollection> {
     let content = std::fs::read_to_string(real_path)?;
-    let mut collection = parse_sigma_yaml(&content)?;
-    for diagnostic in &mut collection.diagnostics {
-        diagnostic.path = Some(path.to_path_buf());
+    parse_yaml_text(Some(path), &content)
+}
+
+/// Parse `text` as Sigma YAML, labeling its diagnostics with `path` when given.
+pub(crate) fn parse_yaml_text(path: Option<&Path>, text: &str) -> Result<SigmaCollection> {
+    let mut collection = parse_sigma_yaml(text)?;
+    if let Some(path) = path {
+        for diagnostic in &mut collection.diagnostics {
+            diagnostic.path = Some(path.to_path_buf());
+        }
     }
     Ok(collection)
 }
@@ -214,10 +222,44 @@ pub fn parse_sigma_directory_with(
     dir: &Path,
     options: &WalkOptions<'_>,
 ) -> Result<SigmaCollection> {
-    let walk = walk_files(dir, options)?;
+    let reader = RuleFileReader {
+        accept: options.accept,
+        sniff: options.sniff,
+        ..RuleFileReader::YAML
+    };
+    parse_rules_directory_with(dir, options, &reader)
+}
+
+/// Parse the rule files [`walk_files`] finds under `dir` with `options` and
+/// `reader`.
+///
+/// The reader picks which files are read and parses each one, so a directory
+/// can mix Sigma YAML with another format a reader understands. Its
+/// [`accept`](RuleFileReader::accept) and [`sniff`](RuleFileReader::sniff)
+/// replace those of `options`. A file that cannot be read or parsed at all is
+/// recorded as a [`DiagnosticKind::File`] error and the walk continues. Each
+/// entry the walk passed over is recorded as a [`DiagnosticKind::SkippedPath`]
+/// warning, as for [`parse_sigma_directory_with`].
+pub fn parse_rules_directory_with(
+    dir: &Path,
+    options: &WalkOptions<'_>,
+    reader: &RuleFileReader,
+) -> Result<SigmaCollection> {
+    let options = reader.walk_options(*options);
+    let walk = walk_files(dir, &options)?;
     let mut collection = SigmaCollection::new();
     for file in &walk.files {
-        match parse_sigma_file_as(&file.real_path, &file.path) {
+        let text = match std::fs::read_to_string(&file.real_path) {
+            Ok(text) => text,
+            Err(e) => {
+                collection.diagnostics.push(CollectionDiagnostic::file(
+                    &file.path,
+                    &SigmaParserError::Io(e),
+                ));
+                continue;
+            }
+        };
+        match (reader.parse)(Some(&file.path), &text) {
             Ok(sub) => {
                 collection.rules.extend(sub.rules);
                 collection.correlations.extend(sub.correlations);

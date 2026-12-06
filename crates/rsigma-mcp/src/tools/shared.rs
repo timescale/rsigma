@@ -231,6 +231,7 @@ impl RsigmaMcp {
         let options = ResolveOptions {
             confine_to: self.root().map(Path::to_path_buf),
             follow_external_links: self.follow_external_links,
+            ..ResolveOptions::default()
         };
         let pipelines = confined.pipelines.clone();
         resolve_ruleset(name, &confined, &options)

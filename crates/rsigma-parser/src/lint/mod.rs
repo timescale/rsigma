@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use yaml_serde::Value;
 
 use crate::ads::AdsSection;
+use crate::reader::RuleFileReader;
 
 // =============================================================================
 // Public types
@@ -71,6 +72,7 @@ pub enum LintRule {
     FileReadError,
     SchemaViolation,
     SkippedPath,
+    IrDocumentError,
 
     // ── Shared (all document types) ──────────────────────────────────────
     MissingTitle,
@@ -196,6 +198,7 @@ impl fmt::Display for LintRule {
             LintRule::FileReadError => "file_read_error",
             LintRule::SchemaViolation => "schema_violation",
             LintRule::SkippedPath => "skipped_path",
+            LintRule::IrDocumentError => "ir_document_error",
             LintRule::MissingTitle => "missing_title",
             LintRule::EmptyTitle => "empty_title",
             LintRule::TitleTooLong => "title_too_long",
@@ -375,6 +378,50 @@ impl fmt::Display for LintWarning {
 pub struct FileLintResult {
     pub path: std::path::PathBuf,
     pub warnings: Vec<LintWarning>,
+}
+
+/// A lintable Sigma source substituted for a file's own text.
+///
+/// A [`RuleFileReader`] uses it to lint the Sigma YAML a non-YAML file
+/// represents, such as a rule document, and map findings back.
+///
+/// Each document is linted on its own, so a finding's path and span are
+/// resolved within the document it belongs to, while cross-reference checks
+/// still see every document.
+pub struct LintSource {
+    /// The Sigma YAML documents to lint, one per entry of the file.
+    pub documents: Vec<String>,
+    /// Maps a finding on `documents[index]` back to the original file.
+    pub remap: Box<dyn Fn(usize, LintWarning) -> LintWarning + Send + Sync>,
+}
+
+impl LintSource {
+    /// Lint every document against `index`, apply `config`'s suppressions,
+    /// and map each finding back through [`remap`](Self::remap).
+    fn lint(&self, config: Option<&LintConfig>, index: &RuleIndex) -> Vec<LintWarning> {
+        let mut warnings = Vec::new();
+        for (position, document) in self.documents.iter().enumerate() {
+            let found = match config {
+                Some(cfg) => apply_suppressions(
+                    lint_yaml_str_indexed(
+                        document,
+                        &cfg.tag_namespaces,
+                        cfg.ads.as_ref(),
+                        Some(index),
+                    ),
+                    cfg,
+                    &parse_inline_suppressions(document),
+                ),
+                None => lint_yaml_str_indexed(document, &[], None, Some(index)),
+            };
+            warnings.extend(
+                found
+                    .into_iter()
+                    .map(|warning| (self.remap)(position, warning)),
+            );
+        }
+        warnings
+    }
 }
 
 impl FileLintResult {
@@ -1177,32 +1224,50 @@ fn lint_directory_impl(
     dir: &Path,
     config: Option<&LintConfig>,
     walk_options: crate::walk::WalkOptions<'_>,
+    reader: &RuleFileReader,
 ) -> crate::error::Result<Vec<FileLintResult>> {
+    enum Content {
+        Raw(String),
+        Source(LintSource),
+        SourceError(String),
+        ReadError(String),
+    }
+
     let exclude_set = config.and_then(LintConfig::build_exclude_set);
-    let options = walk_options
-        .skip_hidden_dirs(true)
-        .exclude(exclude_set.as_ref());
+    let options = reader.walk_options(
+        walk_options
+            .skip_hidden_dirs(true)
+            .exclude(exclude_set.as_ref()),
+    );
     let walk = crate::walk::walk_files(dir, &options)?;
 
     // Read each file once and index every referenceable rule across the tree.
     let mut index = RuleIndex::new(true);
-    let mut contents: Vec<(std::path::PathBuf, std::result::Result<String, String>)> =
-        Vec::with_capacity(walk.files.len());
+    let mut contents: Vec<(std::path::PathBuf, Content)> = Vec::with_capacity(walk.files.len());
     for file in walk.files {
         let path = file.path;
         match std::fs::read_to_string(&file.real_path) {
-            Ok(text) => {
-                index.add_text(&text);
-                contents.push((path, Ok(text)));
-            }
-            Err(e) => contents.push((path, Err(format!("error reading file: {e}")))),
+            Ok(text) => match (reader.lint_source)(Some(&path), &text) {
+                Some(Ok(source)) => {
+                    for document in &source.documents {
+                        index.add_text(document);
+                    }
+                    contents.push((path, Content::Source(source)));
+                }
+                Some(Err(msg)) => contents.push((path, Content::SourceError(msg))),
+                None => {
+                    index.add_text(&text);
+                    contents.push((path, Content::Raw(text)));
+                }
+            },
+            Err(e) => contents.push((path, Content::ReadError(format!("error reading file: {e}")))),
         }
     }
 
     let mut results = Vec::with_capacity(contents.len());
     for (path, content) in contents {
         match content {
-            Ok(text) => {
+            Content::Raw(text) => {
                 let warnings = match config {
                     Some(cfg) => {
                         let w = lint_yaml_str_indexed(
@@ -1217,7 +1282,15 @@ fn lint_directory_impl(
                 };
                 results.push(FileLintResult { path, warnings });
             }
-            Err(msg) => results.push(FileLintResult {
+            Content::Source(source) => {
+                let warnings = source.lint(config, &index);
+                results.push(FileLintResult { path, warnings });
+            }
+            Content::SourceError(msg) => results.push(FileLintResult {
+                path,
+                warnings: vec![err(LintRule::IrDocumentError, msg, "/")],
+            }),
+            Content::ReadError(msg) => results.push(FileLintResult {
                 path,
                 warnings: vec![err(LintRule::FileReadError, msg, "/")],
             }),
@@ -1250,7 +1323,12 @@ fn lint_directory_impl(
 /// that resolve outside `dir` are reported as [`LintRule::SkippedPath`]
 /// instead of being read.
 pub fn lint_yaml_directory(dir: &Path) -> crate::error::Result<Vec<FileLintResult>> {
-    lint_directory_impl(dir, None, crate::walk::WalkOptions::default())
+    lint_directory_impl(
+        dir,
+        None,
+        crate::walk::WalkOptions::default(),
+        &RuleFileReader::YAML,
+    )
 }
 
 /// [`lint_yaml_directory_with_config`] with the given walk options, such as
@@ -1260,7 +1338,28 @@ pub fn lint_yaml_directory_with_options(
     config: &LintConfig,
     walk_options: crate::walk::WalkOptions<'_>,
 ) -> crate::error::Result<Vec<FileLintResult>> {
-    lint_directory_impl(dir, Some(config), walk_options)
+    let reader = RuleFileReader {
+        accept: walk_options.accept,
+        sniff: walk_options.sniff,
+        ..RuleFileReader::YAML
+    };
+    lint_directory_impl(dir, Some(config), walk_options, &reader)
+}
+
+/// Lint a directory with `config`, `walk_options`, and `reader`.
+///
+/// The reader picks the files the walk reads and supplies the text to lint for
+/// each, so a directory can mix Sigma YAML with another format a reader
+/// understands. Its [`accept`](RuleFileReader::accept) and
+/// [`sniff`](RuleFileReader::sniff) replace those of `walk_options`. Findings
+/// on substituted text are mapped back to the file.
+pub fn lint_yaml_directory_with_reader(
+    dir: &Path,
+    config: &LintConfig,
+    walk_options: crate::walk::WalkOptions<'_>,
+    reader: &RuleFileReader,
+) -> crate::error::Result<Vec<FileLintResult>> {
+    lint_directory_impl(dir, Some(config), walk_options, reader)
 }
 
 // =============================================================================
@@ -1755,11 +1854,56 @@ pub fn lint_yaml_file_with_config(
     })
 }
 
+/// Lint `text` with `config` and `reader`.
+///
+/// When the reader substitutes a lintable source for `text`, the findings are
+/// mapped back through the source's remap function. No directory index is
+/// built, like [`lint_yaml_str_with_config`]: cross-reference checks see only
+/// the documents of this source.
+pub fn lint_str_with_reader(
+    text: &str,
+    path: Option<&Path>,
+    config: &LintConfig,
+    reader: &RuleFileReader,
+) -> Vec<LintWarning> {
+    match (reader.lint_source)(path, text) {
+        Some(Ok(source)) => {
+            let mut index = RuleIndex::new(false);
+            for document in &source.documents {
+                index.add_text(document);
+            }
+            source.lint(Some(config), &index)
+        }
+        Some(Err(msg)) => vec![err(LintRule::IrDocumentError, msg, "/")],
+        None => lint_yaml_str_with_config(text, config),
+    }
+}
+
+/// Lint one file with `config` and `reader`, as [`lint_str_with_reader`] does
+/// for its text.
+pub fn lint_file_with_reader(
+    path: &Path,
+    config: &LintConfig,
+    reader: &RuleFileReader,
+) -> crate::error::Result<FileLintResult> {
+    let content = std::fs::read_to_string(path)?;
+    let warnings = lint_str_with_reader(&content, Some(path), config, reader);
+    Ok(FileLintResult {
+        path: path.to_path_buf(),
+        warnings,
+    })
+}
+
 pub fn lint_yaml_directory_with_config(
     dir: &Path,
     config: &LintConfig,
 ) -> crate::error::Result<Vec<FileLintResult>> {
-    lint_directory_impl(dir, Some(config), crate::walk::WalkOptions::default())
+    lint_directory_impl(
+        dir,
+        Some(config),
+        crate::walk::WalkOptions::default(),
+        &RuleFileReader::YAML,
+    )
 }
 
 // =============================================================================

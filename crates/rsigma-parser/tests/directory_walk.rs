@@ -9,9 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rsigma_parser::ruleset::{OverlayEntry, ResolveOptions, RulesetError, RulesetSpec};
-use rsigma_parser::walk::{SkipReason, WalkOptions, walk_files};
+use rsigma_parser::walk::{SkipReason, WalkOptions, WalkedFile, any_walked_file, walk_files};
 use rsigma_parser::{
-    DiagnosticKind, LintRule, SigmaCollection, lint_yaml_directory, parse_sigma_directory,
+    DiagnosticKind, LintRule, RuleFileReader, SigmaCollection, SigmaParserError,
+    lint_yaml_directory, parse_rules_directory_with, parse_sigma_directory,
     parse_sigma_directory_with, ruleset::resolve_ruleset,
 };
 
@@ -333,4 +334,180 @@ fn ruleset_sources_skip_escapes_and_overlays_refuse_them() {
     };
     let error = resolve_ruleset("local", &spec, &ResolveOptions::default()).unwrap_err();
     assert!(matches!(error, RulesetError::Confinement { .. }), "{error}");
+}
+
+fn accept_sigma(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sigma"))
+}
+
+fn parse_sigma(path: Option<&Path>, text: &str) -> rsigma_parser::Result<SigmaCollection> {
+    let mut collection = rsigma_parser::parse_sigma_yaml(text)?;
+    if let Some(path) = path {
+        for diagnostic in &mut collection.diagnostics {
+            diagnostic.path = Some(path.to_path_buf());
+        }
+    }
+    Ok(collection)
+}
+
+fn failing_parse(_: Option<&Path>, _: &str) -> rsigma_parser::Result<SigmaCollection> {
+    Err(SigmaParserError::IrDocument(
+        "cannot decode the rule".to_string(),
+        None,
+    ))
+}
+
+#[test]
+fn reader_accept_and_parse_are_used() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.sigma"), &rule("Sigma A"));
+    write(&dir.path().join("b.yml"), &rule("YAML B"));
+    let reader = RuleFileReader {
+        accept: accept_sigma,
+        sniff: any_walked_file,
+        parse: parse_sigma,
+        lint_source: |_, _| None,
+    };
+    let collection =
+        parse_rules_directory_with(dir.path(), &WalkOptions::default(), &reader).unwrap();
+    assert_eq!(titles(&collection), ["Sigma A"]);
+}
+
+#[test]
+fn yaml_reader_matches_directory_parse() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader/mixed");
+    let plain = parse_sigma_directory(&dir).unwrap();
+    let with_reader =
+        parse_rules_directory_with(&dir, &WalkOptions::default(), &RuleFileReader::YAML).unwrap();
+    assert_eq!(titles(&plain), titles(&with_reader));
+    assert_eq!(titles(&plain), ["Reader YAML Rule"]);
+}
+
+#[test]
+fn reader_parse_errors_become_file_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("broken.sigma"), "anything");
+    let reader = RuleFileReader {
+        accept: accept_sigma,
+        sniff: any_walked_file,
+        parse: failing_parse,
+        lint_source: |_, _| None,
+    };
+    let collection =
+        parse_rules_directory_with(dir.path(), &WalkOptions::default(), &reader).unwrap();
+    assert!(collection.rules.is_empty());
+    let [diagnostic] = collection.diagnostics.as_slice() else {
+        panic!("expected one diagnostic: {:?}", collection.diagnostics);
+    };
+    assert_eq!(
+        diagnostic.kind,
+        DiagnosticKind::File(rsigma_parser::SigmaParserErrorKind::IrDocument)
+    );
+    assert!(
+        diagnostic
+            .path
+            .as_deref()
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "broken.sigma")),
+        "{diagnostic:?}"
+    );
+    assert!(diagnostic.to_string().contains("cannot decode the rule"));
+}
+
+#[test]
+fn ruleset_sources_use_the_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("rules");
+    write(&source.join("a.sigma"), &rule("Ruleset Sigma"));
+    write(&source.join("b.yml"), &rule("Ruleset YAML"));
+    let reader = RuleFileReader {
+        accept: accept_sigma,
+        sniff: any_walked_file,
+        parse: parse_sigma,
+        lint_source: |_, _| None,
+    };
+    let opts = ResolveOptions {
+        reader,
+        ..ResolveOptions::default()
+    };
+    let spec = RulesetSpec {
+        sources: vec![source],
+        ..Default::default()
+    };
+    let resolved = resolve_ruleset("local", &spec, &opts).unwrap();
+    assert_eq!(titles(&resolved.collection), ["Ruleset Sigma"]);
+}
+
+#[test]
+fn parse_directory_with_keeps_the_callers_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.sigma"), &rule("Sigma A"));
+    write(&dir.path().join("b.yml"), &rule("YAML B"));
+    let collection =
+        parse_sigma_directory_with(dir.path(), &WalkOptions::new().accept(accept_sigma)).unwrap();
+    assert_eq!(titles(&collection), ["Sigma A"]);
+}
+
+thread_local! {
+    static SNIFFED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_sniff(file: &WalkedFile) -> bool {
+    SNIFFED.with(|sniffed| sniffed.borrow_mut().push(file.real_path.clone()));
+    true
+}
+
+fn accept_json(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+#[test]
+fn sniff_never_reads_a_file_outside_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("rules");
+    let outside = dir.path().join("outside");
+    write(&root.join("inside.json"), "{}");
+    write(&outside.join("secret.json"), SECRET);
+    if !link_file(&outside.join("secret.json"), &root.join("leak.json")) {
+        return;
+    }
+
+    let options = WalkOptions::new()
+        .confine_to(&root)
+        .accept(accept_json)
+        .sniff(record_sniff);
+    let walk = walk_files(&root, &options).unwrap();
+    let sniffed = SNIFFED.with(|sniffed| sniffed.take());
+    let real_outside = fs::canonicalize(&outside).unwrap();
+    assert!(
+        sniffed.iter().all(|path| !path.starts_with(&real_outside)),
+        "sniffed outside the boundary: {sniffed:?}"
+    );
+    assert_eq!(sniffed.len(), 1, "{sniffed:?}");
+    assert_eq!(walk.files.len(), 1);
+    assert_eq!(walk.skipped.len(), 1, "{:?}", walk.skipped);
+    assert!(walk.skipped[0].path.ends_with("leak.json"));
+    assert_eq!(walk.skipped[0].reason, SkipReason::OutsideRoot);
+
+    let followed = walk_files(&root, &options.follow_external_links(true)).unwrap();
+    let sniffed = SNIFFED.with(|sniffed| sniffed.take());
+    assert_eq!(followed.files.len(), 2);
+    assert!(
+        sniffed.iter().any(|path| path.starts_with(&real_outside)),
+        "following an external link sniffs its target: {sniffed:?}"
+    );
+}
+
+fn reject_all(_: &WalkedFile) -> bool {
+    false
+}
+
+#[test]
+fn sniff_rejection_drops_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.yml"), &rule("A"));
+    let walk = walk_files(dir.path(), &WalkOptions::new().sniff(reject_all)).unwrap();
+    assert!(walk.files.is_empty());
+    assert!(walk.skipped.is_empty());
 }

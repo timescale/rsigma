@@ -10,5 +10,6 @@ crates/rsigma-parser/tests/golden/** text eol=lf
 # Ruleset tests edit fixtures by matching LF text and pin their digests.
 crates/rsigma-cli/tests/fixtures/rulesets/** text eol=lf
 crates/rsigma-parser/tests/fixtures/ruleset/** text eol=lf
+crates/rsigma-parser/tests/fixtures/reader/** text eol=lf
 # The CRLF seed must stay CRLF so the fuzzer exercises line-ending handling.
 fuzz/corpus/fuzz_rule_fmt/crlf.yml -text

@@ -16,7 +16,7 @@
 //! use rsigma_parser::lint::catalogue::catalogue;
 //!
 //! let entries = catalogue();
-//! assert_eq!(entries.len(), 106);
+//! assert_eq!(entries.len(), 107);
 //! let invalid_status = entries.iter().find(|e| e.name == "invalid_status").unwrap();
 //! assert!(invalid_status.fix.is_some()); // has a safe auto-fix
 //! ```
@@ -68,6 +68,7 @@ lint_catalogue! {
     FileReadError => (Severity::Error, NONE, "The file could not be read from disk."),
     SchemaViolation => (Severity::Error, NONE, "Reserved for JSON-schema validation failures."),
     SkippedPath => (Severity::Warning, NONE, "A link under the linted directory resolves outside it or cannot be resolved, so it was not read."),
+    IrDocumentError => (Severity::Error, NONE, "A JSON rule document (rsigma IR) that cannot be decoded or loaded."),
 
     // ── Shared (all document types) ──────────────────────────────────────
     MissingTitle => (Severity::Error, NONE, "Required field 'title' is missing."),
@@ -222,6 +223,7 @@ const LINT_RULE_NAMES: &[(LintRule, &str)] = &[
     (LintRule::FileReadError, "file_read_error"),
     (LintRule::SchemaViolation, "schema_violation"),
     (LintRule::SkippedPath, "skipped_path"),
+    (LintRule::IrDocumentError, "ir_document_error"),
     (LintRule::MissingTitle, "missing_title"),
     (LintRule::EmptyTitle, "empty_title"),
     (LintRule::TitleTooLong, "title_too_long"),
@@ -413,13 +415,28 @@ mod tests {
 
     #[test]
     fn catalogue_covers_every_rule() {
-        // 106 LintRule variants. The exhaustive `describe` match guarantees a
+        // 107 LintRule variants. The exhaustive `describe` match guarantees a
         // metadata entry per variant at compile time; this asserts the count
         // and the `ALL_LINT_RULES`/`LINT_RULE_NAMES` lists stay in sync.
         let entries = catalogue();
-        assert_eq!(entries.len(), 106, "expected 106 catalogue entries");
-        assert_eq!(ALL_LINT_RULES.len(), 106);
-        assert_eq!(LINT_RULE_NAMES.len(), 106);
+        assert_eq!(entries.len(), 107, "expected 107 catalogue entries");
+        assert_eq!(ALL_LINT_RULES.len(), 107);
+        assert_eq!(LINT_RULE_NAMES.len(), 107);
+    }
+
+    #[test]
+    fn catalogue_lists_ir_document_error() {
+        let entry = catalogue()
+            .into_iter()
+            .find(|entry| entry.name == "ir_document_error")
+            .expect("ir_document_error is catalogued");
+        assert_eq!(entry.default_severity, Severity::Error);
+        assert!(entry.fix.is_none());
+        assert!(
+            entry.description.contains("rsigma IR"),
+            "{}",
+            entry.description
+        );
     }
 
     #[test]
