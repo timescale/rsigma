@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Correlations tolerate late and delayed events
+### Correlations tolerate late and delayed events (#881)
 
 Absence and deadman correlations can wait for a lagging negated log source, hold overdue obligations through a backlog, retract an alert that a late negated hit would have cancelled, and honor one-off or recurring maintenance windows. Correlation input can be reordered within a bounded event-time window. The daemon can watch tenant input, stop an absence clock at a stall limit, and emit one stall result plus a resume result. Retractions propagate to parent correlations, resolve dedup alerts, shrink or resolve incidents, and subtract risk. All of this is off by default: with no new attribute, flag, key, or window, results and snapshots behave as in 0.29.0, apart from the always-registered metric families and the `absence.status` field, which is absent unless a result has a status.
 
