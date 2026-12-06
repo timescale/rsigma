@@ -4937,11 +4937,16 @@ impl<L> CorrelationEngine<L> {
         Ok(())
     }
 
-    /// Remove `tenant`'s window with `id`, returning whether it existed.
+    /// Remove `tenant`'s API window with `id`, returning whether it existed.
+    /// Static windows change only through `set_maintenance_windows`, so a
+    /// static window that shares the id stays.
     pub fn remove_maintenance_window(&mut self, tenant: Option<&TenantId>, id: &str) -> bool {
         let before = self.maintenance.len();
-        self.maintenance
-            .retain(|window| window.id != id || window.tenant.as_ref() != tenant);
+        self.maintenance.retain(|window| {
+            window.origin != MaintenanceOrigin::Api
+                || window.id != id
+                || window.tenant.as_ref() != tenant
+        });
         self.maintenance.len() != before
     }
 

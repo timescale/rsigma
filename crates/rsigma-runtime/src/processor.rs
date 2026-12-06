@@ -265,7 +265,7 @@ impl LogProcessor {
     }
 
     /// Set the input stall limit. `None` disables watching and leaves absence
-    /// idle advance unlimited, as before.
+    /// idle advance unlimited.
     pub fn set_stall_after(&self, limit: Option<std::time::Duration>) {
         *self.stall_after.lock() = limit;
         if limit.is_some() {

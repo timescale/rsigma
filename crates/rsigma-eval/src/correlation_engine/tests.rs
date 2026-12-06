@@ -9362,6 +9362,36 @@ fn replacing_static_windows_keeps_api_windows() {
 }
 
 #[test]
+fn removing_an_api_window_keeps_a_static_window_with_the_same_id() {
+    let mut engine = backlog_engine("0s");
+    engine
+        .add_maintenance_window(maintenance_window(
+            "w",
+            &["Missing"],
+            50,
+            170,
+            MaintenanceOrigin::Api,
+        ))
+        .unwrap();
+    engine.set_maintenance_windows(
+        MaintenanceOrigin::Static,
+        vec![maintenance_window(
+            "w",
+            &["Missing"],
+            0,
+            10,
+            MaintenanceOrigin::Static,
+        )],
+    );
+
+    assert!(engine.remove_maintenance_window(None, "w"));
+    let left = engine.maintenance_windows();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].origin, MaintenanceOrigin::Static);
+    assert!(!engine.remove_maintenance_window(None, "w"));
+}
+
+#[test]
 fn window_ids_are_unique_per_tenant() {
     let mut engine = backlog_engine("0s");
     let acme = TenantId::new("acme").unwrap();
