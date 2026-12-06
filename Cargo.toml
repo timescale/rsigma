@@ -9,6 +9,7 @@ members = [
     "crates/rsigma-mcp",
     "crates/rsigma-cli",
     "crates/rsigma-lsp",
+    "crates/rsigma-py",
     "crates/rstix",
 ]
 exclude = ["fuzz", "ci/wasm-smoke"]
@@ -30,6 +31,13 @@ homepage = "https://github.com/timescale/rsigma"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The Python extension module. macOS refuses to load a stripped cdylib from
+# recent linkers ("mis-aligned LINKEDIT string pool"), so keep the symbols.
+[profile.release-python]
+inherits = "release"
+strip = "none"
+debug = 1
 
 # Optimize the regex engine in debug builds too: tests that drive a `MATCHES`
 # search to the step limit run its lazy DFA and fallback engine for millions

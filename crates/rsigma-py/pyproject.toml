@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "rsigma"
+dynamic = ["version"]
+description = "Python bindings for rsigma, a Sigma rule toolchain"
+requires-python = ">=3.11"
+license = "MIT"
+readme = "README.md"
+classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: Implementation :: CPython", "Topic :: Security"]
+
+[project.urls]
+Homepage = "https://github.com/timescale/rsigma"
+Documentation = "https://rsigma.io"
+
+[dependency-groups]
+dev = [
+  "hypothesis==6.170.32",
+  "maturin==1.16.0",
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+]
+
+[tool.maturin]
+module-name = "rsigma._rsigma"
+python-source = "python"
+profile = "release-python"
