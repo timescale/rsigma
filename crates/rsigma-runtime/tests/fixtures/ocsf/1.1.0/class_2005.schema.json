@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://timescale.github.io/rsigma/fixtures/ocsf/1.1.0/class_2005.schema.json",
+  "$id": "https://rsigma.io/fixtures/ocsf/1.1.0/class_2005.schema.json",
   "title": "OCSF 1.1.0 Incident Finding (class 2005), required fields only",
   "description": "A minimal, hand-maintained conformance schema for the OCSF Incident Finding class as rsigma emits it: required attributes, the closed enums rsigma uses, and the class/category/type_uid arithmetic. Profiles are deliberately off and optional attributes are unconstrained, so this validates conformance without pulling the full OCSF package (which would mean a network fetch in CI).",
   "type": "object",
