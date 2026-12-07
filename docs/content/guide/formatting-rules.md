@@ -172,3 +172,9 @@ The rsigma language server advertises document and range formatting. See [VS Cod
 ## CI
 
 Run `rsigma rule fmt --check rules/` next to the lint step so pull requests fail when a rule is not canonical. See [CI/CD](ci-cd.md) for a complete workflow.
+
+## IR documents
+
+{{ added "unreleased" }}
+
+`rule fmt` also formats [IR documents](ir-documents.md). A document is rewritten as canonical JSON: object keys sorted at every level, two-space indentation, and a trailing newline. Several concatenated documents in one file are merged into one. The YAML layout rules and the semantic guard above do not apply, because the JSON carries no comments or anchors to preserve. A document that cannot be decoded is reported as an error and left unchanged.

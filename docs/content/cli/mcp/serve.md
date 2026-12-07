@@ -20,7 +20,9 @@ The server speaks JSON-RPC over stdio: stdin and stdout are the transport, so al
 
 `mcp serve` starts a stdio MCP server backed by the same crates the CLI uses. An agent connects, calls `tools/list` to discover the tool surface, and calls tools with either inline content (e.g. `yaml` or `query`) or a file `path`. Tool outputs are structured JSON: ASTs, lint findings with spans and fix availability, evaluation matches, backend queries, reverse-converted drafts, and field inventories.
 
-The server reads `rulesets:` from the same layered configuration and exposes a `ruleset` input on `validate_rules`, `evaluate_events`, `list_fields`, `convert_rules`, and `test_exemplars`. A ruleset input resolves against `--rules-dir` when one is set, and every source, overlay, and pipeline file must stay inside it. {{ added "0.28.0" }}
+Every tool that reads rules accepts an rsigma IR document inline or by path; directories and rulesets may mix YAML and IR documents. Inline text counts as a document only when it is one complete, well-formed document. See [IR Documents](../../guide/ir-documents.md). {{ added "unreleased" }}
+
+The server reads `rulesets:` from the same layered configuration and exposes a `ruleset` input on `validate_rules`, `evaluate_events`, `list_fields`, `convert_rules`, and `test_exemplars`. A ruleset input resolves against `--rules-dir` when one is set, and every source, overlay, and pipeline file must stay inside it. {{ added "0.28.0" }} `lower_rules` takes a `ruleset` input too. {{ added "unreleased" }}
 
 For the full tool reference, client setup, and the agentic write-lint-evaluate loop, see the [MCP server guide](../../guide/mcp-server.md).
 
@@ -60,22 +62,23 @@ The global flags (`--log-format`, `--quiet`, …) are accepted but stdout stays 
 
 | Tool | Purpose |
 |------|---------|
-| `parse_rule` | Parse Sigma YAML (rules, correlations, filters) to AST JSON. |
+| `parse_rule` | Parse Sigma YAML (rules, correlations, filters) to AST JSON. Also parses an IR document. {{ added "unreleased" }} |
 | `parse_condition` | Parse a condition expression to a parse-tree. |
-| `lint_rules` | Lint rules; findings carry rule id, severity, line, and fix availability. |
-| `validate_rules` | Parse + compile + correlation checks, optional pipelines, source resolution, and `fail_level`. |
-| `evaluate_events` | Run events against rules (detections and correlations). |
-| `convert_rules` | Convert rules to a backend query (`postgres`/`lynxdb`/`fibratus` natively; other targets via sigma-cli with `--allow-sigma-cli`). |
+| `lint_rules` | Lint rules; findings carry rule id, severity, line, and fix availability. Also lints an IR document; findings name the entry, such as `/rules/0`. {{ added "unreleased" }} |
+| `validate_rules` | Parse + compile + correlation checks, optional pipelines, source resolution, and `fail_level`. Accepts IR documents. {{ added "unreleased" }} |
+| `evaluate_events` | Run events against rules (detections and correlations). Accepts IR documents. {{ added "unreleased" }} |
+| `lower_rules` | Lower rules to an rsigma IR document (`yaml`, `path`, or `ruleset`), with optional pipelines and `skip_unsupported`, like [`rule lower`](../rule/lower.md). A rule that fails to parse or lower comes back as `{ "ok": false, "errors": [...] }`. {{ added "unreleased" }} |
+| `convert_rules` | Convert rules to a backend query (`postgres`/`lynxdb`/`fibratus` natively; other targets via sigma-cli with `--allow-sigma-cli`). Accepts IR documents. {{ added "unreleased" }} |
 | `reverse_convert` | Reverse-convert a SIEM query (`dialect: lucene`) into a draft Sigma rule (YAML). |
 | `list_backends` | List conversion targets and their formats (plus installed sigma-cli targets with `--allow-sigma-cli`). |
-| `list_fields` | List the event fields rules reference, with provenance. |
+| `list_fields` | List the event fields rules reference, with provenance. Accepts IR documents. {{ added "unreleased" }} |
 | `resolve_pipeline` | Inspect a builtin or file pipeline; optionally resolve dynamic sources. |
 | `list_builtin_pipelines` | List the builtin pipelines (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`). |
-| `fix_rules` | Apply safe auto-fixes; optionally persist with `write: true` (requires `--rules-dir`). |
-| `format_rules` | Format Sigma YAML into the canonical layout; optionally persist with `write: true` (requires `--rules-dir`). {{ added "0.27.0" }} |
-| `author_ads` | Scaffold or render ADS detection metadata for a rule. |
-| `tune_rules` | Propose a verified Sigma filter from false-positive and true-positive event arrays. |
-| `test_exemplars` | Replay embedded `rsigma.exemplars` and return the pass/fail report. {{ added "0.22.0" }} |
+| `fix_rules` | Apply safe auto-fixes; optionally persist with `write: true` (requires `--rules-dir`). An IR document comes back as canonical JSON with the fixes applied. {{ added "unreleased" }} |
+| `format_rules` | Format Sigma YAML into the canonical layout; optionally persist with `write: true` (requires `--rules-dir`). {{ added "0.27.0" }} An IR document comes back as canonical JSON. {{ added "unreleased" }} |
+| `author_ads` | Scaffold or render ADS detection metadata for a rule. Accepts IR documents. {{ added "unreleased" }} |
+| `tune_rules` | Propose a verified Sigma filter from false-positive and true-positive event arrays. Accepts IR documents. {{ added "unreleased" }} |
+| `test_exemplars` | Replay embedded `rsigma.exemplars` and return the pass/fail report. {{ added "0.22.0" }} Accepts IR documents. {{ added "unreleased" }} |
 | `list_incidents` | List open incidents (`--daemon-url`). {{ added "0.22.0" }} |
 | `get_incident` | Fetch one open incident by id. {{ added "0.22.0" }} |
 | `get_incident_bundle` | Fetch the evidence bundle for one incident (`json` or `markdown`). {{ added "0.22.0" }} |

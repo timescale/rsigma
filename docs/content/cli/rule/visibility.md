@@ -34,7 +34,7 @@ Scores ride DeTT&CT's 0-to-4 scale (none, minimal, medium, good, excellent), der
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. Repeatable. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. Repeatable. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to analyze instead of `--rules`. There is no config-file ruleset key for this command. {{ added "0.28.0" }} |
 | `--observed <FILE>` | unset | Observed field report: the `engine eval --observe-fields` JSON, a saved `GET /api/v1/fields` snapshot, or `-` for stdin. Omit for the rule-expected baseline. Conflicts with `--addr`. |
 | `--addr <DAEMON_ADDR>` | unset | Fetch the observed snapshot from a live daemon (`GET /api/v1/fields`) as `host:port` or a full URL. |

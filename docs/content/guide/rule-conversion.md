@@ -530,6 +530,18 @@ A typical detection-engineering loop with the PostgreSQL backend:
 
 This avoids the impedance mismatch of running Sigma rules through pySigma at every alert evaluation. The conversion happens once per rule change, and your alerting infrastructure speaks plain SQL.
 
+## Converting IR documents
+
+{{ added "unreleased" }}
+
+`backend convert` and `backend build` accept [IR documents](ir-documents.md) wherever they accept rule files. For a native target, a document's rules convert like YAML rules. When a rule or correlation carries the `rsigma.pipeline_state` custom attribute (a mapping that a producer such as the pySigma backend writes from its pipeline state), each key seeds the conversion's pipeline state before any `-p` pipeline runs, so a pipeline that sets the same key wins. That is how a pySigma `set_state` for `table` reaches the PostgreSQL backend:
+
+```bash
+rsigma backend convert -t postgres --without-pipeline rules.json
+```
+
+A value that is not a mapping fails the rule with `rsigma.pipeline_state must be a mapping of state keys`. For a delegated sigma-cli target, rsigma loads the documents and hands sigma-cli their rules as staged Sigma YAML, because sigma-cli reads only YAML. A document that fails to load is an error there, since sigma-cli cannot report it.
+
 ## See also
 
 - [CLI reference: `backend convert`](../cli/backend/convert.md) for the full flag table.

@@ -63,7 +63,7 @@ The lint rules are grouped by what part of a rule they inspect (counts match the
 
 | Category | Count | Examples |
 |----------|------:|----------|
-| Infrastructure | 5 | `yaml_parse_error`, `not_a_mapping`, `file_read_error`, `schema_violation`, `skipped_path` |
+| Infrastructure | 6 | `yaml_parse_error`, `not_a_mapping`, `file_read_error`, `schema_violation`, `skipped_path`, `ir_document_error` {{ added "unreleased" }} |
 | Shared metadata | 17 | `missing_title`, `invalid_status`, `invalid_level`, `taxonomy_too_long`, `non_lowercase_key` |
 | Detection rules | 20 | `missing_detection`, `missing_condition`, `invalid_tag`, `duplicate_fields`, `flattened_array_correlation` |
 | Correlation rules | 17 | `missing_correlation_type`, `missing_correlation_timespan`, `invalid_correlation_type`, `missing_condition_field` |
@@ -257,6 +257,12 @@ git diff --exit-code rules/
 ```
 
 Exit code 1 means a fix was applied that you have not yet committed.
+
+## Linting IR documents
+
+{{ added "unreleased" }}
+
+`rule lint` also reads [IR documents](ir-documents.md), alone or in a directory next to Sigma YAML. Each rule and correlation in the document is raised back to Sigma and linted, and a finding's path starts with the entry it belongs to, such as `/rules/1/tags`. Cross-file checks such as `unknown_rule_reference` see the rules of every document in the directory. JSON has no comments, so inline suppressions do not apply; use `--disable` or `.rsigma-lint.yml`. `--fix` rewrites the document as canonical JSON with the safe fixes applied, and `--schema` validates each raised rule. A document that cannot be decoded or loaded is one `ir_document_error` finding.
 
 ## See also
 

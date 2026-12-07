@@ -52,6 +52,8 @@ A ruleset is a file-only configuration section. Environment variables such as `R
 
 `sources` is a non-empty list of files or directories, processed in declaration order. A directory is walked recursively with sorted paths, hidden directories skipped, and only `.yml` and `.yaml` files read. Each real directory and file is read once, so symlink loops and links to the same file are harmless, and a link that resolves outside the source directory is skipped with a warning unless `--follow-external-links` is set. A link out of an overlay directory is a confinement error. {{ added "0.29.0" }} A file is read as is, whatever its extension. A missing source is a configuration error. Sources do not accept globs; use the `path` selector to sub-select files.
 
+A source file or directory may also hold [IR documents](ir-documents.md): a directory walk reads every `.json` file that declares `"format": "rsigma-ir"` next to the `.yml` and `.yaml` files, and ignores other JSON. A document's rules and correlations join the collection like rules parsed from YAML, so selection, overlays, and `ruleset build` treat them the same way; the build writes them as Sigma YAML. {{ added "unreleased" }}
+
 Each file is parsed separately, so every document keeps its origin. The resolved collection is deterministic: source order, then sorted file path, then document order within each kind. Two kept documents with the same id (case-insensitive), or the same name, are a configuration error. A vendored rule plus a local fork is resolved by excluding one of them with `path` or `id`.
 
 ## Selection

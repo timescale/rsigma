@@ -18,6 +18,8 @@ rsigma rule stdin [OPTIONS]
 
 Equivalent to [`rule parse`](parse.md), but reads the YAML body from stdin rather than from a file. Convenient for editor integrations, ad-hoc shell pipelines, and unit tests that synthesize a rule body on the fly.
 
+A complete [IR document](../../guide/ir-documents.md) on stdin is decoded instead of parsed as YAML. Only a single, well-formed document is recognized, because there is no file name to go by. {{ added "unreleased" }}
+
 ## Flags
 
 | Flag | Description |

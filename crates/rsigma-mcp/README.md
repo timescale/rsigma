@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
 | `lint_rules` | Lint rules; findings carry lint rule id, severity, line, and fix availability. |
 | `validate_rules` | Parse + compile + correlation checks, optional pipelines, source resolution, and `fail_level`. Accepts `yaml`, `path`, or a named `ruleset`. |
 | `evaluate_events` | Evaluate JSON events against rules (detections and correlations). Matches of rules referenced by a correlation, detections and correlations alike, are suppressed unless `emit_detections` is true. Accepts `yaml`, `path`, or a named `ruleset`. |
+| `lower_rules` | Lower rules to an rsigma IR document (`yaml`, `path`, or `ruleset`), with optional pipelines and `skip_unsupported`. |
 | `convert_rules` | Convert rules to backend queries (`postgres`/`lynxdb`/`fibratus` natively; any other target via an installed sigma-cli when the server runs with `--allow-sigma-cli`). Accepts `yaml`, `path`, or a named `ruleset`; a ruleset's pipelines are not applied. |
 | `list_backends` | List conversion targets and their formats (plus installed sigma-cli targets when delegation is enabled). |
 | `list_fields` | List the event fields rules reference, with provenance. Accepts `yaml`, `path`, or a named `ruleset`. |
@@ -74,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
 | `create_maintenance_window` | Create a maintenance window (`--allow-operate-writes`). |
 | `post_disposition` | Record an analyst verdict (`--allow-operate-writes`). |
 
-Engineer-cycle tools always register. Operate-cycle tools appear in `tools/list` only when a daemon URL is configured; the three mutating tools also require `--allow-operate-writes`. Every Engineer tool accepts inline content (`yaml`/`condition`/`events`) xor a file `path` (the six rule-loading tools also accept a named `ruleset`) and returns structured JSON. Stdout is reserved for the MCP transport; diagnostics go to stderr.
+Engineer-cycle tools always register. Operate-cycle tools appear in `tools/list` only when a daemon URL is configured; the three mutating tools also require `--allow-operate-writes`. Every Engineer tool accepts inline content (`yaml`/`condition`/`events`) xor a file `path` (the six rule-loading tools also accept a named `ruleset`) and returns structured JSON. Wherever a tool reads rules, `yaml` and `path` also take an rsigma IR document (JSON), and directories and rulesets may hold documents next to Sigma YAML. Stdout is reserved for the MCP transport; diagnostics go to stderr.
 
 ## Resources
 

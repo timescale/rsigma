@@ -24,7 +24,7 @@ This is the rule-side companion to [`pipeline resolve`](resolve.md) (which inspe
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to diff. Repeatable. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to diff. Repeatable. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to diff instead of `--rules`. A ruleset's pipelines are not applied; `-p` is the subject of this command. {{ added "0.28.0" }} |
 | `--config <PATH>` | discovery | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 | `-p, --pipeline <PATH\|NAME>...` | required | Processing pipeline(s) to apply. Builtin names (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`) or YAML file paths. Repeatable, applied in priority order. |

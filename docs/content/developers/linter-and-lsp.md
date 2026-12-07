@@ -205,6 +205,18 @@ Formatting delegates to `rsigma_parser::format_yaml`, so the editor, `rsigma rul
 
 The LSP has no integration tests of its own today; manual testing through the VS Code extension is the current verification path.
 
+### IR documents
+
+{{ added "unreleased" }}
+
+The server also serves [IR documents](../guide/ir-documents.md). `is_rule_document` in `server.rs` selects a buffer when its path ends in `.yml` or `.yaml`, or in `.json` with content that `rsigma_ir::document::looks_like_ir_document` accepts. `diagnose_with_config` takes the document path and hands JSON documents to `diagnose_ir_document`, which:
+
+1. Reports decode errors at the `serde_json` line and column, and unknown-key and load errors on the range of the entry they name (from `document_entry_ranges`), else on the first line.
+2. Lints through `lint_str_with_reader` with `RULE_FILE_READER`, so findings carry remapped paths such as `/rules/1/tags` and land on that entry's range.
+3. Compiles each raised rule with `compile_rule` and puts compile errors on the rule's range.
+
+Formatting returns one whole-document edit from `format_document` (a range request formats the whole document, because canonical key order is global). When any finding on the document has a `Safe` fix, `code_action.rs` offers one `SOURCE_FIX_ALL` action, `Apply safe lint fixes to this document`, whose edit comes from `fix_document`. Completion and hover return nothing for documents, so the editor's JSON language service answers from the document's `$schema`.
+
 ## Checklist for a new lint rule
 
 - [ ] `LintRule::<Name>` variant added in `crates/rsigma-parser/src/lint/mod.rs`.

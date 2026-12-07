@@ -25,7 +25,7 @@ Groups:
 | Group | Use it for |
 |-------|------------|
 | `engine` | Evaluate events, explain a miss, classify schemas, and run or inspect the daemon (`eval`, `explain`, `classify`, `discover-schemas`, `status`, `incidents`, `tap`, `tail`, `daemon`) |
-| `rule` | Check and build rules (`parse`, `validate`, `lint`, `fmt`, `fields`, `draft`, `tune`, `reverse`, `doc`, `test`, `backtest`) and review a rule set (`coverage`, `scorecard`, `visibility`, `hygiene`) |
+| `rule` | Check and build rules (`parse`, `lower`, `validate`, `lint`, `fmt`, `fields`, `draft`, `tune`, `reverse`, `doc`, `test`, `backtest`) and review a rule set (`coverage`, `scorecard`, `visibility`, `hygiene`) |
 | `backend` | Convert rules to a query (`convert`, `targets`, `formats`), or build every configured group with manifests (`build`) |
 | `pipeline` | See how a pipeline rewrites a rule (`diff`) and dry-run dynamic sources (`resolve`) |
 | `ruleset` | Curate named rule sets declared in `rsigma.yaml` (`list`, `show`, `build`, `diff`) and materialize a deployable tree with a lockfile |
@@ -97,3 +97,7 @@ Native targets are `postgres` (`postgresql`, `pg`), `lynxdb`, and `fibratus`, pl
 `backend build` runs the `convert:` groups from the configuration and writes each group's queries plus `<output>.manifest.json`, with `metadata` copied verbatim. Use it when a ruleset feeds several targets or when CI regenerates the artifacts; `--check` reports drift. A discovered `./rsigma.yaml` or `.rsigmarc` cannot make it run sigma-cli with a target, format, pipeline, or option it set: pass `--config`, or `--allow-delegation` when the repository is trusted. Outputs a discovered project file names replace only files an earlier build on this machine recorded writing; in a fresh checkout whose committed outputs changed, pass `--overwrite-untracked` (an explicit `--config` file is not limited this way).
 
 See [backend convert](https://rsigma.io/cli/backend/convert/), [backend build](https://rsigma.io/cli/backend/build/), and [sigma-cli delegation](https://rsigma.io/reference/backends/sigma-cli/).
+
+## IR documents
+
+An IR document is versioned JSON holding rules with filters and pipelines already applied. `rule lower` writes one (`lower_rules` on MCP), and every rule input reads it like YAML: `--rules rules.json`, a directory of `.json` documents, or a ruleset source. `rule lint`, `rule lint --fix`, and `rule fmt` work on documents too, and so does every MCP tool that takes `yaml` or `path`. Do not pass `-p` with a pipeline the producer already applied. Guide: [IR Documents](https://rsigma.io/guide/ir-documents/).

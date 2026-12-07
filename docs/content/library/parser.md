@@ -66,6 +66,11 @@ The crate has no RSigma dependencies and pulls in `yaml_serde` 0.10 (the maintai
 | `format_yaml(&str) -> Result<FormatOutcome, FormatError>` | Rewrite a Sigma YAML file into the canonical layout, keeping comments, anchors, tags, and directives. See [Formatting](#formatting). |
 | `format_yaml_range(&str, usize, usize) -> Result<Option<RangeEdit>, FormatError>` | Format only the smallest block mapping that contains a byte range, for editor selection formatting. |
 | `reference::{MODIFIERS, MITRE_TACTICS}` | Field-modifier descriptions and MITRE ATT&CK tactic metadata, shared with the LSP and the MCP server. |
+| `RuleFileReader`, `LintSourceFn`, `lint::LintSource` | A pluggable rule file reader: `accept` picks the files a walk reads, `parse` parses one file's text (the path is stamped on its diagnostics), and `lint_source` may substitute Sigma YAML to lint for a file, with a `remap` function that moves each finding back. `RuleFileReader::YAML` is the default; `rsigma_ir::document::RULE_FILE_READER` also reads [IR documents](ir.md#ir-documents). {{ added "unreleased" }} |
+| `parse_rules_directory_with(&Path, &WalkOptions, &RuleFileReader)` | Directory parse through a reader. `parse_sigma_directory_with` is the same walk with `RuleFileReader::YAML`. {{ added "unreleased" }} |
+| `ResolveOptions::reader` | The reader ruleset sources are walked and parsed with, `RuleFileReader::YAML` by default. A struct literal that names every field adds `reader: RuleFileReader::YAML`, or ends with `..Default::default()`. {{ added "unreleased" }} |
+| `lint_str_with_reader`, `lint_file_with_reader`, `lint_yaml_directory_with_reader` | Lint text, a file, or a directory through a reader. Findings on substituted text are remapped to the file, cross-document reference checks index the substituted text, and a substitution that fails is one `ir_document_error` finding. {{ added "unreleased" }} |
+| `SigmaParserError::IrDocument` | An IR document that could not be decoded or loaded, with the JSON line and column when known (kind `IrDocument`). A directory walk records it as a `File(IrDocument)` diagnostic. {{ added "unreleased" }} |
 
 The full enumeration of modifiers (30+), correlation types (8), and condition operators lives in [the crate README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/README.md).
 

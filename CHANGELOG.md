@@ -4,6 +4,14 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### IR documents as a rule format
+
+rsigma can read and write a versioned IR JSON document with a committed JSON Schema. `rsigma rule lower` prints rules, directories, or a named ruleset as one document after filters and optional pipelines; `--skip-unsupported` keeps the rules it can lower and drops correlations that reference a skipped rule. Every rule input accepts a document, including the CLI loaders, rulesets, `rule validate`, `rule parse`, `rule stdin`, the runtime and daemon reload, delegated sigma-cli conversion, and the MCP tools; lint, fix, format, and doc scaffold treat a document's rules as source text. The LSP diagnoses, formats, and fixes documents, and the VS Code extension activates on JSON files that declare the format. pySigma pipeline state travels in `rsigma.pipeline_state`, which the native conversion backends seed before applying rsigma pipelines. The library adds `IrDocument`, the encode and decode functions, `RuleSources`, `RuleFileReader`, and `RULE_FILE_READER`.
+
+Breaking for `rsigma-parser`: `ResolveOptions` gains the public field `reader`. A struct literal that names every field adds `reader: RuleFileReader::YAML`, or ends with `..Default::default()`. `LintRule` gains `IrDocumentError`, so an exhaustive match adds an arm.
+
+Security: `serde_json` 1.0.154 to 1.0.157 fixes RUSTSEC-2026-0650, where parsing a `Value` from untrusted input could overflow the stack, and RUSTSEC-2026-0649, where deserializing a `RawValue` from a map skipped JSON validation.
+
 ### Correlations tolerate late and delayed events (#881)
 
 Absence and deadman correlations can wait for a lagging negated log source, hold overdue obligations through a backlog, retract an alert that a late negated hit would have cancelled, and honor one-off or recurring maintenance windows. Correlation input can be reordered within a bounded event-time window. The daemon can watch tenant input, stop an absence clock at a stall limit, and emit one stall result plus a resume result. Retractions propagate to parent correlations, resolve dedup alerts, shrink or resolve incidents, and subtract risk. All of this is off by default: with no new attribute, flag, key, or window, results and snapshots behave as in 0.29.0, apart from the always-registered metric families and the `absence.status` field, which is absent unless a result has a status.

@@ -30,7 +30,7 @@ The native LSP client needs the smallest setup. Drop this in your config (works 
 
 ```lua
 vim.api.nvim_create_autocmd('FileType', {
-  pattern = 'yaml',
+  pattern = { 'yaml', 'json' },
   callback = function()
     vim.lsp.start({
       name = 'rsigma-lsp',
@@ -53,7 +53,7 @@ if not configs.rsigma then
   configs.rsigma = {
     default_config = {
       cmd = { 'rsigma-lsp' },
-      filetypes = { 'yaml' },
+      filetypes = { 'yaml', 'json' },
       root_dir = require('lspconfig.util').root_pattern('.rsigma-lint.yml', '.git'),
       settings = {},
     },
@@ -197,8 +197,15 @@ In `Preferences -> Package Settings -> LSP -> Settings`:
 | The server crashes on a specific rule. | Run `RUST_LOG=rsigma_lsp=debug rsigma-lsp` from the same shell your editor inherits, reproduce, attach the log to a bug report. |
 | Stale diagnostics after editing `.rsigma-lint.yml`. | Close and reopen the buffer. The server caches config per document. |
 
+## IR documents
+
+{{ added "unreleased" }}
+
+`rsigma-lsp` also serves [IR documents](../guide/ir-documents.md): `.json` files whose content declares `"format": "rsigma-ir"`. The Neovim examples above attach to `json` buffers for that reason; the server ignores JSON that is not an IR document. In Helix, Zed, Emacs, and Sublime Text, add the JSON language (or `source.json` selector) next to YAML the same way. For a document the server publishes decode errors at their JSON line and column, puts lint and compile findings on the rule or correlation they belong to, formats the whole document as canonical JSON (a range request formats the whole document too, because key order is global), and offers one `Apply safe lint fixes to this document` code action when a safe fix exists. It returns no completion or hover for documents; point the document's `$schema` at the committed schema and let the editor's JSON language server complete and validate it.
+
 ## See also
 
 - [`rsigma-lsp` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-lsp/README.md) for the full protocol-level capability list (sync mode, debounce, completion contexts, hover sources, document-symbol shape).
 - [Lint Rules reference](../reference/lint-rules.md) for the catalog of {{ rsigma.lint.rules }} lint rules and which ones have safe auto-fixes.
 - [VS Code and Cursor](vscode.md) for the equivalent setup with the wrapping extension.
+- [IR Documents](../guide/ir-documents.md) for the JSON format the server also diagnoses and formats. {{ added "unreleased" }}
