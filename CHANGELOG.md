@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-## [0.30.0] - 2026-12-07
+## [0.30.0] - 2026-12-08
 
 **TL;DR**
 RSigma v0.30.0 is the "Python" release: rsigma is on PyPI as Python bindings, a CLI wheel, and a pySigma backend that runs pySigma output on rsigma through a new IR document format. It also lets absence correlations tolerate late and delayed events, reloads dynamic sources without a restart, and prefers post-quantum key exchange on every TLS connection.
