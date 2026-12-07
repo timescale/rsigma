@@ -352,6 +352,27 @@ impl CorrelationEngine {
             .map_err(|error| EvalError::new_err(error.to_string()))
     }
 
+    fn rules(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let rules: Vec<Value> = self
+            .inner
+            .engine()
+            .rules()
+            .iter()
+            .map(|rule| {
+                serde_json::json!({
+                    "title": rule.title,
+                    "id": rule.id,
+                    "name": rule.name,
+                    "logsource": rule.logsource,
+                    "level": rule.level,
+                })
+            })
+            .collect();
+        pythonize::pythonize(py, &rules)
+            .map(Bound::unbind)
+            .map_err(|error| EvalError::new_err(error.to_string()))
+    }
+
     fn export_state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         pythonize::pythonize(py, &self.inner.export_state())
             .map(Bound::unbind)

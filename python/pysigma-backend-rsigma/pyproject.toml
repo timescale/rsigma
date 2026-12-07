@@ -8,6 +8,10 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = ["pysigma>=2.4.0,<3"]
 
+[project.optional-dependencies]
+engine = ["rsigma==0.29.0"]
+cli = ["rsigma-cli==0.29.0"]
+
 [project.urls]
 Repository = "https://github.com/timescale/rsigma"
 Documentation = "https://rsigma.io"
@@ -29,6 +33,12 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = ["sigma.backends.rsigma"]
 module-root = ""
+
+# The extras pin this release of rsigma and rsigma-cli, which is not on PyPI until the
+# release publishes it, so the lockfile resolves both from this repository.
+[tool.uv.sources]
+rsigma = { path = "../../crates/rsigma-py" }
+rsigma-cli = { path = "../../crates/rsigma-cli" }
 
 [tool.pytest.ini_options]
 markers = [

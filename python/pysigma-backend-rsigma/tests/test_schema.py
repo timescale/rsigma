@@ -98,4 +98,8 @@ def test_schema_version_matches(schema):
 def test_package_version_matches_workspace():
     project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
     workspace = tomllib.loads(ROOT_CARGO.read_text())
-    assert project["project"]["version"] == workspace["workspace"]["package"]["version"]
+    version = workspace["workspace"]["package"]["version"]
+    assert project["project"]["version"] == version
+    extras = project["project"]["optional-dependencies"]
+    assert extras["engine"] == [f"rsigma=={version}"]
+    assert extras["cli"] == [f"rsigma-cli=={version}"]

@@ -936,6 +936,14 @@ dependencies = [
     { name = "pysigma" },
 ]
 
+[package.optional-dependencies]
+cli = [
+    { name = "rsigma-cli" },
+]
+engine = [
+    { name = "rsigma" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "hypothesis" },
@@ -947,7 +955,12 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pysigma", specifier = ">=2.4.0,<3" }]
+requires-dist = [
+    { name = "pysigma", specifier = ">=2.4.0,<3" },
+    { name = "rsigma", marker = "extra == 'engine'", directory = "../../crates/rsigma-py" },
+    { name = "rsigma-cli", marker = "extra == 'cli'", directory = "../../crates/rsigma-cli" },
+]
+provides-extras = ["engine", "cli"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1211,6 +1224,25 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/80/ef/3a9f8e4279c7920af561deed4cb7ebebed2794a8f608cf404d5eef14a105/rpds_py-2026.9.1-pp312-pypy312_pp80-macosx_10_12_x86_64.whl", hash = "sha256:56c6952a9b15047466d0c2347c446a761d4527f89976156341e68f0ce5cc08b0", size = 357108, upload-time = "2026-10-04T16:32:31.641Z" },
     { url = "https://files.pythonhosted.org/packages/b7/55/4b2fa381a583760aea5c92841e4e928a358e1c6511b129219e9c2826a226/rpds_py-2026.9.1-pp312-pypy312_pp80-macosx_11_0_arm64.whl", hash = "sha256:b242c27c8f836305a4a72df9cdd564386ac57b807bd252a063223331c9316b37", size = 346877, upload-time = "2026-10-04T16:32:34.061Z" },
 ]
+
+[[package]]
+name = "rsigma"
+source = { directory = "../../crates/rsigma-py" }
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "hypothesis", specifier = "==6.170.32" },
+    { name = "maturin", specifier = "==1.16.0" },
+    { name = "mypy", specifier = "==2.4.1" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "ruff", specifier = "==0.17.6" },
+]
+
+[[package]]
+name = "rsigma-cli"
+source = { directory = "../../crates/rsigma-cli" }
 
 [[package]]
 name = "ruff"
