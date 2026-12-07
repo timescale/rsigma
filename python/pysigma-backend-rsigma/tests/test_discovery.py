@@ -12,5 +12,10 @@ def test_backend_is_discovered():
 
 def test_module_exports_only_backends():
     classes = [value for value in module.__dict__.values() if isinstance(value, type)]
-    backends = [value for value in classes if issubclass(value, Backend)]
-    assert backends == [module.RSigmaBackend]
+    backends = {value for value in classes if issubclass(value, Backend)}
+    assert backends == {
+        module.RSigmaBackend,
+        module.RSigmaFibratusBackend,
+        module.RSigmaLynxDBBackend,
+        module.RSigmaPostgresBackend,
+    }
