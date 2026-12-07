@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### pySigma output runs on rsigma
+
+`pysigma-backend-rsigma` turns pySigma output into rsigma IR documents with `sigma convert -t rsigma`, carrying modifiers, pipelines (including state, query expressions, postprocessing, and finalizers), filters, correlations with `window` and `gap` from the correlation section or the `rsigma.window` and `rsigma.gap` attributes, `rsigma.*` attributes, `N of` selectors, and array paths. The one construct pySigma cannot pass on is a mapping-form array block, which pySigma rejects while loading; such rules use the path form or go through `rsigma rule lower`. With the `engine` extra, `RSigmaMatcher` evaluates events with the in-process engine behind pySigma's `SigmaMatcher` API, the `rsigma_<lint_rule>` validators expose rsigma's lint rules, and the pipeline factories expose rsigma's builtin pipelines. The native targets `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` convert in process or through the `rsigma` binary from the `cli` extra. A conformance suite compares both matchers, runs pySigma's own matching tests from a temporary clone, and reports SigmaHQ corpus agreement. The package publishes to PyPI with the rsigma version.
+
 ### Python bindings and wheels
 
 The `rsigma` package on PyPI exposes rsigma to Python: parse, lint, fix, fmt, and lower, `Engine`, `CorrelationEngine`, `convert`, `convert_ir`, and `Daemon`, with results shaped like the CLI's NDJSON. Evaluation runs with the GIL released, logsource dispatch has a conflict mode and a strict mode, correlations take caller timestamps and event ids, and the streaming APIs deliver result batches to a Python callback. `Daemon` runs the embedded daemon and delivers batched results from a dispatcher thread. The `rsigma-cli` package installs the `rsigma` binary, built with the release features. Wheels cover Linux (glibc and musl) and macOS on x86_64 and arm64, and Windows on x86_64; `rsigma` is `abi3` for Python 3.11 and newer. Releases publish through PyPI trusted publishing with attestations.

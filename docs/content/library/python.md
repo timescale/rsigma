@@ -12,7 +12,7 @@ Three Python distributions ship with rsigma, all with the rsigma version:
 |---------|-------------------|----------|
 | `rsigma` | `import rsigma` | The Rust bindings: parse, lint, fix, fmt, lower, `Engine`, `CorrelationEngine`, `convert`, `convert_ir`, and an in-process `Daemon`. It never imports pySigma. |
 | `rsigma-cli` | `rsigma` on `PATH` | The `rsigma` binary as a console executable, with no Python code. |
-| `pysigma-backend-rsigma` | `sigma convert -t rsigma` | The pySigma backend, matcher, native targets, validators, and pipelines. See the [pySigma backend guide](../guide/pysigma-backend.md). |
+| `pysigma-backend-rsigma` | `sigma convert -t rsigma` | The pySigma backend, matcher, native targets, validators, and pipelines. See the [pySigma backend guide](../guide/pysigma-backend.md), and [Matching events in Python](../guide/pysigma-backend.md#matching-events-in-python) for `RSigmaMatcher`, a drop-in for pySigma's `SigmaMatcher` built on these bindings. |
 
 ## Install
 

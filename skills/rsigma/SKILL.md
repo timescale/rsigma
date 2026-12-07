@@ -101,3 +101,7 @@ See [backend convert](https://rsigma.io/cli/backend/convert/), [backend build](h
 ## IR documents
 
 An IR document is versioned JSON holding rules with filters and pipelines already applied. `rule lower` writes one (`lower_rules` on MCP), and every rule input reads it like YAML: `--rules rules.json`, a directory of `.json` documents, or a ruleset source. `rule lint`, `rule lint --fix`, and `rule fmt` work on documents too, and so does every MCP tool that takes `yaml` or `path`. Do not pass `-p` with a pipeline the producer already applied. Guide: [IR Documents](https://rsigma.io/guide/ir-documents/).
+
+## pySigma
+
+When the rules come from a pySigma toolchain, convert them with the `pysigma-backend-rsigma` plugin and run the output here: `sigma convert -t rsigma rules/ -o rules.json`, or `--output-dir out --output-filename-template "{stem}.json"`, then `--rules rules.json` or `--rules out/`. In Python, `RSigmaMatcher` from `sigma.backends.rsigma.matching` replaces pySigma's `SigmaMatcher`. Mapping-form array blocks (`field[any]: {...}`) do not load in pySigma; lower those rules with `rule lower` instead. Guide: [pySigma Backend](https://rsigma.io/guide/pysigma-backend/).

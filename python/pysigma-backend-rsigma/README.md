@@ -1,6 +1,6 @@
 # pySigma backend for rsigma
 
-A pySigma backend that emits rsigma IR documents.
+A [pySigma](https://github.com/SigmaHQ/pySigma) backend that emits [rsigma](https://github.com/timescale/rsigma) IR documents, so rules authored and transformed with pySigma run on the rsigma engine.
 
 ```bash
 pip install pysigma-backend-rsigma
@@ -8,7 +8,11 @@ sigma convert -t rsigma -p sysmon rules/ -o rules.json
 rsigma engine eval --rules rules.json < events.ndjson
 ```
 
-For `--output-dir`, pass `--output-filename-template "{stem}.json"` so rsigma
-recognizes the files. The resulting directory loads with `--rules out/`.
+For `--output-dir`, pass `--output-filename-template "{stem}.json"` so rsigma recognizes the files. Every file is a self-contained document, and the directory loads with `--rules out/`. The `text` format emits one canonical IR JSON document per rule.
 
-The `text` format emits one canonical IR JSON document per rule.
+Extras:
+
+- `pip install "pysigma-backend-rsigma[engine]"` adds the `rsigma` bindings for `RSigmaMatcher` (a drop-in for pySigma's `SigmaMatcher`), the `rsigma_<lint_rule>` validators, and the `rsigma_*` pipelines.
+- `pip install "pysigma-backend-rsigma[cli]"` adds the `rsigma` binary, which the `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` targets use when the bindings are not installed.
+
+Documentation: [pySigma backend guide](https://rsigma.io/guide/pysigma-backend/).

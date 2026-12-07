@@ -542,6 +542,8 @@ rsigma backend convert -t postgres --without-pipeline rules.json
 
 A value that is not a mapping fails the rule with `rsigma.pipeline_state must be a mapping of state keys`. For a delegated sigma-cli target, rsigma loads the documents and hands sigma-cli their rules as staged Sigma YAML, because sigma-cli reads only YAML. A document that fails to load is an error there, since sigma-cli cannot report it.
 
+To convert with pySigma pipelines and rsigma's native backends in one step, use the `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` targets of the [pySigma backend](pysigma-backend.md#native-targets). {{ added "unreleased" }}
+
 ## See also
 
 - [CLI reference: `backend convert`](../cli/backend/convert.md) for the full flag table.

@@ -140,6 +140,25 @@ RSIGMA_BIN=../../target/debug/rsigma uv run pytest tests
 
 Tests marked `cli` compare the bindings with the binary named by `RSIGMA_BIN` and skip without it (under `CI=true` they fail instead). Run `pytest -m "not cli"` to skip them on purpose. Build with `uv run maturin develop --uv --no-default-features` to test without the `daemon` feature; the daemon tests then skip. `uv run ruff check python`, `uv run ruff format --check python`, `uv run mypy --strict python/rsigma`, and `uv run python -m mypy.stubtest rsigma._rsigma` check the Python layer and the stubs.
 
+### pySigma backend
+
+`python/pysigma-backend-rsigma` is the pure-Python `pysigma-backend-rsigma` package, built with uv's `uv_build` backend. `uv sync` sets up its environment with the package in editable mode and the dev tools pinned in its `uv.lock`:
+
+```bash
+cd python/pysigma-backend-rsigma
+uv sync
+```
+
+The tests use three pytest markers. `cli` tests run the binary named by `RSIGMA_BIN` (build it with `cargo build -p rsigma`), and skip without it locally and fail without it under `CI=true`. `engine` tests need the `rsigma` bindings, which `uv sync --extra engine` builds from `crates/rsigma-py` into the same environment. `corpus` tests convert a SigmaHQ checkout named by `SIGMA_CORPUS` and are slow.
+
+```bash
+RSIGMA_BIN=../../target/debug/rsigma uv run pytest -m "not corpus"
+uv run pytest -m "not corpus and not engine and not cli"
+SIGMA_CORPUS=/path/to/sigma RSIGMA_BIN=../../target/debug/rsigma uv run pytest -m corpus
+```
+
+With the bindings installed, `uv run python ../../scripts/pysigma/run_upstream_matching.py` runs pySigma's own matching tests against `RSigmaMatcher` from a temporary clone, with the deselections in `tests/conformance/upstream_deselect.txt`. Differences between `SigmaMatcher` and `RSigmaMatcher` in the conformance suite must be listed in `tests/conformance/expectations.yaml`. `uv run ruff check .`, `uv run ruff format --check .`, and `uv run mypy --strict sigma` lint the package. `.github/workflows/pysigma-backend.yml` runs the tests with the binary, with the bindings, and with neither.
+
 ## Documentation
 
 Two surfaces must stay in sync with what each release ships:

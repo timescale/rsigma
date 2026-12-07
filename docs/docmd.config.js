@@ -329,6 +329,7 @@ export default {
             { title: "sigma-cli delegation", path: "/reference/backends/sigma-cli" },
           ],
         },
+        { title: "pySigma Conformance", path: "/reference/python-conformance" },
         { title: "Prometheus Metrics", path: "/reference/metrics" },
         {
           title: "HTTP API",
