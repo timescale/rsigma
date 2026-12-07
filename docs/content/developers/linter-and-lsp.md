@@ -207,7 +207,7 @@ The LSP has no integration tests of its own today; manual testing through the VS
 
 ### IR documents
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 The server also serves [IR documents](../guide/ir-documents.md). `is_rule_document` in `server.rs` selects a buffer when its path ends in `.yml` or `.yaml`, or in `.json` with content that `rsigma_ir::document::looks_like_ir_document` accepts. `diagnose_with_config` takes the document path and hands JSON documents to `diagnose_ir_document`, which:
 

@@ -199,7 +199,7 @@ In `Preferences -> Package Settings -> LSP -> Settings`:
 
 ## IR documents
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 `rsigma-lsp` also serves [IR documents](../guide/ir-documents.md): `.json` files whose content declares `"format": "rsigma-ir"`. The Neovim examples above attach to `json` buffers for that reason; the server ignores JSON that is not an IR document. In Helix, Zed, Emacs, and Sublime Text, add the JSON language (or `source.json` selector) next to YAML the same way. For a document the server publishes decode errors at their JSON line and column, puts lint and compile findings on the rule or correlation they belong to, formats the whole document as canonical JSON (a range request formats the whole document too, because key order is global), and offers one `Apply safe lint fixes to this document` code action when a safe fix exists. It returns no completion or hover for documents; point the document's `$schema` at the committed schema and let the editor's JSON language server complete and validate it.
 
@@ -208,4 +208,4 @@ In `Preferences -> Package Settings -> LSP -> Settings`:
 - [`rsigma-lsp` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-lsp/README.md) for the full protocol-level capability list (sync mode, debounce, completion contexts, hover sources, document-symbol shape).
 - [Lint Rules reference](../reference/lint-rules.md) for the catalog of {{ rsigma.lint.rules }} lint rules and which ones have safe auto-fixes.
 - [VS Code and Cursor](vscode.md) for the equivalent setup with the wrapping extension.
-- [IR Documents](../guide/ir-documents.md) for the JSON format the server also diagnoses and formats. {{ added "unreleased" }}
+- [IR Documents](../guide/ir-documents.md) for the JSON format the server also diagnoses and formats. {{ added "0.30.0" }}

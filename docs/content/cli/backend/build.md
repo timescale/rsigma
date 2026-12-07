@@ -28,7 +28,7 @@ A project output may also not lie in [version-control metadata](../../reference/
 
 A group whose target has no native backend runs sigma-cli. When a project file supplied the `target`, `format`, `pipelines`, or any `options` key sigma-cli would receive (in the group or through `convert.defaults`), the group fails with exit `3` and `refusing to run sigma-cli` before anything is spawned, under `--check` as well. `--allow-delegation`, `convert.allow_delegation: true` in an operator config layer, or `RSIGMA_CONVERT__ALLOW_DELEGATION=true` allows it. [`config validate`](../config/validate.md) and [`config show`](../config/show.md) list the groups a build would refuse under `refused_delegations`. {{ added "0.29.0" }}
 
-A ruleset whose sources hold [IR documents](../../guide/ir-documents.md) converts the same way. A native target honors each rule's `rsigma.pipeline_state` attribute, and a delegated target receives the documents' rules as materialized Sigma YAML. {{ added "unreleased" }}
+A ruleset whose sources hold [IR documents](../../guide/ir-documents.md) converts the same way. A native target honors each rule's `rsigma.pipeline_state` attribute, and a delegated target receives the documents' rules as materialized Sigma YAML. {{ added "0.30.0" }}
 
 ## Flags
 

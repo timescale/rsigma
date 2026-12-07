@@ -36,7 +36,7 @@ rsigma engine daemon -r rules/ -p pipelines/c2.yml \
 
 ## Add or remove a watchlist without a restart
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Writing the sources file adds or removes a watchlist on the next full reload, with no restart. An added watchlist starts empty and its indicators expire on the same sweeper as a declared one, including a daemon that started with no watchlist at all. A removed watchlist's in-memory indicators are dropped, and a push for it returns `404 unknown source`.
 

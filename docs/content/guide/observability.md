@@ -108,8 +108,8 @@ The daemon binds `/metrics` on the same `--api-addr` as the REST API. It exposes
 | **Alert pipeline** | `rsigma_dedup_results_total`, `rsigma_incidents_open`, `rsigma_incidents_emitted_total`, `rsigma_silenced_total`, `rsigma_inhibited_total` | How are dedup, grouping, silences, and inhibition behaving? |
 | **Risk** | `rsigma_risk_annotations_total`, `rsigma_risk_entities_open`, `rsigma_risk_incidents_emitted_total` | How is entity risk accumulating and when do risk incidents fire? |
 | **Absence correlations** | `rsigma_correlation_absence_pending`, `rsigma_correlation_absence_fired_total`, `rsigma_correlation_absence_cancelled_total`, `rsigma_correlation_absence_refused_total`, `rsigma_correlation_absence_late_negatives_total` | How many deadlines are pending, which fired or were cancelled, what was refused, and how many negated hits arrived late? {{ added "0.29.0" }} |
-| **Late events and maintenance** | `rsigma_correlation_absence_held_total`, `rsigma_correlation_absence_retracted_total`, `rsigma_correlation_absence_restored_total`, `rsigma_correlation_absence_source_lag_seconds{source}`, `rsigma_correlation_reorder_held`, `rsigma_correlation_reorder_late_total`, `rsigma_correlation_reorder_forced_total`, `rsigma_correlation_maintenance_total{kind}`, `rsigma_correlation_maintenance_windows{origin}`, `rsigma_alert_retraction_resolutions_total{target}`, `rsigma_risk_retractions_total` | How far behind is each log source, how many deadlines wait for their sources, how many alerts did late hits retract, is the reorder buffer keeping up, and what did maintenance windows drop, extend, or suppress? {{ added "unreleased" }} |
-| **Input stalls** (with `--stall-after`) | `rsigma_input_stalls_total`, `rsigma_input_stalled_tenants` | Has a watched tenant's input stopped, and how many tenants are stalled? {{ added "unreleased" }} |
+| **Late events and maintenance** | `rsigma_correlation_absence_held_total`, `rsigma_correlation_absence_retracted_total`, `rsigma_correlation_absence_restored_total`, `rsigma_correlation_absence_source_lag_seconds{source}`, `rsigma_correlation_reorder_held`, `rsigma_correlation_reorder_late_total`, `rsigma_correlation_reorder_forced_total`, `rsigma_correlation_maintenance_total{kind}`, `rsigma_correlation_maintenance_windows{origin}`, `rsigma_alert_retraction_resolutions_total{target}`, `rsigma_risk_retractions_total` | How far behind is each log source, how many deadlines wait for their sources, how many alerts did late hits retract, is the reorder buffer keeping up, and what did maintenance windows drop, extend, or suppress? {{ added "0.30.0" }} |
+| **Input stalls** (with `--stall-after`) | `rsigma_input_stalls_total`, `rsigma_input_stalled_tenants` | Has a watched tenant's input stopped, and how many tenants are stalled? {{ added "0.30.0" }} |
 | **Triage dispositions** | `rsigma_dispositions_total`, `rsigma_disposition_ingest_total`, `rsigma_rule_false_positive_ratio` | Are analyst verdicts landing, and what is each rule's live FP ratio? |
 | **Verdict-driven capture** | `rsigma_capture_incidents_open`, `rsigma_capture_events_held`, `rsigma_capture_spool_jobs_total` | Is the evidence ring holding events, and are accepted verdicts spooling? |
 | **Dynamic sources** (with `-p` pipelines that declare sources) | `rsigma_source_resolves_total`, `rsigma_source_resolve_errors_total`, `rsigma_source_resolve_seconds`, `rsigma_source_cache_hits_total`, `rsigma_source_last_resolved_timestamp`, `rsigma_source_reloads_total` | Are HTTP/file/command sources reachable and timely? |
@@ -117,7 +117,7 @@ The daemon binds `/metrics` on the same `--api-addr` as the REST API. It exposes
 | **Schema and logsource** | `rsigma_events_by_schema_total`, `rsigma_events_unknown_schema_total`, `rsigma_rules_pruned_by_logsource_total`, `rsigma_events_without_logsource_total`, `rsigma_events_ambiguous_logsource_total` | Is routing recognizing events, and how much does logsource pruning save? |
 | **Field observation** (with `--observe-fields`) | `rsigma_fields_observed_total`, `rsigma_fields_observer_unique_keys`, `rsigma_fields_observer_overflow_dropped_total`, `rsigma_fields_observer_oversized_keys_total`, `rsigma_fields_observer_truncated_events_total` | Is the observer tracking keys, is the max-keys cap dropping long-tail fields, and are events carrying over-long or too many field names? |
 | **OTLP** (with `daemon-otlp` feature) | `rsigma_otlp_requests_total`, `rsigma_otlp_log_records_total`, `rsigma_otlp_errors_total` | How are upstream OTLP agents behaving? |
-| **TLS** (with `daemon-tls` feature) | `rsigma_tls_certificate_expiry_seconds`, `rsigma_tls_active_connections`, `rsigma_tls_handshake_failures_total`, `rsigma_tls_handshakes_total` | When does the server cert expire (alert on `< 7d`), how many TLS clients are connected, are handshakes timing out, and are clients negotiating post-quantum key exchange? {{ added "unreleased" }} |
+| **TLS** (with `daemon-tls` feature) | `rsigma_tls_certificate_expiry_seconds`, `rsigma_tls_active_connections`, `rsigma_tls_handshake_failures_total`, `rsigma_tls_handshakes_total` | When does the server cert expire (alert on `< 7d`), how many TLS clients are connected, are handshakes timing out, and are clients negotiating post-quantum key exchange? {{ added "0.30.0" }} |
 
 Some metrics only appear after their first relevant event (per-rule labels, some enrichment/OTLP counters, disposition FP ratios). A startup `/metrics` scrape shows a subset of the catalog; the full {{ rsigma.metrics.names }} emerge as the daemon does real work and as the feature-gated surfaces are exercised.
 
@@ -137,7 +137,7 @@ The full table with every label and source-of-truth pointer lives in the [Promet
 
 ## Useful alerting recipes
 
-These alerts catch most operational regressions. `RsigmaInputStalled` applies when the daemon runs with `--stall-after`. {{ added "unreleased" }}
+These alerts catch most operational regressions. `RsigmaInputStalled` applies when the daemon runs with `--stall-after`. {{ added "0.30.0" }}
 
 ```yaml
 groups:
@@ -184,7 +184,7 @@ groups:
           summary: rsigma stopped receiving input for a watched tenant
 ```
 
-A log source that falls behind the others holds absence deadlines open for up to `--absence-max-lag`. Graph `rsigma_correlation_absence_source_lag_seconds` by `source` to find it. {{ added "unreleased" }}
+A log source that falls behind the others holds absence deadlines open for up to `--absence-max-lag`. Graph `rsigma_correlation_absence_source_lag_seconds` by `source` to find it. {{ added "0.30.0" }}
 
 ## Detection coverage with `--observe-fields`
 

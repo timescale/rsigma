@@ -4,7 +4,7 @@ description: "rsigma IR documents: lower Sigma rules to versioned JSON with rule
 
 # IR Documents
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 An IR document is a versioned JSON file that carries lowered detection rules and correlations: the intermediate representation rsigma compiles, with filters and pipelines already applied. It is the interchange format between rsigma and other producers. pySigma writes it through the [pySigma backend](pysigma-backend.md), `rsigma rule lower` writes it from Sigma YAML, and rsigma loads it wherever it loads Sigma YAML.
 

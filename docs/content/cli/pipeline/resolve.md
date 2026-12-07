@@ -39,7 +39,7 @@ For binding syntax see [Dynamic Pipelines](../../reference/dynamic-pipelines.md)
 | `--nats-password <PASSWORD>` | unset | NATS password; requires `--nats-user`. Also read from `NATS_PASSWORD`. {{ added "0.29.0" }} |
 | `--nats-nkey <SEED>` | unset | NATS NKey seed. Also read from `NATS_NKEY`. {{ added "0.29.0" }} |
 | `--nats-tls-cert <PATH>`, `--nats-tls-key <PATH>` | unset | Client certificate and key for mutual TLS with NATS. Pass both. {{ added "0.29.0" }} |
-| `--nats-tls-ca <PATH>` | unset | CA certificate (PEM) the NATS server's certificate must chain to, trusted instead of the system's roots. Like a client certificate, it requires TLS. {{ added "unreleased" }} |
+| `--nats-tls-ca <PATH>` | unset | CA certificate (PEM) the NATS server's certificate must chain to, trusted instead of the system's roots. Like a client certificate, it requires TLS. {{ added "0.30.0" }} |
 | `--nats-require-tls` | off | Require TLS for every NATS source connection. A server that does not offer TLS fails the source before any credential or subscription is sent. {{ added "0.29.0" }} |
 
 The `--nats-*` flags are the ones [`engine daemon`](../engine/daemon.md) takes, and they read the same environment variables. They exist in builds with the `daemon-nats` feature; without it a `type: nats` source fails to resolve. {{ added "0.29.0" }}

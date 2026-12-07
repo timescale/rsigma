@@ -4,7 +4,7 @@ description: "Embed rsigma in Rust: lower and load IR documents, convert with na
 
 # Embedding
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 The Rust crates expose the pieces an in-process host needs: a service that evaluates events it already holds, a tool that converts rules without spawning the CLI, or a language binding. The CLI, the MCP server, and the [Python bindings](python.md) use the same APIs.
 

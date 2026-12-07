@@ -183,7 +183,7 @@ Every outbound TLS client trusts the operating system's store. To trust a privat
 Environment=SSL_CERT_FILE=/etc/rsigma/tls/ca-bundle.crt
 ```
 
-`SSL_CERT_FILE` replaces the store rustls-native-certs reads, so include the public roots in the bundle. A webhook `tls.ca` or `--daemon-ca` adds one CA for a single destination without changing the process store. See [Trusted root certificates](../reference/security.md#trusted-root-certificates). {{ added "unreleased" }}
+`SSL_CERT_FILE` replaces the store rustls-native-certs reads, so include the public roots in the bundle. A webhook `tls.ca` or `--daemon-ca` adds one CA for a single destination without changing the process store. See [Trusted root certificates](../reference/security.md#trusted-root-certificates). {{ added "0.30.0" }}
 
 A routable bind needs [bearer-token authentication](../reference/security.md#daemon-api-authentication) (or client certificates with `tls.client_ca`). Put the secret in the environment file, which only root can read:
 

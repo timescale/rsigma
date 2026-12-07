@@ -89,7 +89,7 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `daemon.state.db` | Always, even inside the project. The daemon restores correlation, alert, and risk state from the database and keeps the audit trail in it, and a database a checkout ships could carry triggers or altered tables. {{ added "0.29.0" }} |
 | `daemon.alert_pipeline` | The alert-pipeline file sets the NATS subject incidents are published to and the limits on silences. {{ added "0.29.0" }} |
 | `daemon.risk` | The risk file sets the NATS subjects risk events and incidents are published to. {{ added "0.29.0" }} |
-| `daemon.correlation.maintenance` | The maintenance file suppresses correlations and sets the limits on API maintenance windows. {{ added "unreleased" }} |
+| `daemon.correlation.maintenance` | The maintenance file suppresses correlations and sets the limits on API maintenance windows. {{ added "0.30.0" }} |
 | `daemon.api.tls.cert` | A certificate and key a checkout ships are known to whoever wrote them, who could then impersonate the API to its clients. {{ added "0.29.0" }} |
 | `daemon.api.tls.key` | The same, for the private key. {{ added "0.29.0" }} |
 | `daemon.stix_store` | `type: stix` enrichers read indicators and their markings from this store. {{ added "0.29.0" }} |
@@ -406,14 +406,14 @@ Run [`rsigma config init`](../cli/config/init.md) to scaffold a full, commented 
 | `daemon.runtime` | `engine daemon` | Thread pool sizing: `worker_threads`, `detect_threads`, and `detect_inflight` (1 to 8), each at least 1. A flag beats the key, and the key beats `RAYON_NUM_THREADS` and `RSIGMA_DETECT_INFLIGHT`. See [`engine daemon`: Throughput](../cli/engine/daemon.md#throughput). {{ added "0.28.0" }} |
 | `daemon.schema` | `engine daemon` | Schema classification and routing (`observe`, `discover`, `routing`, `partition_rules`, `config`, `on_unknown`). All opt-in. See [Schema Routing](../guide/schema-routing.md). |
 | `daemon.logsource_routing` | `engine daemon` | Conflict-based logsource pruning (`enabled`, `field_map`, `event_logsource`). `strict` is accepted and ignored. Opt-in. See [Logsource-Aware Evaluation](../guide/logsource-routing.md). |
-| `daemon.stall_after` | `engine daemon` | How long a watched tenant may deliver no input before the daemon stalls it, emitting one `rsigma-input-stalled` result and freezing its absence clock. Must be greater than zero. Unset turns the watch off. Same as `--stall-after`. {{ added "unreleased" }} |
-| `daemon.correlation.absence_max_lag` | `engine daemon` | How long an absence deadline is held while the sources of its negated rules lag. Default `0s`, which fires on the tenant clock. A correlation's `rsigma.absence_max_lag` overrides it. Same as `--absence-max-lag`. {{ added "unreleased" }} |
-| `daemon.correlation.absence_retract` | `engine daemon` | How long after its deadline a fired absence alert can be retracted by a late negated hit. Unset never retracts. A correlation's `rsigma.absence_retract` overrides it. Same as `--absence-retract`. {{ added "unreleased" }} |
-| `daemon.correlation.reorder_window` | `engine daemon` | Event-time window over which correlation input is held and released in event-time order. Default `0s`, which applies it as it arrives. Same as `--reorder-window`. {{ added "unreleased" }} |
-| `daemon.correlation.max_reorder_events` | `engine daemon` | Most correlation events held for reordering across all tenants. Default `100000`; must be at least 1 when `reorder_window` is set. Same as `--max-reorder-events`. {{ added "unreleased" }} |
-| `daemon.correlation.maintenance` | `engine daemon` | Path to the [maintenance file](#maintenance-file). Ignored in a project config file (see [Project config trust](#project-config-trust)). Same as `--maintenance`. {{ added "unreleased" }} |
-| `daemon.tenancy.quotas.maintenance` | `engine daemon` | Most API maintenance windows one tenant may hold. At the quota, `POST /api/v1/maintenance` returns `429`. Requires `daemon.tenancy.enabled`. {{ added "unreleased" }} |
-| `eval` | `engine eval` | Mirrors the eval flag surface. `--absence-max-lag`, `--absence-retract`, `--reorder-window`, `--max-reorder-events`, and `--maintenance` have no `eval` key and are set on the command line only. {{ added "unreleased" }} |
+| `daemon.stall_after` | `engine daemon` | How long a watched tenant may deliver no input before the daemon stalls it, emitting one `rsigma-input-stalled` result and freezing its absence clock. Must be greater than zero. Unset turns the watch off. Same as `--stall-after`. {{ added "0.30.0" }} |
+| `daemon.correlation.absence_max_lag` | `engine daemon` | How long an absence deadline is held while the sources of its negated rules lag. Default `0s`, which fires on the tenant clock. A correlation's `rsigma.absence_max_lag` overrides it. Same as `--absence-max-lag`. {{ added "0.30.0" }} |
+| `daemon.correlation.absence_retract` | `engine daemon` | How long after its deadline a fired absence alert can be retracted by a late negated hit. Unset never retracts. A correlation's `rsigma.absence_retract` overrides it. Same as `--absence-retract`. {{ added "0.30.0" }} |
+| `daemon.correlation.reorder_window` | `engine daemon` | Event-time window over which correlation input is held and released in event-time order. Default `0s`, which applies it as it arrives. Same as `--reorder-window`. {{ added "0.30.0" }} |
+| `daemon.correlation.max_reorder_events` | `engine daemon` | Most correlation events held for reordering across all tenants. Default `100000`; must be at least 1 when `reorder_window` is set. Same as `--max-reorder-events`. {{ added "0.30.0" }} |
+| `daemon.correlation.maintenance` | `engine daemon` | Path to the [maintenance file](#maintenance-file). Ignored in a project config file (see [Project config trust](#project-config-trust)). Same as `--maintenance`. {{ added "0.30.0" }} |
+| `daemon.tenancy.quotas.maintenance` | `engine daemon` | Most API maintenance windows one tenant may hold. At the quota, `POST /api/v1/maintenance` returns `429`. Requires `daemon.tenancy.enabled`. {{ added "0.30.0" }} |
+| `eval` | `engine eval` | Mirrors the eval flag surface. `--absence-max-lag`, `--absence-retract`, `--reorder-window`, `--max-reorder-events`, and `--maintenance` have no `eval` key and are set on the command line only. {{ added "0.30.0" }} |
 | `eval.ruleset`, `eval.rulesets` | `engine eval` | One named ruleset, or several evaluated side by side with optional `when` schema bindings. Set at most one of them, and neither with `eval.rules`. An empty `eval.rulesets` list counts as unset. {{ added "0.28.0" }} |
 | `eval.output` | `engine eval` | Write results to this file instead of stdout (`-o, --output`). The CLI flag takes precedence. {{ added "0.25.0" }} |
 | `eval.schema` | `engine eval` | Schema routing for one-shot eval (`routing`, `config`, `on_unknown`). `observe`/`discover` have no effect here. |
@@ -477,7 +477,7 @@ Every config carries `version: 1` at the top level. The loader currently accepts
 
 ## Maintenance file
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A maintenance file declares static maintenance windows, which suppress correlation alerts while a host or service is under planned work, and sets the limits on windows created through [`POST /api/v1/maintenance`](http-api-state.md#maintenance-windows). [`engine eval`](../cli/engine/eval.md) and [`engine daemon`](../cli/engine/daemon.md) load it with `--maintenance <PATH>`; the daemon also reads it from `daemon.correlation.maintenance`, which a project config file cannot set, because the file mutes correlations and widens what API callers may mute.
 
@@ -507,18 +507,18 @@ windows:
 
 | Key | Description |
 |-----|-------------|
-| `max_maintenance_duration` | Longest API window: `ends_at` may be at most this far from the time of the request, and a schedule's `duration` at most this long. A duration string such as `720h` or `30d`. Default `720h`. `0` (also `"0"` or `0s`) lifts both bounds; any other bare number is rejected, so write `3600s` rather than `3600`. {{ added "unreleased" }} |
-| `max_maintenance_windows` | Most API windows the daemon holds, counted across all tenants. A `POST` at the limit returns `429`. Default `1000`. `daemon.tenancy.quotas.maintenance` adds a per-tenant limit. {{ added "unreleased" }} |
-| `windows[].id` | Required. The window's id, at most 256 bytes. An API window cannot reuse the id of a window, static or API, with the same `tenant`. {{ added "unreleased" }} |
-| `windows[].tenant` | Tenant the window applies to. Unset applies it to every tenant. {{ added "unreleased" }} |
-| `windows[].rules` | Correlation ids, names, or titles the window applies to, at most 32. Empty matches every correlation. {{ added "unreleased" }} |
-| `windows[].group` | Map of group-by field to exact value, at most 32 pairs. Empty matches every group. {{ added "unreleased" }} |
-| `windows[].starts_at`, `windows[].ends_at` | RFC 3339 times. A one-off window needs both, with `ends_at` after `starts_at`. With a `schedule`, either or both bound the series. {{ added "unreleased" }} |
-| `windows[].schedule.cron` | Cron expression for the start of each occurrence: five fields (minute, hour, day of month, month, day of week), with day and month names allowed. A leading seconds field (six fields) and a trailing year field (seven) are also accepted. {{ added "unreleased" }} |
-| `windows[].schedule.duration` | How long each occurrence lasts, as a duration string such as `3h`. Must be greater than zero. {{ added "unreleased" }} |
-| `windows[].schedule.timezone` | IANA time zone the cron expression is read in, such as `Europe/Berlin`. Default UTC. {{ added "unreleased" }} |
-| `windows[].comment` | Free text, at most 4096 bytes. {{ added "unreleased" }} |
-| `windows[].created_by` | Who created the window, at most 256 bytes. {{ added "unreleased" }} |
+| `max_maintenance_duration` | Longest API window: `ends_at` may be at most this far from the time of the request, and a schedule's `duration` at most this long. A duration string such as `720h` or `30d`. Default `720h`. `0` (also `"0"` or `0s`) lifts both bounds; any other bare number is rejected, so write `3600s` rather than `3600`. {{ added "0.30.0" }} |
+| `max_maintenance_windows` | Most API windows the daemon holds, counted across all tenants. A `POST` at the limit returns `429`. Default `1000`. `daemon.tenancy.quotas.maintenance` adds a per-tenant limit. {{ added "0.30.0" }} |
+| `windows[].id` | Required. The window's id, at most 256 bytes. An API window cannot reuse the id of a window, static or API, with the same `tenant`. {{ added "0.30.0" }} |
+| `windows[].tenant` | Tenant the window applies to. Unset applies it to every tenant. {{ added "0.30.0" }} |
+| `windows[].rules` | Correlation ids, names, or titles the window applies to, at most 32. Empty matches every correlation. {{ added "0.30.0" }} |
+| `windows[].group` | Map of group-by field to exact value, at most 32 pairs. Empty matches every group. {{ added "0.30.0" }} |
+| `windows[].starts_at`, `windows[].ends_at` | RFC 3339 times. A one-off window needs both, with `ends_at` after `starts_at`. With a `schedule`, either or both bound the series. {{ added "0.30.0" }} |
+| `windows[].schedule.cron` | Cron expression for the start of each occurrence: five fields (minute, hour, day of month, month, day of week), with day and month names allowed. A leading seconds field (six fields) and a trailing year field (seven) are also accepted. {{ added "0.30.0" }} |
+| `windows[].schedule.duration` | How long each occurrence lasts, as a duration string such as `3h`. Must be greater than zero. {{ added "0.30.0" }} |
+| `windows[].schedule.timezone` | IANA time zone the cron expression is read in, such as `Europe/Berlin`. Default UTC. {{ added "0.30.0" }} |
+| `windows[].comment` | Free text, at most 4096 bytes. {{ added "0.30.0" }} |
+| `windows[].created_by` | Who created the window, at most 256 bytes. {{ added "0.30.0" }} |
 
 A window matches a correlation alert when one of its `rules` names the correlation and every `group` pair is in the alert's group key; with both set, it covers only those groups of those correlations. At least one of the two must be set. A matching window suppresses alerts of every correlation type. For absence correlations it drops a pending obligation whose window overlaps an occurrence, and pushes an armed deadman's deadline out to at least the end of the occurrence plus the correlation's timespan. Times are compared with the tenant's event-time clock, so a replay through `engine eval` honors the windows that applied when the events happened. The [Correlation Rules](../guide/correlations.md#late-and-delayed-events) guide describes the effect on absence alerts in detail.
 

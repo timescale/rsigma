@@ -119,7 +119,7 @@ A non-loopback bind also needs authentication, so the examples pass `--api-token
 
 ### Trusting a private CA for outbound TLS
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 The image contains the Alpine system CA bundle at `/etc/ssl/certs/ca-certificates.crt`, and every outbound TLS client (webhooks, HTTP enrichers and sources, OTLP export, TAXII, the daemon client) trusts the operating system's store. To trust a private CA as well, mount a bundle that contains the system roots plus the private CA and point `SSL_CERT_FILE` at it. `SSL_CERT_FILE` replaces the file rustls-native-certs reads, so combine the two:
 

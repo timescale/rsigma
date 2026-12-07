@@ -245,9 +245,9 @@ Window modes are an RSigma extension. A [proposal to add them to the Sigma speci
 
 Absence is decided on event time, not arrival time. Each tenant has one clock, the newest event timestamp the engine has seen, and the daemon also advances it while input is idle (see [Absence correlations in the daemon](streaming-detection.md#absence-correlations-in-the-daemon)). A negated hit cancels an obligation by its own timestamp, however late it arrives, as long as the obligation has not fired yet. A pipeline that delays every source by the same amount therefore only shifts the deadlines. {{ added "0.29.0" }}
 
-A negated hit that arrives after the obligation fired cannot retract the alert unless `rsigma.absence_retract` is set (see [Retracting a fired alert](#retracting-a-fired-alert)). A deadman heartbeat whose timestamp plus the `timespan` plus grace is already behind the clock is late too: it neither re-arms the entity nor slides its deadline. Both count in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. Grace delays firing without widening the interval in which a negated hit cancels. {{ added "0.29.0" }} With `rsigma.absence_max_lag` set, a heartbeat is late only when that sum is more than the max lag behind the clock. {{ added "unreleased" }}
+A negated hit that arrives after the obligation fired cannot retract the alert unless `rsigma.absence_retract` is set (see [Retracting a fired alert](#retracting-a-fired-alert)). A deadman heartbeat whose timestamp plus the `timespan` plus grace is already behind the clock is late too: it neither re-arms the entity nor slides its deadline. Both count in `rsigma_correlation_absence_late_negatives_total`, which is how to size `rsigma.absence_grace`. Grace delays firing without widening the interval in which a negated hit cancels. {{ added "0.29.0" }} With `rsigma.absence_max_lag` set, a heartbeat is late only when that sum is more than the max lag behind the clock. {{ added "0.30.0" }}
 
-Grace covers delays up to its own length. The settings below cover the delays it cannot, and all of them are off by default. Max lag and retraction are set per correlation, with a flag that sets the default for every absence correlation that does not set its own: {{ added "unreleased" }}
+Grace covers delays up to its own length. The settings below cover the delays it cannot, and all of them are off by default. Max lag and retraction are set per correlation, with a flag that sets the default for every absence correlation that does not set its own: {{ added "0.30.0" }}
 
 | Setting | Rule attribute | Flag | Daemon config key |
 |---------|----------------|------|-------------------|
@@ -278,7 +278,7 @@ rsigma.absence_retract: 1h
 
 ### Sources that lag behind the others
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A source is the log source of a detection rule: its `product`, `category`, and `service` after [processing pipelines](processing-pipelines.md) have run. With [schema routing](schema-routing.md), each routed copy of a rule contributes the log source its pipeline produces. The negated rules of an absence correlation name the sources the missing event would arrive on.
 
@@ -295,7 +295,7 @@ Set the max lag to the largest delay you expect between the fastest and the slow
 
 ### Catching up after a backlog
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A pipeline that stalls and recovers delivers a backlog of old events. In the daemon, `--stall-after` keeps the stall itself from firing every deadline: a watched tenant that delivers no input for that long produces one "Input stalled" result, and its absence clock stops at the limit until input resumes, so a whole-tenant silence does not fire one deadman per entity (see [Absence correlations in the daemon](streaming-detection.md#absence-correlations-in-the-daemon)).
 
@@ -307,7 +307,7 @@ For example, take a 1m `temporal` correlation `a and not b` with a 10m max lag. 
 
 ### Retracting a fired alert
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Set `rsigma.absence_retract` to a horizon to let a late negated hit withdraw an alert that already fired. The engine keeps a record of each emitted absence alert of that correlation until the tenant clock passes the alert's deadline plus grace plus the horizon. A negated hit whose timestamp falls in the interval in which it would have cancelled the obligation, or after the last heartbeat and by the deadline for a deadman, removes the record and emits one result with `absence.status: retracted`. Each alert is therefore retracted at most once, and a hit that covers several fired alerts of its group retracts each of them.
 
@@ -330,7 +330,7 @@ Downstream, the [alert pipeline](alert-pipeline.md) resolves the dedup alert and
 
 ### Retractions in correlation chains
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A retraction withdraws the child alert from every parent that consumed it (see [Chaining correlations](#chaining-correlations)), up to the ten-level chain limit:
 
@@ -340,7 +340,7 @@ A retraction withdraws the child alert from every parent that consumed it (see [
 
 ### Out-of-order input
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Without a reorder window, correlation applies events in arrival order and handles a late event per group, as [Window modes](streaming-detection.md#window-modes) describes. `--reorder-window` adds a buffer in front of correlation. Each tenant gets a watermark, its newest event time minus the window. An event's correlation input is held until the watermark passes its timestamp and is then applied in timestamp order, ties in arrival order, so events that arrive up to one window out of order reach correlation sorted. Detections are emitted at once; only correlation input waits.
 
@@ -350,7 +350,7 @@ The absence clock follows the watermark, so absence deadlines fire one reorder w
 
 ### Planned maintenance
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A maintenance window mutes correlations during planned work. Windows come from a maintenance file, passed with `--maintenance` to `engine eval` or `engine daemon`, or from the daemon's [maintenance API](../reference/http-api-state.md#maintenance-windows) and the `create_maintenance_window` MCP tool. The daemon re-reads the file on every reload and keeps the previous windows when the new file is invalid. Window times are compared with the tenant's event-time clock, so a replay honors the windows of the period it replays.
 
@@ -412,7 +412,7 @@ The detections a correlation references feed its state but are not emitted on th
 
 To see which events made a correlation fire, set `rsigma.correlation_event_mode` on the rule (or `--correlation-event-mode` for every correlation) to `full` for the event bodies or `refs` for timestamps and IDs only. `rsigma.max_correlation_events` (default 10) caps how many are kept per window, evicting the oldest first. [Evaluating Rules](evaluating-rules.md#correlation-in-eval-mode) shows both modes, and [Custom Attributes](../reference/custom-attributes.md) lists every per-rule key.
 
-An absence result also carries the `absence` object shown in [Missing events and silent entities](#missing-events-and-silent-entities). Its `status` field is left out on a fired alert and set on status results: `retracted` when a late negated hit withdraws a fired alert (see [Retracting a fired alert](#retracting-a-fired-alert)), and `stalled` or `resumed` from the daemon's input stall watch, which emits them under the rule id `rsigma-input-stalled` (see [Absence correlations in the daemon](streaming-detection.md#absence-correlations-in-the-daemon)). The `correlation.absence.status` selector of the [alert pipeline](alert-pipeline.md) and `scope.absence_status` in [webhooks](webhooks.md) read it, and treat every correlation result without a status as `fired`. {{ added "unreleased" }}
+An absence result also carries the `absence` object shown in [Missing events and silent entities](#missing-events-and-silent-entities). Its `status` field is left out on a fired alert and set on status results: `retracted` when a late negated hit withdraws a fired alert (see [Retracting a fired alert](#retracting-a-fired-alert)), and `stalled` or `resumed` from the daemon's input stall watch, which emits them under the rule id `rsigma-input-stalled` (see [Absence correlations in the daemon](streaming-detection.md#absence-correlations-in-the-daemon)). The `correlation.absence.status` selector of the [alert pipeline](alert-pipeline.md) and `scope.absence_status` in [webhooks](webhooks.md) read it, and treat every correlation result without a status as `fired`. {{ added "0.30.0" }}
 
 ## Chaining correlations
 
@@ -491,7 +491,7 @@ custom_attributes:
     rsigma.action: reset
 ```
 
-A matching [maintenance window](#planned-maintenance) drops an alert without recording it, so the dropped alert neither starts suppression nor resets the window. A [retraction](#retracting-a-fired-alert) is not subject to either setting: it bypasses suppression, and the fired records it needs survive `reset`. {{ added "unreleased" }}
+A matching [maintenance window](#planned-maintenance) drops an alert without recording it, so the dropped alert neither starts suppression nor resets the window. A [retraction](#retracting-a-fired-alert) is not subject to either setting: it bypasses suppression, and the fired records it needs survive `reset`. {{ added "0.30.0" }}
 
 ## State and memory
 
@@ -499,16 +499,16 @@ Correlation state is a window per correlation and group key. In `engine eval` it
 
 Memory grows with the number of distinct group keys and with window length. `--max-state-entries` (default 100,000) caps the total number of groups across all correlations and evicts the stalest when reached; absence groups with a pending deadline do not count toward it. {{ added "0.29.0" }} `--max-group-entries` or `rsigma.max_group_entries` caps how much a single group retains (default 10,000, raised for an `event_count` or `value_count` condition with a larger threshold). Absence correlations have their own caps: `--max-absence-entries` (default 100,000) bounds the number of absence groups with a pending obligation or an armed deadman, and a hit that would make a group pending at the cap is refused instead of evicting a pending deadline that fires sooner. It must not be larger than `--max-state-entries`; left at its default, it follows a lower `--max-state-entries`. {{ added "0.29.0" }} Pending obligations per group default to 1,000 when neither `--max-group-entries` nor `rsigma.max_group_entries` is set. {{ added "0.29.0" }} [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) covers sizing.
 
-[Late-event handling](#late-and-delayed-events) adds state of its own. With `rsigma.absence_retract`, each absence group keeps a record of every fired alert until its horizon passes, at most `rsigma.max_group_entries` of them (1,000 when unset), and an absence parent also records the obligations a retracting child cancelled. The reorder buffer holds full event bodies, up to `--max-reorder-events` (default 100,000) across all tenants, so size that cap by your event size. A max lag keeps one clock per tenant and negated source. With `--state-db`, the daemon saves fired records, held events in arrival order, source clocks, and the maintenance windows created over the API in its correlation snapshot, and restores them on restart. {{ added "unreleased" }}
+[Late-event handling](#late-and-delayed-events) adds state of its own. With `rsigma.absence_retract`, each absence group keeps a record of every fired alert until its horizon passes, at most `rsigma.max_group_entries` of them (1,000 when unset), and an absence parent also records the obligations a retracting child cancelled. The reorder buffer holds full event bodies, up to `--max-reorder-events` (default 100,000) across all tenants, so size that cap by your event size. A max lag keeps one clock per tenant and negated source. With `--state-db`, the daemon saves fired records, held events in arrival order, source clocks, and the maintenance windows created over the API in its correlation snapshot, and restores them on restart. {{ added "0.30.0" }}
 
 When several daemons share a NATS consumer group, each replica keeps its own state, so the events of one group key must reach the same replica to correlate. See [consumer groups](nats-streaming.md#consumer-groups).
 
 ## Testing and debugging correlations
 
-- Pipe a file of events through `rsigma engine eval -r rules/` to check that a correlation fires. If it does not, add `--dump-correlation-state` to print each group's current value, threshold, and window entries at the end of the run. An absence correlation fires at the end of the input when its deadline is reached, and the dump prints after that finalization. {{ added "0.29.0" }} The dump also lists each tenant's source clocks and reorder watermark and the loaded maintenance windows. {{ added "unreleased" }}
+- Pipe a file of events through `rsigma engine eval -r rules/` to check that a correlation fires. If it does not, add `--dump-correlation-state` to print each group's current value, threshold, and window entries at the end of the run. An absence correlation fires at the end of the input when its deadline is reached, and the dump prints after that finalization. {{ added "0.29.0" }} The dump also lists each tenant's source clocks and reorder watermark and the loaded maintenance windows. {{ added "0.30.0" }}
 - Attach timestamped example events to the rule with `rsigma.exemplars` and run [`rule test`](../cli/rule/test.md). Correlation exemplars use an `events` list with relative `offset`s; see [Custom Attributes](../reference/custom-attributes.md). An absence exemplar fires at the end of the listed events when the missing rule never arrived.
 - [`rule backtest`](../cli/rule/backtest.md) resets correlation state for each corpus file, so keep the events of one incident in one file.
-- [`rule lint`](linting-rules.md) checks correlation structure, such as a value type without `field`, a non-numeric threshold, a session window without `gap`, or a chained correlation that needs a field its child does not group by. It also reports an `rsigma.absence_max_lag` or `rsigma.absence_retract` value that is not a duration, and one set on a correlation that is not an absence correlation. {{ added "unreleased" }} The [lint rule reference](../reference/lint-rules.md) lists every check.
+- [`rule lint`](linting-rules.md) checks correlation structure, such as a value type without `field`, a non-numeric threshold, a session window without `gap`, or a chained correlation that needs a field its child does not group by. It also reports an `rsigma.absence_max_lag` or `rsigma.absence_retract` value that is not a duration, and one set on a correlation that is not an absence correlation. {{ added "0.30.0" }} The [lint rule reference](../reference/lint-rules.md) lists every check.
 - [`rule draft --groups`](rule-drafting.md#drafting-correlations) turns example incidents into per-step detections and a `temporal` or `temporal_ordered` correlation. It infers the group-by, order, and window, and embeds an exemplar that `rule test` can run.
 
 [Troubleshooting](../getting-started/troubleshooting.md#a-correlation-never-fires) collects the common causes of a correlation that never fires.

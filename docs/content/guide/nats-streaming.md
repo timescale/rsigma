@@ -82,7 +82,7 @@ A client certificate also requires TLS, so `--nats-tls-cert` alone refuses a ser
 
 The same authentication and TLS settings apply to `type: nats` [dynamic sources](../reference/dynamic-sources.md#nats), their push subscriptions, and the `rsigma.control.resolve` control subject, which listens on the server of the `nats://` input. A source on a server without TLS fails under `--nats-require-tls` instead of falling back to cleartext. [`pipeline resolve`](../cli/pipeline/resolve.md) and [`rule validate --resolve-sources`](../cli/rule/validate.md) take the same `--nats-*` flags and environment variables. {{ added "0.29.0" }}
 
-When a private CA issued the server's certificate, name that CA with `--nats-tls-ca`. It is trusted instead of the system's roots, so the process's trust store (`SSL_CERT_FILE`) stays as it is. Like a client certificate, it requires TLS: a server that does not negotiate TLS is refused. {{ added "unreleased" }}
+When a private CA issued the server's certificate, name that CA with `--nats-tls-ca`. It is trusted instead of the system's roots, so the process's trust store (`SSL_CERT_FILE`) stays as it is. Like a client certificate, it requires TLS: a server that does not negotiate TLS is refused. {{ added "0.30.0" }}
 
 ```bash
 rsigma engine daemon -r rules/ \
@@ -154,7 +154,7 @@ rsigma engine daemon -r rules/ \
 
 ### Replay with one stream per tenant
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 With `daemon.input.nats_tenants`, each tenant reads its own stream, and each stream numbers its messages on its own. The daemon stores the last-acked position of each stream with the snapshot and decides the restore for each tenant against its own stream, with the rules of the table above: a tenant whose replay would count its events twice starts with fresh correlation state, and the other tenants keep theirs. Alert-pipeline, risk, and disposition state are restored only when every tenant's correlation state is. A stream that receives nothing after a restart keeps the stored position its tenant's restored state covers, so the next replay is still decided against it.
 

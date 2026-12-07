@@ -36,7 +36,7 @@ A rule tagged with a sub-technique (`attack.t1059.001`) counts toward its parent
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. Repeatable. May also be supplied via `coverage.rules`. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
+| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. Repeatable. May also be supplied via `coverage.rules`. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to map instead of `--rules`. May also be supplied via `coverage.ruleset`. {{ added "0.28.0" }} |
 | `--navigator <FILE>` | unset | Write an ATT&CK Navigator layer (format 4.5) to this file. |
 | `--atomics [<PATH_OR_URL>]` | unset | Cross-reference the Atomic Red Team index. A bare `--atomics` uses the upstream `atomics/Indexes/index.yaml`; pass a local `index.yaml`, an atomic-red-team `atomics/` directory, or a URL. May also be supplied via `coverage.atomics`. A URL from a project config file (`./rsigma.yaml`, `.rsigmarc`) is ignored with a warning; set it in the user or system config, `--config`, or the flag. {{ added "0.29.0" }} |

@@ -28,7 +28,7 @@ For the narrative version with the full lint-rule catalog and CI patterns see [L
 
 | Flag | Description |
 |------|-------------|
-| `<PATH>` | Path to a Sigma rule file or a directory of rules (recursive). Hidden directories are skipped, each real file is linted once, and links that resolve outside the directory are reported as `skipped_path` instead of being read, unless the global `--follow-external-links` is set ([Directory loading](../../reference/security.md#directory-loading)). {{ added "0.29.0" }} Also lints [IR documents](../../guide/ir-documents.md): each rule and correlation in a document is raised to Sigma and linted, findings name the entry (`/rules/0/tags`), `--fix` rewrites the document as canonical JSON, `--schema` validates each raised rule, and a document that cannot be loaded is one `ir_document_error` finding. {{ added "unreleased" }} |
+| `<PATH>` | Path to a Sigma rule file or a directory of rules (recursive). Hidden directories are skipped, each real file is linted once, and links that resolve outside the directory are reported as `skipped_path` instead of being read, unless the global `--follow-external-links` is set ([Directory loading](../../reference/security.md#directory-loading)). {{ added "0.29.0" }} Also lints [IR documents](../../guide/ir-documents.md): each rule and correlation in a document is raised to Sigma and linted, findings name the entry (`/rules/0/tags`), `--fix` rewrites the document as canonical JSON, `--schema` validates each raised rule, and a document that cannot be loaded is one `ir_document_error` finding. {{ added "0.30.0" }} |
 | `--exclude <GLOB>` | Exclude paths matching a glob (relative to `<PATH>`). Repeatable: `--exclude "config/**" --exclude "**/unsupported/**"`. |
 
 ### Output

@@ -80,7 +80,7 @@ Each pass preserves the match decision and the set of matched selections and fie
 
 ## IR documents
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 `rsigma_ir::document` is the versioned JSON form of the HIR that `rsigma rule lower`, the pySigma backend, and the Python bindings write, and that every rsigma rule loader reads. See [IR Documents](../guide/ir-documents.md) for the format.
 

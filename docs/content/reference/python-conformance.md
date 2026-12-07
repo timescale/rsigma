@@ -4,7 +4,7 @@ description: "How rsigma measures agreement with pySigma: the clean-room matcher
 
 # pySigma Conformance
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 `RSigmaMatcher` from the [pySigma backend](../guide/pysigma-backend.md) promises pySigma's `SigmaMatcher` behavior on top of the rsigma engine. The repository measures that promise three ways, all under `python/pysigma-backend-rsigma/` and all run by the `pysigma-backend.yml` workflow.
 

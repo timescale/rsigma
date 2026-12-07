@@ -19,7 +19,7 @@ The crate that produces the `rsigma` binary.
 | `mcp` | no | `rsigma-mcp` (pulls in `rmcp`, `schemars`), `tokio` | `mcp serve`, the Model Context Protocol server exposing the toolchain to AI agents. Opt-in: build with `--features mcp`. The prebuilt binaries and Docker image (`--all-features`) include it. See the [MCP server guide](../guide/mcp-server.md). |
 | `daemon-nats` | no | `daemon` + `async-nats`, `tokio-stream`, `time`, `rsigma-runtime/nats` | NATS JetStream as `--input` and `--output` (and DLQ). All `--nats-*` flags. `RSIGMA_CONSUMER_GROUP`. See [NATS Streaming](../guide/nats-streaming.md). |
 | `daemon-otlp` | no | `daemon` + `prost`, `tonic`, `flate2`, `rsigma-runtime/otlp` | OTLP/HTTP and OTLP/gRPC receivers on `/v1/logs`, plus the OTLP output sink that exports detections over OTLP/HTTP and OTLP/gRPC. See [OTLP Integration](../guide/otlp-integration.md). |
-| `daemon-tls` | no | `daemon` + `rustls` (aws-lc-rs with hybrid ML-KEM), `tokio-rustls`, `rustls-pki-types`, `x509-parser`, `hyper`, `hyper-util`, `tower-service` | Server-side TLS termination for the API listener (HTTP REST, `/metrics`, OTLP/HTTP, OTLP/gRPC) with optional mTLS client verification, SIGHUP-triggered cert hot-reload, key exchange policies, and four extra Prometheus metrics. The aws-lc-rs provider offers hybrid ML-KEM first on TLS 1.3. See [TLS termination](security.md#tls-termination-for-the-api-listener) and [Post-quantum cryptography](security.md#post-quantum-cryptography). {{ added "unreleased" }} |
+| `daemon-tls` | no | `daemon` + `rustls` (aws-lc-rs with hybrid ML-KEM), `tokio-rustls`, `rustls-pki-types`, `x509-parser`, `hyper`, `hyper-util`, `tower-service` | Server-side TLS termination for the API listener (HTTP REST, `/metrics`, OTLP/HTTP, OTLP/gRPC) with optional mTLS client verification, SIGHUP-triggered cert hot-reload, key exchange policies, and four extra Prometheus metrics. The aws-lc-rs provider offers hybrid ML-KEM first on TLS 1.3. See [TLS termination](security.md#tls-termination-for-the-api-listener) and [Post-quantum cryptography](security.md#post-quantum-cryptography). {{ added "0.30.0" }} |
 | `logfmt` | no | `rsigma-runtime/logfmt` | `--input-format logfmt` for the daemon and `engine eval`. |
 | `cef` | no | `rsigma-runtime/cef` | `--input-format cef` for ArcSight-style logs. |
 | `evtx` | no | `rsigma-runtime/evtx` (dep on the `evtx` crate) | Native `.evtx` file input via `engine eval -e @file.evtx`. See [Input Formats](../guide/input-formats.md#evtx-windows-event-log-feature-gated). |
@@ -83,8 +83,8 @@ The intermediate representation and the [IR document](../guide/ir-documents.md) 
 
 | Feature | Default | Pulls in | What it enables |
 |---------|---------|----------|-----------------|
-| `schema` | no | `schemars`, `rsigma-parser/schema` | `schemars::JsonSchema` derives on `IrDocument` and every HIR type it reaches, and `document::document_schema`, which generates the committed `crates/rsigma-ir/schema/ir-document.schema.json` with every object closed. {{ added "unreleased" }} |
-| `fix` | no | `rsigma-parser/fix` | `document::fix_document` and `FixedDocument`: apply the safe lint fixes to an IR document's rules and re-encode it. `rsigma-cli`, `rsigma-mcp`, and `rsigma-lsp` enable it for `rule lint --fix`, `fix_rules`, and the editor fix-all action. {{ added "unreleased" }} |
+| `schema` | no | `schemars`, `rsigma-parser/schema` | `schemars::JsonSchema` derives on `IrDocument` and every HIR type it reaches, and `document::document_schema`, which generates the committed `crates/rsigma-ir/schema/ir-document.schema.json` with every object closed. {{ added "0.30.0" }} |
+| `fix` | no | `rsigma-parser/fix` | `document::fix_document` and `FixedDocument`: apply the safe lint fixes to an IR document's rules and re-encode it. `rsigma-cli`, `rsigma-mcp`, and `rsigma-lsp` enable it for `rule lint --fix`, `fix_rules`, and the editor fix-all action. {{ added "0.30.0" }} |
 
 ## `rsigma-mcp`
 
@@ -118,7 +118,7 @@ The [Python bindings](../library/python.md), built with maturin into the `rsigma
 
 | Feature | Default | Pulls in | What it enables |
 |---------|---------|----------|-----------------|
-| `daemon` | yes | the `rsigma` CLI library with its default features | `rsigma.Daemon`, the in-process daemon. Without it, `rsigma.Daemon` is absent and `rsigma.__features__` does not contain `"daemon"`. Build without it with `maturin develop --no-default-features`. {{ added "unreleased" }} |
+| `daemon` | yes | the `rsigma` CLI library with its default features | `rsigma.Daemon`, the in-process daemon. Without it, `rsigma.Daemon` is absent and `rsigma.__features__` does not contain `"daemon"`. Build without it with `maturin develop --no-default-features`. {{ added "0.30.0" }} |
 
 ## Building with features
 
@@ -177,6 +177,6 @@ rsigma --help
 
 ## `maintenance-schedules`
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Recurring maintenance windows use `croner` and `chrono-tz` behind the `maintenance-schedules` feature, enabled by the `rsigma` CLI's default features. Without it, a window with a `schedule` is rejected with an error naming the feature.

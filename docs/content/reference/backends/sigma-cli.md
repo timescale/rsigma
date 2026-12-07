@@ -93,7 +93,7 @@ sigma-cli's stdout is captured and routed through rsigma's normal output handlin
 
 ## The rsigma plugin
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 The [`pysigma-backend-rsigma`](../../guide/pysigma-backend.md) plugin adds four sigma-cli targets: `rsigma`, which emits rsigma [IR documents](../../guide/ir-documents.md), and `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus`, which convert through rsigma's native backends after the pySigma pipeline has run. Once the plugin is installed, `rsigma backend targets` lists them among the sigma-cli targets, and `rsigma backend convert -t rsigma` delegates to sigma-cli like any other sigma-cli target, applying sigma-cli's pipelines and printing the document. Load the document with `rsigma engine eval --rules`. For the native backends without pySigma pipelines, use `-t postgres`, `-t lynxdb`, or `-t fibratus` directly.
 

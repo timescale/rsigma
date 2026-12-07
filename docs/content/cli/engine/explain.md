@@ -26,7 +26,7 @@ It consumes event data, so it lives under `engine` (the `rule` group stays stati
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to explain. Repeatable. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
+| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to explain. Repeatable. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to explain instead of `--rules`. Conflicts with `--rules`. {{ added "0.28.0" }} |
 | `--config <PATH>` | discovery | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 | `-e, --event <JSON\|@FILE\|->` | stdin | The event to explain against: inline JSON, `@path` to a JSON file, or `-` (or omitted) to read a single JSON object from stdin. |

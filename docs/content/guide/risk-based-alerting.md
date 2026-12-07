@@ -59,7 +59,7 @@ Entities whose whole window has aged out are dropped on a one-second tick and co
 
 ### Retractions
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 An absence correlation can withdraw an alert it fired: a late negated hit produces a result with `absence.status: retracted` inside the retraction window (`--absence-retract`, or `rsigma.absence_retract` per correlation), and a tenant whose input resumes after a stall produces one with `absence.status: resumed` (see [Correlations](correlations.md)). Results with an absence status (`retracted`, `stalled`, or `resumed`) never add risk and are not annotated; they pass through to the alert pipeline.
 
@@ -124,13 +124,13 @@ Point the daemon at it with `--risk /etc/rsigma/risk.yml` or `daemon.risk: /etc/
 
 When `--state-db` is set, a versioned risk snapshot is saved to the SQLite store in its own `rsigma_risk_state` table on the periodic and shutdown hooks beside the correlation and alert-pipeline snapshots, and restored on boot with window-aware pruning (contributions already past the window are dropped, entities left empty are skipped). `--clear-state` skips the restore and `--keep-state` forces it, matching the other state domains; a snapshot written by a newer release starts fresh with a warning.
 
-The snapshot holds each entity's per-second window aggregates as well as its samples, so the score and counts after a restart match those before it. A snapshot from an earlier release holds only the samples, and the restored aggregates are rebuilt from them. A restore that would exceed `max_open_entities` or a tenant's quota keeps the highest-ranked entities, in the same order the caps use. {{ added "0.29.0" }} The snapshot also holds the [retraction](#retractions) ledger, so a retraction after a restart still subtracts what its alert added. {{ added "unreleased" }}
+The snapshot holds each entity's per-second window aggregates as well as its samples, so the score and counts after a restart match those before it. A snapshot from an earlier release holds only the samples, and the restored aggregates are rebuilt from them. A restore that would exceed `max_open_entities` or a tenant's quota keeps the highest-ranked entities, in the same order the caps use. {{ added "0.29.0" }} The snapshot also holds the [retraction](#retractions) ledger, so a retraction after a restart still subtracts what its alert added. {{ added "0.30.0" }}
 
 Restore reads the snapshot entity by entity. {{ added "0.29.0" }} An entity that does not parse is logged, counted in `rsigma_state_restore_skipped_total{kind="risk_entity"}`, and left out; the entities beside it still restore, and a batch run continues. Within an entity, a sample contribution that does not parse is left out the same way and counted with `kind="risk_sample"`, while the entity's window aggregates still restore. With `include: results`, a retained result keeps at most 160 levels of nesting and stores anything deeper as JSON text, so every snapshot the daemon writes reads back.
 
 ## Observability
 
-The open entities, each with its current window score, distinct tactic count, source count, and window bounds, are readable at `GET /api/v1/risk` when an `incident:` block is configured (annotation-only configs return an empty list). The layer exposes these Prometheus metrics: `rsigma_risk_annotations_total{action}`, `rsigma_risk_annotation_score`, `rsigma_risk_objects_total`, `rsigma_risk_entities_open`, `rsigma_risk_state_entries` (samples kept across all entities), `rsigma_risk_evictions_total{reason}` (`aged` or `cap`), `rsigma_risk_incidents_emitted_total{trigger}`, `rsigma_risk_incident_results_total`, and `rsigma_risk_layer_duration_seconds`. `rsigma_risk_retractions_total` counts contributions subtracted by retractions and resumes. {{ added "unreleased" }}
+The open entities, each with its current window score, distinct tactic count, source count, and window bounds, are readable at `GET /api/v1/risk` when an `incident:` block is configured (annotation-only configs return an empty list). The layer exposes these Prometheus metrics: `rsigma_risk_annotations_total{action}`, `rsigma_risk_annotation_score`, `rsigma_risk_objects_total`, `rsigma_risk_entities_open`, `rsigma_risk_state_entries` (samples kept across all entities), `rsigma_risk_evictions_total{reason}` (`aged` or `cap`), `rsigma_risk_incidents_emitted_total{trigger}`, `rsigma_risk_incident_results_total`, and `rsigma_risk_layer_duration_seconds`. `rsigma_risk_retractions_total` counts contributions subtracted by retractions and resumes. {{ added "0.30.0" }}
 
 ## Relationship to the alert pipeline
 

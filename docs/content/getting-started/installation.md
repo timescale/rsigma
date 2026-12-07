@@ -184,7 +184,7 @@ The rsigma skill is published from `skills/rsigma/` in this repository. It does 
 
 ## Python
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Two packages on PyPI carry the rsigma version:
 

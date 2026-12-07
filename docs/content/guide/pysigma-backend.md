@@ -4,7 +4,7 @@ description: "Run pySigma output on rsigma: emit IR documents with sigma convert
 
 # pySigma Backend
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 `pysigma-backend-rsigma` connects pySigma and rsigma. pySigma stays the authoring frontend, with its pipelines, filters, and plugins, and rsigma becomes the execution target: the backend turns a pySigma rule collection into an rsigma [IR document](ir-documents.md) that every rsigma command loads. The package also ships a matcher, native conversion targets, validators, and pipeline factories built on the rsigma engine.
 
