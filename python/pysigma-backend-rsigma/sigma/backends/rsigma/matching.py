@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import math
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC
 from typing import Any, Self, cast
 
 from sigma.collection import SigmaCollection
+from sigma.conversion.state import ConversionState
 from sigma.correlations import SigmaCorrelationCondition, SigmaCorrelationRule
-from sigma.exceptions import SigmaConfigurationError
+from sigma.exceptions import SigmaConfigurationError, SigmaRegularExpressionError
 from sigma.matching import Event, EventLogSource, SigmaMatch, SigmaMatchError
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline
@@ -34,10 +35,15 @@ except ImportError as error:  # pragma: no cover - exercised by the tests
         'pip install "pysigma-backend-rsigma[engine]"'
     ) from error
 
-from ._document import single_document
+from ._document import merge_documents
 from .rsigma import RSigmaBackend
 
 _RAW_KEY = "\u0000rsigma_raw"
+_NONE_SENTINEL = "\u0000rsigma-none"
+
+
+def _rule_key(rule: SigmaRule | SigmaCorrelationRule) -> str:
+    return str(rule.id) if rule.id is not None else rule.title
 
 
 def _check_limit(name: str, value: int | None) -> None:
@@ -53,6 +59,24 @@ def _count_entries(value: Any) -> int:
     if isinstance(value, dict):
         return sum(_count_entries(item) for item in value.values())
     return 0
+
+
+def _detection_fields(rules: list[SigmaRule | SigmaCorrelationRule]) -> set[str]:
+    fields: set[str] = set()
+
+    def collect(detection: SigmaDetection) -> None:
+        for item in detection.detection_items:
+            if isinstance(item, SigmaDetectionItem):
+                if item.field is not None:
+                    fields.add(item.field)
+            elif isinstance(item, SigmaDetection):
+                collect(item)
+
+    for rule in rules:
+        if isinstance(rule, SigmaRule):
+            for detection in rule.detection.detections.values():
+                collect(detection)
+    return fields
 
 
 def _has_keyword_detection(rule: SigmaRule) -> bool:
@@ -105,8 +129,15 @@ class RSigmaMatcher:
         self._has_keywords = any(
             isinstance(rule, SigmaRule) and _has_keyword_detection(rule) for rule in self._rules
         )
+        self._detection_fields = _detection_fields(self._rules)
         correlations = [rule for rule in self._rules if isinstance(rule, SigmaCorrelationRule)]
         self._correlation_count = len(correlations)
+        self._group_by_fields = {
+            field
+            for rule in correlations
+            for field in (rule.group_by or [])
+            if field not in self._detection_fields
+        }
         for rule in correlations:
             if (
                 isinstance(rule.condition, SigmaCorrelationCondition)
@@ -148,43 +179,61 @@ class RSigmaMatcher:
         config.update(correlation_options)
         self._max_correlation_events = config["max_correlation_events"]
         self._max_timespan = max((rule.timespan.seconds for rule in correlations), default=0)
-        self._engine = rsigma.CorrelationEngine(
-            config=config, logsource_mode=logsource_mode, workers=max_workers
-        )
+        self._config = config
+        self._logsource_mode = logsource_mode
+        self._workers = max_workers
+        self._engine = self._new_engine()
         try:
             self._engine.add_ir(json.dumps(document))
         except Exception as error:
             if not collect_errors:
+                failing = self._find_failing_rule()
+                if failing is not None and "regex" in str(error).lower():
+                    raise SigmaRegularExpressionError(f"rule '{failing.title}': {error}") from error
                 raise
             self._load_per_rule()
 
-    def _load_per_rule(self) -> None:
-        converted = self._backend._converted
+    def _new_engine(self) -> Any:
+        return rsigma.CorrelationEngine(
+            config=self._config, logsource_mode=self._logsource_mode, workers=self._workers
+        )
+
+    def _loads(self, document: dict[str, Any]) -> Exception | None:
+        """Load ``document`` into a scratch engine, since a failed load can leave rules behind."""
+        try:
+            self._new_engine().add_ir(json.dumps(document))
+        except Exception as error:  # noqa: BLE001
+            return error
+        return None
+
+    def _rule_documents(
+        self,
+    ) -> Iterator[tuple[SigmaRule | SigmaCorrelationRule, dict[str, Any]]]:
+        """Each converted rule with a document holding it and everything it references."""
+        backend = self._backend
         for rule in self._rules:
-            cached = converted.get(id(rule))
-            ir = cached[1] if cached is not None else None
-            if ir is None:
+            cached = backend._converted.get(id(rule))
+            if cached is None or cached[1] is None or id(rule) in backend._failed:
                 continue
-            try:
-                if isinstance(rule, SigmaCorrelationRule):
-                    rules_ir: list[dict[str, Any]] = []
-                    correlations_ir: list[dict[str, Any]] = []
-                    for reference in rule.referenced_rules:
-                        resolved = getattr(reference, "rule", None)
-                        if isinstance(resolved, SigmaRule):
-                            resolved_ir = converted.get(id(resolved))
-                            if resolved_ir is not None and resolved_ir[1] is not None:
-                                rules_ir.append(resolved_ir[1])
-                        elif isinstance(resolved, SigmaCorrelationRule):
-                            resolved_ir = converted.get(id(resolved))
-                            if resolved_ir is not None and resolved_ir[1] is not None:
-                                correlations_ir.append(resolved_ir[1])
-                    document = single_document(rules_ir, [*correlations_ir, ir])
-                else:
-                    document = single_document([ir], [])
-                self._engine.add_ir(json.dumps(document))
-            except Exception as error:  # noqa: BLE001
+            yield rule, backend.finalize_query_default(rule, cached[1], 0, ConversionState())
+
+    def _find_failing_rule(self) -> SigmaRule | SigmaCorrelationRule | None:
+        for rule, document in self._rule_documents():
+            if self._loads(document) is not None:
+                return rule
+        return None
+
+    def _load_per_rule(self) -> None:
+        loadable: list[dict[str, Any]] = []
+        for rule, document in self._rule_documents():
+            error = self._loads(document)
+            if error is None:
+                loadable.append(document)
+            else:
                 self.errors.append(SigmaMatchError(rule, error, "compile"))
+        self._engine = self._new_engine()
+        if loadable:
+            self._engine.add_ir(json.dumps(merge_documents(loadable)))
 
     @property
     def rule_matchers(self) -> dict[str, dict[str, Any]]:
@@ -233,8 +282,10 @@ class RSigmaMatcher:
     def match(self, event: Event) -> list[SigmaMatch]:
         if self._closed:
             raise RuntimeError("matcher is closed")
-        if not self.get_matchers(event.logsource):
+        matchers = self.get_matchers(event.logsource)
+        if not matchers:
             return []
+        allowed = {_rule_key(rule) for rule in matchers}
         handle = self._next_handle()
         self._retain(handle, event)
         results = self._engine.process_batch(
@@ -243,7 +294,7 @@ class RSigmaMatcher:
             logsources=[self._logsource_dict(event.logsource)],
             event_ids=[handle],
         )
-        return self._matches(results[0] if results else [], event)
+        return self._matches(results[0] if results else [], event, allowed)
 
     def bulk_match(self, events: Iterable[Event]) -> list[SigmaMatch]:
         if self._closed:
@@ -252,16 +303,19 @@ class RSigmaMatcher:
         if not batch:
             return []
         selected: list[Event] = []
+        allowed: list[set[str]] = []
         data = []
         timestamps = []
         logsources = []
         handles = []
         for event in batch:
-            if not self.get_matchers(event.logsource):
+            matchers = self.get_matchers(event.logsource)
+            if not matchers:
                 continue
             handle = self._next_handle()
             self._retain(handle, event)
             selected.append(event)
+            allowed.append({_rule_key(rule) for rule in matchers})
             data.append(self._event_data(event))
             timestamps.append(self._timestamp(event))
             logsources.append(self._logsource_dict(event.logsource))
@@ -273,7 +327,7 @@ class RSigmaMatcher:
         )
         matches: list[SigmaMatch] = []
         for index, result_list in enumerate(results):
-            matches.extend(self._matches(result_list, selected[index]))
+            matches.extend(self._matches(result_list, selected[index], allowed[index]))
         return matches
 
     def close(self) -> None:
@@ -324,9 +378,14 @@ class RSigmaMatcher:
         data = dict(event.data)
         if self._has_keywords:
             data[_RAW_KEY] = event.get_raw()
+        for field in self._group_by_fields:
+            if field not in data:
+                data[field] = _NONE_SENTINEL
         return data
 
-    def _matches(self, results: list[dict[str, Any]], event: Event) -> list[SigmaMatch]:
+    def _matches(
+        self, results: list[dict[str, Any]], event: Event, allowed: set[str]
+    ) -> list[SigmaMatch]:
         matches: list[SigmaMatch] = []
         for result in results:
             key: str = result.get("rule_id") or result.get("rule_title") or ""
@@ -343,7 +402,7 @@ class RSigmaMatcher:
                     field: None for field in (cast(SigmaCorrelationRule, rule).group_by or [])
                 }
                 for field, value in result.get("group_key", []):
-                    group_values[field] = value
+                    group_values[field] = None if value == _NONE_SENTINEL else value
                 matches.append(
                     SigmaMatch(
                         rule=rule,
@@ -352,6 +411,6 @@ class RSigmaMatcher:
                         group_values=group_values,
                     )
                 )
-            else:
+            elif key in allowed:
                 matches.append(SigmaMatch(rule=rule, events=[event], timestamp=event.timestamp))
         return matches
