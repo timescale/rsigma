@@ -1,0 +1,3 @@
+# Rules from the SigmaHQ corpus whose synthesized positive event matches differently in
+# SigmaMatcher and RSigmaMatcher, keyed by rule id: {class, rationale}.
+{}
