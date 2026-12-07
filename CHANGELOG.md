@@ -4,6 +4,22 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-07
+
+**TL;DR**
+RSigma v0.30.0 is the "Python" release: rsigma is on PyPI as Python bindings, a CLI wheel, and a pySigma backend that runs pySigma output on rsigma through a new IR document format. It also lets absence correlations tolerate late and delayed events, reloads dynamic sources without a restart, and prefers post-quantum key exchange on every TLS connection.
+* Python and pySigma: the `rsigma` package exposes parse, lint, fix, fmt, lower, `Engine`, `CorrelationEngine`, `convert`, and an embedded `Daemon`, and evaluates with the GIL released. `rsigma-cli` installs the `rsigma` binary, and `pysigma-backend-rsigma` adds `sigma convert -t rsigma`, `RSigmaMatcher`, rsigma's lint rules as validators, its builtin pipelines, and the native PostgreSQL, LynxDB, and Fibratus targets. Wheels cover Linux (glibc and musl), macOS, and Windows, and publish through PyPI trusted publishing with attestations (#882).
+* IR documents: rsigma reads and writes a versioned IR JSON document with a committed JSON Schema. `rsigma rule lower` writes one, and every rule input, the LSP, and the VS Code extension accept it (#882).
+* Embedding: the `rsigma` crate also builds a library, `rsigma::embed::start` runs the daemon in process with `embedded://` input and output, and `rsigma-eval`, `rsigma-convert`, and `rsigma-runtime` expose the pieces an in-process host needs (#882).
+* Correlation: absence and deadman correlations can wait for a lagging negated log source (`rsigma.absence_max_lag`), retract an alert that a late negated hit would have cancelled (`rsigma.absence_retract`), and honor maintenance windows from a file or the daemon API. Correlation input can be reordered within a bounded event-time window (`--reorder-window`), and `--stall-after` reports tenants whose input stopped. All of it is off by default (#881).
+* Dynamic sources: the daemon re-reads `--source` files on a file change, `SIGHUP`, `POST /api/v1/reload`, and `rsigma config reload`, and applies or rejects the whole change together with the rule rebuild (#880).
+* TLS: every TLS connection uses rustls on aws-lc-rs and offers hybrid ML-KEM first, with `require-pq` and `cnsa2` policies for listeners and outbound clients (#878).
+* NATS: each `nats_tenants` stream keeps its own position, so replay and restore are decided per tenant, with `--tenant-replay-from-sequence` (#876), and `--nats-tls-ca` names the NATS server's CA (#875), both thanks to @3noP.
+* Pipelines: the `map_cidr` transformation replaces or expands networks in `cidr` items (#877, thanks to @Bhardal for reporting #854).
+* Security: `serde_json` 1.0.157 fixes RUSTSEC-2026-0650 and RUSTSEC-2026-0649 (#882), and `minimatch` 11.0.10 in the VS Code extension fixes GHSA-3924-r96c-gp9w (#886).
+* Dependencies: `notify` 9, `jsonschema` 0.63, `vscode-languageclient` 12, and pySigma 2.2.0 in the engine test image (#886).
+* Breaking: outbound HTTPS clients trust the operating system's certificate store instead of the bundled Mozilla roots, and `rstix`, `rsigma-runtime`, and `rsigma-mcp` no longer depend on ring (#878). A state database used by this release gains the `rsigma_input_stall` and `rsigma_watchlist_removed_indicators` tables and the `source_positions` column, which 0.29.x refuses, and correlation snapshots move to version 4 (#876, #880, #881). With more than one `nats_tenants` entry, `--replay-from-sequence` is refused at startup (#876). Saved indicators of watchlists the sources no longer declare are archived at startup, and `DefaultSourceResolver::prepare_taxii` adds to the prepared set instead of replacing it (#880). In the libraries, `CorrelationConfig`, `AbsenceDetail`, `AbsenceCounters`, `WindowState`, `TenantStateSnapshot`, `CorrelationSnapshot`, `IncidentResult`, `RiskEvent`, `RiskStateSnapshot`, `CorrelationInfo`, and the webhook `ScopeConfig` gain fields and `Selector` gains a variant (#881), `Sink` gains `Embedded`, `RawEvent` gains `event_id`, `ResolveOptions` gains `reader`, and `LintRule` gains `IrDocumentError` (#882), `NatsConnectConfig` gains `tls_ca` (#875), and `Transformation` gains `MapCidr` (#877). See the migration notes in the entries below.
+
 ### Dependency updates, `notify` 9, `vscode-languageclient` 12, and pySigma 2.2.0 (#886)
 
 Rolls up the Dependabot PRs #872, #873, #874, #879, #883, #884, and #885 plus the updates past the 7-day cooldown, with `Cargo.lock`, `fuzz/Cargo.lock`, `ci/wasm-smoke/Cargo.lock`, `editors/vscode/package-lock.json`, and `docs/package-lock.json` regenerated against current `main`. Every changed version was released on or before 2026-11-30. Rust: `notify` 9.0.0 (#873) for the daemon's rule, pipeline, and source file watchers, which now see event paths under the path they registered, `jsonschema` 0.63.2 (#874), `ipnet` 2.12.3, `ahash` 0.8.15, and `sha2` 0.11.3 (#885), `cc` 1.12.0, and `arrayvec` 0.7.9. CI: `taiki-e/install-action` v2.90.11, `EmbarkStudios/cargo-deny-action` v2.1.5, `github/codeql-action/upload-sarif` v4.39.5, and `sigstore/cosign-installer` v4.1.4, pinned by commit SHA (#872). VS Code: `vscode-languageclient` 12.0.0 (#884), whose only breaking change is the move to `minimatch` 11 that the extension already required, and `minimatch` 11.0.10 (#879), which fixes GHSA-3924-r96c-gp9w. Docs: `sharp` 0.35.6, `lucide-static` 1.84.0, and `ws` 8.23.1, with the rendered pages unchanged. The pySigma engine image moves from pySigma 2.1.2 to 2.2.0 (#883). Not taken because they are inside the cooldown: `rmcp` 3.12.1, `comrak` 1.3, `tokio-postgres` 0.7.19, `http` 1.6, `hyper` 1.13.1, `rustls` 0.23.48, `jiff` 1.1, `ureq` 3.6, `cc` 1.13, `jsonschema` 0.64 and 0.65, `fancy-regex` 0.21, `evtx` 0.16, and pySigma 2.3.0 and 2.4.0 in the engine image. Held back: the `python:3.15-slim` base image (#727), because `google-re2` still publishes no Python 3.15 wheel, `testcontainers` 0.28, which `testcontainers-modules` 0.15 does not accept, `windows-sys` 0.101 and `itertools` 0.15, which would only add a second copy, and `tikv-jemallocator` 0.7.0 (#425), still excluded after the measured musl daemon throughput regression.
@@ -114,6 +130,8 @@ Mapping entries are checked when the pipeline loads: `mapping` must be a non-emp
 Thanks to @Bhardal for reporting #854.
 
 Breaking: `Transformation` gains a `MapCidr` variant, so code that matches it exhaustively needs a new arm. Pipeline YAML is unaffected.
+
+[v0.29.0...v0.30.0](https://github.com/timescale/rsigma/compare/v0.29.0...v0.30.0)
 
 ## [0.29.0] - 2026-12-04
 
@@ -4897,6 +4915,7 @@ First release of rsigma -- a Sigma detection toolkit in Rust. Ships a parser, ev
 
 Initial crates.io publish. Reserved the `rsigma` crate name with a minimal CLI binary (parser + evaluator only, no linter/LSP/pipelines/correlation). Superseded the same day by v0.2.0, which is the first feature-complete release.
 
+[0.30.0]: https://github.com/timescale/rsigma/releases/tag/v0.30.0
 [0.29.0]: https://github.com/timescale/rsigma/releases/tag/v0.29.0
 [0.28.0]: https://github.com/timescale/rsigma/releases/tag/v0.28.0
 [0.27.0]: https://github.com/timescale/rsigma/releases/tag/v0.27.0
