@@ -75,7 +75,7 @@ jsonpath-rust = "1"
 cel = "0.16"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
-notify = "8.2"
+notify = "9.0"
 hmac = { version = "0.13", features = ["zeroize"] }
 sha2 = "0.11"
 hex = "0.4"
@@ -127,7 +127,7 @@ tower-http = { version = "0.7", features = ["timeout"], optional = true }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
-jsonschema = "0.61"
+jsonschema = "0.63"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 time = "0.3"
