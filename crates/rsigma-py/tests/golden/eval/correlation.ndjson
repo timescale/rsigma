@@ -1,0 +1,1 @@
+{"rule_title":"Many logins","rule_id":"many","level":null,"tags":[],"correlation_type":"event_count","group_key":[["User","alice"]],"aggregated_value":2.0,"timespan_secs":300}

@@ -17,7 +17,17 @@ editors/vscode/*.vsix
 /docs/assets/images/
 /docs/node_modules
 /docs/.venv/
+/crates/rsigma-py/.venv/
+/crates/rsigma-py/python/rsigma/*.so
+/crates/rsigma-py/python/rsigma/*.pyd
 /docs/__pycache__/
+/python/pysigma-backend-rsigma/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
 
 # Secrets and credentials
 .env

@@ -649,3 +649,36 @@ Reload now includes the fail-closed dynamic-source re-resolution that `load_rule
 - **JSONPath is the fastest extraction language**: ~10x faster than JQ for comparable filter operations since the jaq 3.0 migration, with none of CEL's interpretation overhead.
 - **CEL has high overhead**: ~150x slower than JSONPath for list filtering. Best suited for simple field access or small datasets.
 - **Dynamic pipelines add no per-event cost**: once the engine is built, detection throughput with dynamic pipelines (2.85M elem/s) is comparable to static pipeline performance.
+
+## Python matching benchmarks
+
+Measured with `scripts/perf/python/bench_matching.py` on the SigmaHQ corpus at `SIGMA_CORPUS_SHA`. Detection rows evaluate 10,000 events from the `structured_windows` lane of `scripts/perf/gen_events.py`; correlation rows evaluate 10,000 events from its `correlation` lane against generated `event_count` correlations, one base rule each. Every row runs in its own process, so peak RSS is that row's own peak, including the interpreter, pySigma, and the parsed rules. "convert s" is the pySigma to IR conversion and "load s" builds the matcher or engine; the two matchers include their own conversion in "load s". Stateless rows report the best of three passes; correlation and Daemon rows run once. No group reaches the correlation threshold, so the correlation rows measure detection and window upkeep rather than alerts. `rsigma.CorrelationEngine` takes the events in one `process_batch` call, so its peak RSS includes every detection match of that batch. These numbers are machine-specific and are not a CI gate.
+
+| workload | engine | rules | convert s | load s | events | events/s | peak RSS MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| detection | SigmaMatcher | 500 |  | 0.140 | 10000 | 39,750 | 100 |
+| detection | RSigmaMatcher | 500 |  | 0.150 | 10000 | 14,235 | 118 |
+| detection | rsigma.Engine.evaluate_batch | 500 | 0.117 | 0.032 | 10000 | 463,810 | 153 |
+| detection | rsigma.Engine.evaluate_ndjson | 500 | 0.125 | 0.033 | 10000 | 165,413 | 213 |
+| detection | rsigma.Engine.evaluate_stream | 500 | 0.130 | 0.033 | 10000 | 415,251 | 123 |
+| detection | rsigma.Daemon | 500 | 0.125 | 0.037 | 10000 | 60,567 | 173 |
+| detection | SigmaMatcher | 1000 |  | 0.493 | 10000 | 18,487 | 121 |
+| detection | RSigmaMatcher | 1000 |  | 0.396 | 10000 | 6,647 | 143 |
+| detection | rsigma.Engine.evaluate_batch | 1000 | 0.353 | 0.074 | 10000 | 325,951 | 177 |
+| detection | rsigma.Engine.evaluate_ndjson | 1000 | 0.321 | 0.074 | 10000 | 128,693 | 233 |
+| detection | rsigma.Engine.evaluate_stream | 1000 | 0.315 | 0.074 | 10000 | 309,429 | 145 |
+| detection | rsigma.Daemon | 1000 | 0.340 | 0.080 | 10000 | 88,218 | 198 |
+| detection | SigmaMatcher | 2000 |  | 2.612 | 10000 | 938 | 933 |
+| detection | RSigmaMatcher | 2000 |  | 0.926 | 10000 | 2,423 | 686 |
+| detection | rsigma.Engine.evaluate_batch | 2000 | 0.624 | 0.311 | 10000 | 264,401 | 344 |
+| detection | rsigma.Engine.evaluate_ndjson | 2000 | 0.614 | 0.293 | 10000 | 118,657 | 406 |
+| detection | rsigma.Engine.evaluate_stream | 2000 | 0.602 | 0.301 | 10000 | 245,263 | 327 |
+| detection | rsigma.Daemon | 2000 | 0.613 | 0.307 | 10000 | 75,662 | 370 |
+| correlation | SigmaMatcher | 10 |  | 0.001 | 10000 | 31,532 | 68 |
+| correlation | RSigmaMatcher | 10 |  | 0.006 | 10000 | 19,786 | 355 |
+| correlation | rsigma.CorrelationEngine | 10 | 0.006 | 0.001 | 10000 | 157,862 | 216 |
+| correlation | SigmaMatcher | 100 |  | 0.008 | 10000 | 3,209 | 217 |
+| correlation | RSigmaMatcher | 100 |  | 0.048 | 10000 | 1,701 | 2427 |
+| correlation | rsigma.CorrelationEngine | 100 | 0.042 | 0.002 | 10000 | 22,353 | 1173 |
+
+Converting the rules takes longer than evaluating 10000 events with rsigma.Engine.evaluate_batch at every measured rule count.

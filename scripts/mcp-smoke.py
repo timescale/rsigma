@@ -2,7 +2,7 @@
 """Smoke-test a built ``rsigma mcp serve`` binary end to end.
 
 Drives the MCP server over stdio (default) or Streamable HTTP (``--http``),
-runs the Engineer-cycle surface (all 16 tools and 4 resources), and prints a pass/fail
+runs the Engineer-cycle surface (all 17 tools and 4 resources), and prints a pass/fail
 summary. This is a quick post-build sanity check against a real binary; CI
 correctness is covered by the crate's Rust tests (``crates/rsigma-mcp/tests``
 and the per-tool unit tests).
@@ -71,6 +71,7 @@ INIT_PARAMS = {
 # (tool name, arguments) covering every tool.
 TOOL_CALLS = [
     ("parse_rule", {"yaml": VALID_RULE}),
+    ("lower_rules", {"yaml": VALID_RULE}),
     ("parse_condition", {"condition": "selection and not filter"}),
     ("lint_rules", {"yaml": LINT_RULE}),
     ("validate_rules", {"yaml": VALID_RULE}),

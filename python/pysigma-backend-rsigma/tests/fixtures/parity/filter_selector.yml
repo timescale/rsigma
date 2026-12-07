@@ -1,0 +1,19 @@
+title: Base
+name: base
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Exclude service accounts
+logsource:
+    product: windows
+filter:
+    rules: [base]
+    filter_admin:
+        User: admin
+    filter_system:
+        User: system
+    condition: not 1 of filter_*

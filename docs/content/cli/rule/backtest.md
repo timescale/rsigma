@@ -30,7 +30,7 @@ Without an `--expectations` file, backtest still runs and prints per-rule statis
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. May also be supplied via `backtest.rules` in a config file. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. May also be supplied via `backtest.rules` in a config file. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to backtest instead of `--rules`. May also be supplied via `backtest.ruleset`. {{ added "0.28.0" }} |
 | `--corpus <PATH>` | required | Event corpus: a file or a directory walked recursively. Repeatable. Extension dispatch: `.ndjson`/`.jsonl` as NDJSON, `.evtx` via the feature-gated adapter, everything else through `--input-format`. May also be supplied via `backtest.corpus`. |
 | `--expectations <PATH>` | unset | Expectations YAML (per-rule fire-count assertions). |

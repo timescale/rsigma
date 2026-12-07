@@ -105,6 +105,7 @@ pub mod fields;
 mod key_shape;
 pub mod lint;
 pub mod logsource;
+pub mod lower_document;
 pub mod matcher;
 mod parallel;
 pub mod pipeline;
@@ -155,13 +156,16 @@ pub use explain::{
 pub use field_observer::{FieldCoverage, FieldObservation, FieldObservationEntry, FieldObserver};
 pub use fields::{FieldOrigin, FieldSource, RuleFieldSet};
 pub use logsource::{ExtractLogSource, LogSourceExtractor};
+pub use lower_document::{LowerFailure, LowerFailureKind, LowerOutput, lower_document};
 pub use matcher::{CompiledMatcher, MatchDescriptor};
 pub use pipeline::{
     MAX_PIPELINE_FILE_BYTES, MAX_PLACEHOLDER_COMBINATIONS, MAX_PLACEHOLDER_VALUES_PER_RULE,
     Pipeline, PipelineState, TransformationItem, TransformedRule, apply_pipelines,
-    apply_pipelines_with_state,
+    apply_pipelines_to_correlation_from, apply_pipelines_with_state,
+    apply_pipelines_with_state_from,
     builtin::{
-        builtin_names as builtin_pipeline_names, resolve_builtin as resolve_builtin_pipeline,
+        builtin_names as builtin_pipeline_names, builtin_yaml,
+        resolve_builtin as resolve_builtin_pipeline,
     },
     merge_pipelines, parse_pipeline, parse_pipeline_file, parse_sources, parse_sources_dir,
     parse_sources_dir_with, parse_sources_file, parse_transformation_items, transform_collection,

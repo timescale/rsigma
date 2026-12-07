@@ -183,6 +183,7 @@ impl EventSource for NatsSource {
                         ack_token: AckToken::Nats(Box::new(msg)),
                         tenant: None,
                         format: None,
+                        event_id: None,
                     });
                 }
                 Some(Err(e)) => {

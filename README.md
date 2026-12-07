@@ -44,6 +44,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 * **[Rule tuning](https://rsigma.io/guide/rule-tuning/):** Proposes a spec-native filter from false-positive events, verifies that every known true positive still fires, and refuses unsafe separators with `rule tune`
 * **[Built-in linter](https://rsigma.io/guide/linting-rules/):** Validates rules with 90 checks, four severity levels, suppressions, custom tag namespaces, and auto-fix for 14 safe rules
 * **[Formatter](https://rsigma.io/guide/formatting-rules/):** Rewrites rules into one canonical layout with `rule fmt`, keeps comments, and refuses any change to what a rule means
+* **[IR documents](https://rsigma.io/guide/ir-documents/):** Lowers rules to a versioned, schema-checked JSON document with `rule lower`, which every rule input, the linter, the formatter, the MCP tools, and the LSP accept next to Sigma YAML
 * **[ADS metadata](https://rsigma.io/guide/detection-strategy/):** Documents rules with [Palantir ADS](https://github.com/palantir/alerting-detection-strategy-framework) sections under `rsigma.ads.*`, enforced by the linter and scaffolded with `rule doc`
 * **LSP server:** Provides real-time diagnostics, completions, hover documentation, document symbols, quick-fix code actions, and formatting in [VSCode](https://rsigma.io/editors/vscode/), [Neovim](https://rsigma.io/editors/neovim/), and any LSP-capable editor
 * **[MCP server](https://rsigma.io/guide/mcp-server/):** Exposes the toolchain to AI agents (Cursor, Claude Code, ...) as structured MCP tools over stdio or Streamable HTTP with `rsigma mcp serve`
@@ -101,6 +102,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 ### Hunt
 
 * **[Rule conversion](https://rsigma.io/guide/rule-conversion/):** Converts rules into backend-native queries via a pluggable backend trait, with native PostgreSQL/TimescaleDB, LynxDB, and Fibratus backends plus sigma-cli delegation for 30+ pySigma backends (Splunk, Elasticsearch, Microsoft Sentinel, ...)
+* **[pySigma backend](https://rsigma.io/guide/pysigma-backend/):** Runs pySigma output on rsigma with `pip install pysigma-backend-rsigma`: `sigma convert -t rsigma` emits IR documents with pySigma's pipelines and filters applied, `RSigmaMatcher` matches events in Python, and the `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` targets convert through rsigma's native backends
 * **[Hunt execution](https://rsigma.io/guide/hunting/):** Runs converted detection rules read-only against a PostgreSQL/TimescaleDB archive with `hunt run` and streams matching rows back as exemplar-shaped NDJSON that `rule draft`, `rule tune`, `rule test`, and `rule backtest` consume directly
 * **[Field catalog](https://rsigma.io/cli/rule/fields/):** Lists every field a ruleset references, before or after pipeline mapping, with `rule fields`
 
@@ -116,6 +118,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 | [`rsigma-mcp`](crates/rsigma-mcp/) | Model Context Protocol (MCP) server exposing the toolchain as tools for AI agents |
 | [`rsigma`](crates/rsigma-cli/) | CLI for parsing, validating, linting, formatting, evaluating, converting rules, field catalog, and running a detection daemon |
 | [`rsigma-lsp`](crates/rsigma-lsp/) | Language Server Protocol (LSP) server for IDE support |
+| [`rsigma-py`](crates/rsigma-py/) | Python bindings, published to PyPI as `rsigma` |
 | [`rstix`](crates/rstix/) | STIX 2.1 library: typed objects, bundle parse/stream, semantic validation, and pattern engine |
 
 > [!TIP]
@@ -162,6 +165,8 @@ cargo install --locked rsigma
 # Install the LSP server
 cargo install --locked rsigma-lsp
 ```
+
+Or install the CLI from PyPI, built with the same features as the release binaries: `pip install rsigma-cli`.
 
 To build from source:
 
@@ -303,6 +308,16 @@ engine.add_collection(&collection).unwrap();
 let event = JsonEvent::borrow(&json!({"CommandLine": "cmd /c whoami"}));
 let matches = engine.evaluate(&event);
 assert_eq!(matches[0].rule_title, "Detect Whoami");
+```
+
+Or from Python with `pip install rsigma`, which also runs the daemon in process ([Python library](https://rsigma.io/library/python/)):
+
+```python
+import rsigma
+
+engine = rsigma.Engine()
+engine.add_file("rules/")
+matches = engine.evaluate({"CommandLine": "cmd /c whoami"})
 ```
 
 ## Architecture

@@ -26,7 +26,7 @@ const MCP_ENRICHER_TYPES: &[&str] = &["template"];
 /// Input for `evaluate_events`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct EvaluateInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path` and `ruleset`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path` and `ruleset`.
     #[serde(default)]
     pub yaml: Option<String>,
     /// Path to a Sigma file or directory. Mutually exclusive with `yaml` and
@@ -1199,5 +1199,32 @@ enrichers:
             v["results"][0]["result"]["absence"]["missing"][0],
             "mfa-rule"
         );
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::{block_on, handler, ir_document};
+
+    #[test]
+    fn evaluate_events_accepts_ir_document() {
+        let value = block_on(handler().run_evaluate_events(EvaluateInput {
+            yaml: Some(ir_document()),
+            path: None,
+            ruleset: None,
+            rulesets: None,
+            events: Some(vec![json!({ "CommandLine": "cmd /c whoami" })]),
+            events_path: None,
+            pipelines: vec![],
+            match_detail: None,
+            timestamp_fields: vec![],
+            emit_detections: false,
+            enrichers: None,
+            enrichers_path: None,
+        }))
+        .unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["summary"]["detection_matches"], 1);
     }
 }

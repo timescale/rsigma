@@ -1,0 +1,8 @@
+title: Array paths
+sigma-version: 3
+logsource:
+    product: windows
+detection:
+    selection:
+        connections[any].ip|cidr: '10.0.0.0/8'
+    condition: selection

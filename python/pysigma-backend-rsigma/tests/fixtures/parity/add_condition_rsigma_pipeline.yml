@@ -1,0 +1,5 @@
+name: add user
+transformations:
+    - type: add_condition
+      conditions:
+          User: alice

@@ -20,8 +20,10 @@ For the canonical, line-by-line API reference, follow [docs.rs/rsigma](https://d
 | [`rsigma-mcp`](mcp.md) | parser, eval, convert, runtime | Embed the Model Context Protocol tool surface in your own agent host. |
 | `rsigma-lsp` | `rsigma-parser`, `rsigma-eval` | Run the Sigma language server in your own editor integration (no dedicated library page; see the [VS Code](../editors/vscode.md) and [Neovim](../editors/neovim.md) guides). |
 | [`rstix`](rstix.md) | (standalone STIX 2.1 library) | Parse STIX 2.1 bundles, run T1 advisory validation and optional T2 Validation Pipeline, evaluate STIX patterns, build property graphs, resolve markings, store objects, and talk to TAXII. |
+| [`rsigma`](embedding.md#the-embedded-daemon) | everything above | Run `engine daemon` inside your process with `rsigma::embed`, or call the whole CLI with `rsigma::run`. {{ added "unreleased" }} |
+| [Python: `rsigma`](python.md) | the crates above, through the `rsigma-py` bindings | Parse, lint, format, lower, evaluate, correlate, and convert rules from Python, and run the daemon in process. Install with `pip install rsigma`. {{ added "unreleased" }} |
 
-`rsigma-cli` (the binary) ties everything together but is not a library and is not published to crates.io.
+The `rsigma` crate (directory `crates/rsigma-cli`) ties everything together as the `rsigma` binary and also builds a library of the same name for embedding the daemon; see [Embedding](embedding.md). {T}
 
 ## Pick the right entry point
 
@@ -34,6 +36,8 @@ For the canonical, line-by-line API reference, follow [docs.rs/rsigma](https://d
 | Build a streaming detection pipeline (NATS in, NATS out, hot-reload, metrics) | [`rsigma-parser`](parser.md) + [`rsigma-eval`](eval.md) + [`rsigma-runtime`](runtime.md). |
 | Expose parse/lint/eval/convert tools to an MCP client | [`rsigma-mcp`](mcp.md) or [`rsigma mcp serve`](../cli/mcp/serve.md). |
 | Embed Sigma diagnostics into an editor | `rsigma-lsp` (consumes parser + eval internally). |
+| Run the detection daemon inside your own process | [`rsigma::embed`](embedding.md#the-embedded-daemon), or [`rsigma.Daemon`](python.md#the-daemon-in-process) from Python. {{ added "unreleased" }} |
+| Use rsigma from Python | [`pip install rsigma`](python.md). {{ added "unreleased" }} |
 
 ## Minimum working example
 
@@ -105,6 +109,7 @@ Every crate exposes a few opt-in features. The most useful for embedders:
 - `rsigma-mcp` -> `http` (Streamable HTTP transport).
 - `rstix` -> `serde` (default), `pattern`, `validate`, `graph`, `marking`, `store`, `store-fs`, `taxii`, `taxii-store`.
 - `rsigma-cli` -> `daemon`, `daemon-nats`, `daemon-otlp`, `daemon-tls`, `mcp`, plus the leaf-crate features above.
+- `rsigma-py` -> `daemon` (default on; `rsigma.Daemon`). {{ added "unreleased" }}
 
 Full inventory: [Feature flags reference](../reference/feature-flags.md).
 

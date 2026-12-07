@@ -22,6 +22,8 @@ Targets with no native backend are delegated to an external [sigma-cli](https://
 
 For narrative coverage, including the PostgreSQL and LynxDB workflows, see [Rule Conversion](../../guide/rule-conversion.md).
 
+Rule paths may name [IR documents](../../guide/ir-documents.md) or directories holding them. A native target seeds each rule's pipeline state from its `rsigma.pipeline_state` custom attribute before the `-p` pipelines run, so a pipeline key wins over a document key. For a delegated target, rsigma loads the inputs and hands sigma-cli one staged Sigma YAML file, because sigma-cli reads only YAML; a document that fails to load is an error (exit `2`) instead of being left to sigma-cli. See [Converting IR documents](../../guide/rule-conversion.md#converting-ir-documents). {{ added "unreleased" }}
+
 ## Flags
 
 ### Required
@@ -29,7 +31,7 @@ For narrative coverage, including the PostgreSQL and LynxDB workflows, see [Rule
 | Flag | Description |
 |------|-------------|
 | `-t, --target <TARGET>` | Backend to convert to. Run [`backend targets`](targets.md) for the live list. Native: `postgres` (aliases `postgresql`, `pg`), `lynxdb`, `fibratus`, `test`. Any other target is delegated to sigma-cli when installed. |
-| `[RULES]...` | Path(s) to Sigma rule file(s) or a directory. Required unless `--ruleset` is set. Conflicts with `--ruleset`. |
+| `[RULES]...` | Path(s) to Sigma rule file(s) or a directory. Required unless `--ruleset` is set. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
 | `--ruleset <NAME>` | Named ruleset from the configuration to convert instead of rule paths. Native targets convert the in-memory collection; delegated targets materialize the resolved ruleset into a temporary directory for sigma-cli. A ruleset's pipelines are not applied; pass `-p` explicitly. {{ added "0.28.0" }} |
 | `--config <PATH>` | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 

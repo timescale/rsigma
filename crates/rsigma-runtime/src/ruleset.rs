@@ -77,6 +77,42 @@ pub fn watch_paths(source: &RuleSource, pipeline_paths: &[PathBuf]) -> Vec<(Path
     paths
 }
 
+/// Where rule documents can appear, for hot reload.
+#[derive(Debug, Clone, Default)]
+pub struct RuleDocumentTargets {
+    /// Rule directories, as given and canonicalized when that succeeds.
+    pub dirs: Vec<PathBuf>,
+    /// File names of rule files.
+    pub files: Vec<std::ffi::OsString>,
+}
+
+/// Collect the directories and file names rule documents can appear in.
+///
+/// A directory is recorded both as given and canonicalized when that succeeds,
+/// so a watcher path that differs only by a symlink or a macOS `/private`
+/// prefix still matches.
+pub fn rule_document_targets(source: &RuleSource) -> RuleDocumentTargets {
+    let mut targets = RuleDocumentTargets::default();
+    let paths: Vec<&PathBuf> = match source {
+        RuleSource::Path(path) => vec![path],
+        RuleSource::Rulesets(bindings) => bindings
+            .iter()
+            .flat_map(|binding| binding.spec.sources.iter())
+            .collect(),
+    };
+    for path in paths {
+        if path.is_dir() {
+            targets.dirs.push(path.clone());
+            if let Ok(canonical) = path.canonicalize() {
+                targets.dirs.push(canonical);
+            }
+        } else if let Some(name) = path.file_name() {
+            targets.files.push(name.to_os_string());
+        }
+    }
+    targets
+}
+
 /// A directory is watched recursively; a file through its parent directory.
 fn watch_entry(path: &Path) -> (PathBuf, bool) {
     if path.is_dir() {
@@ -174,5 +210,57 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(watched, expected);
+    }
+}
+
+#[cfg(test)]
+mod document_targets_tests {
+    use super::*;
+
+    #[test]
+    fn rule_document_targets_for_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rules.json");
+        std::fs::write(&file, "{}").unwrap();
+        let targets = rule_document_targets(&RuleSource::Path(file));
+        assert_eq!(targets.files, vec![std::ffi::OsString::from("rules.json")]);
+        assert!(targets.dirs.is_empty());
+    }
+
+    #[test]
+    fn rule_document_targets_for_a_directory_include_canonical_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = rule_document_targets(&RuleSource::Path(dir.path().to_path_buf()));
+        assert!(targets.dirs.contains(&dir.path().to_path_buf()));
+        if let Ok(canonical) = dir.path().canonicalize()
+            && canonical != dir.path()
+        {
+            assert!(targets.dirs.contains(&canonical));
+        }
+        assert!(targets.files.is_empty());
+    }
+
+    #[test]
+    fn rule_document_targets_for_ruleset_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rules.json");
+        std::fs::write(&file, "{}").unwrap();
+        let binding = RulesetBinding {
+            name: "local".to_string(),
+            spec: RulesetSpec {
+                sources: vec![dir.path().to_path_buf(), file],
+                ..Default::default()
+            },
+            pipelines: Vec::new(),
+            when_schemas: Vec::new(),
+            tenants: Vec::new(),
+        };
+        let targets = rule_document_targets(&RuleSource::Rulesets(vec![binding]));
+        assert!(targets.dirs.contains(&dir.path().to_path_buf()));
+        assert!(
+            targets
+                .files
+                .contains(&std::ffi::OsString::from("rules.json"))
+        );
     }
 }

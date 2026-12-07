@@ -1,0 +1,12 @@
+array-paths:
+  class: known-limitation
+  rationale: pySigma's matcher treats bracketed array paths as literal field names.
+n-of-selector:
+  class: pysigma-bug
+  rationale: pySigma's condition parser rejects selector counts other than 1.
+timestamp-part:
+  class: pysigma-bug
+  rationale: pySigma's matcher rejects timestamp-part matchers.
+expand:
+  class: pysigma-bug
+  rationale: pySigma's matcher needs a pipeline to resolve expand placeholders.

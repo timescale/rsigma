@@ -210,8 +210,9 @@ Every external parser rsigma ships uses panic-free libraries:
 | OTLP requests | `prost` + `tonic` | The OTLP receiver enforces upstream size limits at the HTTP/gRPC layer. Protobuf decoding stops at prost's 100-message recursion limit, which bounds `AnyValue` nesting at about 49 levels before conversion runs; a unit test fails if a dependency disables that limit, and the `fuzz_otlp_logs_decode` harness covers the decode and conversion path. {{ added "0.25.0" }} |
 | EVTX records | `evtx` crate | Streaming parse; bounded record-by-record memory usage regardless of file size. |
 | CEF | `cef-parser` | Bounded line size via the input format machinery. |
+| IR document JSON | `serde_json` with a nesting pre-scan | Bounded by `MAX_DOCUMENT_NESTING` (784 levels) before decoding, then decoded on a grown stack with the HIR depth guard. See [IR documents](#ir-documents). {{ added "unreleased" }} |
 
-Fuzz testing under `cargo-fuzz` covers parser, condition, pipeline YAML, JSON event, EVTX, syslog, logfmt, CEF, MMDB decoding, DNS answer formatting, named ruleset resolution, the checks on files a project checkout supplies (`gitdir:` pointers, build manifests and lockfiles, state database table definitions), enrichers configs, watchlist indicator bodies, silence requests, maintenance window requests and files, alert-pipeline and risk snapshots, TAXII envelopes, TAXII response headers, DNS SRV and TLSA records, STIX indicator bundles, STIX pattern evaluation, STIX store text search, STIX store loading, STIX marking disclosure, `email-message` RFC 2047 round trips and linear-time decoding, STIX rule drafts, YAML written from event fields by rule drafting and schema discovery, OTLP protobuf and JSON record and element counting, syslog header names over JSON bodies, stream line framing, field-key walks, `Host` and `Origin` header validation, event values in enricher extract programs, the `command` enricher argv and environment rules, the `apply_modifiers` pipeline rewrite, the `windash` expansion budget, directory walks over link trees, PostgreSQL `fields` entries, PostgreSQL string constants under both `standard_conforming_strings` settings, absence correlation state, the correlation reorder buffer, chained correlation evaluation, JSON event number reading, terminal and Markdown output escaping, MCP `--rules-dir` confinement and daemon routes, `rule lint --fix` key renames, Sigma YAML emission, source values spliced after backslashes in pipeline text, and the conversion backends. Sixty-seven harnesses run on a scheduled CI workflow; crashes land in the `fuzz/artifacts/` tree and ship as regression fixtures.
+Fuzz testing under `cargo-fuzz` covers parser, condition, pipeline YAML, JSON event, EVTX, syslog, logfmt, CEF, MMDB decoding, DNS answer formatting, named ruleset resolution, the checks on files a project checkout supplies (`gitdir:` pointers, build manifests and lockfiles, state database table definitions), enrichers configs, watchlist indicator bodies, silence requests, maintenance window requests and files, alert-pipeline and risk snapshots, TAXII envelopes, TAXII response headers, DNS SRV and TLSA records, STIX indicator bundles, STIX pattern evaluation, STIX store text search, STIX store loading, STIX marking disclosure, `email-message` RFC 2047 round trips and linear-time decoding, STIX rule drafts, YAML written from event fields by rule drafting and schema discovery, OTLP protobuf and JSON record and element counting, syslog header names over JSON bodies, stream line framing, field-key walks, `Host` and `Origin` header validation, event values in enricher extract programs, the `command` enricher argv and environment rules, the `apply_modifiers` pipeline rewrite, the `windash` expansion budget, directory walks over link trees, PostgreSQL `fields` entries, PostgreSQL string constants under both `standard_conforming_strings` settings, absence correlation state, the correlation reorder buffer, chained correlation evaluation, JSON event number reading, terminal and Markdown output escaping, MCP `--rules-dir` confinement and daemon routes, `rule lint --fix` key renames, Sigma YAML emission, source values spliced after backslashes in pipeline text, IR document decoding, loading, and editing, and the conversion backends. Sixty-eight harnesses run on a scheduled CI workflow; crashes land in the `fuzz/artifacts/` tree and ship as regression fixtures.
 
 ## SQL injection prevention
 
@@ -603,6 +604,36 @@ See [`.github/workflows/docker.yml`](https://github.com/timescale/rsigma/blob/ma
 ## Threat model summary
 
 RSigma assumes a trusted operator providing rules, pipelines, and source declarations on disk, plus an event stream from a trusted upstream agent. The hardening here exists to defend against malformed input, unbounded resource consumption (an attacker-controlled JSON event, a rule that recurses without bound, a dynamic source serving 100 GiB of garbage), and supply-chain attacks against dependencies. Daemon HTTP and OTLP listeners validate `Host` and `Origin` against browser-driven requests, cap connections, and time out slow clients and TLS handshakes; they can be hardened further in-process by building with the `daemon-tls` feature and pairing `--tls-cert`/`--tls-key` with `--tls-client-ca` for mTLS, plus opt-in bearer-token authentication with per-token `resource:action` permissions; without TLS, deploy behind a reverse proxy. NATS connections (source, sink, DLQ) support five auth methods plus TLS-required mode.
+
+## IR documents
+
+{{ added "unreleased" }}
+
+[IR documents](../guide/ir-documents.md) are JSON that other tools produce, so rsigma treats them as untrusted input wherever it reads rules, including MCP tool calls and editor buffers:
+
+- **Depth pre-scan.** Before any decoding, a byte scan counts `[` and `{` nesting outside JSON strings and rejects a document deeper than `MAX_DOCUMENT_NESTING` (784 levels, three containers per HIR level plus room for metadata), so a deeply nested document cannot exhaust the stack. Decoding then runs with `serde_json`'s recursion limit off on a dedicated, grown stack.
+- **Depth guard.** Conditions, detections, and matchers together may nest at most `MAX_HIR_DEPTH` (256) levels, the same guard the HIR cache uses, so every tree that loads can be walked safely later.
+- **Envelope check.** `format` and `ir_schema_version` are checked on a light pass before the full decode, so a document for another schema version fails with a version message and its body is never interpreted.
+- **Strict keys.** Any key the IR does not define fails the document, at every depth, instead of being dropped silently. Only `logsource` keeps free-form keys, as in YAML.
+- **Rechecked correlations.** A correlation's `count`, `unit`, and `seconds` must match its `original` timespan text, extended condition identifiers must be listed in `rules`, and the window and gap are resolved and checked as the parser does, so a document cannot claim a window the text does not say.
+- **All-or-nothing loading.** The first rule or correlation that does not raise back to Sigma fails the whole document, naming its pointer, so a partly broken document never loads half its rules.
+- **Recognition.** A file is read as a document only when its extension is `.json` and its content declares the format. Inline text, such as MCP `yaml` input or stdin, counts only when it is one complete, well-formed document, so YAML that mentions `rsigma-ir` is never taken for one.
+
+The `fuzz_ir_document` harness drives decoding, loading, linting, formatting, and fixing with arbitrary input. See [Fuzzing](../developers/fuzzing.md).
+
+## Python bindings
+
+{{ added "unreleased" }}
+
+The `rsigma` Python package converts every event and argument from Python objects to Rust values before evaluation, and refuses input it cannot represent exactly instead of coercing it:
+
+- An event nested deeper than 64 levels (the `JsonEvent` depth limit) or holding more than 1,000,000 values raises `ValueError` before it reaches the engine.
+- A dict key that is not a `str`, a `NaN` or infinite float, or an integer outside the 64-bit signed and unsigned ranges raises `ValueError`.
+- Objects of other types raise `TypeError`.
+- IR documents passed to `add_ir`, `convert_ir`, or any text argument go through the same strict decoder as the CLI, with the limits in [IR documents](#ir-documents).
+- `rsigma.Daemon` embeds the daemon with the same configuration rules as the binary, and opens no HTTP listener unless `--api-addr` is given.
+
+The `rsigma` and `rsigma-cli` wheels and the `pysigma-backend-rsigma` package are published from GitHub Actions through PyPI trusted publishing, with no long-lived upload token, and carry PyPI attestations that tie each file to the workflow run that built it.
 
 ## See also
 

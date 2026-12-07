@@ -91,6 +91,12 @@ sigma-cli's stdout is captured and routed through rsigma's normal output handlin
 | `2` | sigma-cli ran but exited non-zero (an unknown target, an unconvertible rule, and so on). Its stderr is relayed verbatim. Also a rule with unresolved `expand` placeholders and no `-p`, before sigma-cli runs. {{ added "0.29.0" }} |
 | `3` | No native backend and sigma-cli was not found, a directory `--output` in delegated mode, or another CLI configuration error. |
 
+## The rsigma plugin
+
+{{ added "unreleased" }}
+
+The [`pysigma-backend-rsigma`](../../guide/pysigma-backend.md) plugin adds four sigma-cli targets: `rsigma`, which emits rsigma [IR documents](../../guide/ir-documents.md), and `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus`, which convert through rsigma's native backends after the pySigma pipeline has run. Once the plugin is installed, `rsigma backend targets` lists them among the sigma-cli targets, and `rsigma backend convert -t rsigma` delegates to sigma-cli like any other sigma-cli target, applying sigma-cli's pipelines and printing the document. Load the document with `rsigma engine eval --rules`. For the native backends without pySigma pipelines, use `-t postgres`, `-t lynxdb`, or `-t fibratus` directly.
+
 ## See also
 
 - [Rule Conversion](../../guide/rule-conversion.md#delegated-targets-sigma-cli) for the narrative workflow.

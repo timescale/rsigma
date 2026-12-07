@@ -102,6 +102,7 @@ export default {
           collapsible: true,
           children: [
             { title: "Evaluating Rules", path: "/guide/evaluating-rules" },
+            { title: "IR Documents", path: "/guide/ir-documents" },
             { title: "Correlation Rules", path: "/guide/correlations" },
             { title: "Array Matching", path: "/guide/array-matching" },
             { title: "Drafting Rules from Logs", path: "/guide/rule-drafting" },
@@ -177,6 +178,7 @@ export default {
               ],
             },
             { title: "MCP Server", path: "/guide/mcp-server" },
+            { title: "pySigma Backend", path: "/guide/pysigma-backend" },
           ],
         },
       ],
@@ -210,6 +212,7 @@ export default {
           collapsible: true,
           children: [
             { title: "parse", path: "/cli/rule/parse" },
+            { title: "lower", path: "/cli/rule/lower" },
             { title: "validate", path: "/cli/rule/validate" },
             { title: "lint", path: "/cli/rule/lint" },
             { title: "fmt", path: "/cli/rule/fmt" },
@@ -303,6 +306,8 @@ export default {
         { title: "rsigma-runtime", path: "/library/runtime" },
         { title: "rsigma-mcp", path: "/library/mcp" },
         { title: "rstix", path: "/library/rstix" },
+        { title: "Embedding", path: "/library/embedding" },
+        { title: "Python", path: "/library/python" },
       ],
     },
     {
@@ -324,6 +329,7 @@ export default {
             { title: "sigma-cli delegation", path: "/reference/backends/sigma-cli" },
           ],
         },
+        { title: "pySigma Conformance", path: "/reference/python-conformance" },
         { title: "Prometheus Metrics", path: "/reference/metrics" },
         {
           title: "HTTP API",

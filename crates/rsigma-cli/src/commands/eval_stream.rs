@@ -172,7 +172,11 @@ pub(crate) fn stream_events<P: EventProcessor>(
 
     #[cfg(feature = "daemon")]
     let format =
-        crate::commands::parse_input_format(input_format_str, syslog_tz_str, syslog_strip_bom);
+        crate::commands::parse_input_format(input_format_str, syslog_tz_str, syslog_strip_bom)
+            .unwrap_or_else(|message| {
+                eprintln!("{message}");
+                std::process::exit(crate::exit_code::CONFIG_ERROR);
+            });
     #[cfg(not(feature = "daemon"))]
     let _ = (input_format_str, syslog_tz_str, syslog_strip_bom);
 

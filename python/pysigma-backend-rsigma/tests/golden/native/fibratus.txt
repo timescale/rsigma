@@ -1,0 +1,7 @@
+name: Whoami
+id: 11111111-1111-4111-8111-111111111111
+version: 1.0.0
+condition: >
+  Image iendswith '\\whoami.exe'
+min-engine-version: 3.0.0
+

@@ -77,6 +77,15 @@ The conversion engine. Used as a library and re-exported by `rsigma-cli`.
 | `fmt` | yes | `tree-sitter`, `tree-sitter-yaml` | The comment-preserving formatter: the `fmt` module and crate-root `format_yaml`, `format_yaml_range`, `FormatOutcome`, `RangeEdit`, and `FormatError` re-exports. `rsigma rule fmt` and LSP formatting need it. Disable default features for `wasm32-unknown-unknown` builds. |
 | `schema` | no | `schemars` | `schemars::JsonSchema` derives on the config-facing types, including `RulesetSpec` and its selector and overlay types. `rsigma-cli` enables it so `config schema` covers the `rulesets:` section. {{ added "0.28.0" }} |
 
+## `rsigma-ir`
+
+The intermediate representation and the [IR document](../guide/ir-documents.md) format. Both features are off by default.
+
+| Feature | Default | Pulls in | What it enables |
+|---------|---------|----------|-----------------|
+| `schema` | no | `schemars`, `rsigma-parser/schema` | `schemars::JsonSchema` derives on `IrDocument` and every HIR type it reaches, and `document::document_schema`, which generates the committed `crates/rsigma-ir/schema/ir-document.schema.json` with every object closed. {{ added "unreleased" }} |
+| `fix` | no | `rsigma-parser/fix` | `document::fix_document` and `FixedDocument`: apply the safe lint fixes to an IR document's rules and re-encode it. `rsigma-cli`, `rsigma-mcp`, and `rsigma-lsp` enable it for `rule lint --fix`, `fix_rules`, and the editor fix-all action. {{ added "unreleased" }} |
+
 ## `rsigma-mcp`
 
 The Model Context Protocol server library. Gated into the CLI by the `mcp` feature above.
@@ -102,6 +111,14 @@ STIX 2.1 library crate. **Data Model + Serialization** is complete with `serde` 
 | `taxii-store` | no | `taxii`, `store` | TAXII collection ingest into a `StixStore`. |
 
 Without the `serde` feature, only **Core Foundation** APIs are available (typed IDs, vocab tables, programmatic model types; no bundle parsing). Enable `pattern` for the Pattern Engine (implies `serde`). Enable `validate` for the Validation Pipeline (`cargo build -p rstix --features validate`).
+
+## `rsigma-py`
+
+The [Python bindings](../library/python.md), built with maturin into the `rsigma` wheel.
+
+| Feature | Default | Pulls in | What it enables |
+|---------|---------|----------|-----------------|
+| `daemon` | yes | the `rsigma` CLI library with its default features | `rsigma.Daemon`, the in-process daemon. Without it, `rsigma.Daemon` is absent and `rsigma.__features__` does not contain `"daemon"`. Build without it with `maturin develop --no-default-features`. {{ added "unreleased" }} |
 
 ## Building with features
 

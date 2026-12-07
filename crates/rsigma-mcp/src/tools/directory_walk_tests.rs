@@ -76,3 +76,13 @@ fn following_external_links_loads_each_rule_once() {
     let value = validate(&server, &path);
     assert_eq!(value["summary"]["detection_rules"], 2, "{value}");
 }
+
+#[test]
+fn directory_with_documents_loads_both() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), VALID_RULE).unwrap();
+    std::fs::write(dir.path().join("rule.json"), crate::tools::ir_document()).unwrap();
+    let server = RsigmaMcp::new(None, LintConfig::default(), false);
+    let value = validate(&server, &dir.path().display().to_string());
+    assert_eq!(value["summary"]["detection_rules"], 2, "{value}");
+}

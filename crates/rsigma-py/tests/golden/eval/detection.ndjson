@@ -1,0 +1,1 @@
+{"rule_title":"Whoami","rule_id":"whoami","level":"medium","tags":[],"matched_selections":["selection"],"matched_fields":[{"field":"CommandLine","value":"cmd /c whoami"}]}

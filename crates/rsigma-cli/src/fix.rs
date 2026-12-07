@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rsigma_parser::lint::fix::apply_fixes_to_source;
-use rsigma_parser::lint::{FileLintResult, LintWarning};
+use rsigma_parser::lint::{FileLintResult, LintConfig, LintWarning};
 
 use crate::output::escape_controls;
 
@@ -45,7 +45,7 @@ fn collect_fixable_warnings(results: &[FileLintResult]) -> HashMap<&Path, Vec<&L
 /// 2. Reads the file source.
 /// 3. Applies all safe fixes via [`apply_fixes_to_source`].
 /// 4. Writes the modified source back only if it actually changed.
-pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
+pub fn apply_fixes(results: &[FileLintResult], root: &Path, config: &LintConfig) -> FixResult {
     let by_file = collect_fixable_warnings(results);
     let real_root = std::fs::canonicalize(root).ok();
 
@@ -83,6 +83,39 @@ pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
                 continue;
             }
         };
+
+        if rsigma_ir::document::looks_like_ir_document(Some(&real), &source) {
+            let fixed = match rsigma_ir::document::fix_document(&source, config) {
+                Ok(fixed) => fixed,
+                Err(error) => {
+                    eprintln!(
+                        "  cannot fix {}: {error}",
+                        escape_controls(&file_path.display().to_string())
+                    );
+                    total_failed += warnings.len();
+                    continue;
+                }
+            };
+            total_failed += fixed.failed;
+            if fixed.applied > 0 && fixed.text != source {
+                let beneath = if real_root.is_file() {
+                    real_root.parent().unwrap_or(real_root)
+                } else {
+                    real_root.as_path()
+                };
+                if let Err(e) = crate::fsutil::write_beneath(&real, &fixed.text, beneath) {
+                    eprintln!(
+                        "  cannot write {}: {e}",
+                        escape_controls(&file_path.display().to_string())
+                    );
+                    total_failed += fixed.applied;
+                } else {
+                    total_applied += fixed.applied;
+                    files_modified += 1;
+                }
+            }
+            continue;
+        }
 
         let outcome = apply_fixes_to_source(&source, warnings);
         total_failed += outcome.failed;

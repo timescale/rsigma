@@ -268,6 +268,42 @@ pub trait Event {
         }
         true
     }
+
+    /// The event's stable identifier, when it has one.
+    ///
+    /// The default serializes the event and reads `id`, `_id`, `event_id`,
+    /// `EventRecordID`, or a literal `event.id` key. Implementors backed by
+    /// structured input can override it to supply ids without serialization,
+    /// or to supply an id the event does not carry. Wrappers forward it to
+    /// the event they wrap.
+    ///
+    /// A positive [`crate::CorrelationConfig::reorder_window`] holds every
+    /// event as its JSON and reads the id from that JSON when the event is
+    /// released, so it serializes each held event and an id supplied only by
+    /// an override is lost.
+    fn event_id(&self) -> Option<String> {
+        extract_event_id(&self.to_json())
+    }
+}
+
+/// The top-level keys an event id is read from, in order of preference.
+pub(crate) const EVENT_ID_FIELDS: &[&str] = &["id", "_id", "event_id", "EventRecordID", "event.id"];
+
+/// Try to extract an event ID from common fields.
+///
+/// Checks the [`EVENT_ID_FIELDS`] in order and returns the first found value
+/// as a string.
+pub(crate) fn extract_event_id(event: &Value) -> Option<String> {
+    for field in EVENT_ID_FIELDS {
+        if let Some(val) = event.get(field) {
+            return match val {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 /// Maximum nesting depth honoured by field-key walks. Matches the existing
@@ -473,6 +509,10 @@ impl<T: Event + ?Sized> Event for &T {
 
     fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
         (**self).visit_top_level_keys(visit)
+    }
+
+    fn event_id(&self) -> Option<String> {
+        (**self).event_id()
     }
 }
 

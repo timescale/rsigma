@@ -1,0 +1,5 @@
+name: field mapping
+transformations:
+    - type: field_name_mapping
+      mapping:
+          CommandLine: process.command_line

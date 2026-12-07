@@ -211,6 +211,7 @@ impl OverlayLoader for FsOverlayLoader {
         let opts = ResolveOptions {
             confine_to: self.confine_to.clone(),
             follow_external_links: self.follow_external_links,
+            ..ResolveOptions::default()
         };
         let mut out = Vec::new();
         if let Some(file) = &entry.file {

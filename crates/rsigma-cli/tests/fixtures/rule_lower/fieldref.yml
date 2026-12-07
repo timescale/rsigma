@@ -1,0 +1,7 @@
+title: Field reference
+logsource:
+    product: windows
+detection:
+    selection:
+        User|fieldref: Target
+    condition: selection

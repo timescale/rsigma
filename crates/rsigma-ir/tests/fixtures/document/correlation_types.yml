@@ -1,0 +1,29 @@
+title: Base
+id: base-corr
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+---
+title: Event count
+id: corr-event-count
+correlation:
+    type: event_count
+    rules: [base-corr]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 2
+---
+title: Value count
+id: corr-value-count
+correlation:
+    type: value_count
+    rules: [base-corr]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: Ip
+        gte: 2

@@ -15,10 +15,7 @@ use rmcp::{
 use rsigma_convert::Backend;
 use rsigma_eval::{MatchDetailLevel, Pipeline, parse_pipeline_file, resolve_builtin_pipeline};
 use rsigma_parser::ruleset::{ResolveOptions, RulesetError, RulesetSpec, resolve_ruleset};
-use rsigma_parser::{
-    CollectionDiagnostic, LintWarning, SigmaCollection, parse_sigma_directory_with,
-    parse_sigma_file, parse_sigma_yaml,
-};
+use rsigma_parser::{CollectionDiagnostic, LintWarning, SigmaCollection};
 use serde_json::{Value, json};
 
 use crate::input::{ensure_no_symlinks, resolve_confined_path};
@@ -41,13 +38,24 @@ pub(crate) fn diagnostic_messages<'a>(
     diagnostics.map(ToString::to_string).collect()
 }
 
+/// A collection diagnostic prefixed with its file, unless the message
+/// already names it.
+pub(crate) fn diagnostic_label(diagnostic: &CollectionDiagnostic) -> String {
+    match &diagnostic.path {
+        Some(path) if !diagnostic.message.starts_with(&*path.to_string_lossy()) => {
+            format!("{}: {diagnostic}", path.display())
+        }
+        _ => diagnostic.to_string(),
+    }
+}
+
 /// Input that accepts inline YAML xor a file path.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SourceInput {
-    /// Inline Sigma YAML (single or multi-document). Mutually exclusive with `path`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON) (single or multi-document). Mutually exclusive with `path`.
     #[serde(default)]
     pub yaml: Option<String>,
-    /// Path to a Sigma YAML file (or directory, where the tool supports it).
+    /// Path to a Sigma YAML or an rsigma IR document (JSON) file (or directory, where the tool supports it).
     /// Mutually exclusive with `yaml`. Resolved against `--rules-dir` when
     /// relative, and must stay inside it when one is configured.
     #[serde(default)]
@@ -100,9 +108,7 @@ pub(crate) fn parse_match_detail(level: Option<&str>) -> Result<MatchDetailLevel
     }
 }
 
-/// Canonical names of the natively supported conversion targets, for error
-/// messages and the sigma-cli install hint.
-pub(crate) const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus"];
+pub(crate) use rsigma_convert::backends::NATIVE_TARGETS;
 
 /// Return the native backend for `target`, or `None` when rsigma has no native
 /// backend for it (the delegation dispatch point). Test-only backends are
@@ -111,18 +117,10 @@ pub(crate) fn try_native_backend(
     target: &str,
     options: &HashMap<String, String>,
 ) -> Option<Box<dyn Backend>> {
-    match target {
-        "postgres" | "postgresql" | "pg" => Some(Box::new(
-            rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
-        )),
-        "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
-        )),
-        "fibratus" => Some(Box::new(
-            rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
-        )),
-        _ => None,
+    if rsigma_convert::backends::TEST_TARGETS.contains(&target) {
+        return None;
     }
+    rsigma_convert::backends::native_backend(target, options)
 }
 
 /// Construct a conversion backend by target name, returning a structured error
@@ -170,16 +168,17 @@ impl RsigmaMcp {
             ));
         }
         match (yaml, path, ruleset) {
-            (Some(text), None, None) => parse_sigma_yaml(text)
+            (Some(text), None, None) => rsigma_ir::document::parse_rules_text(text, None)
                 .map(|collection| (collection, Vec::new()))
                 .map_err(|e| invalid(format!("parse error: {e}"))),
             (None, Some(p), None) => {
                 let resolved = resolve_confined_path(p, self.root())?;
                 let result = if resolved.is_dir() {
                     ensure_no_symlinks(&resolved, self.root())?;
-                    parse_sigma_directory_with(&resolved, &self.rule_walk_options())
+                    rsigma_ir::document::parse_rules_directory(&resolved, &self.rule_walk_options())
                 } else {
-                    parse_sigma_file(&resolved)
+                    rsigma_ir::document::parse_rules_file(&resolved)
+                        .map_err(|e| e.into_parser_error())
                 };
                 result
                     .map(|collection| (collection, Vec::new()))
@@ -241,6 +240,7 @@ impl RsigmaMcp {
         let options = ResolveOptions {
             confine_to: self.root().map(Path::to_path_buf),
             follow_external_links: self.follow_external_links,
+            reader: rsigma_ir::document::RULE_FILE_READER,
         };
         let pipelines = confined.pipelines.clone();
         resolve_ruleset(name, &confined, &options)
@@ -357,6 +357,22 @@ impl RsigmaMcp {
                 }
                 Ok(out)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_backend_lookup_refuses_test_backends() {
+        let options = HashMap::new();
+        for target in ["postgres", "pg", "postgresql", "lynxdb", "fibratus"] {
+            assert!(try_native_backend(target, &options).is_some(), "{target}");
+        }
+        for target in rsigma_convert::backends::TEST_TARGETS {
+            assert!(try_native_backend(target, &options).is_none(), "{target}");
         }
     }
 }

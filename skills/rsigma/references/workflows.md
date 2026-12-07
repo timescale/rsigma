@@ -20,6 +20,8 @@ Prefer the MCP tool when `rsigma mcp serve` is connected. Otherwise use the CLI.
    `rule validate` and `validate_rules` count the rules that still fill `%placeholder%` values from event fields at match time. Such a rule never matches an event that lacks the field, so a `not` filter built on one does not suppress anything for those events. Define the variables with a `value_placeholders` pipeline, or run `rule lint -p <pipeline>` to list the items left unresolved. `engine eval` and the daemon warn about these rules; `--runtime-placeholders reject` refuses them. Flags: [engine eval](https://rsigma.io/cli/engine/eval/), [rule lint](https://rsigma.io/cli/rule/lint/).
 7. **Convert.** `convert_rules` or `backend convert` to the deployment target. Native targets run in-process. Other targets need sigma-cli, and on MCP they also need `--allow-sigma-cli`. A rule with unresolved `%placeholder%` values fails to convert with an error that names them; pass the pipeline that defines them.
 
+Every step accepts an IR document (`.json` from `rule lower`, `lower_rules`, or the pySigma backend) where it accepts a rule file: lint findings name the entry (`/rules/0`), and fix and format rewrite the document as canonical JSON. See [IR Documents](https://rsigma.io/guide/ir-documents/).
+
 Guide: [MCP server](https://rsigma.io/guide/mcp-server/).
 
 ## Eval versus daemon
@@ -57,7 +59,7 @@ The output feeds `rule draft -e @file`, `rule tune --tp @file`, and `rule backte
 When rules are vendored rather than authored in the repository, declare a ruleset in `rsigma.yaml` instead of editing the vendor files:
 
 1. **Inspect.** `ruleset list` shows every declared ruleset and whether it resolves. `ruleset show <NAME> --all` shows the decisions, origins, reasons, and applied overlays.
-2. **Resolve.** Use `--ruleset <NAME>` with `engine eval`, `rule validate`, `rule test`, `rule backtest`, `rule coverage`, `rule visibility`, `rule hygiene`, `engine explain`, `rule fields`, `rule tune`, `rule doc`, `backend convert`, `pipeline diff`, or `hunt run`. On MCP, the `ruleset` input is accepted by `validate_rules`, `evaluate_events`, `list_fields`, `convert_rules`, and `test_exemplars`.
+2. **Resolve.** Use `--ruleset <NAME>` with `engine eval`, `rule validate`, `rule test`, `rule backtest`, `rule coverage`, `rule visibility`, `rule hygiene`, `engine explain`, `rule fields`, `rule tune`, `rule doc`, `rule lower`, `backend convert`, `pipeline diff`, or `hunt run`. On MCP, the `ruleset` input is accepted by `validate_rules`, `evaluate_events`, `list_fields`, `convert_rules`, `test_exemplars`, and `lower_rules`.
 3. **Build.** `ruleset build <NAME> -o <DIR>` writes canonical YAML and a lockfile. Load the output with `engine daemon --rules <DIR>`. `ruleset diff <NAME> --lock <DIR>/ruleset.lock.json --fail-on-change` gates CI.
 
 Overlays can add exemplars, ADS prose, and metadata without editing the vendor rule. `rule test --ruleset` replays the overlaid exemplars. Guide: [Rulesets](https://rsigma.io/guide/rulesets/).

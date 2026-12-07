@@ -9,7 +9,7 @@ use rmcp::{
 use rsigma_eval::{
     TuneConfig, apply_pipelines, parse_pipeline, resolve_builtin_pipeline, tune_rule,
 };
-use rsigma_parser::{SigmaCollection, parse_sigma_yaml};
+use rsigma_parser::SigmaCollection;
 use serde_json::{Value, json};
 
 use crate::input::resolve_confined_path;
@@ -20,7 +20,7 @@ use super::shared::{invalid, json_result, to_value};
 /// Input for `tune_rules`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TuneRulesInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path`.
     #[serde(default)]
     pub yaml: Option<String>,
     /// Sigma file or directory path. Confined to `--rules-dir` when configured.
@@ -150,7 +150,7 @@ impl RsigmaMcp {
                     "one of `yaml` or `path` is required",
                 )));
             }
-            (Some(yaml), None) => parse_sigma_yaml(yaml)
+            (Some(yaml), None) => rsigma_ir::document::parse_rules_text(yaml, None)
                 .map_err(|error| TuneLoadError::Content(format!("rule parse error: {error}")))?,
             (None, Some(path)) => {
                 let path =
@@ -164,7 +164,7 @@ impl RsigmaMcp {
                             path.display()
                         )))
                     })?;
-                    parse_sigma_yaml(&yaml).map_err(|error| {
+                    rsigma_ir::document::parse_rules_text(&yaml, Some(&path)).map_err(|error| {
                         TuneLoadError::Content(format!(
                             "rule parse error in '{}': {error}",
                             path.display()
@@ -254,11 +254,7 @@ fn load_rule_directory(root: &Path) -> Result<SigmaCollection, TuneLoadError> {
             }
             if metadata.is_dir() {
                 pending.push(path);
-            } else if metadata.is_file()
-                && path.extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("yml") || extension.eq_ignore_ascii_case("yaml")
-                })
-            {
+            } else if metadata.is_file() && rsigma_ir::document::is_rule_file(&path) {
                 files.push(path);
             }
         }
@@ -273,9 +269,10 @@ fn load_rule_directory(root: &Path) -> Result<SigmaCollection, TuneLoadError> {
                 path.display()
             )))
         })?;
-        let parsed = parse_sigma_yaml(&yaml).map_err(|error| {
-            TuneLoadError::Content(format!("rule parse error in '{}': {error}", path.display()))
-        })?;
+        let parsed =
+            rsigma_ir::document::parse_rules_text(&yaml, Some(&path)).map_err(|error| {
+                TuneLoadError::Content(format!("rule parse error in '{}': {error}", path.display()))
+            })?;
         collection.rules.extend(parsed.rules);
         collection.correlations.extend(parsed.correlations);
         collection.filters.extend(parsed.filters);
@@ -343,7 +340,7 @@ mod tests {
             max_fields: None,
             min_fields: None,
             max_value_cardinality: None,
-            min_cluster_support: None,
+            min_cluster_support: Some(1),
             max_clusters: None,
             allow_partial: false,
             filter_id: Some("3f7b1c2e-9a44-4d1e-8f61-2b0c5d9e7a10".to_string()),
@@ -495,5 +492,35 @@ mod tests {
         assert!(!collection.has_errors(), "{filter}");
         let logsource = collection.filters[0].logsource.as_ref().unwrap();
         assert_eq!(logsource.custom[&key], "custom");
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::{handler, ir_document};
+    use serde_json::json;
+
+    #[test]
+    fn tune_rules_accepts_ir_document() {
+        let value = handler()
+            .run_tune_rules(TuneRulesInput {
+                yaml: Some(ir_document()),
+                path: None,
+                rule: None,
+                false_positives: vec![json!({ "CommandLine": "whoami /all", "product": "windows", "category": "process_creation" })],
+                true_positives: vec![json!({ "CommandLine": "whoami", "product": "windows", "category": "process_creation" })],
+                pipelines: vec![],
+                max_fields: None,
+                min_fields: None,
+                max_value_cardinality: None,
+                min_cluster_support: Some(1),
+                max_clusters: None,
+                allow_partial: false,
+                filter_id: None,
+                author: None,
+            })
+            .unwrap();
+        assert_eq!(value["ok"], true, "{value}");
     }
 }

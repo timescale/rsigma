@@ -1,0 +1,7 @@
+title: Not equal
+logsource:
+    product: windows
+detection:
+    selection:
+        Count|neq: 5
+    condition: selection

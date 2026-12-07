@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{CorrelationRule, FilterRule, FilterRuleTarget, LogSource, SigmaRule};
 use crate::diagnostic::CollectionDiagnostic;
+use crate::reader::RuleFileReader;
 
 use super::error::RulesetError;
 use super::spec::RulesetSpec;
@@ -20,13 +21,18 @@ pub struct ResolveOptions {
     /// outside the directory instead of skipping them. Has no effect when
     /// [`confine_to`](Self::confine_to) is set: links never leave that root.
     pub follow_external_links: bool,
+    /// How source directories pick and parse rule files. Defaults to Sigma
+    /// YAML.
+    pub reader: RuleFileReader,
 }
 
 impl ResolveOptions {
     /// The walk options for a source or overlay directory: confined to
     /// [`confine_to`](Self::confine_to) when set, otherwise to the directory.
     pub(crate) fn walk_options(&self) -> crate::walk::WalkOptions<'_> {
-        let options = crate::walk::WalkOptions::new().skip_hidden_dirs(true);
+        let options = self
+            .reader
+            .walk_options(crate::walk::WalkOptions::new().skip_hidden_dirs(true));
         match &self.confine_to {
             Some(root) => options.confine_to(root),
             None => options.follow_external_links(self.follow_external_links),
@@ -271,7 +277,7 @@ pub fn load_sources(
             })?;
             let text = String::from_utf8_lossy(&bytes);
             let relative = relative_to(&path, &root);
-            let mut collection = match crate::parse_sigma_yaml(&text) {
+            let mut collection = match (opts.reader.parse)(Some(&path), &text) {
                 Ok(collection) => collection,
                 Err(e) => {
                     loaded

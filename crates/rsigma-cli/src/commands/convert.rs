@@ -3,6 +3,7 @@ use std::process;
 
 use clap::Args;
 
+use rsigma_convert::backends::{NATIVE_TARGETS, native_backend};
 use serde::Serialize;
 
 use crate::output::{OutputCtx, OutputFormat, Tabular, render_json, render_report};
@@ -49,37 +50,6 @@ pub(crate) struct ConvertArgs {
     /// Backend options as key=value pairs (repeatable)
     #[arg(short = 'O', long = "option")]
     pub backend_options: Vec<String>,
-}
-
-/// Canonical names of the targets rsigma converts natively, for listings and
-/// error messages. Aliases (`postgresql`, `pg`) and the internal test backends
-/// are accepted by [`try_native_backend`] but intentionally not advertised.
-pub(crate) const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus"];
-
-/// Return the native backend for `target`, or `None` when rsigma has no native
-/// backend for it, in which case `backend convert` delegates to sigma-cli.
-pub(crate) fn try_native_backend(
-    target: &str,
-    options: &std::collections::HashMap<String, String>,
-) -> Option<Box<dyn rsigma_convert::Backend>> {
-    match target {
-        "postgres" | "postgresql" | "pg" => Some(Box::new(
-            rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
-        )),
-        "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::from_options(options),
-        )),
-        "fibratus" => Some(Box::new(
-            rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
-        )),
-        "test" => Some(Box::new(
-            rsigma_convert::backends::test::TextQueryTestBackend::new(),
-        )),
-        "test_mandatory_pipeline" => Some(Box::new(
-            rsigma_convert::backends::test::MandatoryPipelineTestBackend::new(),
-        )),
-        _ => None,
-    }
 }
 
 /// One rule-loading request for the shared conversion core.
@@ -140,7 +110,7 @@ pub(crate) struct DelegatedOutput {
 
 /// Convert a collection with a native backend.
 pub(crate) fn convert_native(req: &ConvertRequest<'_>) -> Result<ConvertOutput, ConvertFailure> {
-    let Some(backend) = try_native_backend(req.target, &req.options) else {
+    let Some(backend) = native_backend(req.target, &req.options) else {
         return Err(ConvertFailure::Config(format!(
             "unknown target '{}'; available: {}",
             req.target,
@@ -265,19 +235,54 @@ pub(crate) fn convert_delegated(
 ) -> Result<DelegatedOutput, ConvertFailure> {
     use rsigma_convert::sigma_cli::{self, DelegateError, SigmaCli};
 
-    // sigma-cli reads the files itself and reports their errors, so rules
-    // that do not load here are left to it.
+    // sigma-cli reads the files itself and reports their errors, so YAML
+    // rules that do not load here are left to it unless the rules are staged,
+    // when sigma-cli never sees those files. An IR document that does not
+    // load cannot be reported there, so it fails the conversion.
+    let has_ir = rsigma_ir::document::contains_ir_documents(paths, &crate::walk_options())
+        .map_err(|e| ConvertFailure::Config(format!("cannot read rules: {e}")))?;
     let mut collection = rsigma_parser::SigmaCollection::new();
+    let mut load_errors = String::new();
     for path in paths {
         let loaded = if path.is_dir() {
-            rsigma_parser::parse_sigma_directory_with(path, &crate::walk_options())
+            rsigma_ir::document::parse_rules_directory(path, &crate::walk_options())
         } else {
-            rsigma_parser::parse_sigma_file(path)
+            rsigma_ir::document::parse_rules_file(path).map_err(|e| e.into_parser_error())
         };
-        if let Ok(loaded) = loaded {
-            collection.rules.extend(loaded.rules);
-            collection.correlations.extend(loaded.correlations);
-            collection.filters.extend(loaded.filters);
+        match loaded {
+            Ok(loaded) => {
+                if let Some(error) = loaded.errors().find(|diagnostic| {
+                    matches!(
+                        diagnostic.kind,
+                        rsigma_parser::DiagnosticKind::File(
+                            rsigma_parser::SigmaParserErrorKind::IrDocument
+                        )
+                    )
+                }) {
+                    return Err(ConvertFailure::Rule(format!(
+                        "Error loading rule {}: {error}\n",
+                        path.display()
+                    )));
+                }
+                for error in loaded.errors() {
+                    load_errors.push_str(&format!(
+                        "Error loading rule {}\n",
+                        crate::ruleset::diagnostic_label(error)
+                    ));
+                }
+                collection.rules.extend(loaded.rules);
+                collection.correlations.extend(loaded.correlations);
+                collection.filters.extend(loaded.filters);
+            }
+            Err(error) => {
+                if has_ir {
+                    return Err(ConvertFailure::Rule(format!(
+                        "Error loading rule {}: {error}\n",
+                        path.display()
+                    )));
+                }
+                load_errors.push_str(&format!("Error loading rule {}: {error}\n", path.display()));
+            }
         }
     }
     let review = sigma_cli::review_delegated_rules(&collection, target, !pipelines.is_empty());
@@ -288,15 +293,18 @@ pub(crate) fn convert_delegated(
         .collect();
     let mut staged: Option<tempfile::TempDir> = None;
     let mut rule_paths = paths.to_vec();
-    if !review.unresolved.is_empty() {
-        if !skip_unsupported {
-            return Err(ConvertFailure::Rule(
-                review
-                    .unresolved
-                    .iter()
-                    .map(|(title, error)| format!("Error: rule '{title}' failed: {error}\n"))
-                    .collect(),
-            ));
+    if !review.unresolved.is_empty() && !skip_unsupported {
+        return Err(ConvertFailure::Rule(
+            review
+                .unresolved
+                .iter()
+                .map(|(title, error)| format!("Error: rule '{title}' failed: {error}\n"))
+                .collect(),
+        ));
+    }
+    if has_ir || !review.unresolved.is_empty() {
+        if !load_errors.is_empty() {
+            return Err(ConvertFailure::Rule(load_errors));
         }
         let titles: Vec<&str> = review.unresolved.iter().map(|(t, _)| t.as_str()).collect();
         for (title, error) in &review.unresolved {
@@ -383,7 +391,7 @@ pub(crate) fn cmd_convert(args: ConvertArgs, ctx: OutputCtx) {
         ctx.warn_ignored("backend convert", "--output always writes raw query text");
     }
 
-    let Some(backend) = try_native_backend(&args.target, &options) else {
+    let Some(backend) = native_backend(&args.target, &options) else {
         let tempdir = args.ruleset.as_deref().map(|name| {
             let (name, spec) = crate::ruleset::load_named(name, args.config.as_deref());
             let resolved = crate::ruleset::resolve_or_exit(&name, &spec, &ctx);
@@ -839,7 +847,7 @@ pub(crate) fn cmd_list_targets(ctx: OutputCtx) {
 }
 
 pub(crate) fn cmd_list_formats(target: String, ctx: OutputCtx) {
-    if let Some(backend) = try_native_backend(&target, &std::collections::HashMap::new()) {
+    if let Some(backend) = native_backend(&target, &std::collections::HashMap::new()) {
         let mut rows = Vec::new();
         for (name, desc) in backend.formats() {
             rows.push(FormatRow {

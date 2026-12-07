@@ -22,13 +22,15 @@ This is the long-running counterpart of [`engine eval`](eval.md). Use it when yo
 
 For narrative coverage see [Streaming Detection](../../guide/streaming-detection.md). For NATS-specific operations (auth, replay, consumer groups, DLQ) see [NATS Streaming](../../guide/nats-streaming.md).
 
+The same daemon can run inside a host process instead of as a separate binary: from Python with `rsigma.Daemon` (see [Python](../../library/python.md#the-daemon-in-process)), or from Rust with `rsigma::embed` (see [Embedding](../../library/embedding.md#the-embedded-daemon)). It takes these flags, reads events the host pushes through the `embedded://` input, and hands results back through the `embedded://` output. `embedded://` is rejected on the command line. {{ added "unreleased" }}
+
 ## Flags
 
 ### Required
 
 | Flag | Description |
 |------|-------------|
-| `-r, --rules <RULES>` | Path to a Sigma rule file or directory of rules (recursive). May also be supplied via `daemon.rules` in a config file. Conflicts with `--ruleset`. Each real file loads once, and links that resolve outside the directory are skipped with a warning unless the global `--follow-external-links` is set; the file watcher follows links only with that flag, and hot-reload keeps it ([Directory loading](../../reference/security.md#directory-loading)). {{ added "0.29.0" }} |
+| `-r, --rules <RULES>` | Path to a Sigma rule file or directory of rules (recursive). May also be supplied via `daemon.rules` in a config file. Conflicts with `--ruleset`. Each real file loads once, and links that resolve outside the directory are skipped with a warning unless the global `--follow-external-links` is set; the file watcher follows links only with that flag, and hot-reload keeps it ([Directory loading](../../reference/security.md#directory-loading)). {{ added "0.29.0" }} Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources; editing a `.json` document under a rules directory, or a document named as a rule file, triggers a hot reload like a YAML change. {{ added "unreleased" }} |
 | `--ruleset <NAME>` | Named rulesets from the configuration, evaluated side by side. Repeatable. May also be supplied via `daemon.rulesets` (with optional `when` schema bindings). Conflicts with `--rules`. {{ added "0.28.0" }} |
 
 ### Several rulesets

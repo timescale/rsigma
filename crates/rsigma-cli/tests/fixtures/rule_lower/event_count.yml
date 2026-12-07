@@ -1,0 +1,22 @@
+title: Failed logon
+id: 22222222-2222-4222-8222-222222222222
+name: failed_logon
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+level: low
+---
+title: Brute force
+id: 33333333-3333-4333-8333-333333333333
+correlation:
+    type: event_count
+    rules: [failed_logon]
+    group-by: [TargetUserName]
+    timespan: 5m
+    condition:
+        gte: 10
+level: high

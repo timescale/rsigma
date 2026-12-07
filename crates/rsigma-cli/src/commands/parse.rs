@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::Args;
-use rsigma_parser::{parse_sigma_file, parse_sigma_yaml};
 
 use crate::output::{OutputCtx, OutputFormat, render_json};
 
@@ -39,7 +38,7 @@ pub(crate) struct StdinArgs {
 
 pub(crate) fn cmd_parse(args: ParseArgs, ctx: OutputCtx) {
     let ParseArgs { path, pretty } = args;
-    match parse_sigma_file(&path) {
+    match rsigma_ir::document::parse_rules_file(&path) {
         Ok(collection) => {
             crate::print_warnings(&collection.diagnostics);
             emit_ast("rule parse", &ctx, &collection, pretty);
@@ -73,7 +72,7 @@ pub(crate) fn cmd_stdin(args: StdinArgs, ctx: OutputCtx) {
         process::exit(crate::exit_code::RULE_ERROR);
     }
 
-    match parse_sigma_yaml(&input) {
+    match rsigma_ir::document::parse_rules_text(&input, None) {
         Ok(collection) => {
             crate::print_warnings(&collection.diagnostics);
             emit_ast("rule stdin", &ctx, &collection, pretty);

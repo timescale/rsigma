@@ -13,9 +13,11 @@ mod types;
 mod window;
 
 #[cfg(test)]
+pub(crate) use crate::event::extract_event_id;
+#[cfg(test)]
 use buffers::FullEntry;
 pub use buffers::{EventBuffer, EventRef, EventRefBuffer};
-pub(crate) use buffers::{RefEntry, Retained, extract_event_id};
+pub(crate) use buffers::{RefEntry, Retained};
 pub use compiler::compile_correlation;
 pub(crate) use compiler::compile_correlation_with;
 pub use distinct::DistinctValues;

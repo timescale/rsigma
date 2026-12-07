@@ -961,3 +961,27 @@ transformations:
     );
     assert!(reader.records().next().is_some());
 }
+
+#[test]
+fn lower_table_warns_and_falls_back_to_json() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let out = rsigma()
+        .args([
+            "rule",
+            "lower",
+            rule.path().to_str().unwrap(),
+            "--output-format",
+            "table",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not supported by `rule lower`"),
+        "expected unsupported warning, got: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON fallback");
+    assert_eq!(value["format"], "rsigma-ir");
+}

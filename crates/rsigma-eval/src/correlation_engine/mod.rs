@@ -41,12 +41,12 @@ use rsigma_parser::{
 use crate::correlation::{
     CancelledRecord, CompiledAbsence, CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer,
     FiredRecord, GroupKey, Obligation, RefEntry, Retained, SourceSetId, WindowDecision,
-    WindowState, apply_window_open, bucket_start, compile_correlation_with, extract_event_id,
-    obligation_for, satisfying_set_ordered, satisfying_set_unordered, sliding_cutoff,
+    WindowState, apply_window_open, bucket_start, compile_correlation_with, obligation_for,
+    satisfying_set_ordered, satisfying_set_unordered, sliding_cutoff,
 };
 use crate::engine::{Engine, IdentifiedEvaluation};
 use crate::error::{EvalError, Result};
-use crate::event::{Event, EventValue, JsonEvent, MappedEvent};
+use crate::event::{Event, EventValue, JsonEvent, MappedEvent, extract_event_id};
 use crate::logsource::{ExtractLogSource, LogSourceExtractor};
 use crate::pipeline::{Pipeline, apply_pipelines, apply_pipelines_to_correlation};
 use crate::result::{
@@ -155,6 +155,14 @@ struct Retention {
     /// The correlation's stable identifier, interned as the source of the
     /// entries it hands to its parents. `None` when nothing is retained.
     stable_id: Option<Arc<str>>,
+}
+
+/// The part of an event a correlation retains: the whole event for `Full`
+/// retention or retraction, or only its id for `Refs`.
+#[derive(Debug, Clone)]
+enum EventPayload {
+    Full(serde_json::Value),
+    Refs(Option<String>),
 }
 
 /// The events, references, and sources a firing correlation reports.
@@ -1143,7 +1151,10 @@ impl<L> CorrelationEngine<L> {
     ///
     /// The timestamp is clamped to `[0, i64::MAX / 2]` to prevent overflow
     /// when adding timespan durations internally, then bounded by the wall
-    /// clock as described on [`CorrelationConfig::max_future_skew`].
+    /// clock as described on [`CorrelationConfig::max_future_skew`]. With
+    /// [`CorrelationConfig::clamp_future_timestamps`] disabled, only the
+    /// overflow clamp applies, so a timestamp in the future is not moved back
+    /// to the wall clock.
     pub fn process_event_at<E: Event>(&mut self, event: &E, timestamp_secs: i64) -> ProcessResult
     where
         L: ExtractLogSource<E>,
@@ -1684,7 +1695,13 @@ impl<L> CorrelationEngine<L> {
     /// `max_future_skew` ahead, the wall clock when it is ahead by less, and
     /// `ts` otherwise. A skip is counted only when the event would have fed a
     /// correlation.
+    ///
+    /// Returns `ts` unchanged without moving the wall clock or counting a skip
+    /// when [`CorrelationConfig::clamp_future_timestamps`] is `false`.
     fn bound_by_wall_clock(&mut self, ts: i64, identities: &[RuleIdentity]) -> Option<i64> {
+        if !self.config.clamp_future_timestamps {
+            return Some(ts);
+        }
         if ts <= self.wall_clock {
             return Some(ts);
         }
@@ -1848,6 +1865,102 @@ impl<L> CorrelationEngine<L> {
                 ts,
                 tenant,
                 advances_clock,
+                logsource.as_ref(),
+                None,
+            ));
+        }
+        results
+    }
+
+    /// Process a batch of events at caller-supplied Unix epoch timestamps.
+    ///
+    /// Detection runs in parallel, then correlation runs sequentially in input
+    /// order, each event at its timestamp as
+    /// [`process_event_at`](Self::process_event_at) would. `timestamps` must be
+    /// exactly as long as `events`; any other length is a caller bug: in debug
+    /// builds it trips a `debug_assert!`, and in release builds it logs and
+    /// returns one empty result per event.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rsigma_parser::parse_sigma_yaml;
+    /// use rsigma_eval::event::JsonEvent;
+    /// use rsigma_eval::{CorrelationConfig, CorrelationEngine, ProcessResultExt};
+    /// use serde_json::json;
+    ///
+    /// let yaml = r#"
+    /// title: Base Rule
+    /// id: base
+    /// logsource:
+    ///     product: windows
+    /// detection:
+    ///     selection:
+    ///         CommandLine|contains: 'whoami'
+    ///     condition: selection
+    /// ---
+    /// title: Burst
+    /// correlation:
+    ///     type: event_count
+    ///     rules:
+    ///         - base
+    ///     timespan: 60s
+    ///     condition:
+    ///         gte: 2
+    /// "#;
+    /// let collection = parse_sigma_yaml(yaml).unwrap();
+    /// let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    /// engine.add_collection(&collection).unwrap();
+    ///
+    /// let events = [
+    ///     json!({"CommandLine": "whoami"}),
+    ///     json!({"CommandLine": "whoami"}),
+    /// ];
+    /// let borrowed: Vec<JsonEvent<'_>> = events.iter().map(JsonEvent::borrow).collect();
+    /// let handles: Vec<&JsonEvent<'_>> = borrowed.iter().collect();
+    /// let results = engine.process_batch_at(&handles, &[1000, 1001]);
+    /// assert_eq!(results[1].correlation_count(), 1);
+    /// ```
+    pub fn process_batch_at<E: Event + Sync>(
+        &mut self,
+        events: &[&E],
+        timestamps: &[i64],
+    ) -> Vec<ProcessResult>
+    where
+        L: ExtractLogSource<E> + Sync,
+    {
+        if timestamps.len() != events.len() {
+            debug_assert!(
+                false,
+                "timestamps must be parallel to events: {} timestamps for {} events",
+                timestamps.len(),
+                events.len()
+            );
+            log::error!(
+                "timestamp slice length mismatch: {} timestamps for {} events; returning empty results",
+                timestamps.len(),
+                events.len()
+            );
+            return vec![ProcessResult::new(); events.len()];
+        }
+
+        let engine = &self.engine;
+        let batch_results: Vec<(Vec<IdentifiedEvaluation>, Option<LogSource>)> =
+            crate::parallel::map_ordered(events, |e| engine.evaluate_identified(e));
+
+        let mut results = Vec::with_capacity(events.len());
+        for ((identified, logsource), (event, ts)) in batch_results
+            .into_iter()
+            .zip(events.iter().zip(timestamps.iter()))
+        {
+            let (detections, identities) = split_identified(identified);
+            results.push(self.process_with_detection_identities(
+                *event,
+                detections,
+                identities,
+                *ts,
+                None,
+                true,
                 logsource.as_ref(),
                 None,
             ));
@@ -2076,9 +2189,19 @@ impl<L> CorrelationEngine<L> {
                 .absence
                 .as_ref()
                 .is_some_and(|absence| absence.retract_secs.is_some());
-            let event_json = (self.retention[corr_idx].mode != CorrelationEventMode::None
-                || retracts)
-                .then(|| event.to_json());
+            let retention_mode = self.retention[corr_idx].mode;
+            let event_mode = self.correlations[corr_idx]
+                .event_mode
+                .unwrap_or(self.config.correlation_event_mode);
+            let payload = if retention_mode == CorrelationEventMode::None && !retracts {
+                None
+            } else if retention_mode == CorrelationEventMode::Full
+                || (retracts && event_mode == CorrelationEventMode::Full)
+            {
+                Some(EventPayload::Full(event.to_json()))
+            } else {
+                Some(EventPayload::Refs(event.event_id()))
+            };
             return self.apply_absence_hit(
                 corr_idx,
                 ts,
@@ -2087,7 +2210,7 @@ impl<L> CorrelationEngine<L> {
                 &rule_ref,
                 source_rule,
                 event_seq,
-                event_json,
+                payload,
                 None,
                 None,
                 None,
@@ -2200,8 +2323,7 @@ impl<L> CorrelationEngine<L> {
                 } else if reset {
                     buf.clear();
                 }
-                let json = event.to_json();
-                buf.push_seq(event_seq, ts, &json, source_rule);
+                buf.push_id_seq(event_seq, ts, event.event_id(), source_rule);
             }
             CorrelationEventMode::None => {}
         }
@@ -2342,7 +2464,7 @@ impl<L> CorrelationEngine<L> {
         record: &FiredRecord,
         late_ts: i64,
         rule_ref: &str,
-        event_json: Option<&serde_json::Value>,
+        payload: Option<&EventPayload>,
         event_mode: CorrelationEventMode,
     ) -> EvaluationResult {
         let corr = &self.correlations[key.corr_idx];
@@ -2352,8 +2474,8 @@ impl<L> CorrelationEngine<L> {
             .map(|absence| absence.negated.clone())
             .unwrap_or_default();
         let (events, event_refs, event_sources) = match event_mode {
-            CorrelationEventMode::Full => match event_json {
-                Some(json) => (
+            CorrelationEventMode::Full => match payload {
+                Some(EventPayload::Full(json)) => (
                     Some(vec![json.clone()]),
                     None,
                     Some(vec![EventSource {
@@ -2361,10 +2483,14 @@ impl<L> CorrelationEngine<L> {
                         via: None,
                     }]),
                 ),
-                None => Default::default(),
+                _ => Default::default(),
             },
             CorrelationEventMode::Refs => {
-                let id = event_json.and_then(extract_event_id);
+                let id = match payload {
+                    Some(EventPayload::Refs(id)) => id.clone(),
+                    Some(EventPayload::Full(json)) => extract_event_id(json),
+                    None => None,
+                };
                 (
                     None,
                     Some(vec![EventRef {
@@ -2427,7 +2553,7 @@ impl<L> CorrelationEngine<L> {
         rule_ref: &str,
         source_rule: Option<Arc<str>>,
         event_seq: u64,
-        event_json: Option<serde_json::Value>,
+        payload: Option<EventPayload>,
         retained: Option<&Retained>,
         via: Option<&Arc<str>>,
         child_idx: Option<usize>,
@@ -2504,7 +2630,7 @@ impl<L> CorrelationEngine<L> {
                         &record,
                         ts,
                         rule_ref,
-                        event_json.as_ref(),
+                        payload.as_ref(),
                         event_mode,
                     );
                     settled.push((result, corr_idx));
@@ -2567,7 +2693,7 @@ impl<L> CorrelationEngine<L> {
                             .saturating_sub(absence.grace_secs as i64),
                         false,
                         event_seq,
-                        event_json.as_ref(),
+                        payload.as_ref(),
                         source_rule,
                         retained,
                         via,
@@ -2644,7 +2770,7 @@ impl<L> CorrelationEngine<L> {
                         &record,
                         ts,
                         rule_ref,
-                        event_json.as_ref(),
+                        payload.as_ref(),
                         event_mode,
                     );
                     settled.push((result, corr_idx));
@@ -2696,7 +2822,7 @@ impl<L> CorrelationEngine<L> {
             cutoff,
             reset,
             event_seq,
-            event_json.as_ref(),
+            payload.as_ref(),
             source_rule,
             retained,
             via,
@@ -2794,7 +2920,7 @@ impl<L> CorrelationEngine<L> {
         cutoff: i64,
         reset: bool,
         event_seq: u64,
-        event_json: Option<&serde_json::Value>,
+        payload: Option<&EventPayload>,
         source_rule: Option<Arc<str>>,
         retained: Option<&Retained>,
         via: Option<&Arc<str>>,
@@ -2824,7 +2950,7 @@ impl<L> CorrelationEngine<L> {
                 } else {
                     buf.evict(cutoff);
                 }
-                if let Some(json) = event_json {
+                if let Some(EventPayload::Full(json)) = payload {
                     buf.push_seq(event_seq, ts, json, source_rule);
                 }
             }
@@ -2838,8 +2964,12 @@ impl<L> CorrelationEngine<L> {
                 } else {
                     buf.evict(cutoff);
                 }
-                if let Some(json) = event_json {
-                    buf.push_seq(event_seq, ts, json, source_rule);
+                if let Some(payload) = payload {
+                    let id = match payload {
+                        EventPayload::Refs(id) => id.clone(),
+                        EventPayload::Full(json) => extract_event_id(json),
+                    };
+                    buf.push_id_seq(event_seq, ts, id, source_rule);
                 }
             }
             CorrelationEventMode::None => {}
@@ -5264,10 +5394,16 @@ impl<L> CorrelationEngine<L> {
         let id_to_idx = self.build_id_to_index_map();
         let require_tenant = self.config.require_tenant;
         let mut stats = ImportStats::default();
-        // Restored timestamps get the same wall-clock bound as live events.
-        self.wall_clock = self.wall_clock.max(Utc::now().timestamp());
-        let clamp_to = self.wall_clock;
-        let drop_after = clamp_to.saturating_add(skew_secs(self.config.max_future_skew));
+        // Restored timestamps get the same wall-clock bound as live events,
+        // unless the caller supplies its own clock.
+        let (clamp_to, drop_after) = if self.config.clamp_future_timestamps {
+            self.wall_clock = self.wall_clock.max(Utc::now().timestamp());
+            let clamp_to = self.wall_clock;
+            let drop_after = clamp_to.saturating_add(skew_secs(self.config.max_future_skew));
+            (clamp_to, drop_after)
+        } else {
+            (i64::MAX, i64::MAX)
+        };
 
         let mut tenant_states = std::mem::take(&mut snapshot.tenants);
         // The version 1 top-level maps are the untenanted bucket.

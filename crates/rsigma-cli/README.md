@@ -12,6 +12,12 @@ This binary is part of the [rsigma workspace].
 cargo install rsigma
 ```
 
+The same binary, built with every feature, is on PyPI as `rsigma-cli`:
+
+```bash
+pip install rsigma-cli
+```
+
 ## Quick Start
 
 ```bash
@@ -1986,6 +1992,31 @@ rsigma rule lint rules/ --fail-level warning   # exit 1 on warnings or errors
 rsigma rule lint rules/ --fail-level info      # exit 1 on any finding
 rsigma rule lint rules/                        # default: exit 1 only on errors
 ```
+
+## Library
+
+The crate also builds an `rsigma` library next to the `rsigma` binary. `rsigma::run()` is the whole CLI as a function returning `ExitCode`, and behind the `daemon` feature `rsigma::embed` runs `engine daemon` inside the host process:
+
+```rust,no_run
+use std::time::Duration;
+use rsigma::embed::{EmbedOptions, EmbeddedEvent, start};
+
+let mut daemon = start(
+    vec!["--rules".to_string(), "rules/".to_string()],
+    EmbedOptions::default(),
+)
+.unwrap();
+daemon
+    .push_blocking(EmbeddedEvent {
+        data: br#"{"EventID":4625}"#.to_vec(),
+        event_id: None,
+    })
+    .unwrap();
+let _ = daemon.recv_result_timeout(Duration::from_secs(2));
+daemon.stop(Duration::from_secs(10)).unwrap();
+```
+
+`start` takes `engine daemon` flags without the subcommand words, adds the in-process `embedded://` input (unless `--input` is given) and output, and returns a `DaemonHandle` once the rules are loaded. Errors are a `DaemonExit` with the CLI exit code and message instead of a process exit. The HTTP API opens only with `--api-addr`. The egress policy, the TLS key-exchange policy, and the detection thread pool size are process-wide, so a second daemon in the same process must use the same values. The Python bindings' `rsigma.Daemon` wraps this API. See [Embedding](https://rsigma.io/library/embedding/).
 
 ## License
 

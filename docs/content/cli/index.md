@@ -15,7 +15,7 @@ This reference documents every subcommand with its flag table, verified examples
 | Group | Subcommands | What it does |
 |-------|-------------|--------------|
 | [`engine`](engine/eval.md) | `eval`, `explain`, `classify`, `discover-schemas`, `status`, `incidents export`, `tap`, `tail`, `daemon` | Run and inspect Sigma rules against events: one-shot, explain, classify, or long-running |
-| [`rule`](rule/parse.md) | `parse`, `validate`, `lint`, `fmt`, `fields`, `draft`, `tune`, `reverse`, `doc`, `test`, `backtest`, `coverage`, `scorecard`, `visibility`, `hygiene`, `condition`, `stdin`, `migrate-sources` | Inspect, draft, lint, format, tune, reverse-convert, backtest, score, and ATT&CK-map Sigma rule files |
+| [`rule`](rule/parse.md) | `parse`, `lower`, `validate`, `lint`, `fmt`, `fields`, `draft`, `tune`, `reverse`, `doc`, `test`, `backtest`, `coverage`, `scorecard`, `visibility`, `hygiene`, `condition`, `stdin`, `migrate-sources` | Inspect, lower, draft, lint, format, tune, reverse-convert, backtest, score, and ATT&CK-map Sigma rule files |
 | [`backend`](backend/convert.md) | `convert`, `build`, `targets`, `formats` | Convert Sigma rules into backend-native queries (PostgreSQL, LynxDB, Fibratus, and delegated sigma-cli targets), and build every configured group into query files and manifests |
 | [`pipeline`](pipeline/diff.md) | `diff`, `resolve` | Diff pipeline rewrites and test dynamic sources |
 | [`ruleset`](ruleset/list.md) | `list`, `show`, `build`, `diff` | Curate named rule sets declared in `rsigma.yaml`, materialize them, and compare them with a lockfile {{ added "0.28.0" }} |
@@ -60,6 +60,7 @@ rsigma
 │   └── daemon                 long-running streaming detection (`daemon` feature)
 ├── rule
 │   ├── parse                  parse a single rule file, dump AST as JSON
+│   ├── lower                  print rules as a versioned IR JSON document
 │   ├── validate               parse + compile a rule file or a directory of rules
 │   ├── lint                   run the {{ rsigma.lint.rules }} lint checks
 │   ├── fmt                    format rules into the canonical layout

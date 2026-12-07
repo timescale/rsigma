@@ -100,7 +100,12 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
 
     // 1. Run built-in lint checks (with suppression)
     let results: Vec<FileLintResult> = if path.is_dir() {
-        match lint::lint_yaml_directory_with_options(&path, &config, crate::walk_options()) {
+        match lint::lint_yaml_directory_with_reader(
+            &path,
+            &config,
+            crate::walk_options(),
+            &rsigma_ir::document::RULE_FILE_READER,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("Error: {}", escape_controls(&e.to_string()));
@@ -108,7 +113,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
             }
         }
     } else {
-        match lint::lint_yaml_file_with_config(&path, &config) {
+        match lint::lint_file_with_reader(&path, &config, &rsigma_ir::document::RULE_FILE_READER) {
             Ok(r) => vec![r],
             Err(e) => {
                 eprintln!("Error: {}", escape_controls(&e.to_string()));
@@ -138,10 +143,31 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
             let Ok(text) = std::fs::read_to_string(&result.path) else {
                 continue;
             };
-            let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
-            result
-                .warnings
-                .extend(lint::finalize_external_warnings(&text, found, &config));
+            if rsigma_ir::document::looks_like_ir_document(Some(&result.path), &text) {
+                let Ok(sources) = rsigma_ir::document::RuleSources::from_text(&text) else {
+                    continue;
+                };
+                let found: Vec<_> = sources
+                    .entry_texts()
+                    .enumerate()
+                    .flat_map(|(index, entry)| {
+                        rsigma_eval::lint::unresolved_placeholders(entry, &pipelines)
+                            .into_iter()
+                            .map(move |warning| (index, warning))
+                    })
+                    .map(|(index, warning)| sources.remap_entry(index, warning))
+                    .collect();
+                result.warnings.extend(lint::apply_suppressions(
+                    found,
+                    &config,
+                    &lint::InlineSuppressions::default(),
+                ));
+            } else {
+                let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
+                result
+                    .warnings
+                    .extend(lint::finalize_external_warnings(&text, found, &config));
+            }
         }
     }
 
@@ -335,7 +361,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         if fixable == 0 {
             println!("{}", p.dim("No auto-fixable issues found."));
         } else {
-            let result = crate::fix::apply_fixes(&all_results, &path);
+            let result = crate::fix::apply_fixes(&all_results, &path, &config);
             println!(
                 "\n{}",
                 p.green_bold(&format!(
@@ -518,7 +544,8 @@ fn run_schema_validation(path: &std::path::Path, schema_arg: &str) -> Vec<FileLi
 
     if path.is_dir() {
         // Skipped entries are reported by the built-in lint pass.
-        if let Ok(walk) = rsigma_parser::walk::walk_files(path, &crate::walk_options()) {
+        let options = rsigma_ir::document::RULE_FILE_READER.walk_options(crate::walk_options());
+        if let Ok(walk) = rsigma_parser::walk::walk_files(path, &options) {
             for file in walk.files {
                 results.push(validate_file_against_schema(&file.path, &validator));
             }
@@ -553,6 +580,10 @@ fn validate_file_against_schema(
             };
         }
     };
+
+    if rsigma_ir::document::looks_like_ir_document(Some(path), &content) {
+        return validate_document_against_schema(path, &content, validator);
+    }
 
     for doc in yaml_serde::Deserializer::from_str(&content) {
         // The lint pass reports the syntax error; the document iterator
@@ -594,6 +625,63 @@ fn validate_file_against_schema(
         }
     }
 
+    FileLintResult {
+        path: path.to_path_buf(),
+        warnings,
+    }
+}
+
+/// Validate each entry of an IR document's raised YAML against `validator`.
+fn validate_document_against_schema(
+    path: &std::path::Path,
+    content: &str,
+    validator: &jsonschema::Validator,
+) -> FileLintResult {
+    let mut warnings = Vec::new();
+    let sources = match rsigma_ir::document::RuleSources::from_text(content) {
+        Ok(sources) => sources,
+        Err(error) => {
+            warnings.push(lint::LintWarning {
+                rule: lint::LintRule::IrDocumentError,
+                severity: lint::Severity::Error,
+                message: error.to_string(),
+                path: "/".to_string(),
+                span: None,
+                fix: None,
+            });
+            return FileLintResult {
+                path: path.to_path_buf(),
+                warnings,
+            };
+        }
+    };
+    let lines: Vec<&str> = sources.yaml.lines().collect();
+    for entry in &sources.entries {
+        let start = entry.lines.start as usize;
+        let end = entry.lines.end as usize;
+        let text = lines[start.min(lines.len())..end.min(lines.len())].join("\n");
+        for doc in yaml_serde::Deserializer::from_str(&text) {
+            let Ok(yaml_value) = yaml_serde::Value::deserialize(doc) else {
+                break;
+            };
+            let Ok(json_str) = serde_json::to_string(&yaml_value) else {
+                continue;
+            };
+            let Ok(json_value) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                continue;
+            };
+            for error in validator.iter_errors(&json_value) {
+                warnings.push(lint::LintWarning {
+                    rule: lint::LintRule::SchemaViolation,
+                    severity: lint::Severity::Error,
+                    message: format!("schema: {error}"),
+                    path: format!("{}{}", entry.pointer, error.instance_path()),
+                    span: None,
+                    fix: None,
+                });
+            }
+        }
+    }
     FileLintResult {
         path: path.to_path_buf(),
         warnings,

@@ -9,8 +9,8 @@
 //! set of field names on read so the shared correlation layer reads the right
 //! values regardless of the event's schema.
 //!
-//! Only [`Event::get_field`] is remapped. The keyword-search and serialization
-//! methods delegate to the inner event unchanged: detection already ran in the
+//! Only [`Event::get_field`] is remapped. The keyword-search, serialization,
+//! and [`Event::event_id`] methods delegate to the inner event unchanged: detection already ran in the
 //! routed engine, so correlation only needs field lookups.
 
 use std::borrow::Cow;
@@ -92,6 +92,10 @@ impl<E: Event + ?Sized> Event for MappedEvent<'_, E> {
     fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
         self.inner.visit_top_level_keys(visit)
     }
+
+    fn event_id(&self) -> Option<String> {
+        self.inner.event_id()
+    }
 }
 
 #[cfg(test)]
@@ -153,5 +157,37 @@ mod tests {
                 .and_then(|x| x.as_str().map(|s| s.to_string())),
             Some("carol".to_string())
         );
+    }
+
+    /// An event whose id comes only from its `event_id` override.
+    struct IdOnly;
+
+    impl Event for IdOnly {
+        fn get_field(&self, _path: &str) -> Option<EventValue<'_>> {
+            None
+        }
+        fn any_string_value(&self, _pred: &dyn Fn(&str) -> bool) -> bool {
+            false
+        }
+        fn all_string_values(&self) -> Vec<Cow<'_, str>> {
+            Vec::new()
+        }
+        fn to_json(&self) -> Value {
+            panic!("event_id must not serialize the event")
+        }
+        fn event_id(&self) -> Option<String> {
+            Some("h1".to_string())
+        }
+    }
+
+    fn id_of<E: Event>(event: E) -> Option<String> {
+        event.event_id()
+    }
+
+    #[test]
+    fn event_id_forwards_to_the_inner_event() {
+        let m = HashMap::new();
+        assert_eq!(id_of(MappedEvent::new(&IdOnly, &m)).as_deref(), Some("h1"));
+        assert_eq!(id_of(&IdOnly).as_deref(), Some("h1"));
     }
 }

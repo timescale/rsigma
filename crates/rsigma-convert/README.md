@@ -13,7 +13,7 @@ The crate provides a generic conversion framework that any backend can plug into
 - **`Backend` trait** with ~30 methods covering condition dispatch, detection item conversion, field/value escaping, regex, CIDR, comparison operators, field existence, field references, keywords, IN-list optimization, deferred expressions, and query finalization.
 - **`TextQueryConfig`** with ~90 configuration fields mirroring pySigma's `TextQueryBackend` class variables: precedence, boolean operators, wildcards, string/field quoting, match expressions (startswith/endswith/contains + case-sensitive variants), regex/CIDR templates, compare ops, IN-list optimization, unbound values, deferred parts, and query envelope.
 - **Condition tree walker** that recursively converts `ConditionExpr` nodes into query strings with selector/quantifier support.
-- **Orchestrator** via `convert_collection()`, which merges filters into the rules they target, applies pipelines, converts each rule, and collects results and errors. A backend without correlation support reports each correlation as an `UnsupportedCorrelation` error.
+- **Orchestrator** via `convert_collection()`, which merges filters into the rules they target, applies pipelines, converts each rule, and collects results and errors. A backend without correlation support reports each correlation as an `UnsupportedCorrelation` error. Each rule's and correlation's pipeline state is seeded from its `rsigma.pipeline_state` custom attribute (a mapping, written by IR document producers such as the pySigma backend) before the pipelines run, so a pipeline that sets the same key wins; a value that is not a mapping is `ConvertError::InvalidPipelineState`.
 - **Deferred expressions** through the `DeferredExpression` trait and `DeferredTextExpression` for backends that need post-query appendages (e.g. Splunk `| regex`, `| where`).
 - **Test backend** with `TextQueryTestBackend` and `MandatoryPipelineTestBackend` for backend-neutral foundation testing. Its output matches pySigma's `TextQueryTestBackend`: values are escaped and quoted the same way, the expression follows the value's wildcard shape, values of one field become `in` and `contains-all` lists, and CIDR matches render as `cidrmatch('Field', "cidr")`. A `fieldref` with `startswith`, `endswith`, or `contains` renders as `A=fieldref_startswith(B)` and so on, and a field-less `contains` value gets `*` on both ends.
 - **PostgreSQL/TimescaleDB backend** with native `ILIKE`, regex (`~`, `~*` with `|i`), CIDR (`inet`/`cidr`), full-text search (`tsvector`/`tsquery`), JSONB field access, correlation via CTEs and window functions, and TimescaleDB-specific output formats (continuous aggregates, `time_bucket` queries, view generation).
@@ -27,6 +27,8 @@ The crate provides a generic conversion framework that any backend can plug into
 | PostgreSQL | `postgres`, `postgresql`, `pg` | Native PostgreSQL SQL with TimescaleDB support |
 | LynxDB | `lynxdb` | SPL2-compatible search queries for LynxDB log analytics engine |
 | Fibratus | `fibratus` | Fibratus rule YAML for the Apache-2.0 kernel-event detection and EDR engine |
+
+`backends::native_backend(target, &options)` returns the backend for any of these target names with its `-O`-style options, or `None` for a target rsigma does not convert natively. `backends::NATIVE_TARGETS` lists the advertised names (`postgres`, `lynxdb`, `fibratus`). Embedders such as the CLI, the MCP server, and the Python bindings use the factory instead of naming backend types.
 
 The optional `sigma-cli` feature (std-only, no extra dependencies) adds the `sigma_cli` module: discovery of an external [sigma-cli](https://github.com/SigmaHQ/sigma-cli), the `sigma convert` argument mapping (`build_convert_args`), and subprocess output classification (`classify_output`). It is the shared helper behind `rsigma backend convert` delegation and the MCP server's opt-in `--allow-sigma-cli`; the conversion API itself (`convert_collection`, the `Backend` trait) always converts natively and never spawns a subprocess.
 
@@ -306,7 +308,7 @@ For text-based query backends (the vast majority), create a `TextQueryConfig` wi
 1. Define a `TextQueryConfig` constant with your backend's tokens and expressions.
 2. Create a struct that implements `Backend`, delegating most methods to the `text_convert_*` helpers.
 3. Override specific methods for backend-specific behavior (e.g. deferred regex for Splunk, SQL-specific CIDR handling for PostgreSQL).
-4. Register your backend in the CLI's `try_native_backend()` registry (a native backend takes precedence over sigma-cli delegation for that target).
+4. Register your backend in `backends::native_backend` and list its canonical name in `backends::NATIVE_TARGETS` (a native backend takes precedence over sigma-cli delegation for that target). The CLI, the MCP server, and the Python bindings resolve targets through that factory.
 
 See `backends/test.rs` for a complete reference implementation, `backends/postgres/` for a production backend with SQL-specific overrides, and `backends/lynxdb/` for a `TextQueryConfig`-based backend with custom precedence handling that switches to a second config for `where` expressions.
 

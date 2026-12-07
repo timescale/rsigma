@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use rsigma_eval::pipeline::{Pipeline, apply_pipelines_to_correlation, apply_pipelines_with_state};
+use rsigma_eval::pipeline::{
+    Pipeline, PipelineState, apply_pipelines_to_correlation_from, apply_pipelines_with_state_from,
+};
 use rsigma_parser::{CorrelationRule, SigmaCollection};
 
 use crate::backend::Backend;
@@ -49,10 +51,11 @@ pub fn convert_collection(
                 rule.name.as_deref(),
                 &collection.correlations,
             );
+        let seed = seeded_state(&rule.title, &rule.custom_attributes)?;
         let pipeline_state = if !pipelines.is_empty() {
-            apply_pipelines_with_state(pipelines, &mut rule)?
+            apply_pipelines_with_state_from(pipelines, &mut rule, seed)?
         } else {
-            Default::default()
+            seed
         };
 
         // Record rule → table/schema for multi-table correlation support.
@@ -154,10 +157,11 @@ pub fn convert_collection(
                 &collection.correlations,
             );
             let mut corr = corr.clone();
+            let seed = seeded_state(&corr.title, &corr.custom_attributes)?;
             let mut pipeline_state = if !pipelines.is_empty() {
-                apply_pipelines_to_correlation(pipelines, &mut corr)?
+                apply_pipelines_to_correlation_from(pipelines, &mut corr, seed)?
             } else {
-                Default::default()
+                seed
             };
 
             if !rule_table_map.is_empty() {
@@ -206,6 +210,55 @@ pub fn convert_collection(
     }
 
     Ok(output)
+}
+
+/// Seed a conversion pipeline state from a rule's or correlation's
+/// `rsigma.pipeline_state` custom attribute.
+///
+/// A producer that already applied its pipeline, such as the pySigma backend,
+/// records the state it set as a JSON object under that attribute. The keys
+/// become conversion state, so a native backend reads the same values it would
+/// have read from an rsigma pipeline. rsigma pipelines applied later overwrite
+/// these keys.
+fn seeded_state(title: &str, attrs: &HashMap<String, yaml_serde::Value>) -> Result<PipelineState> {
+    let mut state = PipelineState::default();
+    let Some(value) = attrs.get("rsigma.pipeline_state") else {
+        return Ok(state);
+    };
+    let yaml_serde::Value::Mapping(map) = value else {
+        return Err(ConvertError::InvalidPipelineState {
+            rule: title.to_string(),
+            found: yaml_kind(value).to_string(),
+        });
+    };
+    for (key, value) in map {
+        let Some(key) = key.as_str() else {
+            return Err(ConvertError::InvalidPipelineState {
+                rule: title.to_string(),
+                found: "a mapping with non-string keys".to_string(),
+            });
+        };
+        let json =
+            serde_json::to_value(value).map_err(|error| ConvertError::InvalidPipelineState {
+                rule: title.to_string(),
+                found: format!("a value that is not valid JSON: {error}"),
+            })?;
+        state.state.insert(key.to_string(), json);
+    }
+    Ok(state)
+}
+
+/// Describe a YAML value's kind for error messages.
+fn yaml_kind(value: &yaml_serde::Value) -> &'static str {
+    match value {
+        yaml_serde::Value::Null => "null",
+        yaml_serde::Value::Bool(_) => "a boolean",
+        yaml_serde::Value::Number(_) => "a number",
+        yaml_serde::Value::String(_) => "a string",
+        yaml_serde::Value::Sequence(_) => "a sequence",
+        yaml_serde::Value::Mapping(_) => "a mapping",
+        yaml_serde::Value::Tagged(_) => "a tagged value",
+    }
 }
 
 /// Whether a detection or correlation rule with this `id` and `name` gets
@@ -564,6 +617,129 @@ correlation:
         assert!(
             error.to_string().contains("rule reference 'count'"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn pipeline_state_attribute_sets_postgres_table() {
+        let yaml = r#"
+title: State rule
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+custom_attributes:
+    rsigma.pipeline_state:
+        table: logs
+"#;
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        let output =
+            convert_collection(&PostgresBackend::new(), &collection, &[], "default").unwrap();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let query = &output.queries[0].queries[0];
+        assert!(query.contains("FROM logs"), "{query}");
+    }
+
+    #[test]
+    fn rsigma_pipeline_overrides_seeded_state() {
+        let yaml = r#"
+title: State rule
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+custom_attributes:
+    rsigma.pipeline_state:
+        table: logs
+"#;
+        let pipeline = parse_pipeline(
+            "name: state\ntransformations:\n  - type: set_state\n    key: table\n    value: from_pipeline\n",
+        )
+        .unwrap();
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        let output =
+            convert_collection(&PostgresBackend::new(), &collection, &[pipeline], "default")
+                .unwrap();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let query = &output.queries[0].queries[0];
+        assert!(query.contains("FROM from_pipeline"), "{query}");
+        assert!(!query.contains("FROM logs"), "{query}");
+    }
+
+    #[test]
+    fn correlation_uses_seeded_state() {
+        let yaml = r#"
+title: Rule A
+id: seeded-a
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Rule B
+id: seeded-b
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+---
+title: Corr
+id: seeded-corr
+correlation:
+    type: temporal
+    rules: [seeded-a, seeded-b]
+    group-by: [User]
+    timespan: 1m
+    condition:
+        gte: 2
+custom_attributes:
+    rsigma.pipeline_state:
+        table: corr_logs
+"#;
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        let output =
+            convert_collection(&PostgresBackend::new(), &collection, &[], "default").unwrap();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let corr = output
+            .queries
+            .iter()
+            .find(|result| result.rule_title == "Corr")
+            .expect("correlation query");
+        assert!(
+            corr.queries[0].contains("FROM corr_logs"),
+            "{}",
+            corr.queries[0]
+        );
+    }
+
+    #[test]
+    fn non_mapping_pipeline_state_is_an_error() {
+        let yaml = r#"
+title: Bad state
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+custom_attributes:
+    rsigma.pipeline_state: not_a_map
+"#;
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        let error = convert_collection(&PostgresBackend::new(), &collection, &[], "default")
+            .expect_err("a string is not a mapping");
+        let message = error.to_string();
+        assert!(
+            message.contains("rule 'Bad state': rsigma.pipeline_state must be a mapping of state keys, found a string"),
+            "{message}"
         );
     }
 }

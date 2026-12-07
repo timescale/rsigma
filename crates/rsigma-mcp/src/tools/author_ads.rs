@@ -156,3 +156,19 @@ detection:
         assert!(format!("{err:?}").contains("required"));
     }
 }
+
+#[cfg(test)]
+mod ir_document_tests {
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn author_ads_accepts_ir_document() {
+        let value = handler()
+            .run_author_ads(crate::tools::src(&ir_document()))
+            .unwrap();
+        assert!(
+            value.get("rules").is_some() || value.get("ok").is_some(),
+            "{value}"
+        );
+    }
+}

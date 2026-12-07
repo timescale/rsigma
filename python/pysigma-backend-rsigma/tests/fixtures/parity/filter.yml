@@ -1,0 +1,17 @@
+title: Base
+name: base
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Exclude admins
+logsource:
+    product: windows
+filter:
+    rules: [base]
+    selection:
+        User: admin
+    condition: selection

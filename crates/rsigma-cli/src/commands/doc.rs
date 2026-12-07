@@ -543,6 +543,10 @@ fn run_scaffold(args: &DocArgs, ctx: &OutputCtx) -> i32 {
         eprintln!("error: --scaffold takes a single rule file, not a directory");
         return exit_code::CONFIG_ERROR;
     }
+    let source = std::fs::read_to_string(path).ok();
+    let is_document = source
+        .as_deref()
+        .is_some_and(|text| rsigma_ir::document::looks_like_ir_document(Some(path), text));
 
     let collection = crate::load_collection(path);
     if collection.rules.len() != 1 {
@@ -560,6 +564,74 @@ fn run_scaffold(args: &DocArgs, ctx: &OutputCtx) -> i32 {
             eprintln!("Rule already documents every rsigma.ads.* section.");
         }
         return exit_code::SUCCESS;
+    }
+
+    if is_document {
+        let pairs: Vec<(String, serde_json::Value)> = entries
+            .iter()
+            .map(|entry| {
+                let value = match &entry.placeholder {
+                    rsigma_parser::AdsContent::Text(text) => {
+                        serde_json::Value::String(text.clone())
+                    }
+                    rsigma_parser::AdsContent::List(items) => serde_json::Value::Array(
+                        items
+                            .iter()
+                            .map(|item| serde_json::Value::String(item.clone()))
+                            .collect(),
+                    ),
+                };
+                (entry.key.to_string(), value)
+            })
+            .collect();
+        let text = source.as_deref().unwrap_or_default();
+        if args.in_place {
+            match rsigma_ir::document::set_rule_custom_attributes(text, &pairs) {
+                Ok((updated, added)) => {
+                    if added == 0 {
+                        if ctx.show_progress() {
+                            eprintln!(
+                                "No sections merged into {}: every scaffolded key already exists \
+                                 (fill any blank values in place).",
+                                path.display()
+                            );
+                        }
+                        return exit_code::SUCCESS;
+                    }
+                    if let Err(error) = std::fs::write(path, updated) {
+                        eprintln!("error: {error}");
+                        return exit_code::CONFIG_ERROR;
+                    }
+                    if ctx.show_progress() {
+                        eprintln!("Merged {added} ADS section(s) into {}", path.display());
+                    }
+                    return exit_code::SUCCESS;
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return exit_code::CONFIG_ERROR;
+                }
+            }
+        }
+        let mut attributes = serde_json::Map::new();
+        for (key, value) in pairs {
+            attributes.insert(key, value);
+        }
+        let mut wrapper = serde_json::Map::new();
+        wrapper.insert(
+            "custom_attributes".to_string(),
+            serde_json::Value::Object(attributes),
+        );
+        match serde_json::to_string_pretty(&serde_json::Value::Object(wrapper)) {
+            Ok(text) => {
+                println!("{text}");
+                return exit_code::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                return exit_code::CONFIG_ERROR;
+            }
+        }
     }
 
     let block = scaffold_yaml(&entries, 4);

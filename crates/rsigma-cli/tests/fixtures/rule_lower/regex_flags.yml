@@ -1,0 +1,7 @@
+title: Regex flags
+logsource:
+    product: windows
+detection:
+    selection:
+        Value|re|i|m|s: '^a.*b$'
+    condition: selection

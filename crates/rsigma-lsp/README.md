@@ -207,12 +207,23 @@ Each child has a `range` (full section) and `selection_range` (key line only).
 
 | Event | Behavior |
 |-------|----------|
-| `textDocument/didOpen` | If `.yml`/`.yaml`: run diagnostics immediately, store document |
+| `textDocument/didOpen` | If `.yml`/`.yaml`, or a `.json` IR document: run diagnostics immediately, store document |
 | `textDocument/didChange` | Full sync (entire document replaced). If Sigma file: schedule debounced diagnostics (150 ms) |
 | `textDocument/didSave` | If Sigma file: run diagnostics immediately (no debounce) |
 | `textDocument/didClose` | Abort pending diagnostics, remove document, publish empty diagnostics to clear |
 
-Only `.yml` and `.yaml` files trigger diagnostics. Non-Sigma files are stored for document state but produce no diagnostics.
+Only `.yml` and `.yaml` files, and `.json` files whose content is an rsigma IR document (`"format": "rsigma-ir"`), trigger diagnostics. Other files are stored for document state but produce no diagnostics.
+
+## IR Documents
+
+The server also serves rsigma IR documents, the versioned JSON form of lowered rules that `rsigma rule lower` and the pySigma backend write:
+
+- **Diagnostics:** decode errors at their JSON line and column; unknown-key and load errors on the range of the entry they name (`/rules/<i>`, `/correlations/<i>`), else the first line; lint findings on their entry's range through `rsigma_ir::document::RULE_FILE_READER`; and compile errors on each raised rule's range.
+- **Formatting:** one whole-document edit with the canonical JSON from `format_document`, or none when the document is already canonical. A range request formats the whole document, because key order is global.
+- **Code actions:** one `Apply safe lint fixes to this document` action (`source.fixAll`) with the edit from `fix_document`, offered when any finding has a safe fix.
+- **Completion and hover:** none. Point the document's `$schema` key at `crates/rsigma-ir/schema/ir-document.schema.json` and the editor's JSON language server completes and validates it.
+
+Editors must attach the server to JSON buffers too, for example `pattern = { 'yaml', 'json' }` in Neovim. JSON that is not an IR document gets no diagnostics.
 
 ## Error Recovery
 
@@ -230,7 +241,7 @@ If a document URI is not found in the store, handlers return `None` or empty res
 
 ```lua
 vim.api.nvim_create_autocmd('FileType', {
-  pattern = 'yaml',
+  pattern = { 'yaml', 'json' },
   callback = function()
     vim.lsp.start({
       name = 'rsigma-lsp',

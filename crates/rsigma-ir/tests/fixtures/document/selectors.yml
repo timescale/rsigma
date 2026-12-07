@@ -1,0 +1,11 @@
+title: Selectors
+logsource:
+    product: windows
+detection:
+    selection_a:
+        EventID: 1
+    selection_b:
+        EventID: 2
+    selection_c:
+        EventID: 3
+    condition: 2 of selection_*

@@ -1,5 +1,5 @@
 use super::*;
-use crate::event::JsonEvent;
+use crate::event::{Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent};
 use crate::result::ProcessResultExt;
 use rsigma_parser::parse_sigma_yaml;
 use serde_json::json;
@@ -9573,4 +9573,514 @@ rsigma.absence_retract: 1d
         titles(0..MAX_CHAIN_DEPTH + 1),
         "the direct retraction and {MAX_CHAIN_DEPTH} parent hops"
     );
+}
+
+#[test]
+fn unclamped_future_events_keep_their_timestamps() {
+    let yaml = r#"
+title: Base Rule
+id: future-base
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+level: low
+---
+title: Future Correlation
+id: future-corr
+correlation:
+    type: event_count
+    rules:
+        - future-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        clamp_future_timestamps: false,
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    });
+    engine.add_collection(&collection).unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let mut fired_refs = None;
+    for i in 0..3 {
+        let ts = now + 3600 + i;
+        let v = json!({"CommandLine": "whoami", "User": "admin"});
+        let event = JsonEvent::borrow(&v);
+        let result = engine.process_event_at(&event, ts);
+        if result.correlation_count() == 1 {
+            fired_refs = Some(
+                result
+                    .correlations()
+                    .next()
+                    .unwrap()
+                    .as_correlation()
+                    .unwrap()
+                    .event_refs
+                    .clone()
+                    .expect("refs mode keeps event references"),
+            );
+        }
+    }
+
+    let refs = fired_refs.expect("correlation must fire on the future events");
+    let timestamps: Vec<i64> = refs.iter().map(|r| r.timestamp).collect();
+    assert_eq!(timestamps, vec![now + 3600, now + 3601, now + 3602]);
+    assert_eq!(engine.future_skipped(), 0);
+}
+
+#[test]
+fn unclamped_import_keeps_future_windows() {
+    let yaml = r#"
+title: Base Rule
+id: future-import-base
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+level: low
+---
+title: Future Import Correlation
+id: future-import-corr
+correlation:
+    type: event_count
+    rules:
+        - future-import-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let config = CorrelationConfig {
+        clamp_future_timestamps: false,
+        ..Default::default()
+    };
+    let mut source = CorrelationEngine::new(config.clone());
+    source.add_collection(&collection).unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    for i in 0..2 {
+        let v = json!({"CommandLine": "whoami", "User": "admin"});
+        let event = JsonEvent::borrow(&v);
+        source.process_event_at(&event, now + 3600 + i);
+    }
+    assert_eq!(source.state_count(), 1);
+
+    let snapshot = source.export_state();
+    let mut restored = CorrelationEngine::new(config);
+    restored.add_collection(&collection).unwrap();
+    let stats = restored
+        .import_state_detailed(snapshot)
+        .expect("snapshot imports");
+    assert_eq!(stats.discarded_future, 0);
+    assert_eq!(stats.restored, 1);
+    assert_eq!(restored.state_count(), 1);
+
+    let v = json!({"CommandLine": "whoami", "User": "admin"});
+    let event = JsonEvent::borrow(&v);
+    let result = restored.process_event_at(&event, now + 3602);
+    assert_eq!(result.correlation_count(), 1);
+    assert_eq!(restored.future_skipped(), 0);
+}
+
+fn batch_at_matches_loop(yaml: &str, events: &[serde_json::Value], timestamps: &[i64]) {
+    let config = || CorrelationConfig {
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    };
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut sequential = CorrelationEngine::new(config());
+    sequential.add_collection(&collection).unwrap();
+    let mut expected = Vec::new();
+    for (event_value, ts) in events.iter().zip(timestamps) {
+        let event = JsonEvent::borrow(event_value);
+        expected.push(sequential.process_event_at(&event, *ts));
+    }
+
+    let mut batched = CorrelationEngine::new(config());
+    batched.add_collection(&collection).unwrap();
+    let borrowed: Vec<JsonEvent<'_>> = events.iter().map(JsonEvent::borrow).collect();
+    let handles: Vec<&JsonEvent<'_>> = borrowed.iter().collect();
+    let actual = batched.process_batch_at(&handles, timestamps);
+
+    assert!(
+        expected.iter().any(|result| result.correlation_count() > 0),
+        "the fixture must fire a correlation"
+    );
+    assert_eq!(actual.len(), expected.len());
+    for (index, (a, e)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            serde_json::to_value(e).unwrap(),
+            "result {index} differs from the event-at loop"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "timestamps must be parallel to events")
+)]
+fn batch_at_length_mismatch_returns_empty_results() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Click
+id: batch-mismatch-click
+logsource:
+    category: test
+detection:
+    selection:
+        action: click
+    condition: selection
+"#,
+    )
+    .unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    let v = json!({"action": "click"});
+    let event = JsonEvent::borrow(&v);
+    let results = engine.process_batch_at(&[&event, &event], &[1000]);
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| result.is_empty()));
+}
+
+#[test]
+fn batch_at_matches_event_at_loop() {
+    let event_count = r#"
+title: Click
+id: batch-click
+logsource:
+    category: test
+detection:
+    selection:
+        action: click
+    condition: selection
+---
+title: Click Burst
+id: batch-click-burst
+correlation:
+    type: event_count
+    rules:
+        - batch-click
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let click_events = vec![
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+    ];
+    batch_at_matches_loop(event_count, &click_events, &[1000, 1001, 1002]);
+
+    let temporal = r#"
+title: Rule A
+id: batch-rule-a
+logsource:
+    category: test
+detection:
+    selection:
+        EventType: a
+    condition: selection
+---
+title: Rule B
+id: batch-rule-b
+logsource:
+    category: test
+detection:
+    selection:
+        EventType: b
+    condition: selection
+---
+title: A then B
+id: batch-temporal
+correlation:
+    type: temporal
+    rules:
+        - batch-rule-a
+        - batch-rule-b
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+level: high
+"#;
+    let temporal_events = vec![
+        json!({"EventType": "a", "User": "bob"}),
+        json!({"EventType": "b", "User": "bob"}),
+    ];
+    batch_at_matches_loop(temporal, &temporal_events, &[2000, 2010]);
+
+    let value_count = r#"
+title: Login
+id: batch-login
+logsource:
+    category: test
+detection:
+    selection:
+        action: login
+    condition: selection
+---
+title: Many Users
+id: batch-many-users
+correlation:
+    type: value_count
+    rules:
+        - batch-login
+    group-by:
+        - Host
+    timespan: 100s
+    condition:
+        field: User
+        gte: 2
+level: medium
+"#;
+    let login_events = vec![
+        json!({"action": "login", "Host": "srv01", "User": "a"}),
+        json!({"action": "login", "Host": "srv01", "User": "b"}),
+    ];
+    batch_at_matches_loop(value_count, &login_events, &[3000, 3001]);
+}
+
+#[test]
+fn batch_at_out_of_order_matches_loop() {
+    let yaml = r#"
+title: Click
+id: batch-oo-click
+logsource:
+    category: test
+detection:
+    selection:
+        action: click
+    condition: selection
+---
+title: Click Burst
+id: batch-oo-burst
+correlation:
+    type: event_count
+    rules:
+        - batch-oo-click
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 3
+level: high
+"#;
+    let events = vec![
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+        json!({"action": "click", "User": "alice"}),
+    ];
+    batch_at_matches_loop(yaml, &events, &[1002, 1000, 1001]);
+}
+
+/// An event that can only be read field by field and by id. Serializing it is
+/// a bug, so `to_json` panics.
+struct IdOnlyEvent {
+    action: &'static str,
+    product: &'static str,
+}
+
+impl Event for IdOnlyEvent {
+    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+        match path {
+            "Action" => Some(EventValue::Str(std::borrow::Cow::Borrowed(self.action))),
+            "User" => Some(EventValue::Str(std::borrow::Cow::Borrowed("alice"))),
+            "product" => Some(EventValue::Str(std::borrow::Cow::Borrowed(self.product))),
+            _ => None,
+        }
+    }
+
+    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
+        pred(self.action) || pred("alice") || pred(self.product)
+    }
+
+    fn all_string_values(&self) -> Vec<std::borrow::Cow<'_, str>> {
+        vec![
+            std::borrow::Cow::Borrowed(self.action),
+            std::borrow::Cow::Borrowed("alice"),
+            std::borrow::Cow::Borrowed(self.product),
+        ]
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        panic!("IdOnlyEvent must not be serialized")
+    }
+
+    fn visit_field_keys(
+        &self,
+        _budget: &FieldKeyBudget,
+        visit: &mut dyn FnMut(&str),
+    ) -> FieldKeyOverflow {
+        visit("Action");
+        visit("User");
+        visit("product");
+        FieldKeyOverflow::default()
+    }
+
+    fn has_any_field(&self) -> bool {
+        true
+    }
+
+    fn event_id(&self) -> Option<String> {
+        Some("h1".to_string())
+    }
+}
+
+#[test]
+fn refs_mode_never_serializes_the_event() {
+    let yaml = r#"
+title: Base Rule
+id: refs-base
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Burst
+id: refs-burst
+correlation:
+    type: event_count
+    rules:
+        - refs-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    });
+    engine.add_collection(&collection).unwrap();
+
+    let event = IdOnlyEvent {
+        action: "a",
+        product: "alpha",
+    };
+    let first = engine.process_event_at(&event, 100);
+    assert_eq!(first.correlation_count(), 0);
+    let second = engine.process_event_at(&event, 101);
+    assert_eq!(second.correlation_count(), 1);
+    let refs = second
+        .correlations()
+        .next()
+        .unwrap()
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .as_ref()
+        .expect("refs mode keeps event references");
+    assert_eq!(refs[0].id.as_deref(), Some("h1"));
+}
+
+#[test]
+fn process_batch_keeps_override_ids() {
+    let yaml = r#"
+title: Base Rule
+id: batch-ids-base
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Burst
+id: batch-ids-burst
+correlation:
+    type: event_count
+    rules:
+        - batch-ids-base
+    group-by:
+        - User
+    timespan: 60s
+    condition:
+        gte: 2
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        correlation_event_mode: CorrelationEventMode::Refs,
+        ..Default::default()
+    });
+    engine.add_collection(&collection).unwrap();
+
+    let event = IdOnlyEvent {
+        action: "a",
+        product: "alpha",
+    };
+    let results = engine.process_batch(&[&event, &event]);
+    let refs = results[1]
+        .correlations()
+        .next()
+        .expect("the second event fires the burst")
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .as_ref()
+        .expect("refs mode keeps event references");
+    assert_eq!(refs[0].id.as_deref(), Some("h1"));
+}
+
+#[test]
+fn absence_retraction_uses_event_id() {
+    let yaml = format!(
+        "{}{}rsigma.absence_retract: 1h\n",
+        source_clock_rules(),
+        gated_correlation("0s")
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::with_logsource_extractor(
+        CorrelationConfig {
+            correlation_event_mode: CorrelationEventMode::Refs,
+            ..Default::default()
+        },
+        crate::LogSourceExtractor::new(),
+    );
+    engine.add_collection(&collection).unwrap();
+
+    let a = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at(&JsonEvent::borrow(&a), 100);
+    let fired = tick(&mut engine, "alpha", 161);
+    assert!(fired.iter().any(|r| r.header.rule_title == "Missing"));
+
+    let late = IdOnlyEvent {
+        action: "b",
+        product: "beta",
+    };
+    let results = engine.process_event_at(&late, 130);
+    let retracted = retraction_results(&results);
+    assert_eq!(retracted.len(), 1);
+    let refs = retracted[0]
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .as_ref()
+        .expect("refs mode keeps the retraction reference");
+    assert_eq!(refs[0].id.as_deref(), Some("h1"));
 }

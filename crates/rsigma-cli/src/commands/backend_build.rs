@@ -22,9 +22,10 @@ use crate::fsutil::{ProjectTarget, artifacts, atomic_write};
 use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{ManifestDocument, manifest_documents};
 
+use rsigma_convert::backends::native_backend;
+
 use super::convert::{
     ConvertFailure, ConvertRequest, RuleStatus, convert_delegated, convert_native,
-    try_native_backend,
 };
 
 /// Arguments for `rsigma backend build`.
@@ -408,7 +409,7 @@ fn build_group(
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    if try_native_backend(target, &native_options).is_some() {
+    if native_backend(target, &native_options).is_some() {
         let pipelines = match crate::try_load_pipelines(&pipeline_paths) {
             Ok(pipelines) => pipelines,
             Err(message) => return GroupResult::ConfigFailed(message),
@@ -576,7 +577,7 @@ pub(crate) fn refused_delegations(
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            if try_native_backend(target, &options).is_some() {
+            if native_backend(target, &options).is_some() {
                 return None;
             }
             refused_delegation(&effective, allowed).map(|message| (name.clone(), message))

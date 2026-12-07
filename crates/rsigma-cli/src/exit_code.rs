@@ -24,6 +24,11 @@ pub const RULE_ERROR: i32 = 2;
 /// or the tool was misconfigured.
 pub const CONFIG_ERROR: i32 = 3;
 
+/// A command line that the library could not parse.
+/// Shares the configuration-error code; it is a caller mistake, not a rule
+/// or runtime failure.
+pub const USAGE_ERROR: i32 = CONFIG_ERROR;
+
 /// The run started but did not complete cleanly.
 /// For `engine daemon --input stdin`: a signal stopped it before end of
 /// input, reading stdin failed, output reached neither its sink nor the

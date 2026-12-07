@@ -256,6 +256,8 @@ rsigma accepts a few things pySigma rejects, and rejects a few things it cannot 
 - `\\%name%` in an `|expand` value is a backslash followed by a placeholder, following the Sigma escaping rules; pySigma treats the percent as escaped.
 - Value transformations see a value before its modifiers apply, unless the pipeline sets `apply_modifiers: first`. See [When modifiers apply](#when-modifiers-apply). {{ added "0.29.0" }}
 
+To run a pipeline in pySigma itself and evaluate the result in rsigma, use the [pySigma backend](pysigma-backend.md): it applies the pySigma pipeline, including its state, and hands rsigma the transformed rules as an IR document. {{ added "unreleased" }}
+
 ## When modifiers apply
 
 rsigma keeps a value's modifiers on its detection item and applies them when it compiles or converts the rule, so a value transformation sees the raw value. pySigma applies them when it parses the rule, so its transformations see the modified value: `*foo*` for `contains: foo`, and `Zm9v` for `base64: foo`. The same rule and pipeline can then match different events: {{ added "0.29.0" }}

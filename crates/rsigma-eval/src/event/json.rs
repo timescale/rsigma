@@ -136,6 +136,22 @@ impl<'a> Event for JsonEvent<'a> {
     fn has_any_field(&self) -> bool {
         super::json_has_any_field(&self.inner)
     }
+
+    fn event_id(&self) -> Option<String> {
+        let Value::Object(map) = self.inner.as_ref() else {
+            return None;
+        };
+        for &field in super::EVENT_ID_FIELDS {
+            if let Some(val) = map.get(field) {
+                return match val {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
 }
 
 /// Look up a field in a JSON value the way the matcher does.
@@ -686,5 +702,27 @@ mod tests {
         let v = json!({"a": {"b": "x"}});
         let event = JsonEvent::borrow(&v);
         assert_eq!(event.get_field("a.b."), None);
+    }
+
+    #[test]
+    fn json_event_id_matches_default() {
+        for (value, expected) in [
+            (json!({"id": "abc"}), Some("abc")),
+            (json!({"_id": 123}), Some("123")),
+            (json!({"event_id": "x-1"}), Some("x-1")),
+            (json!({"EventRecordID": 999}), Some("999")),
+            (json!({"event.id": "literal"}), Some("literal")),
+            (json!({"event": {"id": "nested"}}), None),
+            (json!({"id": true}), None),
+            (json!({"no_id": 1}), None),
+        ] {
+            let event = JsonEvent::borrow(&value);
+            assert_eq!(event.event_id(), expected.map(str::to_string), "{value}");
+            assert_eq!(
+                event.event_id(),
+                crate::event::extract_event_id(&event.to_json()),
+                "{value} must match the serializing default"
+            );
+        }
     }
 }

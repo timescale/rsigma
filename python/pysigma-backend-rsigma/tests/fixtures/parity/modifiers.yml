@@ -1,0 +1,9 @@
+title: Modifiers
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine|base64offset|contains: whoami
+        Image|wide|endswith: cmd.exe
+        CommandLine|windash|contains: -x
+    condition: selection

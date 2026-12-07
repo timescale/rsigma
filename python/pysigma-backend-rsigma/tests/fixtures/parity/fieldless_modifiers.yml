@@ -1,0 +1,17 @@
+title: Field-less modifiers
+logsource:
+    product: windows
+detection:
+    cased:
+        '|cased': Foo
+    prefix:
+        '|startswith': bar
+    pattern:
+        '|re': 'x.*y'
+    every:
+        '|contains|all':
+            - p
+            - q
+    placeholder:
+        '|expand': '%user%'
+    condition: 1 of them

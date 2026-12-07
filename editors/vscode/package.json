@@ -26,6 +26,7 @@
   ],
   "activationEvents": [
     "onLanguage:yaml",
+    "onLanguage:json",
     "workspaceContains:**/*.yml",
     "workspaceContains:**/*.yaml"
   ],

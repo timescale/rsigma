@@ -1,0 +1,1 @@
+{"correlations":[],"format":"rsigma-ir","ir_schema_version":4,"producer":"rsigma 0.29.0","rules":[{"cetections":{"selection":{"AllOf:[{"exists":null,"field":null("product":"windows","service":null},"metadat0":{"author":null,"custom_attributes":{},"date":nul,"scope":[],"status":null,"tags":["attack.t1110","attack.t1110"],"taxo:null}]}

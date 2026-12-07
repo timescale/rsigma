@@ -6,7 +6,7 @@ use crate::common;
 
 #[cfg(unix)]
 use common::terminate_child;
-use common::{DaemonProcess, SIMPLE_RULE, http_post, poll_until, rsigma, temp_file};
+use common::{DaemonProcess, SIMPLE_RULE, http_get, http_post, poll_until, rsigma, temp_file};
 use rusqlite::params;
 use tempfile::TempDir;
 
@@ -1247,4 +1247,55 @@ fn editing_the_alert_pipeline_or_risk_file_reloads() {
     std::fs::write(&risk, format!("{risk_yaml}strip_evnt: true\n")).unwrap();
     let line = wait_for_new_log(&daemon, "Failed to reload risk layer", failed);
     assert!(line.contains("unknown field `strip_evnt`"), "{line}");
+}
+
+fn document_text(titles: &[&str]) -> String {
+    let rules = titles
+        .iter()
+        .map(|title| {
+            let yaml = format!(
+                "title: {title}\nlogsource:\n    product: windows\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n"
+            );
+            let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+            rsigma_ir::lower_rule(&collection.rules[0], &rsigma_ir::LowerOptions::default()).unwrap()
+        })
+        .collect();
+    rsigma_ir::encode_document_json(&rsigma_ir::IrDocument::new(rules, Vec::new(), None), false)
+        .unwrap()
+}
+
+fn detection_rules(daemon: &DaemonProcess) -> u64 {
+    let (status, body) = http_get(&daemon.url("/api/v1/rules"));
+    assert_eq!(status, 200);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    value["detection_rules"].as_u64().unwrap()
+}
+
+#[test]
+fn an_ir_document_rules_file_reloads_on_edit() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("rules.json");
+    std::fs::write(&path, document_text(&["One"])).unwrap();
+    let daemon = DaemonProcess::spawn_http(path.to_str().unwrap());
+    assert_eq!(detection_rules(&daemon), 1);
+
+    let before = count_stderr(&daemon, "Rules and pipelines reloaded");
+    std::fs::write(&path, document_text(&["One", "Two"])).unwrap();
+    wait_for_new_log(&daemon, "Rules and pipelines reloaded", before);
+    assert_eq!(detection_rules(&daemon), 2);
+}
+
+#[test]
+fn an_ir_document_in_a_rules_directory_reloads_on_add() {
+    let dir = TempDir::new().unwrap();
+    let rules = dir.path().join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("a.json"), document_text(&["One"])).unwrap();
+    let daemon = DaemonProcess::spawn_http(rules.to_str().unwrap());
+    assert_eq!(detection_rules(&daemon), 1);
+
+    let before = count_stderr(&daemon, "Rules and pipelines reloaded");
+    std::fs::write(rules.join("b.json"), document_text(&["Two"])).unwrap();
+    wait_for_new_log(&daemon, "Rules and pipelines reloaded", before);
+    assert_eq!(detection_rules(&daemon), 2);
 }

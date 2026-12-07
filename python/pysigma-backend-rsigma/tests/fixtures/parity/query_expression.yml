@@ -1,0 +1,7 @@
+title: Query expression
+logsource:
+    product: windows
+detection:
+    selection:
+        User|expand: '%admins%'
+    condition: selection

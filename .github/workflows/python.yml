@@ -1,0 +1,126 @@
+name: Python bindings
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+concurrency:
+  group: python-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  UV_VERSION: "0.13.13"
+  UV_PROJECT: crates/rsigma-py
+  # Every uv run uses the environment that uv sync and maturin develop built.
+  UV_NO_SYNC: "1"
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The PR merge commit and its first parent, the base branch tip.
+          fetch-depth: 2
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: scripts/ci-changes.sh "$EVENT_NAME" HEAD^1 HEAD >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - uses: $/.github/actions/setup-rust
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy -p rsigma-py --all-targets --locked -- -D warnings
+      - run: cargo clippy -p rsigma-py --all-targets --no-default-features --locked -- -D warnings
+      - run: uv sync --locked --no-install-project
+      # No --release: it would override the release-python profile set in pyproject.toml.
+      - run: uv run maturin develop --uv --locked -m crates/rsigma-py/Cargo.toml
+      - run: uv run ruff check crates/rsigma-py/python
+      - run: uv run ruff format --check crates/rsigma-py/python
+      - run: uv run mypy --strict crates/rsigma-py/python/rsigma
+      - run: uv run python -m mypy.stubtest rsigma
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+      - uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p rsigma --locked
+      - run: echo "RSIGMA_BIN=$PWD/target/debug/rsigma" >> "$GITHUB_ENV"
+      - run: uv sync --locked --no-install-project
+      - run: uv run maturin develop --uv --locked -m crates/rsigma-py/Cargo.toml
+      - run: uv run pytest crates/rsigma-py/tests
+
+  test-no-daemon:
+    name: Test without the daemon feature
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: uv sync --locked --no-install-project
+      - run: uv run maturin develop --uv --locked --no-default-features -m crates/rsigma-py/Cargo.toml
+      # No RSIGMA_BIN here, so the tests that compare against the CLI are deselected.
+      - run: uv run pytest crates/rsigma-py/tests -m "not cli"

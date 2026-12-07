@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use rsigma_parser::SigmaCollection;
 use rsigma_parser::ruleset::{ResolvedRuleset, RulesetSpec, resolve_ruleset};
+use rsigma_parser::{CollectionDiagnostic, SigmaCollection};
 
 use crate::config;
 use crate::exit_code;
@@ -76,9 +76,18 @@ pub(crate) fn resolve_named(name: &str, config: Option<&Path>, ctx: &OutputCtx) 
 
 /// Resolve a spec and exit 3 on failure, printing diagnostics and warnings.
 pub(crate) fn resolve_or_exit(name: &str, spec: &RulesetSpec, ctx: &OutputCtx) -> ResolvedRuleset {
+    resolve_reporting(name, spec, ctx, crate::report_load_diagnostics)
+}
+
+fn resolve_reporting(
+    name: &str,
+    spec: &RulesetSpec,
+    ctx: &OutputCtx,
+    report: fn(&SigmaCollection),
+) -> ResolvedRuleset {
     match resolve_ruleset(name, spec, &crate::resolve_options()) {
         Ok(resolved) => {
-            crate::report_load_diagnostics(&resolved.collection);
+            report(&resolved.collection);
             if !ctx.quiet {
                 for warning in &resolved.warnings {
                     eprintln!("warning: {warning}");
@@ -132,6 +141,49 @@ impl RuleInput<'_> {
         }
     }
 
+    /// Like [`collection`](Self::collection), but leaves the per-rule parse
+    /// errors in the collection for the caller to report: they are not
+    /// printed, and paths whose rules all fail to parse are not an error here.
+    pub(crate) fn collection_keeping_errors(&self, ctx: &OutputCtx) -> SigmaCollection {
+        if let Some(name) = self.ruleset {
+            let (name, spec) = load_named(name, self.config);
+            return resolve_reporting(&name, &spec, ctx, report_load_warnings).collection;
+        }
+        let mut collection = SigmaCollection::new();
+        for path in self.rules {
+            let loaded = if path.is_dir() {
+                rsigma_ir::document::parse_rules_directory(path, &crate::walk_options())
+                    .unwrap_or_else(|e| {
+                        eprintln!("Error parsing directory {}: {e}", path.display());
+                        process::exit(exit_code::RULE_ERROR);
+                    })
+            } else if path.is_file() {
+                rsigma_ir::document::parse_rules_file(path)
+                    .map_err(|e| e.into_parser_error())
+                    .unwrap_or_else(|e| {
+                        eprintln!("Error parsing {}: {e}", path.display());
+                        process::exit(exit_code::RULE_ERROR);
+                    })
+            } else {
+                eprintln!("Path not found: {}", path.display());
+                process::exit(exit_code::RULE_ERROR);
+            };
+            collection.rules.extend(loaded.rules);
+            collection.correlations.extend(loaded.correlations);
+            collection.filters.extend(loaded.filters);
+            collection.diagnostics.extend(loaded.diagnostics);
+        }
+        report_load_warnings(&collection);
+        if collection.error_count() == 0
+            && collection.rules.is_empty()
+            && collection.correlations.is_empty()
+        {
+            eprintln!("No rules found in specified path(s)");
+            process::exit(exit_code::RULE_ERROR);
+        }
+        collection
+    }
+
     /// Resolve the selected ruleset, when one is selected.
     pub(crate) fn resolved(&self, ctx: &OutputCtx) -> Option<ResolvedRuleset> {
         self.ruleset
@@ -163,5 +215,24 @@ impl RuleInput<'_> {
                 .collect::<Vec<_>>()
                 .join(", "),
         }
+    }
+}
+
+/// Print what [`crate::report_load_diagnostics`] prints, minus the per-rule
+/// parse errors.
+fn report_load_warnings(collection: &SigmaCollection) {
+    let mut warnings = SigmaCollection::new();
+    warnings.diagnostics = collection.warnings().cloned().collect();
+    crate::report_load_diagnostics(&warnings);
+}
+
+/// A parse diagnostic prefixed with its file, unless the message already
+/// names it.
+pub(crate) fn diagnostic_label(diagnostic: &CollectionDiagnostic) -> String {
+    match &diagnostic.path {
+        Some(path) if !diagnostic.message.starts_with(&*path.to_string_lossy()) => {
+            format!("{}: {diagnostic}", path.display())
+        }
+        _ => diagnostic.to_string(),
     }
 }

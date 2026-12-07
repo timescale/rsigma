@@ -1032,6 +1032,7 @@ impl RuntimeEngine {
         for binding in bindings {
             let options = ResolveOptions {
                 follow_external_links: self.follow_external_links,
+                reader: rsigma_ir::document::RULE_FILE_READER,
                 ..ResolveOptions::default()
             };
             let resolved = resolve_ruleset(&binding.name, &binding.spec, &options)
@@ -1631,10 +1632,10 @@ fn load_collection(path: &Path, follow_external_links: bool) -> Result<SigmaColl
     let collection = if path.is_dir() {
         let options =
             rsigma_parser::walk::WalkOptions::new().follow_external_links(follow_external_links);
-        rsigma_parser::parse_sigma_directory_with(path, &options)
+        rsigma_ir::document::parse_rules_directory(path, &options)
             .map_err(|e| format!("Error loading rules from {}: {e}", path.display()))?
     } else {
-        rsigma_parser::parse_sigma_file(path)
+        rsigma_ir::document::parse_rules_file(path)
             .map_err(|e| format!("Error loading rule {}: {e}", path.display()))?
     };
 

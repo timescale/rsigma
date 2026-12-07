@@ -1,4 +1,4 @@
-//! The `format_rules` tool: rewrite Sigma YAML into the canonical layout.
+//! The `format_rules` tool: rewrite Sigma YAML or an rsigma IR document (JSON) into the canonical layout.
 
 use rmcp::{
     ErrorData as McpError, handler::server::wrapper::Parameters, model::CallToolResult, tool,
@@ -15,10 +15,10 @@ use super::shared::{invalid, json_result};
 /// Input for `format_rules`.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct FormatInput {
-    /// Inline Sigma YAML. Mutually exclusive with `path`.
+    /// Inline Sigma YAML or an rsigma IR document (JSON). Mutually exclusive with `path`.
     #[serde(default)]
     pub yaml: Option<String>,
-    /// Path to a single Sigma YAML file. Mutually exclusive with `yaml`.
+    /// Path to a single Sigma YAML or an rsigma IR document (JSON) file. Mutually exclusive with `yaml`.
     #[serde(default)]
     pub path: Option<String>,
     /// Persist the formatted YAML back to disk. Only valid with a `path` input,
@@ -31,7 +31,7 @@ pub struct FormatInput {
 impl RsigmaMcp {
     /// Format Sigma rules into the canonical layout.
     #[tool(
-        description = "Rewrite Sigma YAML into the canonical layout: four-space indentation, block collections, canonical key order, and normalized scalar quoting. Comments keep their text and their attachment, and anchors, aliases, tags, and directives are preserved. A semantic guard reparses the result and refuses the rewrite unless YAML values, parsed rules, correlations, filters, parser diagnostics, comment attachment, anchors, aliases, tags, directives, and action values all match. Returns the formatted YAML and whether it changed. Non-Sigma documents are reported as skipped. With `write: true` (only valid with a file `path`, and only when the server runs with --rules-dir) the change is persisted to disk."
+        description = "Rewrite Sigma YAML or an rsigma IR document (JSON) into the canonical layout: four-space indentation, block collections, canonical key order, and normalized scalar quoting. Comments keep their text and their attachment, and anchors, aliases, tags, and directives are preserved. A semantic guard reparses the result and refuses the rewrite unless YAML values, parsed rules, correlations, filters, parser diagnostics, comment attachment, anchors, aliases, tags, directives, and action values all match. Returns the formatted YAML and whether it changed. Non-Sigma documents are reported as skipped. With `write: true` (only valid with a file `path`, and only when the server runs with --rules-dir) the change is persisted to disk."
     )]
     async fn format_rules(
         &self,
@@ -53,28 +53,44 @@ impl RsigmaMcp {
         }
         let (source, label) = self.load_source(input.yaml.as_deref(), input.path.as_deref())?;
 
-        let outcome = match format_yaml(&source) {
-            Ok(outcome) => outcome,
-            Err(FormatError::NotSigma { .. }) => {
-                return Ok(json!({
-                    "ok": true,
-                    "source": label,
-                    "skipped": true,
-                    "changed": false,
-                    "written": false,
-                    "formatted_yaml": source,
-                }));
+        let is_document = rsigma_ir::document::looks_like_ir_document(
+            input.path.as_deref().map(std::path::Path::new),
+            &source,
+        );
+        let (changed, formatted) = if is_document {
+            match rsigma_ir::document::format_document(&source) {
+                Ok(outcome) => (outcome.changed, outcome.text),
+                Err(error) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "source": label,
+                        "error": error.to_string(),
+                    }));
+                }
             }
-            Err(error) => {
-                return Ok(json!({
-                    "ok": false,
-                    "source": label,
-                    "error": error.to_string(),
-                }));
+        } else {
+            match format_yaml(&source) {
+                Ok(outcome) => (outcome.changed, outcome.formatted),
+                Err(FormatError::NotSigma { .. }) => {
+                    return Ok(json!({
+                        "ok": true,
+                        "source": label,
+                        "skipped": true,
+                        "changed": false,
+                        "written": false,
+                        "formatted_yaml": source,
+                    }));
+                }
+                Err(error) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "source": label,
+                        "error": error.to_string(),
+                    }));
+                }
             }
         };
 
-        let changed = outcome.changed;
         let mut written = false;
         if input.write && changed {
             // `write` requires a path, validated above; resolve and persist.
@@ -82,7 +98,7 @@ impl RsigmaMcp {
                 input.path.as_deref().expect("path required for write"),
                 self.root(),
             )?;
-            std::fs::write(&path, &outcome.formatted)
+            std::fs::write(&path, &formatted)
                 .map_err(|e| invalid(format!("cannot write '{}': {e}", path.display())))?;
             written = true;
         }
@@ -93,7 +109,7 @@ impl RsigmaMcp {
             "skipped": false,
             "changed": changed,
             "written": written,
-            "formatted_yaml": outcome.formatted,
+            "formatted_yaml": formatted,
         }))
     }
 }
@@ -216,5 +232,51 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:?}").contains("--rules-dir"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), UNFORMATTED);
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn format_rules_accepts_ir_document() {
+        let value = handler()
+            .run_format_rules(FormatInput {
+                yaml: Some(ir_document()),
+                path: None,
+                write: false,
+            })
+            .unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["skipped"], false);
+        let formatted = value["formatted_yaml"].as_str().unwrap();
+        assert!(formatted.starts_with("{\n"), "{formatted}");
+    }
+
+    #[test]
+    fn format_rules_accepts_ir_document_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        std::fs::write(&path, ir_document()).unwrap();
+        let value = RsigmaMcp::new(
+            Some(dir.path().to_path_buf()),
+            rsigma_parser::LintConfig::default(),
+            false,
+        )
+        .run_format_rules(FormatInput {
+            yaml: None,
+            path: Some("rules.json".to_string()),
+            write: true,
+        })
+        .unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["skipped"], false);
+        assert_eq!(value["changed"], true);
+        assert_eq!(value["written"], true);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.starts_with("{\n  "), "{on_disk}");
+        rsigma_ir::document::decode_document_stream(&on_disk).unwrap();
     }
 }

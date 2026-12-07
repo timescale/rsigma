@@ -72,9 +72,10 @@ impl SigmaLanguageServer {
     async fn publish_diagnostics_now(&self, uri: &Uri, text: &str, version: i32) {
         let text = text.to_string();
         let (config, root) = self.load_lint_config(uri);
+        let path = uri.to_file_path().map(|path| path.into_owned());
         let diags = match tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                diagnostics::diagnose_with_config(&text, &config, root.as_deref())
+                diagnostics::diagnose_with_config(&text, &config, root.as_deref(), path.as_deref())
             }))
         })
         .await
@@ -100,6 +101,7 @@ impl SigmaLanguageServer {
         let pending = self.pending_diagnostics.clone();
         let uri_for_task = uri.clone();
         let (config, root) = self.load_lint_config(&uri);
+        let path = uri.to_file_path().map(|path| path.into_owned());
 
         // Abort any existing pending task, then spawn the new one while holding
         // the lock so no concurrent call can slip in between.
@@ -113,7 +115,12 @@ impl SigmaLanguageServer {
 
             let diags = match tokio::task::spawn_blocking(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    diagnostics::diagnose_with_config(&text, &config, root.as_deref())
+                    diagnostics::diagnose_with_config(
+                        &text,
+                        &config,
+                        root.as_deref(),
+                        path.as_deref(),
+                    )
                 }))
             })
             .await
@@ -136,11 +143,28 @@ impl SigmaLanguageServer {
         guard.insert(uri, task.abort_handle());
     }
 
-    /// Check if a URI looks like a Sigma YAML file.
-    fn is_sigma_file(uri: &Uri) -> bool {
+    /// Whether a URI and its text are a Sigma YAML rule or an IR document.
+    fn is_rule_document(uri: &Uri, text: &str) -> bool {
         let path = uri.path().as_str();
-        path.ends_with(".yml") || path.ends_with(".yaml")
+        if path.ends_with(".yml") || path.ends_with(".yaml") {
+            return true;
+        }
+        is_ir_document(uri, text)
     }
+}
+
+/// Whether the open document is an IR document.
+///
+/// This runs on every change of every open JSON file, so text that cannot
+/// name the IR format or schema version, not even through a `\u` escape, is
+/// rejected without decoding it.
+fn is_ir_document(uri: &Uri, text: &str) -> bool {
+    (text.contains(rsigma_ir::document::IR_DOCUMENT_FORMAT)
+        || text.contains("ir_schema_version")
+        || text.contains("\\u"))
+        && uri
+            .to_file_path()
+            .is_some_and(|path| rsigma_ir::document::looks_like_ir_document(Some(&path), text))
 }
 
 /// The one of `roots` (canonical paths) that `path` resolves inside.
@@ -211,7 +235,7 @@ impl LanguageServer for SigmaLanguageServer {
         let text = params.text_document.text;
         let version = params.text_document.version;
 
-        if Self::is_sigma_file(&uri) {
+        if Self::is_rule_document(&uri, &text) {
             self.publish_diagnostics_now(&uri, &text, version).await;
         }
 
@@ -227,7 +251,7 @@ impl LanguageServer for SigmaLanguageServer {
         if let Some(change) = params.content_changes.into_iter().last() {
             let text = change.text;
 
-            if Self::is_sigma_file(&uri) {
+            if Self::is_rule_document(&uri, &text) {
                 self.schedule_diagnostics(uri.clone(), text.clone(), version)
                     .await;
             }
@@ -241,9 +265,11 @@ impl LanguageServer for SigmaLanguageServer {
         let uri = params.text_document.uri;
 
         // Re-lint on save (belt and suspenders — didChange already does it).
-        if Self::is_sigma_file(&uri) {
+        {
             let docs: tokio::sync::RwLockReadGuard<'_, _> = self.documents.read().await;
-            if let Some(doc) = docs.get(&uri) {
+            if let Some(doc) = docs.get(&uri)
+                && Self::is_rule_document(&uri, &doc.text)
+            {
                 self.publish_diagnostics_now(&uri, &doc.text, doc.version)
                     .await;
             }
@@ -278,6 +304,9 @@ impl LanguageServer for SigmaLanguageServer {
         let Some(doc) = docs.get(uri) else {
             return Ok(None);
         };
+        if !Self::is_rule_document(uri, &doc.text) {
+            return Ok(None);
+        }
 
         let text = doc.text.clone();
         let (config, _) = self.load_lint_config(uri);
@@ -318,20 +347,21 @@ impl LanguageServer for SigmaLanguageServer {
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let uri = &params.text_document.uri;
-        if !Self::is_sigma_file(uri) {
-            return Ok(None);
-        }
 
         let docs: tokio::sync::RwLockReadGuard<'_, _> = self.documents.read().await;
         let Some(doc) = docs.get(uri) else {
             return Ok(None);
         };
+        if !Self::is_rule_document(uri, &doc.text) {
+            return Ok(None);
+        }
         let text = doc.text.clone();
         drop(docs);
+        let path = uri.to_file_path().map(|path| path.into_owned());
 
         let outcome = match tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                formatting::document_edits(&text)
+                formatting::document_edits(path.as_deref(), &text)
             }))
         })
         .await
@@ -370,21 +400,22 @@ impl LanguageServer for SigmaLanguageServer {
         params: DocumentRangeFormattingParams,
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = &params.text_document.uri;
-        if !Self::is_sigma_file(uri) {
-            return Ok(None);
-        }
 
         let docs: tokio::sync::RwLockReadGuard<'_, _> = self.documents.read().await;
         let Some(doc) = docs.get(uri) else {
             return Ok(None);
         };
+        if !Self::is_rule_document(uri, &doc.text) {
+            return Ok(None);
+        }
         let text = doc.text.clone();
         drop(docs);
         let range = params.range;
+        let path = uri.to_file_path().map(|path| path.into_owned());
 
         let outcome = match tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                formatting::range_edits(&text, range)
+                formatting::range_edits(path.as_deref(), &text, range)
             }))
         })
         .await
@@ -430,6 +461,9 @@ impl LanguageServer for SigmaLanguageServer {
         };
 
         let text = doc.text.clone();
+        if is_ir_document(uri, &text) {
+            return Ok(None);
+        }
         let items = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             completion::complete(&text, position)
         })) {
@@ -458,6 +492,9 @@ impl LanguageServer for SigmaLanguageServer {
         };
 
         let text = doc.text.clone();
+        if is_ir_document(uri, &text) {
+            return Ok(None);
+        }
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hover_at(&text, position)
         })) {
@@ -843,5 +880,56 @@ mod tests {
         assert_eq!(containing_root(&outside, &roots), None);
         assert_eq!(containing_root(&inside, &[]), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use super::*;
+
+    fn uri(path: &str) -> Uri {
+        path.parse().unwrap()
+    }
+
+    #[test]
+    fn is_rule_document_cases() {
+        let document = r#"{"format":"rsigma-ir","ir_schema_version":4,"rules":[]}"#;
+        assert!(SigmaLanguageServer::is_rule_document(
+            &uri("file:///tmp/rules.yml"),
+            "title: T\n"
+        ));
+        assert!(SigmaLanguageServer::is_rule_document(
+            &uri("file:///tmp/rules.json"),
+            document
+        ));
+        assert!(!SigmaLanguageServer::is_rule_document(
+            &uri("file:///tmp/package.json"),
+            r#"{"name":"not a rule"}"#
+        ));
+        assert!(SigmaLanguageServer::is_rule_document(
+            &uri("file:///tmp/rules.yaml"),
+            document
+        ));
+    }
+
+    #[test]
+    fn is_ir_document_matches_the_content_sniff() {
+        let json = uri("file:///tmp/rules.json");
+        for (text, expected) in [
+            (r#"{"format":"rsigma-ir","rules":[]}"#, true),
+            (r#"{"ir_schema_version":4,"rules":[]}"#, true),
+            (r#"{"format":"rsigma\u002dir","rules":[]}"#, true),
+            (r#"{"ir_schema\u005fversion":4,"rules":[]}"#, true),
+            (r#"{"format":"other","rules":[]}"#, false),
+            (r#"{"name":"caf\u00e9"}"#, false),
+        ] {
+            let path = json.to_file_path().unwrap();
+            assert_eq!(
+                rsigma_ir::document::looks_like_ir_document(Some(&path), text),
+                expected,
+                "{text}"
+            );
+            assert_eq!(is_ir_document(&json, text), expected, "{text}");
+        }
     }
 }

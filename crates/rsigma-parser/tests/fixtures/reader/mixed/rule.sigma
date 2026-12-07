@@ -1,0 +1,7 @@
+title: Reader Sigma Rule
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine: sigma
+    condition: selection

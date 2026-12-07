@@ -1,0 +1,315 @@
+name: Python wheels
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/python-wheels.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/*/Cargo.toml"
+      - "crates/rsigma-cli/pyproject.toml"
+      - "crates/rsigma-py/**"
+  workflow_call:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: python-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  MATURIN_VERSION: v1.16.0
+  UV_VERSION: "0.13.13"
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The PR merge commit and its first parent, the base branch tip.
+          fetch-depth: 2
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: scripts/ci-changes.sh "$EVENT_NAME" HEAD^1 HEAD >> "$GITHUB_OUTPUT"
+
+  wheels:
+    name: Wheel (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: manylinux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: manylinux-aarch64
+            runner: ubuntu-latest
+            target: aarch64
+            manylinux: "2_28"
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: musllinux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+            manylinux: musllinux_1_2
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: musllinux-aarch64
+            runner: ubuntu-latest
+            target: aarch64
+            manylinux: musllinux_1_2
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: windows-x64
+            runner: windows-latest
+            target: x64
+            manifest: crates/rsigma-py/Cargo.toml
+          - platform: cli-manylinux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+            manifest: crates/rsigma-cli/Cargo.toml
+          - platform: cli-manylinux-aarch64
+            runner: ubuntu-latest
+            target: aarch64
+            manylinux: "2_28"
+            manifest: crates/rsigma-cli/Cargo.toml
+          - platform: cli-musllinux-x86_64
+            runner: ubuntu-latest
+            target: x86_64
+            manylinux: musllinux_1_2
+            manifest: crates/rsigma-cli/Cargo.toml
+          - platform: cli-musllinux-aarch64
+            runner: ubuntu-latest
+            target: aarch64
+            manylinux: musllinux_1_2
+            manifest: crates/rsigma-cli/Cargo.toml
+          - platform: cli-macos-x86_64
+            runner: macos-15-intel
+            target: x86_64
+            manifest: crates/rsigma-cli/Cargo.toml
+          - platform: cli-macos-arm64
+            runner: macos-15
+            target: aarch64
+            manifest: crates/rsigma-cli/Cargo.toml
+          - platform: cli-windows-x64
+            runner: windows-latest
+            target: x64
+            manifest: crates/rsigma-cli/Cargo.toml
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build cache: these wheels are the release artifacts. The rsigma wheel
+      # builds without --release, which would override the release-python
+      # profile set in its pyproject.toml.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: build
+          args: --locked --out dist -m ${{ matrix.manifest }} ${{ startsWith(matrix.platform, 'cli-') && '--release' || '' }}
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  sdist:
+    name: Sdist (${{ matrix.package }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: rsigma
+            manifest: crates/rsigma-py/Cargo.toml
+          - package: rsigma-cli
+            manifest: crates/rsigma-cli/Cargo.toml
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: sdist
+          args: --out dist -m ${{ matrix.manifest }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist-${{ matrix.package }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    name: Smoke (${{ matrix.platform }})
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: manylinux-x86_64
+            runner: ubuntu-latest
+            wheel: rsigma
+          - platform: manylinux-aarch64
+            runner: ubuntu-24.04-arm
+            wheel: rsigma
+          - platform: musllinux-x86_64
+            runner: ubuntu-latest
+            wheel: rsigma
+            container: python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+          - platform: musllinux-aarch64
+            runner: ubuntu-24.04-arm
+            wheel: rsigma
+            container: python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            wheel: rsigma
+          - platform: macos-arm64
+            runner: macos-15
+            wheel: rsigma
+          - platform: windows-x64
+            runner: windows-latest
+            wheel: rsigma
+          - platform: cli-manylinux-x86_64
+            runner: ubuntu-latest
+            wheel: rsigma-cli
+          - platform: cli-manylinux-aarch64
+            runner: ubuntu-24.04-arm
+            wheel: rsigma-cli
+          - platform: cli-musllinux-x86_64
+            runner: ubuntu-latest
+            wheel: rsigma-cli
+            container: python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+          - platform: cli-musllinux-aarch64
+            runner: ubuntu-24.04-arm
+            wheel: rsigma-cli
+            container: python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+          - platform: cli-macos-x86_64
+            runner: macos-15-intel
+            wheel: rsigma-cli
+          - platform: cli-macos-arm64
+            runner: macos-15
+            wheel: rsigma-cli
+          - platform: cli-windows-x64
+            runner: windows-latest
+            wheel: rsigma-cli
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      # Runs with POSIX sh on the runner, or inside the musl container.
+      SMOKE: |
+        python -m venv .smoke
+        bin=.smoke/bin
+        [ -d "$bin" ] || bin=.smoke/Scripts
+        "$bin/python" -m pip install --no-index --no-deps dist/*.whl
+        if [ "$WHEEL" = rsigma ]; then
+          "$bin/python" -m pip install --only-binary :all: --require-hashes -r smoke-requirements.txt
+          "$bin/python" -c 'import sys, rsigma; print(rsigma.__version__, sorted(rsigma.__features__)); sys.exit(rsigma.__version__ != sys.argv[1] or "daemon" not in rsigma.__features__)' "$VERSION"
+          "$bin/python" -m pytest -p no:cacheprovider crates/rsigma-py/tests -m "not cli"
+        else
+          "$bin/rsigma" --version
+          test "$("$bin/rsigma" --version | head -n 1)" = "rsigma $VERSION"
+          "$bin/rsigma" rule lint crates/rsigma-py/tests/fixtures/parity/detection.yml
+          "$bin/rsigma" mcp serve --help > /dev/null
+        fi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !matrix.container }}
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # pip installs the test tools from the lockfile, as a user without uv would.
+      - run: uv export --project crates/rsigma-py --locked --only-group dev --no-emit-project -o smoke-requirements.txt
+      - name: Smoke-test the wheel
+        shell: bash
+        env:
+          WHEEL: ${{ matrix.wheel }}
+          CONTAINER: ${{ matrix.container }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          export VERSION
+          if [ -n "$CONTAINER" ]; then
+            docker run --rm -v "$PWD:/work" -w /work -e WHEEL -e VERSION "$CONTAINER" sh -euc "$SMOKE"
+          else
+            sh -euc "$SMOKE"
+          fi
+
+  sdist-smoke:
+    name: Smoke the sdists
+    needs: sdist
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sdist-*
+          merge-multiple: true
+          path: dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # Build outside the checkout, so the sdists must carry every source they need.
+      - name: Install and run the sdists
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          python -m venv "$RUNNER_TEMP/sdist"
+          bin="$RUNNER_TEMP/sdist/bin"
+          uv export --project crates/rsigma-py --locked --only-group dev --no-emit-project -o "$RUNNER_TEMP/requirements-dev.txt"
+          "$bin/python" -m pip install --require-hashes -r "$RUNNER_TEMP/requirements-dev.txt"
+          cp dist/*.tar.gz "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          # Without build isolation, maturin's build hook runs the maturin on PATH.
+          PATH="$bin:$PATH" "$bin/python" -m pip install --no-index --no-deps --no-build-isolation ./rsigma-*.tar.gz ./rsigma_cli-*.tar.gz
+          "$bin/python" -c 'import sys, rsigma; print(rsigma.__version__); sys.exit(rsigma.__version__ != sys.argv[1])' "$VERSION"
+          test "$("$bin/rsigma" --version | head -n 1)" = "rsigma $VERSION"

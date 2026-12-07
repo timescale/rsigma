@@ -1,0 +1,49 @@
+# One pytest test id followed by a reason per line.
+tests/test_matching.py::TestNestedFieldsAndLists::test_nested_field_with_dotted_key dotted keys are resolved as nested paths
+tests/test_matching.py::TestSigmaMatcher::test_get_matchers introspection returns compiled rule dicts instead of pySigma matcher objects
+tests/test_matching.py::TestSigmaMatcher::test_rule_matchers introspection returns compiled rule dicts instead of pySigma matcher objects
+tests/test_matching.py::TestSigmaMatcher::test_get_matchers_override introspection returns compiled rule dicts instead of pySigma matcher objects
+tests/test_matching.py::TestCollectErrors::test_match_error_raised_by_default rsigma raises no per-rule errors while matching, so there is no match phase error
+tests/test_matching.py::TestCollectErrors::test_match_error_collected rsigma raises no per-rule errors while matching, so there is no match phase error
+tests/test_matching.py::TestCollectErrors::test_compile_error_collected rule_matchers returns compiled rule dicts instead of pySigma matcher objects
+tests/test_matching.py::TestCollectErrors::test_correlation_error_collected the test patches SigmaMatcher's private correlation matchers
+tests/test_matching.py::TestCorrelation::test_value_percentile percentile calculation differs between the engines
+tests/test_matching.py::TestCorrelationState::test_group_limit_expired_groups_first rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_group_limit_live_groups rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_group_limit_keeps_live_group_if_expired_one_exists rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_default_group_limit rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_group_limit_removes_least_recently_updated rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_other_group_does_not_remove_state[outlier0] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_other_group_does_not_remove_state[outlier1] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_other_group_does_not_remove_state[outlier2] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_future_event_not_in_window rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_default_entry_limit rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_entry_limit rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_future_event_expires_entries_like_unlimited_state rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_future_burst_does_not_block_group rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_new_entry_is_kept_when_full rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_entry_limit_removes_outliers_first rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_warning_points_to_caller rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_state_statistics rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_no_limits rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[event_count-gte: 1500-1500] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[event_count-gt: 1500-1501] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[event_count-eq: 1500-1501] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[event_count-neq: 1500-1501] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[event_count-lte: 1500-1501] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[event_count-lt: 1500-1500] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit[value_count-gte: 1500\n        field: user-1500] rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_default_limit rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_threshold_above_limit_temporal rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_value_aggregation_has_no_entry_threshold rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestCorrelationState::test_entries_ordered_by_timestamp rsigma correlation state counters and eviction policy differ from pySigma
+tests/test_matching.py::TestExtendedCorrelation::test_not_excluded_rule_absent rsigma does not fire an extended temporal NOT condition on the trigger event alone
+tests/test_matching.py::TestUnsupportedDetectionItems::test_unsupported_raises[rule0-Timestamp part modifier of field 'timestamp'] rsigma supports timestamp parts and keyword null, which pySigma rejects
+tests/test_matching.py::TestUnsupportedDetectionItems::test_unsupported_raises[rule1-Keyword value type SigmaNull] rsigma supports timestamp parts and keyword null, which pySigma rejects
+tests/test_matching.py::TestMatchingPolicy::test_default_policy_uses_re2 regex compilation is delegated to rsigma, not pySigma policy engines
+tests/test_matching.py::TestMatchingPolicy::test_explicit_policy_is_used regex compilation is delegated to rsigma, not pySigma policy engines
+tests/test_matching.py::TestMatchingPolicy::test_pipeline_policy_is_used regex compilation is delegated to rsigma, not pySigma policy engines
+tests/test_matching.py::TestMatchingPolicy::test_explicit_policy_overrides_pipeline_policy regex compilation is delegated to rsigma, not pySigma policy engines
+tests/test_matching.py::TestMatchingPolicy::test_lone_surrogate_in_event_value[SafePolicy] regex compilation is delegated to rsigma, not pySigma policy engines
+tests/test_matching.py::TestMatchingPolicy::test_lone_surrogate_in_event_value[TrustedPolicy] regex compilation is delegated to rsigma, not pySigma policy engines
+tests/test_matching.py::TestPlaceholders::test_unhandled_placeholder_raises placeholder resolution is delegated to rsigma pipelines

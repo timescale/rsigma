@@ -683,6 +683,52 @@ fn unresolved_placeholder_runs_only_with_pipelines() {
 }
 
 #[test]
+fn unresolved_placeholder_lands_on_its_document_entry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rules = dir.path().join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(
+        rules.join("a.yml"),
+        "title: Clean\nlogsource:\n    product: windows\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n",
+    )
+    .unwrap();
+    std::fs::write(rules.join("b.yml"), LINT_PLACEHOLDER_RULE).unwrap();
+    std::fs::write(
+        dir.path().join("unrelated.yml"),
+        "name: u\ntransformations:\n  - type: field_name_suffix\n    suffix: ''\n",
+    )
+    .unwrap();
+    let lowered = rsigma()
+        .args(["rule", "lower", "rules", "--output-format", "ndjson"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(lowered.status.success());
+    std::fs::write(dir.path().join("doc.json"), &lowered.stdout).unwrap();
+
+    let output = rsigma()
+        .current_dir(dir.path())
+        .args(["rule", "lint", "doc.json", "-p", "unrelated.yml"])
+        .args(["--color", "never"])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("--> /rules/1/detection/filter_main_admins/User|expand"),
+        "{text}"
+    );
+    assert!(
+        text.contains("--> /rules/1/detection/filter_main_known/Attributes|contains|expand"),
+        "{text}"
+    );
+    assert!(!text.contains("--> /rules/0/detection"), "{text}");
+}
+
+#[test]
 fn lint_config_pipelines_resolve_against_the_config_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let rules = dir.path().join("rules");

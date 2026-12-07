@@ -22,6 +22,13 @@ updates:
     cooldown:
       default-days: 7
 
+  - package-ecosystem: uv
+    directory: "/crates/rsigma-py"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
@@ -69,6 +76,13 @@ updates:
 
   - package-ecosystem: pip
     directory: "/crates/rsigma-convert/tests/engines/pysigma"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: uv
+    directory: "/python/pysigma-backend-rsigma"
     schedule:
       interval: weekly
     cooldown:

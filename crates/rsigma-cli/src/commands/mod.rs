@@ -22,6 +22,7 @@ mod hunt;
 mod hygiene;
 mod incidents;
 mod lint;
+mod lower;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod migrate_sources;
@@ -58,7 +59,7 @@ pub(crate) use convert::{
 };
 pub(crate) use coverage::{CoverageArgs, apply_coverage_config, cmd_coverage};
 #[cfg(feature = "daemon")]
-pub(crate) use daemon::{DaemonArgs, cmd_daemon, parse_input_format};
+pub(crate) use daemon::{DaemonArgs, cmd_daemon, parse_input_format, run_daemon_blocking};
 pub(crate) use discover::{DiscoverArgs, cmd_discover};
 pub(crate) use doc::{DocArgs, apply_doc_config, cmd_doc};
 pub(crate) use draft::{DraftArgs, cmd_draft};
@@ -70,6 +71,7 @@ pub(crate) use hunt::{HuntCommands, dispatch_hunt};
 pub(crate) use hygiene::{HygieneArgs, apply_hygiene_config, cmd_hygiene};
 pub(crate) use incidents::{IncidentsCommands, dispatch_incidents};
 pub(crate) use lint::{LintArgs, LintCounts, cmd_lint};
+pub(crate) use lower::{LowerArgs, cmd_lower};
 #[cfg(feature = "mcp")]
 pub(crate) use mcp::{McpCommands, dispatch_mcp};
 pub(crate) use migrate_sources::{MigrateSourcesArgs, cmd_migrate_sources};

@@ -23,6 +23,7 @@ use crate::value::{SigmaValue, Timespan};
 /// Reference: pySigma rule.py SigmaStatus
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Status {
     Stable,
     Test,
@@ -48,6 +49,7 @@ impl FromStr for Status {
 /// Severity level of a triggered rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Level {
     Informational,
     Low,
@@ -85,6 +87,7 @@ impl FromStr for Level {
 /// Relationship type for the `related` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum RelationType {
     Correlation,
     Derived,
@@ -262,6 +265,7 @@ impl FieldSpec {
 /// Deserializing rejects a tree deeper than
 /// [`MAX_CONDITION_TREE_DEPTH`](crate::condition::MAX_CONDITION_TREE_DEPTH).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ConditionExpr {
     /// Logical AND of sub-expressions.
     And(#[serde(deserialize_with = "crate::de_depth::nested_condition")] Vec<ConditionExpr>),
@@ -301,6 +305,7 @@ impl fmt::Display for ConditionExpr {
 
 /// Quantifier in a selector expression.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Quantifier {
     /// Match any (at least one): `1 of ...` or `any of ...`
     Any,
@@ -323,6 +328,7 @@ impl fmt::Display for Quantifier {
 
 /// Target pattern in a selector expression.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SelectorPattern {
     /// All detection identifiers: `... of them`
     Them,
@@ -354,6 +360,7 @@ impl fmt::Display for SelectorPattern {
 /// Discussion #106).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ArrayQuantifier {
     /// At least one array member must satisfy the nested detection.
     Any,
@@ -480,6 +487,7 @@ pub struct Detections {
 ///
 /// Reference: Sigma schema `logsource` object
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LogSource {
     pub category: Option<String>,
     pub product: Option<String>,
@@ -496,6 +504,7 @@ pub struct LogSource {
 
 /// A reference to a related Sigma rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Related {
     pub id: String,
     pub relation_type: RelationType,
@@ -564,6 +573,7 @@ pub struct SigmaRule {
 /// Reference: pySigma correlations.py SigmaCorrelationType
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum CorrelationType {
     EventCount,
     ValueCount,
@@ -621,6 +631,7 @@ impl FromStr for CorrelationType {
 ///   stay within `gap`, capped by `timespan` as the maximum total span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum WindowMode {
     #[default]
     Sliding,
@@ -654,6 +665,7 @@ impl FromStr for WindowMode {
 ///
 /// Reference: pySigma correlations.py SigmaCorrelationConditionOperator
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ConditionOperator {
     Lt,
     Lte,
@@ -682,6 +694,7 @@ impl FromStr for ConditionOperator {
 ///
 /// Reference: pySigma correlations.py SigmaCorrelationCondition
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum CorrelationCondition {
     /// Threshold condition with one or more predicates (supports ranges).
     ///
@@ -707,6 +720,7 @@ pub enum CorrelationCondition {
 ///
 /// Reference: pySigma correlations.py SigmaCorrelationFieldAlias
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FieldAlias {
     pub alias: String,
     /// Maps rule reference (ID or name) → field name in that rule's events.
@@ -775,6 +789,7 @@ pub struct CorrelationRule {
 
 /// Which rules a filter applies to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum FilterRuleTarget {
     /// The filter applies to every loaded rule.
     Any,

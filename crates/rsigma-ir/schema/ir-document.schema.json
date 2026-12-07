@@ -1,0 +1,1535 @@
+{
+  "$defs": {
+    "ArrayQuantifier": {
+      "description": "Quantifier for matching the members of an array-valued field.\n\nUsed by array object-scope blocks (`field[any]:` / `field[all]:`). This is\ndeliberately distinct from the `all` value-list modifier ([`Modifier::All`]),\nwhich links several *values* of one field with AND. An array quantifier\ninstead ranges over the *members* of an array-valued field.\n\nReference: proposed Sigma array-matching extension (sigma-specification\nDiscussion #106).",
+      "oneOf": [
+        {
+          "const": "any",
+          "description": "At least one array member must satisfy the nested detection.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Every array member must satisfy the nested detection, and the array\nmust be non-empty.",
+          "type": "string"
+        },
+        {
+          "const": "allorempty",
+          "description": "Every array member must satisfy the nested detection, but an empty or\nmissing array also matches (the vacuously-true reading of [`All`]).\n\n[`All`]: ArrayQuantifier::All",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No array member satisfies the nested detection (the dual of [`Any`]).\nMatches an empty or missing array (vacuously, no member matches).\n\n[`Any`]: ArrayQuantifier::Any",
+          "type": "string"
+        }
+      ]
+    },
+    "ConditionExpr": {
+      "description": "Parsed condition expression AST.\n\nProduced by the PEG parser + Pratt parser from condition strings like\n`selection and not filter` or `1 of selection_* and not 1 of filter_*`.\n\nReference: pySigma conditions.py ConditionItem hierarchy\n\nDeserializing rejects a tree deeper than\n[`MAX_CONDITION_TREE_DEPTH`](crate::condition::MAX_CONDITION_TREE_DEPTH).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Logical AND of sub-expressions.",
+          "properties": {
+            "And": {
+              "items": {
+                "$ref": "#/$defs/ConditionExpr"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "And"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Logical OR of sub-expressions.",
+          "properties": {
+            "Or": {
+              "items": {
+                "$ref": "#/$defs/ConditionExpr"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "Or"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Logical NOT of a sub-expression.",
+          "properties": {
+            "Not": {
+              "$ref": "#/$defs/ConditionExpr"
+            }
+          },
+          "required": [
+            "Not"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Reference to a named detection identifier.",
+          "properties": {
+            "Identifier": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Identifier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Quantified selector: `1 of selection_*`, `all of them`, etc.",
+          "properties": {
+            "Selector": {
+              "additionalProperties": false,
+              "properties": {
+                "pattern": {
+                  "$ref": "#/$defs/SelectorPattern"
+                },
+                "quantifier": {
+                  "$ref": "#/$defs/Quantifier"
+                }
+              },
+              "required": [
+                "quantifier",
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Selector"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ConditionOperator": {
+      "description": "Comparison operator in a correlation condition.\n\nReference: pySigma correlations.py SigmaCorrelationConditionOperator",
+      "enum": [
+        "Lt",
+        "Lte",
+        "Gt",
+        "Gte",
+        "Eq",
+        "Neq"
+      ],
+      "type": "string"
+    },
+    "CorrelationCondition": {
+      "description": "Condition for a correlation rule.\n\nReference: pySigma correlations.py SigmaCorrelationCondition",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Threshold condition with one or more predicates (supports ranges).\n\nSingle: `gte: 100`\nRange: `gt: 100` + `lte: 200`",
+          "properties": {
+            "Threshold": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "description": "Optional field reference(s) (required for `value_count` type).\nA single string is normalized to a one-element vec.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "percentile": {
+                  "description": "Percentile rank (0-100) for `value_percentile` type.\nDefaults to 50 if not specified.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "predicates": {
+                  "description": "One or more (operator, value) predicates. All must be satisfied.",
+                  "items": {
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "prefixItems": [
+                      {
+                        "$ref": "#/$defs/ConditionOperator"
+                      },
+                      {
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "predicates"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Threshold"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Extended boolean condition for temporal types: `\"rule_a and rule_b\"`",
+          "properties": {
+            "Extended": {
+              "$ref": "#/$defs/ConditionExpr"
+            }
+          },
+          "required": [
+            "Extended"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CorrelationType": {
+      "description": "Correlation rule type.\n\nReference: pySigma correlations.py SigmaCorrelationType",
+      "enum": [
+        "event_count",
+        "value_count",
+        "temporal",
+        "temporal_ordered",
+        "value_sum",
+        "value_avg",
+        "value_percentile",
+        "value_median"
+      ],
+      "type": "string"
+    },
+    "FieldAlias": {
+      "additionalProperties": false,
+      "description": "Field alias mapping in a correlation rule.\n\nMaps a canonical alias name to per-rule field name mappings.\n\nReference: pySigma correlations.py SigmaCorrelationFieldAlias",
+      "properties": {
+        "alias": {
+          "type": "string"
+        },
+        "mapping": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Maps rule reference (ID or name) → field name in that rule's events.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "alias",
+        "mapping"
+      ],
+      "type": "object"
+    },
+    "IrCondition": {
+      "description": "Selector-free condition expression.\n\nA quantified selector keeps its [`Quantifier`] and [`SelectorPattern`]\nrather than being expanded into a boolean tree. This preserves eval's\ncount-based semantics (evaluate every matching detection, report all that\nmatch) and avoids the combinatorial blow-up of expanding `N of` into an\n`Or` of `And`s.\n\nDeserializing rejects a tree deeper than [`MAX_HIR_DEPTH`].",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Detection": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Detection"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "And": {
+              "items": {
+                "$ref": "#/$defs/IrCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "And"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Or": {
+              "items": {
+                "$ref": "#/$defs/IrCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "Or"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Not": {
+              "$ref": "#/$defs/IrCondition"
+            }
+          },
+          "required": [
+            "Not"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Selector": {
+              "additionalProperties": false,
+              "properties": {
+                "pattern": {
+                  "$ref": "#/$defs/SelectorPattern"
+                },
+                "quantifier": {
+                  "$ref": "#/$defs/Quantifier"
+                }
+              },
+              "required": [
+                "quantifier",
+                "pattern"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Selector"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrCorrelation": {
+      "additionalProperties": false,
+      "description": "Correlation rule shape. Field set mirrors [`rsigma_parser::CorrelationRule`]\n(no logsource on correlations).",
+      "properties": {
+        "aliases": {
+          "items": {
+            "$ref": "#/$defs/FieldAlias"
+          },
+          "type": "array"
+        },
+        "condition": {
+          "$ref": "#/$defs/CorrelationCondition"
+        },
+        "correlation_type": {
+          "$ref": "#/$defs/CorrelationType"
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timespan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generate": {
+          "type": "boolean"
+        },
+        "group_by": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "$ref": "#/$defs/IrRuleMetadata"
+        },
+        "rules": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sigma_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timespan": {
+          "$ref": "#/$defs/Timespan"
+        },
+        "window": {
+          "$ref": "#/$defs/WindowMode"
+        }
+      },
+      "required": [
+        "metadata",
+        "correlation_type",
+        "rules",
+        "group_by",
+        "timespan",
+        "window",
+        "condition",
+        "aliases",
+        "generate"
+      ],
+      "type": "object"
+    },
+    "IrDetection": {
+      "description": "Detection definition: the semantic shape, independent of compiled matchers.\n\nDeserializing rejects a tree deeper than [`MAX_HIR_DEPTH`].",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "AllOf": {
+              "items": {
+                "$ref": "#/$defs/IrDetectionItem"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "AllOf"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "AnyOf": {
+              "items": {
+                "$ref": "#/$defs/IrDetection"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "AnyOf"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Keywords": {
+              "$ref": "#/$defs/IrMatcher"
+            }
+          },
+          "required": [
+            "Keywords"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ArrayMatch": {
+              "additionalProperties": false,
+              "properties": {
+                "body": {
+                  "$ref": "#/$defs/IrDetection"
+                },
+                "field": {
+                  "type": "string"
+                },
+                "quantifier": {
+                  "$ref": "#/$defs/ArrayQuantifier"
+                }
+              },
+              "required": [
+                "field",
+                "quantifier",
+                "body"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "ArrayMatch"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Heterogeneous AND of plain items and nested `ArrayMatch` blocks.",
+          "properties": {
+            "And": {
+              "items": {
+                "$ref": "#/$defs/IrDetection"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "And"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Conditional": {
+              "additionalProperties": false,
+              "properties": {
+                "condition": {
+                  "$ref": "#/$defs/IrCondition"
+                },
+                "named": {
+                  "additionalProperties": {
+                    "$ref": "#/$defs/IrDetection"
+                  },
+                  "type": "object"
+                }
+              },
+              "required": [
+                "named",
+                "condition"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Conditional"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrDetectionItem": {
+      "additionalProperties": false,
+      "properties": {
+        "exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "field": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "matcher": {
+          "$ref": "#/$defs/IrMatcher"
+        }
+      },
+      "required": [
+        "matcher"
+      ],
+      "type": "object"
+    },
+    "IrEncoding": {
+      "description": "A value transformation applied before matching (an encoding modifier).\n\nKept explicit rather than pre-expanded so consumers can either replay the\ntransform (eval) or reject it as inexpressible (convert backends).",
+      "enum": [
+        "Wide",
+        "Utf16",
+        "Utf16Be",
+        "Base64",
+        "Base64Offset",
+        "Windash"
+      ],
+      "type": "string"
+    },
+    "IrExpandPart": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Literal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Literal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`%name%` placeholder.",
+          "properties": {
+            "Placeholder": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Placeholder"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrExtractExpr": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Jq": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Jq"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "JsonPath": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "JsonPath"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Cel": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Cel"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrMatcher": {
+      "description": "Resolved match operation. Grow by appending variants and bumping the pack\nIR schema major. No `Unknown` catch-all.\n\nDeserializing rejects a tree deeper than [`MAX_HIR_DEPTH`].",
+      "oneOf": [
+        {
+          "enum": [
+            "Null"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Structured string match (equality/substring/prefix/suffix) over a\nwildcard-aware, original-case [`IrPattern`].",
+          "properties": {
+            "Str": {
+              "additionalProperties": false,
+              "properties": {
+                "case_insensitive": {
+                  "type": "boolean"
+                },
+                "op": {
+                  "$ref": "#/$defs/IrStrOp"
+                },
+                "pattern": {
+                  "$ref": "#/$defs/IrPattern"
+                }
+              },
+              "required": [
+                "op",
+                "pattern",
+                "case_insensitive"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Str"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Encoding-transformed string match (`base64`, `base64offset`, `wide`,\n`utf16`, `utf16be`, `windash`). `pattern` is the untransformed value;\nit has wildcards only when no base64 encoding applies. Eval replays\n`encodings` to build the concrete matcher; convert backends that cannot\nexpress the transform reject it.",
+          "properties": {
+            "Encoded": {
+              "additionalProperties": false,
+              "properties": {
+                "case_insensitive": {
+                  "type": "boolean"
+                },
+                "encodings": {
+                  "items": {
+                    "$ref": "#/$defs/IrEncoding"
+                  },
+                  "type": "array"
+                },
+                "op": {
+                  "$ref": "#/$defs/IrStrOp"
+                },
+                "pattern": {
+                  "$ref": "#/$defs/IrPattern"
+                }
+              },
+              "required": [
+                "encodings",
+                "op",
+                "pattern",
+                "case_insensitive"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Encoded"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Explicit regex (`|re`) with raw pattern and flags kept separate so eval\ncompiles them and convert renders them (case-sensitive vs insensitive).\n\n`case_insensitive` is the `|i` flag (eval's regex case sensitivity).\n`cased` records the `|cased` modifier, which eval ignores for regex but\nsome backends use to choose a case-sensitive regex operator.",
+          "properties": {
+            "Regex": {
+              "additionalProperties": false,
+              "properties": {
+                "case_insensitive": {
+                  "type": "boolean"
+                },
+                "cased": {
+                  "type": "boolean"
+                },
+                "dotall": {
+                  "type": "boolean"
+                },
+                "multiline": {
+                  "type": "boolean"
+                },
+                "pattern": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern",
+                "case_insensitive",
+                "multiline",
+                "dotall",
+                "cased"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Regex"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Cidr": {
+              "additionalProperties": false,
+              "properties": {
+                "network": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "network"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Cidr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "NumericEq": {
+              "$ref": "#/$defs/IrNumber"
+            }
+          },
+          "required": [
+            "NumericEq"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "NumericGt": {
+              "$ref": "#/$defs/IrNumber"
+            }
+          },
+          "required": [
+            "NumericGt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "NumericGte": {
+              "$ref": "#/$defs/IrNumber"
+            }
+          },
+          "required": [
+            "NumericGte"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "NumericLt": {
+              "$ref": "#/$defs/IrNumber"
+            }
+          },
+          "required": [
+            "NumericLt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "NumericLte": {
+              "$ref": "#/$defs/IrNumber"
+            }
+          },
+          "required": [
+            "NumericLte"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Exists": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "Exists"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Field-to-field comparison. `op` is equality, or a substring,\nprefix, or suffix check against the referenced field's value\n(`fieldref` followed by `contains`, `startswith`, or `endswith`).",
+          "properties": {
+            "FieldRef": {
+              "additionalProperties": false,
+              "properties": {
+                "case_insensitive": {
+                  "type": "boolean"
+                },
+                "field": {
+                  "type": "string"
+                },
+                "op": {
+                  "$ref": "#/$defs/IrStrOp"
+                }
+              },
+              "required": [
+                "field",
+                "op",
+                "case_insensitive"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "FieldRef"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "BoolEq": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "BoolEq"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`expand` value whose `%name%` placeholders no pipeline resolved; they\nare filled from the event field of the same name at match time and\nthe result is compared with `op`.",
+          "properties": {
+            "Expand": {
+              "additionalProperties": false,
+              "properties": {
+                "case_insensitive": {
+                  "type": "boolean"
+                },
+                "op": {
+                  "$ref": "#/$defs/IrStrOp"
+                },
+                "template": {
+                  "items": {
+                    "$ref": "#/$defs/IrExpandPart"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "template",
+                "op",
+                "case_insensitive"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "Expand"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "TimestampPart": {
+              "additionalProperties": false,
+              "properties": {
+                "inner": {
+                  "$ref": "#/$defs/IrMatcher"
+                },
+                "part": {
+                  "$ref": "#/$defs/IrTimePart"
+                }
+              },
+              "required": [
+                "part",
+                "inner"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "TimestampPart"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Not": {
+              "$ref": "#/$defs/IrMatcher"
+            }
+          },
+          "required": [
+            "Not"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "AnyOf": {
+              "items": {
+                "$ref": "#/$defs/IrMatcher"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "AnyOf"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "AllOf": {
+              "items": {
+                "$ref": "#/$defs/IrMatcher"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "AllOf"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrNumber": {
+      "description": "Numeric literal or deferred source reference.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Literal": {
+              "$ref": "#/$defs/NumericLiteral"
+            }
+          },
+          "required": [
+            "Literal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "DynamicSourceRef": {
+              "additionalProperties": false,
+              "properties": {
+                "extract": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/IrExtractExpr"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "source_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source_id"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "DynamicSourceRef"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IrPattern": {
+      "additionalProperties": false,
+      "properties": {
+        "parts": {
+          "items": {
+            "$ref": "#/$defs/IrPatternPart"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "type": "object"
+    },
+    "IrPatternPart": {
+      "description": "A backend-neutral string pattern: decoded literal segments interleaved with\nwildcards, **original case preserved**.\n\nThis is the lossless heart of the faithful HIR. Eval lowercases (for\ncase-insensitive matching) and compiles wildcards into a regex at compile\ntime; convert renders the wildcards into backend-native tokens. Neither\ntransform happens during lowering, so the pattern round-trips exactly.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Literal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Literal"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "WildcardMulti",
+          "description": "`*`, which matches any run of characters.",
+          "type": "string"
+        },
+        {
+          "const": "WildcardSingle",
+          "description": "`?`, which matches any single character.",
+          "type": "string"
+        }
+      ]
+    },
+    "IrRule": {
+      "additionalProperties": false,
+      "description": "Top-level detection rule in the intermediate representation.",
+      "properties": {
+        "conditions": {
+          "items": {
+            "$ref": "#/$defs/IrCondition"
+          },
+          "type": "array"
+        },
+        "detections": {
+          "additionalProperties": {
+            "$ref": "#/$defs/IrDetection"
+          },
+          "type": "object"
+        },
+        "logsource": {
+          "$ref": "#/$defs/LogSource"
+        },
+        "metadata": {
+          "$ref": "#/$defs/IrRuleMetadata"
+        },
+        "sigma_version": {
+          "description": "Sigma major from `sigma-version` (gates array-matching, etc.).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "metadata",
+        "logsource",
+        "detections",
+        "conditions"
+      ],
+      "type": "object"
+    },
+    "IrRuleMetadata": {
+      "additionalProperties": false,
+      "description": "Metadata carried by an [`IrRule`] / [`IrCorrelation`] / [`IrFilter`].\n\nSuperset of `rsigma_eval::result::RuleHeader` plus the rest of the Sigma\nrule metadata convert and offline tools need.",
+      "properties": {
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "custom_attributes": {
+          "additionalProperties": true,
+          "description": "Arbitrary / `custom_attributes:` / pipeline-set keys. Behavior-driving\n`rsigma.*` keys must survive here.",
+          "type": "object"
+        },
+        "date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "falsepositives": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "license": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modified": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "references": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "related": {
+          "items": {
+            "$ref": "#/$defs/Related"
+          },
+          "type": "array"
+        },
+        "schema_affinity": {
+          "description": "Optional affinity hint for pack consumers; schema routing stays outside IR.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "scope": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Status"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "taxonomy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "tags",
+        "references",
+        "falsepositives",
+        "fields",
+        "related",
+        "scope",
+        "custom_attributes"
+      ],
+      "type": "object"
+    },
+    "IrStrOp": {
+      "description": "String match operator.\n\nThe comparison is decided here rather than re-derived from modifiers by\neach consumer. `Exact` is full-value equality.",
+      "enum": [
+        "Exact",
+        "Contains",
+        "StartsWith",
+        "EndsWith"
+      ],
+      "type": "string"
+    },
+    "IrTimePart": {
+      "description": "Mirrors `rsigma_eval::matcher::TimePart`.",
+      "enum": [
+        "Minute",
+        "Hour",
+        "Day",
+        "Week",
+        "Month",
+        "Year"
+      ],
+      "type": "string"
+    },
+    "Level": {
+      "description": "Severity level of a triggered rule.",
+      "enum": [
+        "informational",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "LogSource": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Log source specification.\n\nReference: Sigma schema `logsource` object",
+      "properties": {
+        "category": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "definition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "product": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "NumericLiteral": {
+      "description": "A numeric literal that keeps integers exact.\n\nA rule integer stays an `i64` so values above 2^53, which an `f64` cannot\nrepresent, match, compare, and render exactly.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Integer": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "Integer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "Float": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "Float"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Quantifier": {
+      "description": "Quantifier in a selector expression.",
+      "oneOf": [
+        {
+          "const": "Any",
+          "description": "Match any (at least one): `1 of ...` or `any of ...`",
+          "type": "string"
+        },
+        {
+          "const": "All",
+          "description": "Match all: `all of ...`",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Match at least `N` detections: `N of ...`. The parser maps `1 of` to\n[`Quantifier::Any`] and rejects `0 of`.",
+          "properties": {
+            "Count": {
+              "format": "uint64",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "Count"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Related": {
+      "additionalProperties": false,
+      "description": "A reference to a related Sigma rule.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "relation_type": {
+          "$ref": "#/$defs/RelationType"
+        }
+      },
+      "required": [
+        "id",
+        "relation_type"
+      ],
+      "type": "object"
+    },
+    "RelationType": {
+      "description": "Relationship type for the `related` field.",
+      "enum": [
+        "correlation",
+        "derived",
+        "obsolete",
+        "merged",
+        "renamed",
+        "similar"
+      ],
+      "type": "string"
+    },
+    "SelectorPattern": {
+      "description": "Target pattern in a selector expression.",
+      "oneOf": [
+        {
+          "const": "Them",
+          "description": "All detection identifiers: `... of them`",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A wildcard pattern matching detection names: `... of selection_*`",
+          "properties": {
+            "Pattern": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Pattern"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Status": {
+      "description": "Rule maturity status.\n\nReference: pySigma rule.py SigmaStatus",
+      "enum": [
+        "stable",
+        "test",
+        "experimental",
+        "deprecated",
+        "unsupported"
+      ],
+      "type": "string"
+    },
+    "Timespan": {
+      "additionalProperties": false,
+      "description": "A parsed timespan like `1h`, `15s`, `30m`, `7d`.\n\nReference: pySigma correlations.py SigmaCorrelationTimespan",
+      "properties": {
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "original": {
+          "description": "Original string representation.",
+          "type": "string"
+        },
+        "seconds": {
+          "description": "Equivalent duration in seconds (approximate for Month/Year).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unit": {
+          "$ref": "#/$defs/TimespanUnit"
+        }
+      },
+      "required": [
+        "count",
+        "unit",
+        "seconds",
+        "original"
+      ],
+      "type": "object"
+    },
+    "TimespanUnit": {
+      "description": "Unit of time for a [`Timespan`].",
+      "enum": [
+        "Second",
+        "Minute",
+        "Hour",
+        "Day",
+        "Week",
+        "Month",
+        "Year"
+      ],
+      "type": "string"
+    },
+    "WindowMode": {
+      "description": "Window semantics for a correlation rule's `timespan`.\n\nControls how `timespan` is anchored to the event stream. `Sliding` is the\ndefault and matches the behavior the Sigma correlation specification already\nprefers (a trailing per-event window), so omitting `window` never changes the\nmeaning of an existing rule.\n\n- `Sliding`: trailing window `(t - timespan, t]` evaluated per event.\n- `Tumbling`: fixed, boundary-aligned, non-overlapping buckets of size\n  `timespan`.\n- `Session`: dynamic window that extends while consecutive in-group events\n  stay within `gap`, capped by `timespan` as the maximum total span.",
+      "enum": [
+        "sliding",
+        "tumbling",
+        "session"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A JSON document holding IR rules and correlations.\n\n`$schema` is informational: an editor that reads it validates and completes\nthe document against the committed schema. rsigma never writes it and\npreserves it when it rewrites a document.",
+  "properties": {
+    "$schema": {
+      "description": "Optional JSON Schema URI for editor validation.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "correlations": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/IrCorrelation"
+      },
+      "type": "array"
+    },
+    "format": {
+      "const": "rsigma-ir",
+      "description": "Must equal [`IR_DOCUMENT_FORMAT`].",
+      "type": "string"
+    },
+    "ir_schema_version": {
+      "const": 4,
+      "description": "Must equal [`HIR_SCHEMA_VERSION`].",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "producer": {
+      "description": "Informational producer string, such as `rsigma 0.29.0`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rules": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/IrRule"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "format",
+    "ir_schema_version"
+  ],
+  "title": "IrDocument",
+  "type": "object"
+}

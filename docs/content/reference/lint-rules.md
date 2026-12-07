@@ -23,7 +23,7 @@ Override the threshold with `--fail-level warning` or `--fail-level info`. See [
 
 | Severity | Rules |
 |----------|------:|
-| `error` | 47 |
+| `error` | 48 |
 | `warning` | 50 |
 | `info` | 8 |
 | `hint` | 0 |
@@ -52,7 +52,7 @@ The `hint` severity is defined but not used by any of the shipped rules.
 | `unknown_key` | `info` | Replace a typo'd key with the closest known key (when the edit distance is small). |
 | `ads_unknown_section` | `info` | Rename an unrecognized `rsigma.ads.*` key to the closest known ADS section (when the edit distance is small). |
 
-## Infrastructure rules (5)
+## Infrastructure rules (6)
 
 Fired by the linter's loader and runner before per-rule checks even start. Cannot be suppressed with inline comments because the rule never gets parsed.
 
@@ -63,6 +63,7 @@ Fired by the linter's loader and runner before per-rule checks even start. Canno
 | `file_read_error` | `error` | none | The lint path could not be opened (IO error, permission denied). |
 | `schema_violation` | `error` | none | When `--schema` is set, the rule fails the JSON schema. Schema violations attach the JSON schema error message verbatim. |
 | `skipped_path` | `warning` | none | A directory lint passed over an entry: a symlink or junction that resolves outside the linted directory, or one whose target cannot be resolved. The file is not read, and the finding names the entry but not its target. Pass `--follow-external-links` to lint through such links. {{ added "0.29.0" }} |
+| `ir_document_error` | `error` | none | An [IR document](../guide/ir-documents.md) (`.json` with `"format": "rsigma-ir"`) that cannot be decoded or loaded: invalid JSON, a different `ir_schema_version`, an unknown key, or a rule that does not raise back to Sigma. The finding carries the decoder's message, and the document's rules are not linted. {{ added "unreleased" }} |
 
 ## Shared metadata rules (17)
 
@@ -536,7 +537,7 @@ Every lint rule's emission lives under [`crates/rsigma-parser/src/lint/rules/`](
 | `shared.rs` | `unknown_key`. |
 | `mod.rs` | Module wiring for the rule packages above. |
 
-Infrastructure findings (`yaml_parse_error`, `not_a_mapping`, `file_read_error`, `skipped_path`) and cross-document reference checks (`sigma_version_mismatch`, `unknown_rule_reference`) are produced by the lint loader/runner in [`crates/rsigma-parser/src/lint/mod.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/mod.rs). `schema_violation` is attached by the CLI when `--schema` fails. Each emission is a call to `error(LintRule::X, ...)`, `warning(LintRule::X, ...)`, `info(LintRule::X, ...)`, or `hint(LintRule::X, ...)`. The full enum and the programmatic catalog live in that same module and in [`catalogue.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/catalogue.rs).
+Infrastructure findings (`yaml_parse_error`, `not_a_mapping`, `file_read_error`, `skipped_path`, `ir_document_error`) and cross-document reference checks (`sigma_version_mismatch`, `unknown_rule_reference`) are produced by the lint loader/runner in [`crates/rsigma-parser/src/lint/mod.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/mod.rs). `schema_violation` is attached by the CLI when `--schema` fails. Each emission is a call to `error(LintRule::X, ...)`, `warning(LintRule::X, ...)`, `info(LintRule::X, ...)`, or `hint(LintRule::X, ...)`. The full enum and the programmatic catalog live in that same module and in [`catalogue.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/catalogue.rs).
 
 ## See also
 

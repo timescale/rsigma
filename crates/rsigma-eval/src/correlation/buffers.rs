@@ -7,6 +7,7 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use serde::Serialize;
 
+use crate::event::extract_event_id;
 use crate::result::EventSource;
 
 // =============================================================================
@@ -436,7 +437,19 @@ impl EventRefBuffer {
         event: &serde_json::Value,
         rule: Option<Arc<str>>,
     ) {
-        let id = extract_event_id(event);
+        self.push_id_seq(seq, ts, extract_event_id(event), rule);
+    }
+
+    /// Store a reference to an event by its already-extracted id under its
+    /// processing sequence number and the referenced rule it matched. Evicts
+    /// the oldest ref if at capacity.
+    pub(crate) fn push_id_seq(
+        &mut self,
+        seq: u64,
+        ts: i64,
+        id: Option<String>,
+        rule: Option<Arc<str>>,
+    ) {
         let entry = RefEntry {
             r: EventRef { timestamp: ts, id },
             seq,
@@ -612,22 +625,4 @@ pub(crate) enum Retained {
     Full(Vec<FullEntry>),
     /// Lightweight event references.
     Refs(Vec<RefEntry>),
-}
-
-/// Try to extract an event ID from common fields.
-///
-/// Checks (in order): `id`, `_id`, `event_id`, `EventRecordID`, `event.id`.
-/// Returns the first found value as a string.
-pub(crate) fn extract_event_id(event: &serde_json::Value) -> Option<String> {
-    const ID_FIELDS: &[&str] = &["id", "_id", "event_id", "EventRecordID", "event.id"];
-    for field in ID_FIELDS {
-        if let Some(val) = event.get(field) {
-            return match val {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            };
-        }
-    }
-    None
 }

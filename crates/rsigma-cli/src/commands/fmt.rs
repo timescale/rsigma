@@ -105,23 +105,26 @@ pub(crate) fn cmd_fmt(args: FmtArgs, ctx: OutputCtx) -> i32 {
                 continue;
             }
         };
-        let outcome = match format_yaml(&source) {
-            Ok(outcome) => outcome,
-            Err(error @ FormatError::NotSigma { .. }) => {
+        let (was_changed, formatted) = match format_attempt(Some(path), &source) {
+            Attempt::Ok {
+                changed: was_changed,
+                formatted,
+            } => (was_changed, formatted),
+            Attempt::NotSigma => {
                 if ctx.show_progress() {
-                    eprintln!("skipped: {display}: {error}");
+                    eprintln!("skipped: {display}: not a Sigma document");
                 }
                 skipped += 1;
                 continue;
             }
-            Err(error) => {
+            Attempt::Failed(error) => {
                 eprintln!("error: {display}: {error}");
                 failed += 1;
                 continue;
             }
         };
 
-        if !outcome.changed {
+        if !was_changed {
             already += 1;
             continue;
         }
@@ -132,23 +135,21 @@ pub(crate) fn cmd_fmt(args: FmtArgs, ctx: OutputCtx) -> i32 {
                 changed += 1;
             }
             Mode::Diff => {
-                print_diff(&display, &source, &outcome.formatted, &painter);
+                print_diff(&display, &source, &formatted, &painter);
                 changed += 1;
             }
-            Mode::Write => {
-                match write_formatted(path, walked_root.as_deref(), &outcome.formatted) {
-                    Ok(()) => {
-                        if ctx.show_progress() {
-                            eprintln!("Reformatted: {display}");
-                        }
-                        changed += 1;
+            Mode::Write => match write_formatted(path, walked_root.as_deref(), &formatted) {
+                Ok(()) => {
+                    if ctx.show_progress() {
+                        eprintln!("Reformatted: {display}");
                     }
-                    Err(error) => {
-                        eprintln!("error: {display}: {error}");
-                        failed += 1;
-                    }
+                    changed += 1;
                 }
-            }
+                Err(error) => {
+                    eprintln!("error: {display}: {error}");
+                    failed += 1;
+                }
+            },
             Mode::Stdout => unreachable!("stdout mode returns early"),
         }
     }
@@ -231,19 +232,19 @@ fn stdout_mode(path: &Path, ctx: &OutputCtx) -> i32 {
             return RULE_ERROR;
         }
     };
-    match format_yaml(&source) {
-        Ok(outcome) => {
-            print!("{}", outcome.formatted);
+    match format_attempt(Some(path), &source) {
+        Attempt::Ok { formatted, .. } => {
+            print!("{formatted}");
             SUCCESS
         }
-        Err(FormatError::NotSigma { .. }) => {
+        Attempt::NotSigma => {
             if ctx.show_progress() {
                 eprintln!("skipped: {label}: not a Sigma document");
             }
             print!("{source}");
             SUCCESS
         }
-        Err(error) => {
+        Attempt::Failed(error) => {
             eprintln!("error: {label}: {error}");
             RULE_ERROR
         }
@@ -263,37 +264,64 @@ fn stdin_mode(mode: Mode, ctx: &OutputCtx) -> i32 {
     let mut already = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
-    match format_yaml(&source) {
-        Ok(outcome) => {
-            if !outcome.changed {
+    match format_attempt(None, &source) {
+        Attempt::Ok {
+            changed: was_changed,
+            formatted,
+        } => {
+            if !was_changed {
                 already += 1;
             } else {
                 changed += 1;
                 match mode {
                     Mode::Report | Mode::Check => println!("Would reformat: <stdin>"),
-                    Mode::Diff => print_diff(
-                        "<stdin>",
-                        &source,
-                        &outcome.formatted,
-                        &Painter::new(ctx.color),
-                    ),
+                    Mode::Diff => {
+                        print_diff("<stdin>", &source, &formatted, &Painter::new(ctx.color))
+                    }
                     Mode::Write | Mode::Stdout => unreachable!("stdin has no write or stdout mode"),
                 }
             }
         }
-        Err(FormatError::NotSigma { .. }) => {
+        Attempt::NotSigma => {
             if ctx.show_progress() {
                 eprintln!("skipped: <stdin>: not a Sigma document");
             }
             skipped += 1;
         }
-        Err(error) => {
+        Attempt::Failed(error) => {
             eprintln!("error: <stdin>: {error}");
             failed += 1;
         }
     }
     report_summary(ctx, mode, changed, already, skipped, failed, false);
     exit_code(mode, changed, failed)
+}
+
+enum Attempt {
+    Ok { changed: bool, formatted: String },
+    NotSigma,
+    Failed(String),
+}
+
+/// Format Sigma YAML or an IR document.
+fn format_attempt(path: Option<&Path>, source: &str) -> Attempt {
+    if rsigma_ir::document::looks_like_ir_document(path, source) {
+        return match rsigma_ir::document::format_document(source) {
+            Ok(outcome) => Attempt::Ok {
+                changed: outcome.changed,
+                formatted: outcome.text,
+            },
+            Err(error) => Attempt::Failed(error.to_string()),
+        };
+    }
+    match format_yaml(source) {
+        Ok(outcome) => Attempt::Ok {
+            changed: outcome.changed,
+            formatted: outcome.formatted,
+        },
+        Err(FormatError::NotSigma { .. }) => Attempt::NotSigma,
+        Err(error) => Attempt::Failed(error.to_string()),
+    }
 }
 
 fn read_source(path: &Path) -> io::Result<String> {
@@ -455,11 +483,8 @@ fn walk_dir(
                 continue;
             }
             walk_dir(&path, root, implicit_root, seen, collected);
-        } else if file_type.is_file() {
-            let extension = path.extension().and_then(|value| value.to_str());
-            if matches!(extension, Some("yml") | Some("yaml")) {
-                add_file(path, Some(root), implicit_root, seen, collected);
-            }
+        } else if file_type.is_file() && rsigma_ir::document::is_rule_file(&path) {
+            add_file(path, Some(root), implicit_root, seen, collected);
         }
     }
 }

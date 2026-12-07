@@ -45,11 +45,14 @@ serde_json = "1"   # only if you use the JsonEvent shim
 | `pipeline::ApplyModifiers` | `Pipeline::apply_modifiers`, set by the `apply_modifiers:` pipeline key. `Last`, the default, keeps modifiers on detection items until compilation. `First` applies `contains`, `startswith`, `endswith`, and the encoding modifiers to the values before the pipeline's transformations run, as pySigma does. See [When modifiers apply](../guide/processing-pipelines.md#when-modifiers-apply). {{ added "0.29.0" }} |
 | `ConditionSet<T>` | One pipeline condition scope: identifier-keyed conditions, `and`/`or` linking, optional negation, and an optional expression. `TransformationItem` has one set each for rule, detection-item, and field-name conditions. {{ added "0.24.0" }} |
 | `pipeline::parse_pipeline(&str) -> Result<Pipeline>` | Parse a pipeline YAML string. |
+| `builtin_yaml(name) -> Option<&'static str>` | The YAML text of a builtin pipeline (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`), or `None` for an unknown name, so a host can hand it to another tool. Also at `pipeline::builtin::builtin_yaml`. {{ added "unreleased" }} |
+| `apply_pipelines_with_state_from(&[Pipeline], &mut SigmaRule, PipelineState)`, `apply_pipelines_to_correlation_from(&[Pipeline], &mut CorrelationRule, PipelineState)` | Apply pipelines over a pre-seeded `PipelineState` and return the merged state. Seed keys are kept unless a pipeline sets them. `rsigma-convert` uses them to seed state from `rsigma.pipeline_state`. {{ added "unreleased" }} |
 | `parse_sources_dir_with(&Path, follow_external_links)` | `parse_sources_dir` reads each real file of the directory once and refuses a link that resolves outside it; this variant can follow such links. {{ added "0.29.0" }} |
 | `parse_sources`, `parse_sources_file`, `parse_sources_dir` -> `Vec<DynamicSource>` | Parse dynamic source declarations. Keys that are unknown or do not apply to a source's `type:`, unknown nested keys, and unknown `format`, `on_error`, and `refresh` values are errors. `SourceType::Http` carries `max_body_size` and `SourceType::Command` carries `max_stdout`, each an optional byte cap. `DynamicSource::wildcards` (the `wildcards:` key, default `false`) says whether values spliced from the source keep Sigma wildcard meaning, and `DynamicSource::escapes_values` whether the source escapes its own values (TAXII and `format: stix`), which rejects `wildcards: true`. {{ added "0.29.0" }} {{ added "0.28.0" }} |
 | `pipeline::sources::scan_source_templates(&str)` | Find every `${source.<id>}` and `${source.<id>.<path>}` template in a string, with its id, path, and byte offset. It is the single reference grammar shared by pipeline parsing and `rsigma-runtime`'s expansion. `is_valid_source_id` checks the id character set (ASCII letters, digits, `_`, `-`) that source declarations must use. {{ added "0.25.0" }} `push_sigma_text(&mut out, fragment)` appends Sigma value text so that a backslash ending `out` stays literal instead of escaping the first character of `fragment`; template expansion and `value_placeholders` join every piece with it. {{ added "0.29.0" }} |
 | `TransformedRule` + `transform_rule` / `transform_collection` | Apply pipelines and hand back the rewritten rule, the transformation ids that fired, and the merged `PipelineState`, without compiling or loading. `Engine::transform_rule` and `Engine::transform_collection` do the same over an engine's configured pipelines. |
 | `apply_filters(&SigmaCollection) -> Vec<SigmaRule>` | Merge each filter into the detection rules it targets, as pySigma does when a collection loads, and return the rules for pipelines to transform. Filters target rules the same way `Engine::apply_filter` does. Conversion uses it. {{ added "0.24.0" }} Both add each filter condition as one more operand of the rule's top-level `And` rather than nesting the condition one level per filter. {{ added "0.29.0" }} `Engine::add_collection` and `CorrelationEngine::add_collection` do not merge: they compile each filter once and attach it to every rule it targets (`CompiledRule::filters`, a `Vec<Arc<CompiledFilter>>`), rewriting it with the pipelines in the context of each rule so pipelines transform filter fields too, and rules the pipelines treat alike share one compiled filter. `Engine::apply_filter` attaches a filter to rules already loaded, with its detections as written. A rule takes at most `MAX_FILTERS_PER_RULE` (64) filters; a 65th fails the load with `EvalError::TooManyFilters { rule, filter }`. A rule fires only when every attached filter's condition holds, and a filter shared by several rules is evaluated once per event. {{ added "0.29.0" }} |
+| `lower_document(&SigmaCollection, &[Pipeline], producer, skip_unsupported) -> Result<LowerOutput, Vec<LowerFailure>>` | Build an [IR document](ir.md#ir-documents) the way `rsigma rule lower` does: merge filters with `apply_filters`, apply the pipelines to each rule and correlation, and lower them with placeholders kept for match time. `LowerOutput` holds the `IrDocument` and the entries skipped under `skip_unsupported`; each `LowerFailure` has a `kind` (`LowerFailureKind::Rule` or `Correlation`), `title`, and `message`. Without `skip_unsupported`, every failure is returned. A correlation that references a skipped rule is skipped too. {{ added "unreleased" }} |
 | `event::parse_json(&str) -> serde_json::Result<Value>` | Parse JSON event text the way PostgreSQL `jsonb` stores numbers: a number written with an exponent that leaves no fractional digits, above 2^53, and within `i64` (`9.007199254740993e15`) is read as the exact integer, where serde_json rounds it to a float. Accepts and rejects exactly what `serde_json::from_str` does. `EventValue::from(&Value)` also reads `-0.0` as `0`, and the crate parses floats correctly rounded (serde_json's `float_roundtrip`). `engine eval`, the daemon, and the MCP `events_path` input use it; a `Value` parsed some other way keeps serde_json's reading. {{ added "0.29.0" }} |
 | `CompiledRule::runtime_placeholders()`, `RuntimePlaceholderRule` | The `expand` placeholder names a compiled rule still fills from event fields at match time, including keyword items, array blocks, and the detections of attached filters. `CompiledRule::runtime_placeholder_rule` returns a `RuntimePlaceholderRule` (title, id, names), and `rules_with_runtime_placeholders()` on `Engine`, `CorrelationEngine`, `SchemaRouter`, and `UnitEngine` lists them for a loaded engine. {{ added "0.29.0" }} |
 | `Engine::set_reject_runtime_placeholders(bool)` | Refuse rules with runtime placeholders: `add_rule`, `add_collection`, and `load_hir` return `EvalError::RuntimePlaceholder { rule, placeholders }`, and `add_rules` reports it for the rule and loads the others. A placeholder that a filter rule adds names the filter. Rules handed over already compiled with `add_compiled_rule` are not checked. Also on `CorrelationEngine`. Off by default. {{ added "0.29.0" }} |
@@ -290,6 +293,48 @@ Processing pipelines that fail to parse or validate, or that fail while being ap
 `EvalError::RuntimePlaceholder { rule, placeholders }` refuses a rule, or a filter rule, whose `expand` placeholders are filled from event fields at match time while `set_reject_runtime_placeholders(true)` is on. `error::format_placeholders` renders the names as they appear in a rule (`%a%, %b%`). {{ added "0.29.0" }}
 
 `EvalError::TooManyFilters { rule, filter }` refuses a 65th filter rule on one rule, naming each by id, or by title when it has none: `rule '<rule>' has more than 64 filters: filter '<filter>' is one too many`. {{ added "0.29.0" }}
+
+## Embedding in a host
+
+{{ added "unreleased" }}
+
+These APIs serve hosts that run the engine in process with their own clock and event handles, such as the [Python bindings](python.md):
+
+- `CorrelationConfig` derives `Serialize` and `Deserialize` with `#[serde(default, deny_unknown_fields)]`, so a host can build it from a JSON or YAML mapping that names only the keys it changes, and a misspelled key is an error. `CorrelationAction`, `CorrelationEventMode`, and `TimestampFallback` deserialize from the same names they serialize to.
+- `CorrelationConfig::clamp_future_timestamps` (default `true`) bounds event timestamps by the wall clock, as a live stream needs. Set it to `false` to keep every caller timestamp as given, for replaying events from any time: `max_future_skew` then has no effect, nothing is skipped as future, and restored state is not clamped either. A struct literal that names every field must now set it, or end with `..Default::default()`.
+- `CorrelationEngine::process_batch_at(&[&E], &[i64]) -> Vec<ProcessResult>` evaluates detections for a batch in parallel, then runs correlation sequentially at the caller's timestamps (epoch seconds, one per event).
+- `Event::event_id(&self) -> Option<String>` is a provided trait method. Its default reads `id`, `_id`, `event_id`, `EventRecordID`, or a literal `event.id` key; `JsonEvent` reads those keys without serializing the event. Override it to put your own handles into correlation `event_refs[].id` in `CorrelationEventMode::Refs`:
+
+```rust
+use std::borrow::Cow;
+use rsigma_eval::{Event, EventValue, JsonEvent};
+use serde_json::Value;
+
+struct HostEvent<'a> {
+    inner: JsonEvent<'a>,
+    handle: String,
+}
+
+impl Event for HostEvent<'_> {
+    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+        self.inner.get_field(path)
+    }
+    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
+        self.inner.any_string_value(pred)
+    }
+    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
+        self.inner.all_string_values()
+    }
+    fn to_json(&self) -> Value {
+        self.inner.to_json()
+    }
+    fn event_id(&self) -> Option<String> {
+        Some(self.handle.clone())
+    }
+}
+```
+
+A refs-mode correlation over `HostEvent`s reports the handles, so the host can map each `event_refs[].id` back to the object it pushed.
 
 ## See also
 

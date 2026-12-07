@@ -1,0 +1,7 @@
+title: Reader YAML Rule
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine: yaml
+    condition: selection

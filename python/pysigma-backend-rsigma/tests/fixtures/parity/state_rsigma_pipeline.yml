@@ -1,0 +1,5 @@
+name: table
+transformations:
+    - type: set_state
+      key: table
+      value: proc

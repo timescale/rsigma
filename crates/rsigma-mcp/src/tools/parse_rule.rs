@@ -1,10 +1,9 @@
-//! The `parse_rule` tool: parse Sigma YAML into a structured AST as JSON.
+//! The `parse_rule` tool: parse Sigma YAML or an rsigma IR document (JSON) into a structured AST as JSON.
 
 use rmcp::{
     ErrorData as McpError, handler::server::wrapper::Parameters, model::CallToolResult, tool,
     tool_router,
 };
-use rsigma_parser::parse_sigma_yaml;
 use serde_json::{Value, json};
 
 use super::RsigmaMcp;
@@ -12,9 +11,9 @@ use super::shared::{SourceInput, diagnostic_messages, json_result};
 
 #[tool_router(router = parse_rule_router, vis = "pub(crate)")]
 impl RsigmaMcp {
-    /// Parse Sigma YAML (rules, correlations, filters; multi-document) to AST JSON.
+    /// Parse Sigma YAML or an rsigma IR document (JSON) (rules, correlations, filters; multi-document) to AST JSON.
     #[tool(
-        description = "Parse Sigma YAML (rules, correlations, filters; multi-document supported) into a structured AST as JSON, or return structured parse errors. Accepts inline `yaml` or a file `path`."
+        description = "Parse Sigma YAML or an rsigma IR document (JSON) (rules, correlations, filters; multi-document supported) into a structured AST as JSON, or return structured parse errors. Accepts inline `yaml` or a file `path`."
     )]
     async fn parse_rule(
         &self,
@@ -24,12 +23,16 @@ impl RsigmaMcp {
     }
 
     pub(crate) fn run_parse_rule(&self, input: SourceInput) -> Result<Value, McpError> {
-        let (source, _) = self.load_source(input.yaml.as_deref(), input.path.as_deref())?;
-        Ok(match parse_sigma_yaml(&source) {
+        let (source, label) = self.load_source(input.yaml.as_deref(), input.path.as_deref())?;
+        let path = input
+            .path
+            .as_ref()
+            .map(|_| std::path::Path::new(label.as_str()));
+        Ok(match rsigma_ir::document::parse_rules_text(&source, path) {
             Ok(collection) => json!({
-                // `parse_sigma_yaml` records syntax errors as diagnostics
-                // rather than returning `Err`, so `ok` reflects whether any
-                // document was dropped.
+                // Parsing records syntax errors as diagnostics rather than
+                // returning `Err`, so `ok` reflects whether any document was
+                // dropped.
                 "ok": !collection.has_errors(),
                 "rule_count": collection.rules.len(),
                 "correlation_count": collection.correlations.len(),
@@ -83,5 +86,19 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{err:?}").contains("required"));
+    }
+}
+
+#[cfg(test)]
+mod ir_document_tests {
+    use crate::tools::{handler, ir_document};
+
+    #[test]
+    fn parse_rule_accepts_ir_document() {
+        let value = handler()
+            .run_parse_rule(crate::tools::src(&ir_document()))
+            .unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["rule_count"], 1);
     }
 }

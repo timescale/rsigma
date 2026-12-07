@@ -128,16 +128,16 @@ pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};
-pub use input::{EventInputDecoded, InputFormat, parse_line, parse_line_counted};
+pub use input::{EventInputDecoded, IdentifiedEvent, InputFormat, parse_line, parse_line_counted};
 pub use io::webhook::{
     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
     build_webhooks, load_webhooks_file,
 };
 pub use io::{
     AckToken, DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope,
-    DeliverySink, Dispatcher, EventSource, FileSink, FormattedIncidentEnvelope, FramedLine,
-    IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull, RawEvent, Sink, SinkFormat,
-    StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
+    DeliverySink, Dispatcher, EmbeddedEvent, EmbeddedSink, EmbeddedSource, EventSource, FileSink,
+    FormattedIncidentEnvelope, FramedLine, IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull,
+    RawEvent, Sink, SinkFormat, StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
     validate_nats_subject_template,
 };
 #[cfg(all(unix, feature = "uds"))]
@@ -155,7 +155,10 @@ pub use risk::{
     RiskRef, RiskSnapshotSkips, RiskState, RiskStateSnapshot,
     SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION, build_risk_layer, load_risk_file, parse_risk_config,
 };
-pub use ruleset::{PipelineRef, RuleSource, RulesetBinding, load_pipelines, watch_paths};
+pub use ruleset::{
+    PipelineRef, RuleDocumentTargets, RuleSource, RulesetBinding, load_pipelines,
+    rule_document_targets, watch_paths,
+};
 pub use selector::{Selector, SelectorParseError};
 pub use tap::{TapPayload, TapRegistry, TapSessionHandle, TapStage};
 

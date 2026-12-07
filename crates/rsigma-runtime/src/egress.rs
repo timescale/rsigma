@@ -214,7 +214,7 @@ pub fn default_egress_policy() -> EgressPolicy {
 /// Toggled via the [`Self::with_block_*`](EgressPolicy::with_block_link_local)
 /// builder helpers, with [`Self::default()`], [`Self::permissive()`], and
 /// [`Self::strict()`] as presets.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EgressPolicy {
     block_link_local: bool,
     block_cloud_metadata: bool,
