@@ -19,6 +19,19 @@ _SCHEMA = json.loads(SCHEMA_PATH.read_text())
 _VALIDATOR = jsonschema.validators.validator_for(_SCHEMA)(_SCHEMA)
 
 
+def _bindings_installed() -> bool:
+    try:
+        import rsigma  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("engine") is not None and not _bindings_installed():
+        pytest.skip('rsigma bindings are not installed; install "pysigma-backend-rsigma[engine]"')
+
+
 def validate_document(document: Any) -> None:
     if isinstance(document, list):
         for item in document:

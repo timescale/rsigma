@@ -394,7 +394,8 @@ jobs:
     # tweak cannot turn a green run red without a deliberate bump
     # here. Update by changing the SHA in this block (and `--branch`
     # is not used because GitHub does not advertise `master` as a
-    # refspec via `--depth 1`).
+    # refspec via `--depth 1`). pysigma-backend.yml pins the same SHA; bump
+    # both together.
     env:
       SIGMA_CORPUS_SHA: "994da16651194500b607a3007186c29779e1f961"
     steps:

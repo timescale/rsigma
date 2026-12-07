@@ -1,0 +1,287 @@
+name: pySigma backend
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: pysigma-backend-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  UV_VERSION: "0.13.13"
+  # Every uv run uses the environment that uv sync built, plus any wheel installed after it.
+  UV_NO_SYNC: "1"
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: scripts/ci-changes.sh "$EVENT_NAME" HEAD^1 HEAD >> "$GITHUB_OUTPUT"
+
+  build-rsigma:
+    name: Build rsigma (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p rsigma --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rsigma-${{ matrix.os }}
+          path: target/debug/rsigma
+          retention-days: 1
+
+  build-wheel:
+    name: Build wheel (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - uses: $/.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: uv sync --project crates/rsigma-py --locked --no-install-project
+      - run: uv run --project crates/rsigma-py maturin build --locked -m crates/rsigma-py/Cargo.toml -o dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/
+          retention-days: 1
+
+  lint:
+    name: Lint
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: python/pysigma-backend-rsigma
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy --strict sigma
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: [changes, build-rsigma]
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: python/pysigma-backend-rsigma
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rsigma-${{ matrix.os }}
+          path: python/pysigma-backend-rsigma/bin
+      - run: chmod +x bin/rsigma
+      - run: uv sync --locked
+      - run: uv run pytest -m "not corpus and not engine"
+        env:
+          RSIGMA_BIN: ${{ github.workspace }}/python/pysigma-backend-rsigma/bin/rsigma
+
+  engine:
+    name: Engine (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: [changes, build-rsigma, build-wheel]
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: python/pysigma-backend-rsigma
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rsigma-${{ matrix.os }}
+          path: python/pysigma-backend-rsigma/bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.os }}
+          path: python/pysigma-backend-rsigma/dist
+      - run: chmod +x bin/rsigma
+      - run: uv sync --locked
+      - run: uv pip install --no-deps dist/*.whl
+      - run: uv run pytest -m "not corpus"
+        env:
+          RSIGMA_BIN: ${{ github.workspace }}/python/pysigma-backend-rsigma/bin/rsigma
+
+  no-extras:
+    name: No extras
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: python/pysigma-backend-rsigma
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - run: uv sync --locked
+      - run: uv run pytest -m "not corpus and not engine and not cli"
+      - run: uv run sigma list pipelines
+
+  upstream-matching:
+    name: Upstream pySigma matching tests
+    needs: [changes, build-wheel]
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-ubuntu-latest
+          path: dist
+      - run: uv sync --project python/pysigma-backend-rsigma --locked
+      - run: uv pip install --python python/pysigma-backend-rsigma/.venv --no-deps dist/*.whl
+      # Pull requests test the pinned pySigma release; the weekly run tests pySigma main.
+      - name: Run pySigma's matching tests against RSigmaMatcher
+        env:
+          PYSIGMA_REF: ${{ github.event_name == 'schedule' && 'main' || '' }}
+        run: uv run --project python/pysigma-backend-rsigma python scripts/pysigma/run_upstream_matching.py ${PYSIGMA_REF:+--ref "$PYSIGMA_REF"}
+
+  corpus:
+    name: SigmaHQ corpus
+    needs: [changes, build-rsigma, build-wheel]
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Same SHA as SIGMA_CORPUS_SHA in ci.yml; bump both together.
+    env:
+      SIGMA_CORPUS_SHA: "994da16651194500b607a3007186c29779e1f961"
+    defaults:
+      run:
+        working-directory: python/pysigma-backend-rsigma
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rsigma-ubuntu-latest
+          path: python/pysigma-backend-rsigma/bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-ubuntu-latest
+          path: python/pysigma-backend-rsigma/dist
+      - name: Fetch SigmaHQ rules at the pinned SHA
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir sigma
+          cd sigma
+          git init -q
+          git remote add origin https://github.com/SigmaHQ/sigma.git
+          git fetch --depth 1 origin "${SIGMA_CORPUS_SHA}"
+          git checkout -q FETCH_HEAD
+      - run: chmod +x bin/rsigma
+      - run: uv sync --locked
+      - run: uv pip install --no-deps dist/*.whl
+      - run: uv run pytest -m corpus
+        env:
+          RSIGMA_BIN: ${{ github.workspace }}/python/pysigma-backend-rsigma/bin/rsigma
+          SIGMA_CORPUS: ${{ runner.temp }}/sigma/rules

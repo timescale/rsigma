@@ -81,6 +81,13 @@ updates:
     cooldown:
       default-days: 7
 
+  - package-ecosystem: uv
+    directory: "/python/pysigma-backend-rsigma"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: gomod
     directories:
       - "/crates/rsigma-convert/tests/engines/fibratus"

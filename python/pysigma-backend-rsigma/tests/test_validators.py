@@ -1,10 +1,11 @@
 import importlib
 import sys
 
+import pytest
 from sigma.collection import SigmaCollection
 from sigma.validators.base import SigmaValidationIssueSeverity
 
-from sigma.validators.rsigma import validators
+pytestmark = pytest.mark.engine
 
 RULE = """title: T
 logsource: {product: windows}
@@ -12,7 +13,6 @@ detection:
     selection: {a: b}
     condition: selection
 """
-
 
 DESCRIBED = """title: Described
 description: has one
@@ -25,10 +25,15 @@ detection:
 """
 
 
-def test_discovery_only_with_bindings(monkeypatch):
+@pytest.fixture
+def module():
     import sigma.validators.rsigma as module
 
-    assert validators
+    return module
+
+
+def test_discovery_only_with_bindings(monkeypatch, module):
+    assert module.validators
     monkeypatch.setitem(sys.modules, "rsigma", None)
     importlib.reload(module)
     assert module.validators == {}
@@ -36,30 +41,28 @@ def test_discovery_only_with_bindings(monkeypatch):
     importlib.reload(module)
 
 
-def test_known_finding_produces_issue():
+def test_known_finding_produces_issue(module):
     collection = SigmaCollection.from_yaml(RULE)
-    validator = validators["rsigma_missing_description"]()
+    validator = module.validators["rsigma_missing_description"]()
     issues = validator.validate(collection.rules[0])
     assert len(issues) == 1
     assert issues[0].rules == [collection.rules[0]]
 
 
-def test_severity_mapping():
+def test_severity_mapping(module):
     collection = SigmaCollection.from_yaml(RULE)
     assert (
-        validators["rsigma_missing_description"]().validate(collection.rules[0])[0].severity
+        module.validators["rsigma_missing_description"]().validate(collection.rules[0])[0].severity
         == SigmaValidationIssueSeverity.LOW
     )
     assert (
-        validators["rsigma_missing_level"]().validate(collection.rules[0])[0].severity
+        module.validators["rsigma_missing_level"]().validate(collection.rules[0])[0].severity
         == SigmaValidationIssueSeverity.MEDIUM
     )
 
 
-def test_hint_severity_is_low(monkeypatch):
+def test_hint_severity_is_low(monkeypatch, module):
     import rsigma
-
-    import sigma.validators.rsigma as module
 
     rules = [
         {"name": "some_hint", "default_severity": "Hint", "description": "A hint.", "fix": None}
@@ -79,9 +82,7 @@ def test_hint_severity_is_low(monkeypatch):
         importlib.reload(module)
 
 
-def test_cache_lints_once_per_rule_across_validators(monkeypatch):
-    import sigma.validators.rsigma as module
-
+def test_cache_lints_once_per_rule_across_validators(monkeypatch, module):
     calls = []
     original = module.rsigma.lint
 
@@ -98,9 +99,7 @@ def test_cache_lints_once_per_rule_across_validators(monkeypatch):
     assert len(calls) == 1
 
 
-def test_multi_rule_file_is_linted_per_rule(tmp_path):
-    import sigma.validators.rsigma as module
-
+def test_multi_rule_file_is_linted_per_rule(tmp_path, module):
     path = tmp_path / "rules.yml"
     path.write_text(RULE + "---\n" + DESCRIBED)
     collection = SigmaCollection.load_ruleset([path])
@@ -110,9 +109,7 @@ def test_multi_rule_file_is_linted_per_rule(tmp_path):
     assert validator.validate(described) == []
 
 
-def test_single_rule_file_is_linted_from_disk(tmp_path, monkeypatch):
-    import sigma.validators.rsigma as module
-
+def test_single_rule_file_is_linted_from_disk(tmp_path, monkeypatch, module):
     path = tmp_path / "rule.yml"
     path.write_text(RULE)
     paths = []

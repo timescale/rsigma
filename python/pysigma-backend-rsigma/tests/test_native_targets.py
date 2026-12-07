@@ -26,6 +26,7 @@ TARGETS = [
 ]
 
 
+@pytest.mark.engine
 @pytest.mark.parametrize("backend, name", TARGETS)
 def test_bindings_path_matches_golden(backend, name):
     document = backend().convert(SigmaCollection.from_yaml(FIXTURE.read_text()))
@@ -42,6 +43,7 @@ def test_cli_path_matches_golden(backend, name):
     assert "\n".join(document).strip() == (GOLDEN / f"{name}.txt").read_text().strip()
 
 
+@pytest.mark.engine
 @pytest.mark.cli
 @pytest.mark.parametrize("backend, name", TARGETS)
 def test_bindings_and_cli_paths_agree(backend, name):
@@ -52,6 +54,7 @@ def test_bindings_and_cli_paths_agree(backend, name):
     assert bindings == cli
 
 
+@pytest.mark.engine
 @pytest.mark.parametrize("prefer_cli", [False, True])
 def test_set_state_reaches_postgres_table(prefer_cli):
     pipeline = ProcessingPipeline([ProcessingItem(SetStateTransformation("table", "proc"))])
