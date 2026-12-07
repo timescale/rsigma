@@ -1,0 +1,5 @@
+name: rename image
+transformations:
+    - type: field_name_mapping
+      mapping:
+          Image: Process

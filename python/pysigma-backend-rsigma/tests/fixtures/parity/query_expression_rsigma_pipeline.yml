@@ -1,0 +1,5 @@
+name: admins
+vars:
+    admins: [alice]
+transformations:
+    - type: value_placeholders

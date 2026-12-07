@@ -18,7 +18,6 @@ from sigma.backends.rsigma._condition import (
     condition_to_text,
     parse_condition,
 )
-from sigma.backends.rsigma._ir import condition_ir
 
 
 def test_precedence_not_and_or():
@@ -158,6 +157,28 @@ def _condition_strings():
     return texts
 
 
+def _rsigma_ast(node):
+    if isinstance(node, Ident):
+        return {"Identifier": node.name}
+    if isinstance(node, Selector):
+        quantifier = (
+            "Any"
+            if node.quantifier in ("any", 1)
+            else "All"
+            if node.quantifier == "all"
+            else {"Count": node.quantifier}
+        )
+        pattern = "Them" if node.pattern is None else {"Pattern": node.pattern}
+        return {"Selector": {"quantifier": quantifier, "pattern": pattern}}
+    if isinstance(node, Not):
+        return {"Not": _rsigma_ast(node.arg)}
+    if isinstance(node, And):
+        return {"And": [_rsigma_ast(arg) for arg in node.args]}
+    if isinstance(node, Or):
+        return {"Or": [_rsigma_ast(arg) for arg in node.args]}
+    raise TypeError(f"unknown node {node!r}")
+
+
 @pytest.mark.cli
 def test_matches_rsigma_condition_ast():
     binary = os.environ.get("RSIGMA_BIN")
@@ -172,7 +193,9 @@ def test_matches_rsigma_condition_ast():
             capture_output=True,
             text=True,
         )
-        assert result.returncode == 0, (text, result.stderr)
+        if result.returncode != 0:
+            assert "nesting exceeds maximum depth" in result.stderr, (text, result.stderr)
+            continue
         expected = json.loads(result.stdout)
-        actual = condition_ir(parse_condition(text), {})
+        actual = _rsigma_ast(parse_condition(text))
         assert actual == expected, text

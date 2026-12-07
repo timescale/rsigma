@@ -1,0 +1,8 @@
+title: Keywords
+logsource:
+    product: windows
+detection:
+    keywords:
+        - '*powershell*'
+        - 'whoami'
+    condition: keywords

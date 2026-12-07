@@ -1,0 +1,2 @@
+# SigmaHQ rules at SIGMA_CORPUS_SHA that pySigma, the backend, or rsigma rejects.
+# One rule per line: <rule id> <reason>. A listed rule that converts and loads fails test_corpus.py.

@@ -1,0 +1,11 @@
+title: Selector overlap
+logsource:
+    product: windows
+detection:
+    selection_a:
+        A: 1
+    selection_b:
+        B: 2
+    selection_c:
+        C: 3
+    condition: 2 of selection_*
