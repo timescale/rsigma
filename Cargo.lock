@@ -4680,7 +4680,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4764,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-convert"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "insta",
  "log",
@@ -4786,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-eval"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-ir"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "base64 0.23.1",
  "ciborium",
@@ -4835,7 +4835,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-lsp"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "env_logger",
  "insta",
@@ -4849,7 +4849,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-mcp"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-parser"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "criterion",
  "fancy-regex",
@@ -4903,7 +4903,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-py"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "pyo3",
  "pythonize",
@@ -4918,7 +4918,7 @@ dependencies = [
 
 [[package]]
 name = "rsigma-runtime"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "arc-swap",
  "async-nats",
@@ -5001,7 +5001,7 @@ dependencies = [
 
 [[package]]
 name = "rstix"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "base64 0.23.1",
  "criterion",

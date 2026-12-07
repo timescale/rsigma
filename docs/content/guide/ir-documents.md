@@ -29,7 +29,7 @@ Every document starts with four envelope keys:
 {
   "format": "rsigma-ir",
   "ir_schema_version": 4,
-  "producer": "rsigma 0.29.0",
+  "producer": "rsigma 0.30.0",
   "rules": [],
   "correlations": []
 }
@@ -39,7 +39,7 @@ Every document starts with four envelope keys:
 |-----|---------|
 | `format` | Always `"rsigma-ir"`. |
 | `ir_schema_version` | The IR schema version the document was written for. rsigma loads only its own version. |
-| `producer` | Optional and informational, such as `rsigma 0.29.0` or `pysigma-backend-rsigma 0.29.0 (pySigma 2.4.0)`. |
+| `producer` | Optional and informational, such as `rsigma 0.30.0` or `pysigma-backend-rsigma 0.30.0 (pySigma 2.4.0)`. |
 | `$schema` | Optional JSON Schema URI for editors. rsigma never writes it and keeps it when it rewrites a document. |
 
 A document from another schema version fails before any rule is read, with a message that names both versions and the producer (`an unknown producer` when the document has none):

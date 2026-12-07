@@ -97,7 +97,7 @@ convert:
   "format": "default",
   "pipelines": ["sysmon"],
   "output": "build/lynxdb/linux_edge.txt",
-  "generator": "rsigma 0.29.0",
+  "generator": "rsigma 0.30.0",
   "queries": 41,
   "rules": [
     {
