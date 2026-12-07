@@ -31,7 +31,7 @@ requires = ["uv_build==0.13.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["sigma.backends.rsigma", "sigma.validators.rsigma"]
+module-name = ["sigma.backends.rsigma", "sigma.pipelines.rsigma", "sigma.validators.rsigma"]
 module-root = ""
 
 # The extras pin this release of rsigma and rsigma-cli, which is not on PyPI until the
