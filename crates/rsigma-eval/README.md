@@ -70,6 +70,7 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `evaluate(event: &Event)` | Run detection only (no correlation state update) |
 | `process_with_detections(event, detections, ts)` | Feed pre-computed detections into correlation state. Rules without an `id` are matched by title, so name-only rules need unique titles here; `process_event_at` and `process_batch` keep the compiled identity |
 | `process_batch(events: &[&Event])` | Parallel detection + sequential correlation for a batch of events |
+| `process_batch_at(events: &[&Event], timestamps: &[i64])` | The same at caller timestamps (epoch seconds, one per event) |
 | `evict_expired(now)` | Manually evict expired state entries |
 | `has_absence_correlations()` | Whether any loaded correlation uses deferred absence semantics |
 | `absence_pending()` / `take_absence_counters()` | Count absence groups with a pending deadline, and drain the absence outcome counters |
@@ -126,6 +127,9 @@ A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine
 | `sources::is_valid_source_id(id)` | Whether an id is declarable: ASCII letters, digits, `_`, and `-` |
 | `apply_pipelines(pipelines, rule)` | Apply all pipelines to a rule, in slice order |
 | `apply_pipelines_with_state(pipelines, rule)` | Same ordering, and returns the merged `PipelineState` (for backends) |
+| `apply_pipelines_with_state_from(pipelines, rule, seed)` / `apply_pipelines_to_correlation_from(pipelines, corr, seed)` | Same over a pre-seeded `PipelineState`; seed keys are kept unless a pipeline sets them |
+| `builtin_yaml(name)` | The YAML text of a builtin pipeline, or `None` for an unknown name |
+| `lower_document(collection, pipelines, producer, skip_unsupported)` | Merge filters, apply pipelines, and lower the collection into an rsigma IR document (`LowerOutput { document, skipped }`), as `rsigma rule lower` does |
 | `merge_pipelines(pipelines)` | Sort a pipeline slice by `priority` in place, lower first. Despite the name it does not combine or apply them; call it before the `apply_*` / `transform_*` functions, which walk the slice as given |
 | `transform_rule(pipelines, rule)` | Apply pipelines to a clone and return a `TransformedRule` (rewritten rule + sorted applied ids + merged state); the input rule is untouched. Slice order, like `apply_pipelines`: sort with `merge_pipelines` to match engine behavior |
 | `transform_collection(pipelines, collection)` | Per-rule `transform_rule` over a collection's detection rules, in collection order |
@@ -266,6 +270,7 @@ The `Event` wrapper provides flexible field access over `serde_json::Value`:
 - **Field enumeration**: `visit_field_keys(budget, visit)` walks the leaf field paths in dot-notation (e.g. `actor.id`; intermediate object names are not emitted) in one reused buffer, within a `FieldKeyBudget` (default 4,096 paths, 512 bytes per path, 256 KiB in total), and returns a `FieldKeyOverflow` describing what it skipped, so a hostile event cannot make the walk cost key length times leaf count. `field_keys()` collects it with the default budget, and `has_any_field()` stops at the first leaf without building paths. Used by the daemon's opt-in field and schema observers; not on the detection hot path. The default impls walk `to_json()`; `JsonEvent` overrides them to walk its value directly.
 - **Max nesting depth**: recursive traversal stops at depth **64** (`MAX_NESTING_DEPTH`).
 - **Unwrapping**: `JsonEvent::into_value` returns the wrapped `serde_json::Value`, cloning only when the event borrows it.
+- **Event ids**: `Event::event_id()` supplies the id that refs-mode correlations record in `event_refs`. The default reads `id`, `_id`, `event_id`, `EventRecordID`, or a literal `event.id` key, and `JsonEvent` reads them without serializing the event. A host overrides it to report its own handles.
 
 ## Correlation Engine
 
@@ -290,6 +295,9 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 | `absence_retract` | `Option<u64>` | `None` | Seconds after its deadline that a late negated hit can retract a fired absence alert. `None` never retracts. Overridden per correlation by `rsigma.absence_retract` |
 | `reorder_window` | `u64` | `0` | Seconds of event-time reordering for correlation input: events are held until the tenant watermark passes them, while detections are emitted at once. `0` applies input as it arrives |
 | `max_reorder_events` | `usize` | `100,000` | Cap on events held for reordering across every tenant. At the cap the incoming event's tenant releases its oldest held event early and moves its watermark to it, or applies the event at once when it holds none |
+| `clamp_future_timestamps` | `bool` | `true` | Bound event timestamps by the wall clock. `false` keeps every caller timestamp as given (no `max_future_skew` skip or clamp, here or on restored state), for hosts with their own clock |
+
+`CorrelationConfig` implements `Serialize` and `Deserialize` with `#[serde(default, deny_unknown_fields)]`, so it can be read from a mapping that names only the keys it changes.
 
 ### Core Features
 

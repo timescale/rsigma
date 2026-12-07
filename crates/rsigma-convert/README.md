@@ -28,6 +28,8 @@ The crate provides a generic conversion framework that any backend can plug into
 | LynxDB | `lynxdb` | SPL2-compatible search queries for LynxDB log analytics engine |
 | Fibratus | `fibratus` | Fibratus rule YAML for the Apache-2.0 kernel-event detection and EDR engine |
 
+`backends::native_backend(target, &options)` returns the backend for any of these target names with its `-O`-style options, or `None` for a target rsigma does not convert natively. `backends::NATIVE_TARGETS` lists the advertised names (`postgres`, `lynxdb`, `fibratus`). Embedders such as the CLI, the MCP server, and the Python bindings use the factory instead of naming backend types.
+
 The optional `sigma-cli` feature (std-only, no extra dependencies) adds the `sigma_cli` module: discovery of an external [sigma-cli](https://github.com/SigmaHQ/sigma-cli), the `sigma convert` argument mapping (`build_convert_args`), and subprocess output classification (`classify_output`). It is the shared helper behind `rsigma backend convert` delegation and the MCP server's opt-in `--allow-sigma-cli`; the conversion API itself (`convert_collection`, the `Backend` trait) always converts natively and never spawns a subprocess.
 
 ## Reverse conversion (query to Sigma)
@@ -306,7 +308,7 @@ For text-based query backends (the vast majority), create a `TextQueryConfig` wi
 1. Define a `TextQueryConfig` constant with your backend's tokens and expressions.
 2. Create a struct that implements `Backend`, delegating most methods to the `text_convert_*` helpers.
 3. Override specific methods for backend-specific behavior (e.g. deferred regex for Splunk, SQL-specific CIDR handling for PostgreSQL).
-4. Register your backend in the CLI's `try_native_backend()` registry (a native backend takes precedence over sigma-cli delegation for that target).
+4. Register your backend in `backends::native_backend` and list its canonical name in `backends::NATIVE_TARGETS` (a native backend takes precedence over sigma-cli delegation for that target). The CLI, the MCP server, and the Python bindings resolve targets through that factory.
 
 See `backends/test.rs` for a complete reference implementation, `backends/postgres/` for a production backend with SQL-specific overrides, and `backends/lynxdb/` for a `TextQueryConfig`-based backend with custom precedence handling that switches to a second config for `where` expressions.
 

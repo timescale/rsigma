@@ -117,6 +117,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 | [`rsigma-mcp`](crates/rsigma-mcp/) | Model Context Protocol (MCP) server exposing the toolchain as tools for AI agents |
 | [`rsigma`](crates/rsigma-cli/) | CLI for parsing, validating, linting, formatting, evaluating, converting rules, field catalog, and running a detection daemon |
 | [`rsigma-lsp`](crates/rsigma-lsp/) | Language Server Protocol (LSP) server for IDE support |
+| [`rsigma-py`](crates/rsigma-py/) | Python bindings, published to PyPI as `rsigma` |
 | [`rstix`](crates/rstix/) | STIX 2.1 library: typed objects, bundle parse/stream, semantic validation, and pattern engine |
 
 > [!TIP]
@@ -163,6 +164,8 @@ cargo install --locked rsigma
 # Install the LSP server
 cargo install --locked rsigma-lsp
 ```
+
+Or install the CLI from PyPI, built with the same features as the release binaries: `pip install rsigma-cli`.
 
 To build from source:
 
@@ -304,6 +307,16 @@ engine.add_collection(&collection).unwrap();
 let event = JsonEvent::borrow(&json!({"CommandLine": "cmd /c whoami"}));
 let matches = engine.evaluate(&event);
 assert_eq!(matches[0].rule_title, "Detect Whoami");
+```
+
+Or from Python with `pip install rsigma`, which also runs the daemon in process ([Python library](https://rsigma.io/library/python/)):
+
+```python
+import rsigma
+
+engine = rsigma.Engine()
+engine.add_file("rules/")
+matches = engine.evaluate({"CommandLine": "cmd /c whoami"})
 ```
 
 ## Architecture

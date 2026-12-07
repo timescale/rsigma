@@ -22,6 +22,8 @@ This is the long-running counterpart of [`engine eval`](eval.md). Use it when yo
 
 For narrative coverage see [Streaming Detection](../../guide/streaming-detection.md). For NATS-specific operations (auth, replay, consumer groups, DLQ) see [NATS Streaming](../../guide/nats-streaming.md).
 
+The same daemon can run inside a host process instead of as a separate binary: from Python with `rsigma.Daemon` (see [Python](../../library/python.md#the-daemon-in-process)), or from Rust with `rsigma::embed` (see [Embedding](../../library/embedding.md#the-embedded-daemon)). It takes these flags, reads events the host pushes through the `embedded://` input, and hands results back through the `embedded://` output. `embedded://` is rejected on the command line. {{ added "unreleased" }}
+
 ## Flags
 
 ### Required

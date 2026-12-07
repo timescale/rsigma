@@ -621,6 +621,20 @@ RSigma assumes a trusted operator providing rules, pipelines, and source declara
 
 The `fuzz_ir_document` harness drives decoding, loading, linting, formatting, and fixing with arbitrary input. See [Fuzzing](../developers/fuzzing.md).
 
+## Python bindings
+
+{{ added "unreleased" }}
+
+The `rsigma` Python package converts every event and argument from Python objects to Rust values before evaluation, and refuses input it cannot represent exactly instead of coercing it:
+
+- An event nested deeper than 64 levels (the `JsonEvent` depth limit) or holding more than 1,000,000 values raises `ValueError` before it reaches the engine.
+- A dict key that is not a `str`, a `NaN` or infinite float, or an integer outside the 64-bit signed and unsigned ranges raises `ValueError`.
+- Objects of other types raise `TypeError`.
+- IR documents passed to `add_ir`, `convert_ir`, or any text argument go through the same strict decoder as the CLI, with the limits in [IR documents](#ir-documents).
+- `rsigma.Daemon` embeds the daemon with the same configuration rules as the binary, and opens no HTTP listener unless `--api-addr` is given.
+
+The `rsigma` and `rsigma-cli` wheels and the `pysigma-backend-rsigma` package are published from GitHub Actions through PyPI trusted publishing, with no long-lived upload token, and carry PyPI attestations that tie each file to the workflow run that built it.
+
 ## See also
 
 - [`SECURITY.md`](../security-policy.md) for the disclosure policy.

@@ -192,35 +192,29 @@ Step 4: re-export from `lib.rs` so embedders can use the backend type directly.
 pub use backends::splunk::SplunkBackend;
 ```
 
-## Wire it into the CLI
+## Register the backend
 
-Open `crates/rsigma-cli/src/commands/convert.rs`. Native backends are registered in `try_native_backend` and listed in `NATIVE_TARGETS`:
+Native backends are registered in `native_backend` in `crates/rsigma-convert/src/backends/mod.rs` and listed in `NATIVE_TARGETS` there. The CLI (`backend convert`, `backend build`, and `backend targets`), the MCP server, and the Python bindings all resolve targets through that factory:
 
 ```rust
-const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus", "splunk"];
+pub const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus", "splunk"];
 
-fn try_native_backend(
-    target: &str,
-    options: &std::collections::HashMap<String, String>,
-) -> Option<Box<dyn rsigma_convert::Backend>> {
+pub fn native_backend(target: &str, options: &HashMap<String, String>) -> Option<Box<dyn Backend>> {
     match target {
-        "postgres" | "postgresql" | "pg" => Some(Box::new(
-            rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
-        )),
-        "lynxdb" => Some(Box::new(
-            rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
-        )),
-        "fibratus" => Some(Box::new(
-            rsigma_convert::backends::fibratus::FibratusBackend::from_options(options),
-        )),
-        "splunk" => Some(Box::new(SplunkBackend::from_options(options))),
-        "test" => /* ... */,
+        "postgres" | "postgresql" | "pg" => {
+            Some(Box::new(postgres::PostgresBackend::from_options(options)))
+        }
+        "lynxdb" => Some(Box::new(lynxdb::LynxDbBackend::from_options(options))),
+        "fibratus" => Some(Box::new(fibratus::FibratusBackend::from_options(options))),
+        "splunk" => Some(Box::new(splunk::SplunkBackend::from_options(options))),
+        "test" => Some(Box::new(test::TextQueryTestBackend::new())),
+        "test_mandatory_pipeline" => Some(Box::new(test::MandatoryPipelineTestBackend::new())),
         _ => None,
     }
 }
 ```
 
-Update `NATIVE_TARGETS`, the `Available targets:` and install-hint paths that take `NATIVE_TARGETS`, and the `cmd_list_targets` printer in the same file so unknown targets and `rsigma backend targets` both include the new option.
+Add the canonical name to `NATIVE_TARGETS` so unknown-target errors, install hints, and `rsigma backend targets` include it. A target that `native_backend` resolves takes precedence over sigma-cli delegation. {{ added "unreleased" }}
 
 Then run `cargo install --path crates/rsigma-cli --force --features daemon` and:
 
@@ -266,7 +260,7 @@ Three places to update:
 - [ ] Re-exported from `crates/rsigma-convert/src/lib.rs`.
 - [ ] `Backend` trait implemented (config held on the struct; `text_convert_*` and `convert_rule_via_ir` used for text-query backends).
 - [ ] `finish_query` and `finalize_query` implemented.
-- [ ] CLI dispatch wired in `try_native_backend` + `NATIVE_TARGETS` in `crates/rsigma-cli/src/commands/convert.rs`.
+- [ ] Registered in `native_backend` and `NATIVE_TARGETS` in `crates/rsigma-convert/src/backends/mod.rs`.
 - [ ] Integration and golden tests in `crates/rsigma-convert/tests/golden_<name>.rs`.
 - [ ] Backend reference page under `docs/content/reference/backends/<name>.md`.
 - [ ] CHANGELOG entry.

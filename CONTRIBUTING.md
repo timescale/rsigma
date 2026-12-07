@@ -123,6 +123,23 @@ RSIGMA_SIGMA_CORPUS=/path/to/sigma cargo test -p rsigma-convert --test engine_ly
 ```
 In CI each engine has its own workflow (`.github/workflows/engine-*.yml`) that runs only when its backend, its harness, the shared cases, or the conversion core changes.
 
+### Python bindings
+
+`crates/rsigma-py` builds the `rsigma` Python package with [maturin](https://www.maturin.rs/). It is a Python extension module, so a Rust test binary that links it needs a Python interpreter to link against; its tests are written in Python instead. The CI steps that link Rust test binaries for the whole workspace (`cargo nextest`, `cargo test --doc`, the interop run, and coverage) pass `--exclude rsigma-py`, and locally `cargo test --workspace --exclude rsigma-py` does the same. `.github/workflows/python.yml` builds and tests the bindings.
+
+Build and test them with [uv](https://docs.astral.sh/uv/), which installs the dev tools pinned in `crates/rsigma-py/uv.lock`. `UV_NO_SYNC=1` keeps `uv run` from rebuilding over what `maturin develop` installed:
+
+```bash
+cd crates/rsigma-py
+export UV_NO_SYNC=1
+uv sync --no-install-project
+uv run maturin develop --uv
+cargo build -p rsigma
+RSIGMA_BIN=../../target/debug/rsigma uv run pytest tests
+```
+
+Tests marked `cli` compare the bindings with the binary named by `RSIGMA_BIN` and skip without it (under `CI=true` they fail instead). Run `pytest -m "not cli"` to skip them on purpose. Build with `uv run maturin develop --uv --no-default-features` to test without the `daemon` feature; the daemon tests then skip. `uv run ruff check python`, `uv run ruff format --check python`, `uv run mypy --strict python/rsigma`, and `uv run python -m mypy.stubtest rsigma._rsigma` check the Python layer and the stubs.
+
 ## Documentation
 
 Two surfaces must stay in sync with what each release ships:
@@ -143,6 +160,13 @@ From `docs/`, run `npm install` once, then `npm run docs:build` and `npm run doc
 
 Each PR adds its `CHANGELOG.md` entry at the top of `## [Unreleased]`, so the section lists the newest change first, as the released sections do. A `CHANGELOG.md` entry under `## [X.Y.Z] - YYYY-MM-DD` is part of the release commit (the same content gets copied to the GitHub Release body). For features with public-API impact, the release notes mention the affected README and `docs/` pages so reviewers can sanity-check the doc sync.
 
+## Releases
+
+A release publishes the crates to crates.io (`publish.yml`), the `rsigma` and `rsigma-cli` wheels to PyPI (`publish-python.yml`), and `pysigma-backend-rsigma` to PyPI (`publish-pysigma-backend.yml`), which waits until `rsigma==X.Y.Z` and `rsigma-cli==X.Y.Z` can be installed so its extras always resolve. `rsigma-py` is not published to crates.io, and takes the workspace version like every other crate. All three run on a published GitHub release; a manual run of either PyPI workflow builds without uploading.
+
+- The release PR sets `version` and both extra pins (`engine = ["rsigma==X.Y.Z"]` and `cli = ["rsigma-cli==X.Y.Z"]`) in `python/pysigma-backend-rsigma/pyproject.toml` to the new workspace version, then runs `uv lock` in that directory. A test fails when the pins drift from the root `Cargo.toml`, and `uv sync --locked` fails in CI until the lockfile follows.
+- The PyPI uploads run `uv publish` with trusted publishing, after `astral-sh/attest-action` generates the attestations, so there is no upload token. Before the first release, a maintainer registers a pending trusted publisher on PyPI for each package: `rsigma` (workflow `publish-python.yml`, environment `pypi-rsigma`), `rsigma-cli` (workflow `publish-python.yml`, environment `pypi-rsigma-cli`), and `pysigma-backend-rsigma` (workflow `publish-pysigma-backend.yml`, environment `pypi-pysigma-backend-rsigma`). PyPI rejects two pending publishers with the same workflow and environment, so each package has its own environment.
+
 ## Architecture
 
 rsigma is a Cargo workspace with the following crates:
@@ -154,7 +178,8 @@ rsigma is a Cargo workspace with the following crates:
 | `rsigma-convert` | Backend conversion (PostgreSQL, LynxDB, Fibratus) |
 | `rsigma-runtime` | Streaming I/O, daemon engine, input adapters |
 | `rsigma-mcp` | Model Context Protocol server exposing rsigma to AI agents |
-| `rsigma-cli` | CLI binary (validate, lint, convert, daemon) |
+| `rsigma-cli` | CLI binary (validate, lint, convert, daemon) and the `rsigma` library for embedding the daemon |
+| `rsigma-py` | Python bindings, published to PyPI as `rsigma` |
 | `rsigma-lsp` | Language Server Protocol implementation |
 | `rstix` | STIX 2.1 library: typed objects, bundle parse/stream, semantic validation (TAXII client planned) |
 

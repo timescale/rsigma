@@ -306,6 +306,8 @@ export default {
         { title: "rsigma-runtime", path: "/library/runtime" },
         { title: "rsigma-mcp", path: "/library/mcp" },
         { title: "rstix", path: "/library/rstix" },
+        { title: "Embedding", path: "/library/embedding" },
+        { title: "Python", path: "/library/python" },
       ],
     },
     {

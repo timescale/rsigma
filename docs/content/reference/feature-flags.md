@@ -112,6 +112,14 @@ STIX 2.1 library crate. **Data Model + Serialization** is complete with `serde` 
 
 Without the `serde` feature, only **Core Foundation** APIs are available (typed IDs, vocab tables, programmatic model types; no bundle parsing). Enable `pattern` for the Pattern Engine (implies `serde`). Enable `validate` for the Validation Pipeline (`cargo build -p rstix --features validate`).
 
+## `rsigma-py`
+
+The [Python bindings](../library/python.md), built with maturin into the `rsigma` wheel.
+
+| Feature | Default | Pulls in | What it enables |
+|---------|---------|----------|-----------------|
+| `daemon` | yes | the `rsigma` CLI library with its default features | `rsigma.Daemon`, the in-process daemon. Without it, `rsigma.Daemon` is absent and `rsigma.__features__` does not contain `"daemon"`. Build without it with `maturin develop --no-default-features`. {{ added "unreleased" }} |
+
 ## Building with features
 
 ### Cargo install
