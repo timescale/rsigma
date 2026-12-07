@@ -1,0 +1,48 @@
+[project]
+name = "pySigma-backend-rsigma"
+version = "0.29.0"
+description = "pySigma backend that emits rsigma IR documents"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["pysigma>=2.4.0,<3"]
+
+[project.urls]
+Repository = "https://github.com/timescale/rsigma"
+Documentation = "https://rsigma.io"
+
+[dependency-groups]
+dev = [
+  "hypothesis==6.170.32",
+  "jsonschema==4.26.0",
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+  "sigma-cli==4.1.2",
+]
+
+[build-system]
+requires = ["uv_build==0.13.13"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["sigma.backends.rsigma"]
+module-root = ""
+
+[tool.pytest.ini_options]
+markers = [
+  "corpus: converts the full SigmaHQ corpus (slow)",
+  "cli: needs the rsigma binary through RSIGMA_BIN",
+  "engine: needs the rsigma bindings",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+explicit_package_bases = true
+mypy_path = "."
