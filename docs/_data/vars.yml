@@ -32,4 +32,5 @@ rsigma:
     - { name: rsigma, role: "CLI for parsing, validating, linting, evaluating, converting rules, and running the daemon" }
     - { name: rsigma-mcp, role: "Model Context Protocol (MCP) server exposing the toolchain to AI agents" }
     - { name: rsigma-lsp, role: "Language Server Protocol (LSP) server for IDE support" }
+    - { name: rsigma-py, role: "Python bindings (PyO3, abi3 3.11+) published to PyPI as rsigma" }
     - { name: rstix, role: "STIX 2.1 library: typed objects, bundle parse/stream, T0/T1/T2 validation tiers, pattern parse/eval, graph/marking/store" }
