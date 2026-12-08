@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Dynamic sources and enrichers docs rewrite
+### Dynamic sources and enrichers docs rewrite (#889)
 
 The Dynamic Sources reference and the Enrichers guide are rewritten for readability: sections open with full sentences, long paragraphs are split into lists and subsections (TAXII polling, full reloads, shedding at the sink, request sharing, `http` escaping, MMDB sizing), both pages gain a summary table of their types, and the `lookup` outcomes are a table like the other primitives'. The rewrite also corrects four statements. `on_error` defaults to `use_cached` in every case, and a source with no cached value fails. An `extract` with no results resolves the source to `null` and is not a failure. A refresh interval under one second is raised with a logged warning, not silently. A relative `file` source `path` resolves against the process's working directory, not the pipeline's. The `command` enricher's stdout cap is 10 MiB.
 
