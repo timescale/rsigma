@@ -14,7 +14,13 @@ description: "Run pySigma output on rsigma: emit IR documents with sigma convert
 pip install pysigma-backend-rsigma
 ```
 
-The backend itself is pure Python and needs only pySigma 2.4 or newer. Two extras add rsigma:
+With [sigma-cli](https://github.com/SigmaHQ/sigma-cli) installed, you can install the backend from the [pySigma plugin directory](https://github.com/SigmaHQ/pySigma-plugin-directory) instead. `sigma plugin list` shows it as `rsigma`, and sigma-cli picks the release compatible with its pySigma:
+
+```bash
+sigma plugin install rsigma
+```
+
+The backend itself is pure Python and needs only pySigma 2.4 or newer. Two extras add rsigma. `sigma plugin install` installs neither, so add them with pip:
 
 | Extra | Installs | Needed for |
 |-------|----------|-----------|

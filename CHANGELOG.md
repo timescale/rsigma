@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `sigma plugin install rsigma` in the pySigma backend docs (#890)
+
+`pysigma-backend-rsigma` is in the [pySigma plugin directory](https://github.com/SigmaHQ/pySigma-plugin-directory) as `rsigma`, so sigma-cli users can install it with `sigma plugin install rsigma`. The pySigma backend guide, the IR documents guide, the root README, and the package README now say so, and note that a plugin install leaves out the `engine` and `cli` extras, which still come from pip.
+
 ### Dynamic sources and enrichers docs rewrite (#889)
 
 The Dynamic Sources reference and the Enrichers guide are rewritten for readability: sections open with full sentences, long paragraphs are split into lists and subsections (TAXII polling, full reloads, shedding at the sink, request sharing, `http` escaping, MMDB sizing), both pages gain a summary table of their types, and the `lookup` outcomes are a table like the other primitives'. The rewrite also corrects four statements. `on_error` defaults to `use_cached` in every case, and a source with no cached value fails. An `extract` with no results resolves the source to `null` and is not a failure. A refresh interval under one second is raised with a logged warning, not silently. A relative `file` source `path` resolves against the process's working directory, not the pipeline's. The `command` enricher's stdout cap is 10 MiB.
