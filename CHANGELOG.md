@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Dynamic sources and enrichers docs rewrite
+
+The Dynamic Sources reference and the Enrichers guide are rewritten for readability: sections open with full sentences, long paragraphs are split into lists and subsections (TAXII polling, full reloads, shedding at the sink, request sharing, `http` escaping, MMDB sizing), both pages gain a summary table of their types, and the `lookup` outcomes are a table like the other primitives'. The rewrite also corrects four statements. `on_error` defaults to `use_cached` in every case, and a source with no cached value fails. An `extract` with no results resolves the source to `null` and is not a failure. A refresh interval under one second is raised with a logged warning, not silently. A relative `file` source `path` resolves against the process's working directory, not the pipeline's. The `command` enricher's stdout cap is 10 MiB.
+
 ### Python install and loading examples in the docs (#888)
 
 The Python library docs loaded a directory with `Engine.add_file("rules/")` and said it takes a file or a directory, but `add_file` raises on a directory. The example now loads one file with `add_file` and a directory with `add_directory`, which reads every YAML file and IR document in it. The `pysigma-backend-rsigma` README's quick start ran `sigma convert -p sysmon` after installing only the backend, which installs neither sigma-cli nor the Sysmon pipeline; its install line now adds both, and the pySigma backend guide and the IR documents guide say that `sigma convert` comes from sigma-cli.
