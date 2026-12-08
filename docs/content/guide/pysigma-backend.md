@@ -25,7 +25,7 @@ The backend itself is pure Python and needs only pySigma 2.4 or newer. Two extra
 pip install "pysigma-backend-rsigma[engine,cli]"
 ```
 
-Without extras, `sigma convert -t rsigma` works fully, and native targets use an `rsigma` binary found on the system. `sigma list targets` lists `rsigma`, `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus`.
+The `sigma convert` and `sigma list` commands below come from [sigma-cli](https://github.com/SigmaHQ/sigma-cli), which the backend does not install: add it with `pip install sigma-cli`. Without extras, `sigma convert -t rsigma` works fully, and native targets use an `rsigma` binary found on the system. `sigma list targets` lists `rsigma`, `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus`.
 
 ## Emit IR documents
 
