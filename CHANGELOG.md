@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### `sigma plugin install rsigma` in the pySigma backend docs
+### `sigma plugin install rsigma` in the pySigma backend docs (#890)
 
 `pysigma-backend-rsigma` is in the [pySigma plugin directory](https://github.com/SigmaHQ/pySigma-plugin-directory) as `rsigma`, so sigma-cli users can install it with `sigma plugin install rsigma`. The pySigma backend guide, the IR documents guide, the root README, and the package README now say so, and note that a plugin install leaves out the `engine` and `cli` extras, which still come from pip.
 
