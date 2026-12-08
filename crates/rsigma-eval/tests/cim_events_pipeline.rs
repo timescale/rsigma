@@ -45,6 +45,41 @@ detection:
 }
 
 #[test]
+fn cim_events_maps_process_creation_sysmon_fields() {
+    let rule = r#"
+title: CIM process Sysmon fields
+id: 00000000-0000-0000-0000-0000000000c8
+logsource:
+    category: process_creation
+detection:
+    selection:
+        ProcessGuid: '{11111111-2222-3333-4444-555555555555}'
+        ParentProcessGuid: '{66666666-7777-8888-9999-000000000000}'
+        CurrentDirectory: 'C:\Users\Public\'
+        IntegrityLevel: 'High'
+        OriginalFileName: 'Cmd.Exe'
+        Computer: 'WS01'
+    condition: selection
+"#;
+    let event_val = json!({
+        "process_guid": "{11111111-2222-3333-4444-555555555555}",
+        "parent_process_guid": "{66666666-7777-8888-9999-000000000000}",
+        "process_current_directory": "C:\\Users\\Public\\",
+        "process_integrity_level": "high",
+        "original_file_name": "Cmd.Exe",
+        "dest": "WS01"
+    });
+    let event = JsonEvent::borrow(&event_val);
+    let pipeline = parse_pipeline(CIM_PIPELINE).expect("parse");
+    let collection = parse_sigma_yaml(rule).expect("rule");
+    let mut engine = Engine::new();
+    engine
+        .add_collection_with_pipelines(&collection, std::slice::from_ref(&pipeline))
+        .expect("compile");
+    assert_eq!(engine.evaluate(&event).len(), 1);
+}
+
+#[test]
 fn cim_events_maps_network_connection() {
     let rule = r#"
 title: CIM net

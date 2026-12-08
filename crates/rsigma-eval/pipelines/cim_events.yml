@@ -27,6 +27,12 @@ transformations:
       ParentCommandLine: parent_process
       ParentImage: parent_process_path
       ParentProcessId: parent_process_id
+      ProcessGuid: process_guid
+      ParentProcessGuid: parent_process_guid
+      CurrentDirectory: process_current_directory
+      IntegrityLevel: process_integrity_level
+      OriginalFileName: original_file_name
+      Computer: dest
     rule_conditions:
       - type: logsource
         category: process_creation
