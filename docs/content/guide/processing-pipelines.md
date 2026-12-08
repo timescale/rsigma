@@ -107,7 +107,7 @@ Pipelines compose 27 transformation types. The most common ones in practice are:
 | `change_logsource` | Modify `category`, `product`, `service`. |
 | `replace_string` | Regex string replacement in values. `skip_special: true` leaves wildcards untouched and `interpret_special: true` parses wildcards in the replaced text. {{ added "0.24.0" }} |
 | `map_string` | Map specific values to replacements. |
-| `map_cidr` | Replace or expand networks in `cidr` items, matched as networks rather than text, one-to-many, without duplicating networks already listed. {{ added "unreleased" }} |
+| `map_cidr` | Replace or expand networks in `cidr` items, matched as networks rather than text, one-to-many, without duplicating networks already listed. {{ added "0.30.0" }} |
 | `set_value` | Replace detection item values. `force_type: str` or `force_type: num` converts the value first. {{ added "0.24.0" }} |
 | `set_state` | Store backend-relevant key/value pairs (`table`, `schema`, `index`) using `key` and `val` (`value` remains an alias). {{ added "0.24.0" }} |
 | `set_custom_attribute` | Set per-rule attributes that engines and backends read (`rsigma.*`, `postgres.*`). |
@@ -115,13 +115,13 @@ Pipelines compose 27 transformation types. The most common ones in practice are:
 | `query_expression_placeholders` | Backend query template envelope (used by `rsigma-convert`). Its `mapping`, `include`, and `exclude` parameters are rejected because no backend renders placeholders as query expressions. {{ added "0.24.0" }} |
 | `nest` | Apply a group of transformations conditionally. |
 
-`replace_string`, `map_string`, and `case` rewrite string values only: like pySigma, they leave `re`, `cidr`, and `fieldref` values unchanged, since those are a regular expression, a network, and a field name rather than text. `map_cidr` is the network counterpart for `cidr` values. {{ added "unreleased" }}
+`replace_string`, `map_string`, and `case` rewrite string values only: like pySigma, they leave `re`, `cidr`, and `fieldref` values unchanged, since those are a regular expression, a network, and a field name rather than text. `map_cidr` is the network counterpart for `cidr` values. {{ added "0.30.0" }}
 
 The full list with every field is in the [`rsigma-eval` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#transformations-27-types). All transformations support the same three-tier condition system below.
 
 ### Extending private network ranges
 
-`map_cidr` rewrites the networks in every `cidr` list that contains a mapped network, so one pipeline entry can widen the private ranges in every rule at once, without listing rule IDs. It widens negated filters and positive selections alike, so there is no need to choose between an inclusion and an exclusion per rule. {{ added "unreleased" }}
+`map_cidr` rewrites the networks in every `cidr` list that contains a mapped network, so one pipeline entry can widen the private ranges in every rule at once, without listing rule IDs. It widens negated filters and positive selections alike, so there is no need to choose between an inclusion and an exclusion per rule. {{ added "0.30.0" }}
 
 ```yaml
 name: client private ranges
@@ -256,7 +256,7 @@ rsigma accepts a few things pySigma rejects, and rejects a few things it cannot 
 - `\\%name%` in an `|expand` value is a backslash followed by a placeholder, following the Sigma escaping rules; pySigma treats the percent as escaped.
 - Value transformations see a value before its modifiers apply, unless the pipeline sets `apply_modifiers: first`. See [When modifiers apply](#when-modifiers-apply). {{ added "0.29.0" }}
 
-To run a pipeline in pySigma itself and evaluate the result in rsigma, use the [pySigma backend](pysigma-backend.md): it applies the pySigma pipeline, including its state, and hands rsigma the transformed rules as an IR document. {{ added "unreleased" }}
+To run a pipeline in pySigma itself and evaluate the result in rsigma, use the [pySigma backend](pysigma-backend.md): it applies the pySigma pipeline, including its state, and hands rsigma the transformed rules as an IR document. {{ added "0.30.0" }}
 
 ## When modifiers apply
 

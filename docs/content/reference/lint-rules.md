@@ -63,7 +63,7 @@ Fired by the linter's loader and runner before per-rule checks even start. Canno
 | `file_read_error` | `error` | none | The lint path could not be opened (IO error, permission denied). |
 | `schema_violation` | `error` | none | When `--schema` is set, the rule fails the JSON schema. Schema violations attach the JSON schema error message verbatim. |
 | `skipped_path` | `warning` | none | A directory lint passed over an entry: a symlink or junction that resolves outside the linted directory, or one whose target cannot be resolved. The file is not read, and the finding names the entry but not its target. Pass `--follow-external-links` to lint through such links. {{ added "0.29.0" }} |
-| `ir_document_error` | `error` | none | An [IR document](../guide/ir-documents.md) (`.json` with `"format": "rsigma-ir"`) that cannot be decoded or loaded: invalid JSON, a different `ir_schema_version`, an unknown key, or a rule that does not raise back to Sigma. The finding carries the decoder's message, and the document's rules are not linted. {{ added "unreleased" }} |
+| `ir_document_error` | `error` | none | An [IR document](../guide/ir-documents.md) (`.json` with `"format": "rsigma-ir"`) that cannot be decoded or loaded: invalid JSON, a different `ir_schema_version`, an unknown key, or a rule that does not raise back to Sigma. The finding carries the decoder's message, and the document's rules are not linted. {{ added "0.30.0" }} |
 
 ## Shared metadata rules (17)
 
@@ -146,9 +146,9 @@ Apply to correlation rules (`correlation:` block).
 | `absence_semantics` | `info` | none | The rule is an absence correlation, evaluated at a deadline by the RSigma engine. That evaluation is an RSigma extension; the PostgreSQL and Fibratus backends reject it. {{ added "0.29.0" }} |
 | `invalid_absence_grace` | `error` | none | `rsigma.absence_grace` does not parse as a duration such as `30s` (`0s` is allowed). {{ added "0.29.0" }} |
 | `absence_grace_without_absence` | `warning` | none | `rsigma.absence_grace` is set on a correlation that is not an absence correlation, so it has no effect. {{ added "0.29.0" }} |
-| `invalid_absence_max_lag` | `error` | none | `rsigma.absence_max_lag` does not parse as a duration such as `10m` (`0s` is allowed). Reported on any correlation, absence or not. {{ added "unreleased" }} |
-| `invalid_absence_retract` | `error` | none | `rsigma.absence_retract` does not parse as a duration such as `1h`. Reported on any correlation, absence or not. {{ added "unreleased" }} |
-| `absence_attribute_without_absence` | `warning` | none | A valid `rsigma.absence_max_lag` or `rsigma.absence_retract` is set on a correlation that is not an absence correlation, so it has no effect. Like the grace rules, each finding points at the spelling that wins, top-level or under `custom_attributes`. {{ added "unreleased" }} |
+| `invalid_absence_max_lag` | `error` | none | `rsigma.absence_max_lag` does not parse as a duration such as `10m` (`0s` is allowed). Reported on any correlation, absence or not. {{ added "0.30.0" }} |
+| `invalid_absence_retract` | `error` | none | `rsigma.absence_retract` does not parse as a duration such as `1h`. Reported on any correlation, absence or not. {{ added "0.30.0" }} |
+| `absence_attribute_without_absence` | `warning` | none | A valid `rsigma.absence_max_lag` or `rsigma.absence_retract` is set on a correlation that is not an absence correlation, so it has no effect. Like the grace rules, each finding points at the spelling that wins, top-level or under `custom_attributes`. {{ added "0.30.0" }} |
 | `chained_correlation_field_missing` | `error` | none | A correlation that references another correlation needs a field the child's results do not carry: one of its `group-by` fields (read through its `aliases` for that child) or, for `value_count`, `value_sum`, `value_avg`, `value_percentile`, and `value_median`, its `condition.field`. A child result carries only the child's `group-by` fields, and the engine rejects the pair at load. Resolved within a file and across a linted directory. {{ added "0.29.0" }} |
 
 ## Filter rules (9 IDs, 8 emitted)

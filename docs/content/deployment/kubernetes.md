@@ -63,7 +63,7 @@ Every outbound TLS client trusts the operating system's store, which in a contai
             name: rsigma-ca-bundle
 ```
 
-`SSL_CERT_FILE` replaces the store rustls-native-certs reads, so the bundle must include the public roots too. A webhook `tls.ca` or `--daemon-ca` adds one CA for a single destination without changing the process store. See [Trusted root certificates](../reference/security.md#trusted-root-certificates). {{ added "unreleased" }}
+`SSL_CERT_FILE` replaces the store rustls-native-certs reads, so the bundle must include the public roots too. A webhook `tls.ca` or `--daemon-ca` adds one CA for a single destination without changing the process store. See [Trusted root certificates](../reference/security.md#trusted-root-certificates). {{ added "0.30.0" }}
 
 ## Rules
 

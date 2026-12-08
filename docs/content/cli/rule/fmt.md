@@ -28,7 +28,7 @@ For the layout rules, key order tables, comment placement, and the full list of 
 
 | Flag | Description |
 |------|-------------|
-| `[PATHS]...` | Sigma rule files or directories to format. Defaults to the current directory when omitted. Explicit file arguments are accepted whatever their extension; directory walks add `*.yml` and `*.yaml` files only. `-` reads one document from stdin and must be the only path. Directory walks also add `.json` [IR documents](../../guide/ir-documents.md), which are rewritten as canonical JSON. {{ added "unreleased" }} |
+| `[PATHS]...` | Sigma rule files or directories to format. Defaults to the current directory when omitted. Explicit file arguments are accepted whatever their extension; directory walks add `*.yml` and `*.yaml` files only. `-` reads one document from stdin and must be the only path. Directory walks also add `.json` [IR documents](../../guide/ir-documents.md), which are rewritten as canonical JSON. {{ added "0.30.0" }} |
 
 ### Mode
 

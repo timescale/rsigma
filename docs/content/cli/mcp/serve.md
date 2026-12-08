@@ -20,9 +20,9 @@ The server speaks JSON-RPC over stdio: stdin and stdout are the transport, so al
 
 `mcp serve` starts a stdio MCP server backed by the same crates the CLI uses. An agent connects, calls `tools/list` to discover the tool surface, and calls tools with either inline content (e.g. `yaml` or `query`) or a file `path`. Tool outputs are structured JSON: ASTs, lint findings with spans and fix availability, evaluation matches, backend queries, reverse-converted drafts, and field inventories.
 
-Every tool that reads rules accepts an rsigma IR document inline or by path; directories and rulesets may mix YAML and IR documents. Inline text counts as a document only when it is one complete, well-formed document. See [IR Documents](../../guide/ir-documents.md). {{ added "unreleased" }}
+Every tool that reads rules accepts an rsigma IR document inline or by path; directories and rulesets may mix YAML and IR documents. Inline text counts as a document only when it is one complete, well-formed document. See [IR Documents](../../guide/ir-documents.md). {{ added "0.30.0" }}
 
-The server reads `rulesets:` from the same layered configuration and exposes a `ruleset` input on `validate_rules`, `evaluate_events`, `list_fields`, `convert_rules`, and `test_exemplars`. A ruleset input resolves against `--rules-dir` when one is set, and every source, overlay, and pipeline file must stay inside it. {{ added "0.28.0" }} `lower_rules` takes a `ruleset` input too. {{ added "unreleased" }}
+The server reads `rulesets:` from the same layered configuration and exposes a `ruleset` input on `validate_rules`, `evaluate_events`, `list_fields`, `convert_rules`, and `test_exemplars`. A ruleset input resolves against `--rules-dir` when one is set, and every source, overlay, and pipeline file must stay inside it. {{ added "0.28.0" }} `lower_rules` takes a `ruleset` input too. {{ added "0.30.0" }}
 
 For the full tool reference, client setup, and the agentic write-lint-evaluate loop, see the [MCP server guide](../../guide/mcp-server.md).
 
@@ -41,7 +41,7 @@ The command is gated behind the opt-in `mcp` Cargo feature: build from source wi
 | `--daemon-url <URL>` | none | Base URL of a running rsigma daemon (`http://127.0.0.1:9090`). Registers the Operate-cycle read tools against that API. Unix-socket URLs are unsupported; use TCP loopback. Config key: `mcp.daemon_url`. {{ added "0.22.0" }} |
 | `--daemon-ca <PATH>` | none | Extra root CA (PEM) for a self-signed daemon TLS listener. Config key: `mcp.daemon_ca`. {{ added "0.22.0" }} |
 | `--daemon-token <TOKEN>` | none | Bearer token sent to the daemon as `Authorization: Bearer <token>`. Also read from `RSIGMA_MCP_DAEMON_TOKEN`. Flag/env only: secrets are never read from config files. {{ added "0.22.0" }} |
-| `--allow-operate-writes` | off | Register `create_silence` and `post_disposition`. Requires `--daemon-url`. Config key: `mcp.allow_operate_writes`. {{ added "0.22.0" }} Also registers `create_maintenance_window`. {{ added "unreleased" }} |
+| `--allow-operate-writes` | off | Register `create_silence` and `post_disposition`. Requires `--daemon-url`. Config key: `mcp.allow_operate_writes`. {{ added "0.22.0" }} Also registers `create_maintenance_window`. {{ added "0.30.0" }} |
 | `--http <ADDR>` | stdio | Serve over the Streamable HTTP transport on this address (e.g. `127.0.0.1:9100`) instead of stdio. The MCP endpoint is mounted at `/mcp`. Config key: `mcp.http_addr`. |
 | `--auth-token <TOKEN>` | none | Require this static bearer token on every HTTP request (`Authorization: Bearer <token>`); requests without it get `401`. Also read from `RSIGMA_MCP_AUTH_TOKEN`. Flag/env only: secrets are never read from config files. |
 | `--allow-unauthenticated` | off | Serve `--http` on a non-loopback address without `--auth-token`. Without it, such a bind refuses to start, because anyone who can reach the port could call every tool. Loopback binds never need it. Flag only. {{ added "0.27.0" }} |
@@ -49,7 +49,7 @@ The command is gated behind the opt-in `mcp` Cargo feature: build from source wi
 | `--max-connections <N>` | `1024` | Open HTTP connections served at once. Further clients wait in the listen backlog until a connection closes. Flag only. {{ added "0.29.0" }} |
 | `--read-timeout <DURATION>` | `30s` | How long the HTTP transport waits for a client's first bytes, each request head (including the next request on an idle keep-alive connection), and each chunk of a request body before closing the connection. Flag only. {{ added "0.29.0" }} |
 | `--tls-handshake-timeout <DURATION>` | `10s` | How long a client may take to complete the TLS handshake. Handshakes run off the accept path, at most 256 at once, so a client that never sends a `ClientHello` cannot delay others. Flag only. {{ added "0.29.0" }} |
-| `--tls-kx-policy <POLICY>` | `prefer-pq` | Key exchange policy for the MCP HTTP TLS listener: `prefer-pq`, `require-pq`, or `cnsa2`. `require-pq` and `cnsa2` need TLS 1.3 and accept only post-quantum groups; `cnsa2` also restricts cipher suites to AES-256-GCM and the served chain to ECDSA P-384 or ML-DSA-87. Flag only. {{ added "unreleased" }} |
+| `--tls-kx-policy <POLICY>` | `prefer-pq` | Key exchange policy for the MCP HTTP TLS listener: `prefer-pq`, `require-pq`, or `cnsa2`. `require-pq` and `cnsa2` need TLS 1.3 and accept only post-quantum groups; `cnsa2` also restricts cipher suites to AES-256-GCM and the served chain to ECDSA P-384 or ML-DSA-87. Flag only. {{ added "0.30.0" }} |
 | `--allow-plaintext` | off | Allow binding plaintext HTTP on a non-loopback address without TLS. Loopback binds never need it. |
 | `--tls-cert <PATH>` | none | TLS certificate (PEM) for the HTTP transport. Requires `--tls-key` and a build with the `daemon-tls` feature. |
 | `--tls-key <PATH>` | none | TLS private key (PEM) for the HTTP transport. Requires `--tls-cert`. |
@@ -62,32 +62,32 @@ The global flags (`--log-format`, `--quiet`, …) are accepted but stdout stays 
 
 | Tool | Purpose |
 |------|---------|
-| `parse_rule` | Parse Sigma YAML (rules, correlations, filters) to AST JSON. Also parses an IR document. {{ added "unreleased" }} |
+| `parse_rule` | Parse Sigma YAML (rules, correlations, filters) to AST JSON. Also parses an IR document. {{ added "0.30.0" }} |
 | `parse_condition` | Parse a condition expression to a parse-tree. |
-| `lint_rules` | Lint rules; findings carry rule id, severity, line, and fix availability. Also lints an IR document; findings name the entry, such as `/rules/0`. {{ added "unreleased" }} |
-| `validate_rules` | Parse + compile + correlation checks, optional pipelines, source resolution, and `fail_level`. Accepts IR documents. {{ added "unreleased" }} |
-| `evaluate_events` | Run events against rules (detections and correlations). Accepts IR documents. {{ added "unreleased" }} |
-| `lower_rules` | Lower rules to an rsigma IR document (`yaml`, `path`, or `ruleset`), with optional pipelines and `skip_unsupported`, like [`rule lower`](../rule/lower.md). A rule that fails to parse or lower comes back as `{ "ok": false, "errors": [...] }`. {{ added "unreleased" }} |
-| `convert_rules` | Convert rules to a backend query (`postgres`/`lynxdb`/`fibratus` natively; other targets via sigma-cli with `--allow-sigma-cli`). Accepts IR documents. {{ added "unreleased" }} |
+| `lint_rules` | Lint rules; findings carry rule id, severity, line, and fix availability. Also lints an IR document; findings name the entry, such as `/rules/0`. {{ added "0.30.0" }} |
+| `validate_rules` | Parse + compile + correlation checks, optional pipelines, source resolution, and `fail_level`. Accepts IR documents. {{ added "0.30.0" }} |
+| `evaluate_events` | Run events against rules (detections and correlations). Accepts IR documents. {{ added "0.30.0" }} |
+| `lower_rules` | Lower rules to an rsigma IR document (`yaml`, `path`, or `ruleset`), with optional pipelines and `skip_unsupported`, like [`rule lower`](../rule/lower.md). A rule that fails to parse or lower comes back as `{ "ok": false, "errors": [...] }`. {{ added "0.30.0" }} |
+| `convert_rules` | Convert rules to a backend query (`postgres`/`lynxdb`/`fibratus` natively; other targets via sigma-cli with `--allow-sigma-cli`). Accepts IR documents. {{ added "0.30.0" }} |
 | `reverse_convert` | Reverse-convert a SIEM query (`dialect: lucene`) into a draft Sigma rule (YAML). |
 | `list_backends` | List conversion targets and their formats (plus installed sigma-cli targets with `--allow-sigma-cli`). |
-| `list_fields` | List the event fields rules reference, with provenance. Accepts IR documents. {{ added "unreleased" }} |
+| `list_fields` | List the event fields rules reference, with provenance. Accepts IR documents. {{ added "0.30.0" }} |
 | `resolve_pipeline` | Inspect a builtin or file pipeline; optionally resolve dynamic sources. |
 | `list_builtin_pipelines` | List the builtin pipelines (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`). |
-| `fix_rules` | Apply safe auto-fixes; optionally persist with `write: true` (requires `--rules-dir`). An IR document comes back as canonical JSON with the fixes applied. {{ added "unreleased" }} |
-| `format_rules` | Format Sigma YAML into the canonical layout; optionally persist with `write: true` (requires `--rules-dir`). {{ added "0.27.0" }} An IR document comes back as canonical JSON. {{ added "unreleased" }} |
-| `author_ads` | Scaffold or render ADS detection metadata for a rule. Accepts IR documents. {{ added "unreleased" }} |
-| `tune_rules` | Propose a verified Sigma filter from false-positive and true-positive event arrays. Accepts IR documents. {{ added "unreleased" }} |
-| `test_exemplars` | Replay embedded `rsigma.exemplars` and return the pass/fail report. {{ added "0.22.0" }} Accepts IR documents. {{ added "unreleased" }} |
+| `fix_rules` | Apply safe auto-fixes; optionally persist with `write: true` (requires `--rules-dir`). An IR document comes back as canonical JSON with the fixes applied. {{ added "0.30.0" }} |
+| `format_rules` | Format Sigma YAML into the canonical layout; optionally persist with `write: true` (requires `--rules-dir`). {{ added "0.27.0" }} An IR document comes back as canonical JSON. {{ added "0.30.0" }} |
+| `author_ads` | Scaffold or render ADS detection metadata for a rule. Accepts IR documents. {{ added "0.30.0" }} |
+| `tune_rules` | Propose a verified Sigma filter from false-positive and true-positive event arrays. Accepts IR documents. {{ added "0.30.0" }} |
+| `test_exemplars` | Replay embedded `rsigma.exemplars` and return the pass/fail report. {{ added "0.22.0" }} Accepts IR documents. {{ added "0.30.0" }} |
 | `list_incidents` | List open incidents (`--daemon-url`). {{ added "0.22.0" }} |
 | `get_incident` | Fetch one open incident by id. {{ added "0.22.0" }} |
 | `get_incident_bundle` | Fetch the evidence bundle for one incident (`json` or `markdown`). {{ added "0.22.0" }} |
 | `list_risk_entities` | List open risk entities. {{ added "0.22.0" }} |
 | `get_rule_quality` | Fetch the per-rule quality view. {{ added "0.22.0" }} |
 | `list_silences` | List operator silences. {{ added "0.22.0" }} |
-| `list_maintenance_windows` | List correlation maintenance windows, static and API. {{ added "unreleased" }} |
+| `list_maintenance_windows` | List correlation maintenance windows, static and API. {{ added "0.30.0" }} |
 | `create_silence` | Create a TTL-bounded silence (`--allow-operate-writes`). {{ added "0.22.0" }} |
-| `create_maintenance_window` | Create a [maintenance window](../../reference/http-api-state.md#post-apiv1maintenance) that suppresses correlation alerts for named rules or group values; `ends_at` is required (`--allow-operate-writes`). {{ added "unreleased" }} |
+| `create_maintenance_window` | Create a [maintenance window](../../reference/http-api-state.md#post-apiv1maintenance) that suppresses correlation alerts for named rules or group values; `ends_at` is required (`--allow-operate-writes`). {{ added "0.30.0" }} |
 | `post_disposition` | Record an analyst verdict (`--allow-operate-writes`). {{ added "0.22.0" }} |
 
 Plus four read-only resources: `rsigma://lint/catalogue`, `rsigma://ads/schema`, `rsigma://reference/modifiers`, and `rsigma://reference/mitre-tactics`. See the [MCP server guide](../../guide/mcp-server.md#operate-cycle) for the three-tier registration model.

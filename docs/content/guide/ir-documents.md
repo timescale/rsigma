@@ -4,7 +4,7 @@ description: "rsigma IR documents: lower Sigma rules to versioned JSON with rule
 
 # IR Documents
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 An IR document is a versioned JSON file that carries lowered detection rules and correlations: the intermediate representation rsigma compiles, with filters and pipelines already applied. It is the interchange format between rsigma and other producers. pySigma writes it through the [pySigma backend](pysigma-backend.md), `rsigma rule lower` writes it from Sigma YAML, and rsigma loads it wherever it loads Sigma YAML.
 
@@ -29,7 +29,7 @@ Every document starts with four envelope keys:
 {
   "format": "rsigma-ir",
   "ir_schema_version": 4,
-  "producer": "rsigma 0.29.0",
+  "producer": "rsigma 0.30.0",
   "rules": [],
   "correlations": []
 }
@@ -39,7 +39,7 @@ Every document starts with four envelope keys:
 |-----|---------|
 | `format` | Always `"rsigma-ir"`. |
 | `ir_schema_version` | The IR schema version the document was written for. rsigma loads only its own version. |
-| `producer` | Optional and informational, such as `rsigma 0.29.0` or `pysigma-backend-rsigma 0.29.0 (pySigma 2.4.0)`. |
+| `producer` | Optional and informational, such as `rsigma 0.30.0` or `pysigma-backend-rsigma 0.30.0 (pySigma 2.4.0)`. |
 | `$schema` | Optional JSON Schema URI for editors. rsigma never writes it and keeps it when it rewrites a document. |
 
 A document from another schema version fails before any rule is read, with a message that names both versions and the producer (`an unknown producer` when the document has none):

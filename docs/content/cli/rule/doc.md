@@ -30,7 +30,7 @@ The ADS bar (which statuses are enforced and which sections are required) is rea
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `<RULES>...` | required unless `--ruleset` | One or more Sigma rule files or directories of rules. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md). `--scaffold` on a document needs exactly one detection rule: it prints the template as a `custom_attributes` JSON object, and with `--in-place` adds the missing keys to that rule's `custom_attributes` in the document. {{ added "unreleased" }} |
+| `<RULES>...` | required unless `--ruleset` | One or more Sigma rule files or directories of rules. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md). `--scaffold` on a document needs exactly one detection rule: it prints the template as a `custom_attributes` JSON object, and with `--in-place` adds the missing keys to that rule's `custom_attributes` in the document. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to document instead of rule paths. Conflicts with `--scaffold` and `--in-place`. {{ added "0.28.0" }} |
 | `--scaffold` | off | Emit a `rsigma.ads.*` template for a single rule instead of a report. |
 | `--in-place` | off | With `--scaffold`, merge the template into the rule file's `custom_attributes:` block instead of printing it. The merge is refused, and the file left unchanged, when the result would not parse as the same rule plus the added sections. {{ added "0.29.0" }} |

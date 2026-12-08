@@ -49,7 +49,7 @@ The handler implements `rmcp::ServerHandler`, so it can also be served over any 
 
 **Breaking change:** `DaemonClient::get` and `DaemonClient::post` take route segments (and, for `get`, query pairs) instead of a path string: `client.get("/api/v1/incidents/abc")` becomes `client.get(&["api", "v1", "incidents", "abc"], &[])`, and `post(path, body)` becomes `post(segments, body)`. {{ added "0.29.0" }}
 
-The `create_silence` and `post_disposition` tools accept an optional `tenant` argument. Send it when the daemon token can see every tenant; the daemon ignores it for a tenant-bound token. {{ added "0.28.0" }} `create_maintenance_window` accepts it the same way and binds the window to that tenant. {{ added "unreleased" }}
+The `create_silence` and `post_disposition` tools accept an optional `tenant` argument. Send it when the daemon token can see every tenant; the daemon ignores it for a tenant-bound token. {{ added "0.28.0" }} `create_maintenance_window` accepts it the same way and binds the window to that tenant. {{ added "0.30.0" }}
 
 ## Minimum example
 

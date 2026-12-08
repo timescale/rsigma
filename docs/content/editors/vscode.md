@@ -19,7 +19,7 @@ The extension also runs as-is in [Cursor](https://cursor.sh/) and any other VS C
 | Document symbols | Hierarchical outline of `title`, `logsource`, `detection`, `correlation`, used by VS Code's Outline view and breadcrumb. |
 | Formatting | Whole-document and selection formatting with rsigma's canonical layout. Comments, anchors, tags, and directives are kept, and the semantic guard refuses any change to what a rule means. |
 
-All capabilities target Sigma detection, correlation, and filter rules. The extension also recognizes rsigma IR documents: a `.json` file whose content declares `format: "rsigma-ir"` gets diagnostics, formatting, and safe-fix code actions for its rules. Formatting rewrites the whole document as canonical JSON, and the code action is one `Apply safe lint fixes to this document` fix-all. The server leaves completion and hover to VS Code's JSON support: point the document's optional `$schema` key at the committed JSON Schema so the editor completes and validates it. See [IR Documents](../guide/ir-documents.md). {{ added "unreleased" }}
+All capabilities target Sigma detection, correlation, and filter rules. The extension also recognizes rsigma IR documents: a `.json` file whose content declares `format: "rsigma-ir"` gets diagnostics, formatting, and safe-fix code actions for its rules. Formatting rewrites the whole document as canonical JSON, and the code action is one `Apply safe lint fixes to this document` fix-all. The server leaves completion and hover to VS Code's JSON support: point the document's optional `$schema` key at the committed JSON Schema so the editor completes and validates it. See [IR Documents](../guide/ir-documents.md). {{ added "0.30.0" }}
 
 Processing pipeline YAML is not a first-class LSP document type; open pipelines may produce generic YAML/Sigma parse noise rather than pipeline-aware diagnostics.
 
@@ -50,7 +50,7 @@ code --install-extension rsigma-0.1.0.vsix     # VS Code
 cursor --install-extension rsigma-0.1.0.vsix   # Cursor
 ```
 
-The extension activates on any `.yml`, `.yaml`, or `.json` workspace; you do not have to mark a file as a Sigma rule manually. JSON files that are not IR documents are ignored by the language server. {{ added "unreleased" }}
+The extension activates on any `.yml`, `.yaml`, or `.json` workspace; you do not have to mark a file as a Sigma rule manually. JSON files that are not IR documents are ignored by the language server. {{ added "0.30.0" }}
 
 ## Settings
 

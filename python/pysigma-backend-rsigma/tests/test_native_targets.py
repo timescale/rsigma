@@ -207,18 +207,18 @@ def test_prefer_cli_rejects_other_values():
 def test_timeout(tmp_path, monkeypatch):
     binary = _fake(
         tmp_path,
-        """import json, sys
+        f"""import json, sys
 if "--version" in sys.argv:
-    print("rsigma 0.29.0")
+    print("rsigma {VERSION}")
 else:
-    print(json.dumps({"queries": []}))
+    print(json.dumps({{"queries": []}}))
 """,
     )
     backend = RSigmaPostgresBackend(prefer_cli=True, rsigma_bin=binary)
 
     def fake_run(command, **kwargs):
         if command[0] == binary and command[1] == "--version":
-            return subprocess.CompletedProcess(command, 0, stdout="rsigma 0.29.0\n", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=f"rsigma {VERSION}\n", stderr="")
         raise subprocess.TimeoutExpired(command, 300)
 
     monkeypatch.setattr(subprocess, "run", fake_run)

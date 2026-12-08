@@ -496,7 +496,7 @@ The source is declared once in a standalone `--source` file. It does not need to
 |---------|-----------|
 | A referenced source value changes (file watch, interval, NATS message, watchlist push, or a resolve that returns a new value) | Rules are rebuilt from cached source values. Sources that are already cached are not fetched again. A failed rebuild keeps the previous rules. |
 | Filesystem change to a `.yml`/`.yaml` rules or pipeline file | Full reload: rules and pipelines are re-read and built from cached source values, then every dynamic source is re-fetched in the background; a value that changed rebuilds the rules again. A source that is slow or never answers cannot hold the reload, unless it has no cached value and the running rules hold none either; then the reload waits for it up to its `timeout`. {{ added "0.29.0" }} |
-| Filesystem change to a `.yml`/`.yaml` file given to `--source`, or to a top-level file of a directory given to it | Full reload, including the source declarations: added, changed, and removed sources are applied together with the rule rebuild, or the whole source change is rejected and the previous sources and rules keep running. {{ added "unreleased" }} |
+| Filesystem change to a `.yml`/`.yaml` file given to `--source`, or to a top-level file of a directory given to it | Full reload, including the source declarations: added, changed, and removed sources are applied together with the rule rebuild, or the whole source change is rejected and the previous sources and rules keep running. {{ added "0.30.0" }} |
 | `SIGHUP` | Same as a full reload. |
 | `POST /api/v1/reload` | Same as a full reload. |
 | `POST /api/v1/sources/resolve` | Re-resolves every dynamic source. The request body is ignored. Rules reload only if a referenced value changes. |
@@ -511,7 +511,7 @@ Resolve requests from the API, `SIGHUP`, watchlist changes, and watchlist expiry
 
 ## Adding, changing, and removing sources
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A reload re-reads every `--source` path. Sources are keyed by `id`: a new ID is added, a missing ID is removed, and an ID whose declaration changed is treated as a removal plus an addition, so its tasks restart and its value is fetched again. The paths themselves are read at startup; only the contents of the files reload.
 

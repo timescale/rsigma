@@ -214,7 +214,7 @@ pub fn native_backend(target: &str, options: &HashMap<String, String>) -> Option
 }
 ```
 
-Add the canonical name to `NATIVE_TARGETS` so unknown-target errors, install hints, and `rsigma backend targets` include it. A target that `native_backend` resolves takes precedence over sigma-cli delegation. {{ added "unreleased" }}
+Add the canonical name to `NATIVE_TARGETS` so unknown-target errors, install hints, and `rsigma backend targets` include it. A target that `native_backend` resolves takes precedence over sigma-cli delegation. {{ added "0.30.0" }}
 
 Then run `cargo install --path crates/rsigma-cli --force --features daemon` and:
 

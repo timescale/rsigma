@@ -4,7 +4,7 @@ description: "The rsigma Python package: parse, lint, fix, format, and lower rul
 
 # Python
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Three Python distributions ship with rsigma, all with the rsigma version:
 

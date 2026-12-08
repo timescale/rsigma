@@ -85,7 +85,7 @@ webhooks:
 | `retry.max_backoff` | no | `30s` | Backoff ceiling. |
 | `rate_limit.requests` / `rate_limit.per` | no | unlimited | Token-bucket budget; burst equals `requests`. |
 | `scope.rules` / `scope.tags` / `scope.levels` | no | unrestricted | Same axes as enricher [scopes](enrichers.md); each populated axis must match. |
-| `scope.absence_status` | no | unrestricted | Correlation results by absence status: `fired`, `retracted`, `stalled`, or `resumed`. `fired` matches every correlation result without a status, including results of non-absence correlations. An unknown value, or the key on a `kind: detection` webhook, rejects the daemon at startup with a field-scoped error. See [Absence status](#absence-status). {{ added "unreleased" }} |
+| `scope.absence_status` | no | unrestricted | Correlation results by absence status: `fired`, `retracted`, `stalled`, or `resumed`. `fired` matches every correlation result without a status, including results of non-absence correlations. An unknown value, or the key on a `kind: detection` webhook, rejects the daemon at startup with a field-scoped error. See [Absence status](#absence-status). {{ added "0.30.0" }} |
 | `queue_size` | no | `1024` | Bounded queue depth between the dispatcher and the worker. Minimum 1. Only results the webhook's `kind` and `scope` admit take a slot. {{ added "0.29.0" }} |
 | `tls.ca` / `tls.client_cert` / `tls.client_key` | no | system roots | PEM file paths. `ca` trusts a private CA in addition to the system roots; `client_cert` and `client_key` (set together) enable mutual TLS. See [TLS to internal endpoints](#tls-to-internal-endpoints). |
 | `signing.secret_env` | yes (if signing) | none | Environment variable holding the HMAC key. The secret is never stored in the YAML. |
@@ -105,7 +105,7 @@ The `retry.*` and `queue_size` settings override the daemon's global `--sink-*` 
 `url`, every header value, and `body` are templates rendered per result by the same engine the [enrichers](enrichers.md) use:
 
 - `${detection.*}` or `${correlation.*}` for result data, matching the webhook's `kind`. Common paths: `${detection.rule.title}`, `${detection.rule.id}`, `${detection.rule.level}`, `${detection.tags}`, `${detection.fields.<Name>}`, `${detection.event.<dotted.path>}`; `${correlation.type}`, `${correlation.aggregated_value}`, `${correlation.group_key.<field>}`, and `${correlation.group_key}`, which renders every group-by pair as `field=value`, comma-joined.
-- `${correlation.absence.status}`, `${correlation.absence.missing}`, `${correlation.absence.window_start}`, and `${correlation.absence.deadline}` for absence results. The status renders `retracted`, `stalled`, or `resumed` on a status result and `fired` on every other correlation result. `missing` renders the negated rule references that did not match, comma-joined; `window_start` and `deadline` render epoch seconds. The last three render empty for a non-absence correlation. {{ added "unreleased" }}
+- `${correlation.absence.status}`, `${correlation.absence.missing}`, `${correlation.absence.window_start}`, and `${correlation.absence.deadline}` for absence results. The status renders `retracted`, `stalled`, or `resumed` on a status result and `fired` on every other correlation result. `missing` renders the negated rule references that did not match, comma-joined; `window_start` and `deadline` render epoch seconds. The last three render empty for a non-absence correlation. {{ added "0.30.0" }}
 - `${ENV_VAR}` (single segment, no dot) for secrets. Resolved from the daemon process environment at render time, so secrets live in the environment, never in the webhook YAML.
 - `${detection.ocsf}` or `${correlation.ocsf}` in `body` only: the result's [OCSF Detection Finding](ocsf-findings.md#webhook-bodies) as raw JSON. {{ added "0.28.0" }}
 
@@ -135,7 +135,7 @@ webhooks:
 
 ## Absence status
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 A `kind: correlation` webhook receives every correlation result, and some of those are status results that carry `absence.status`. A fired absence alert has no status. A late negated hit can withdraw it with a `retracted` result inside the retraction window (`--absence-retract`, or `rsigma.absence_retract` per correlation); the retraction carries the fired alert's rule, group key, `window_start`, and `deadline`. With `--stall-after`, a tenant whose input stops gets one `stalled` result with rule id `rsigma-input-stalled`, and its next batch brings a `resumed` result with the same `window_start` and `deadline`. See [Correlations](correlations.md) and [Streaming Detection](streaming-detection.md).
 
@@ -371,7 +371,7 @@ webhooks:
       }
 ```
 
-An absence correlation with retraction on can resolve the incident it opened. Two `kind: correlation` webhooks share one `dedup_key` built from the rule id, the group key, and the deadline, which together name one fired alert: the first triggers on fired results, and the second sends `event_action: resolve` on the matching retraction. {{ added "unreleased" }}
+An absence correlation with retraction on can resolve the incident it opened. Two `kind: correlation` webhooks share one `dedup_key` built from the rule id, the group key, and the deadline, which together name one fired alert: the first triggers on fired results, and the second sends `event_action: resolve` on the matching retraction. {{ added "0.30.0" }}
 
 ```yaml
 webhooks:

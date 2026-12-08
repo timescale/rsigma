@@ -22,7 +22,7 @@ Unlike `engine eval --fail-on-detection`, which is corpus-global and inverts on 
 
 Backtest reuses the same input parsing as `engine eval`, so NDJSON, syslog, plain, logfmt, and CEF corpora work the same way. EVTX corpora require a build with the `evtx` feature; builds without it skip `.evtx` corpus files with a warning. Correlation rules are first-class; correlation state is reset for each corpus file, so each file is an independent time slice (carrying window state across files would produce phantom correlations).
 
-Absence correlations read their per-rule attributes as they do under `engine eval`: `rsigma.absence_grace`, `rsigma.absence_max_lag`, and `rsigma.absence_retract` apply, and pending obligations fire when each corpus file is finalized. Backtest has no engine flags for these settings, so without the attributes it runs with no source lag, no retraction, no reordering, and no maintenance windows. {{ added "unreleased" }}
+Absence correlations read their per-rule attributes as they do under `engine eval`: `rsigma.absence_grace`, `rsigma.absence_max_lag`, and `rsigma.absence_retract` apply, and pending obligations fire when each corpus file is finalized. Backtest has no engine flags for these settings, so without the attributes it runs with no source lag, no retraction, no reordering, and no maintenance windows. {{ added "0.30.0" }}
 
 Without an `--expectations` file, backtest still runs and prints per-rule statistics; it just has nothing to diff.
 
@@ -30,7 +30,7 @@ Without an `--expectations` file, backtest still runs and prints per-rule statis
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. May also be supplied via `backtest.rules` in a config file. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }} |
+| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. May also be supplied via `backtest.rules` in a config file. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to backtest instead of `--rules`. May also be supplied via `backtest.ruleset`. {{ added "0.28.0" }} |
 | `--corpus <PATH>` | required | Event corpus: a file or a directory walked recursively. Repeatable. Extension dispatch: `.ndjson`/`.jsonl` as NDJSON, `.evtx` via the feature-gated adapter, everything else through `--input-format`. May also be supplied via `backtest.corpus`. |
 | `--expectations <PATH>` | unset | Expectations YAML (per-rule fire-count assertions). |

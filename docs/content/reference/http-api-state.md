@@ -299,7 +299,7 @@ curl -sS -X DELETE http://127.0.0.1:9090/api/v1/silences/0b6c...
 
 ## Maintenance windows
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Maintenance windows suppress correlation alerts during planned work. Static windows come from the [maintenance file](configuration.md#maintenance-file) (`--maintenance`); API windows are created here, persist in the correlation snapshot (and so in `--state-db`), and survive reloads, which replace only the static windows. The routes need `maintenance:read` and `maintenance:write` when API authentication is enabled; the built-in `operator` role has both. Creates and deletes are recorded in the [audit trail](#audit-trail). See [Correlation Rules](../guide/correlations.md#late-and-delayed-events) for what a window does to each correlation type.
 
@@ -413,7 +413,7 @@ Append-only log of control-plane mutations (silences, dispositions, reload, sour
 
 Auth denials (`401`/`403`) are tracked separately via `rsigma_api_auth_failures_total`, not in this log.
 
-With tenancy enabled, each entry also stores `tenant`: the token's tenant, or, for an `all_tenants` token, the tenant that its silence create, silence delete, or disposition write affected. A tenant token reads only its tenant's entries, so it also sees writes made on its behalf; an `all_tenants` token can narrow a read with `?tenant=<id>`. {{ added "0.28.0" }} An `all_tenants` write is recorded under its target tenant only when the operator configured that tenant (in a token, `daemon.input.tenant`, `nats_tenants`, or ruleset binding); a write aimed at any other tenant id is recorded with no `tenant`, so only `all_tenants` tokens read it. {{ added "0.29.0" }} Maintenance window creates and deletes are recorded under the window's tenant in the same way. {{ added "unreleased" }}
+With tenancy enabled, each entry also stores `tenant`: the token's tenant, or, for an `all_tenants` token, the tenant that its silence create, silence delete, or disposition write affected. A tenant token reads only its tenant's entries, so it also sees writes made on its behalf; an `all_tenants` token can narrow a read with `?tenant=<id>`. {{ added "0.28.0" }} An `all_tenants` write is recorded under its target tenant only when the operator configured that tenant (in a token, `daemon.input.tenant`, `nats_tenants`, or ruleset binding); a write aimed at any other tenant id is recorded with no `tenant`, so only `all_tenants` tokens read it. {{ added "0.29.0" }} Maintenance window creates and deletes are recorded under the window's tenant in the same way. {{ added "0.30.0" }}
 
 ### `GET /api/v1/audit`
 

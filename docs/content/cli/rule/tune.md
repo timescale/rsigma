@@ -23,7 +23,7 @@ The command verifies two invariants before printing anything. First, every suppl
 
 ## Inputs
 
-- `-r, --rules <PATH>`: Sigma rule file or directory. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "unreleased" }}
+- `-r, --rules <PATH>`: Sigma rule file or directory. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }}
 - `--ruleset <NAME>`: named ruleset from the configuration to tune instead of `--rules`. {{ added "0.28.0" }}
 - `--config <PATH>`: rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }}
 - `--rule <ID|TITLE>`: target rule id, with exact-title fallback. Required for a ruleset containing more than one detection rule.

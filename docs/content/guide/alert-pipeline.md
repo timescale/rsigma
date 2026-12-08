@@ -103,7 +103,7 @@ Each in-scope result is reduced to a **fingerprint**: the tenant, the rule ident
 - re-emits a still-active alert every `repeat_interval`, carrying the accumulated fire count (set `repeat_interval: 0` for pure suppression with no re-emits), and
 - emits a final `resolved` record once `resolve_timeout` elapses with no further fires, and evicts the alert.
 
-Re-emit and resolved records are ordinary NDJSON results carrying a `dedup_state` key (`repeat` or `resolved`) in their `enrichments`, so they ride the existing sink path and wire shape. They also carry `dedup_fingerprint`, `dedup_fire_count`, `dedup_first_seen`, `dedup_last_seen`, and the resolved `dedup_fields` values. A `resolved` record that a retraction or resume produced also carries `dedup_resolved_by` (`retraction` or `resume`); see [Retractions and resumes](#retractions-and-resumes). {{ added "unreleased" }}
+Re-emit and resolved records are ordinary NDJSON results carrying a `dedup_state` key (`repeat` or `resolved`) in their `enrichments`, so they ride the existing sink path and wire shape. They also carry `dedup_fingerprint`, `dedup_fire_count`, `dedup_first_seen`, `dedup_last_seen`, and the resolved `dedup_fields` values. A `resolved` record that a retraction or resume produced also carries `dedup_resolved_by` (`retraction` or `resume`); see [Retractions and resumes](#retractions-and-resumes). {{ added "0.30.0" }}
 
 ### Configuration
 
@@ -146,7 +146,7 @@ The fingerprint is built from selectors over the `EvaluationResult` namespace:
 | `match.<field>` | a matched field value (detection results only) |
 | `enrichment.<path>` | a dotted path into `enrichments` (so [enrichers](enrichers.md) can supply fingerprint fields) |
 | `correlation.group_key.<field>` | a group-by value (correlation results only) |
-| `correlation.absence.status` | `retracted`, `stalled`, or `resumed` on an absence status result, and `fired` on every other correlation result; resolves to nothing for a detection {{ added "unreleased" }} |
+| `correlation.absence.status` | `retracted`, `stalled`, or `resumed` on an absence status result, and `fired` on every other correlation result; resolves to nothing for a detection {{ added "0.30.0" }} |
 
 A selector that resolves to nothing is kept apart from every resolved value, including JSON `null`. A malformed selector rejects the daemon at startup with an error naming the offending selector.
 
@@ -179,7 +179,7 @@ The dedup stage exposes (see [Metrics](../reference/metrics.md)):
 - `rsigma_alert_pipeline_cap_refused_total{store}`: results that could not open a new alert or incident because the global cap was full. {{ added "0.29.0" }}
 - `rsigma_alert_identity_incomplete_total{stage}`: results whose dedup (`dedup`), `group_by` (`group`), `entity_graph` (`entity_graph`), inhibition `equal` (`inhibit`), silence matcher (`silence`), or risk-object (`risk`) selectors read the field of a skipped or shed enricher. {{ added "0.29.0" }}
 - `rsigma_dedup_summaries_emitted_total`: `repeat` plus `resolved` records emitted.
-- `rsigma_alert_retraction_resolutions_total{target}`: dedup alerts (`dedup`) and incidents (`incident`) resolved by a retraction or resume. {{ added "unreleased" }}
+- `rsigma_alert_retraction_resolutions_total{target}`: dedup alerts (`dedup`) and incidents (`incident`) resolved by a retraction or resume. {{ added "0.30.0" }}
 - `rsigma_alert_pipeline_duration_seconds`: stage duration.
 
 ### Relationship to `rsigma.suppress`
@@ -271,7 +271,7 @@ See [`engine incidents export`](../cli/engine/incidents-export.md) and [HTTP API
 
 ## Retractions and resumes
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 An absence correlation can withdraw an alert it fired. A late negated hit produces a result with `absence.status: retracted` inside the retraction window (`--absence-retract`, or `rsigma.absence_retract` per correlation), and a tenant whose input resumes after a stall produces one with `absence.status: resumed` (see [Correlations](correlations.md)). Each carries the absence key of the alert it withdraws: the tenant, the ruleset, the rule identity, the group key, `window_start`, and `deadline`.
 

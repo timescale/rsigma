@@ -175,6 +175,6 @@ Run `rsigma rule fmt --check rules/` next to the lint step so pull requests fail
 
 ## IR documents
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 `rule fmt` also formats [IR documents](ir-documents.md). A document is rewritten as canonical JSON: object keys sorted at every level, two-space indentation, and a trailing newline. Several concatenated documents in one file are merged into one. The YAML layout rules and the semantic guard above do not apply, because the JSON carries no comments or anchors to preserve. A document that cannot be decoded is reported as an error and left unchanged.

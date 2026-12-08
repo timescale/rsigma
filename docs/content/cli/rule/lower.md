@@ -4,7 +4,7 @@ description: "Reference for rsigma rule lower: lower Sigma rules, directories, o
 
 # `rsigma rule lower`
 
-{{ added "unreleased" }}
+{{ added "0.30.0" }}
 
 Lower Sigma rules to a versioned IR JSON document.
 

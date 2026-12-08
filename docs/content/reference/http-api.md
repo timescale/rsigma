@@ -24,8 +24,8 @@ All bodies are JSON unless otherwise noted. All responses include a `Content-Typ
 | `/api/v1/risk` | GET | `risk:read` | Open entities tracked by the risk accumulator, with their window score, tactic count, source count, and window bounds. |
 | `/api/v1/silences` | GET, POST | `silences:read`, `silences:write` | List silences, or create one (returns its id). |
 | `/api/v1/silences/{id}` | DELETE | `silences:write` | Remove a silence by id. |
-| `/api/v1/maintenance` | GET, POST | `maintenance:read`, `maintenance:write` | List maintenance windows from the maintenance file and the API, or create an API window (returns `201` with its id). Creation needs at least one correlation rule loaded (`409` otherwise) and is audited; see [Security: Daemon API authentication](security.md#daemon-api-authentication) for the size, duration, and count limits. {{ added "unreleased" }} |
-| `/api/v1/maintenance/{id}` | DELETE | `maintenance:write` | Remove an API maintenance window by id in the caller's tenant scope; windows from the maintenance file cannot be removed. Audited. {{ added "unreleased" }} |
+| `/api/v1/maintenance` | GET, POST | `maintenance:read`, `maintenance:write` | List maintenance windows from the maintenance file and the API, or create an API window (returns `201` with its id). Creation needs at least one correlation rule loaded (`409` otherwise) and is audited; see [Security: Daemon API authentication](security.md#daemon-api-authentication) for the size, duration, and count limits. {{ added "0.30.0" }} |
+| `/api/v1/maintenance/{id}` | DELETE | `maintenance:write` | Remove an API maintenance window by id in the caller's tenant scope; windows from the maintenance file cannot be removed. Audited. {{ added "0.30.0" }} |
 | `/api/v1/dispositions` | GET, POST | `dispositions:read`, `dispositions:write` | Ingest analyst dispositions, or read the per-rule false-positive ratio. Disabled by default; enable with `daemon.dispositions.enabled: true` or `--enable-dispositions`. When capture is enabled, POST also requires `capture:write`. There is no read endpoint for the capture ring or spool. |
 | `/api/v1/rules` | GET | `rules:read` | Rule counts and rules-directory path, or per-ruleset counts in ruleset mode. {{ added "0.28.0" }} |
 | `/api/v1/reload` | POST | `reload:execute` | Trigger an immediate rules + pipelines reload. |
@@ -212,7 +212,7 @@ When no dynamic sources are configured:
 {"sources":[]}
 ```
 
-After a reload the list reflects the current declarations: an added source appears, and a removed ID disappears. A removed ID returns `404` from `POST /api/v1/sources/resolve/{source_id}` and from `/api/v1/sources/{source_id}/indicators`. {{ added "unreleased" }}
+After a reload the list reflects the current declarations: an added source appears, and a removed ID disappears. A removed ID returns `404` from `POST /api/v1/sources/resolve/{source_id}` and from `/api/v1/sources/{source_id}/indicators`. {{ added "0.30.0" }}
 
 ### `POST /api/v1/sources/resolve`
 
@@ -266,7 +266,7 @@ After invalidating, the daemon re-resolves the source the same way `POST /api/v1
 
 {{ added "0.28.0" }}
 
-`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "0.29.0" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs. A watchlist added by a source reload appears here, and one a reload removes returns `404 unknown source`. {{ added "unreleased" }}
+`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "0.29.0" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs. A watchlist added by a source reload appears here, and one a reload removes returns `404 unknown source`. {{ added "0.30.0" }}
 
 `POST` and `PUT` take:
 
