@@ -8,7 +8,7 @@ toc: false
 ::: hero layout:split glow:true
 # Sigma detection engineering in one Rust binary
 
-Parse, lint, evaluate, correlate, and convert [Sigma](https://sigmahq.io/) rules from a single self-contained binary or embeddable Rust workspace. Built on open standards: [Sigma v2.1.0](https://github.com/SigmaHQ/sigma-specification/tree/0c857d07da0e71eaaab2d667b3cce6f2c8469578/specification), [OpenTelemetry](guide/otlp-integration.md), [STIX](library/rstix.md), [TAXII](cli/taxii/sync.md) and [OCSF](guide/ocsf-findings.md).
+Parse, lint, evaluate, correlate, and convert [Sigma](https://sigmahq.io/) rules from one self-contained binary, a Rust workspace, or [Python](library/python.md), and run [pySigma](guide/pysigma-backend.md) output on the same engine. Built on open standards: [Sigma v2.1.0](https://github.com/SigmaHQ/sigma-specification/tree/0c857d07da0e71eaaab2d667b3cce6f2c8469578/specification), [OpenTelemetry](guide/otlp-integration.md), [STIX](library/rstix.md), [TAXII](cli/taxii/sync.md) and [OCSF](guide/ocsf-findings.md).
 
 ::: tag "v{{ rsigma.version }}" icon:tag ::: ::: tag "MIT" icon:scale ::: ::: tag "{{ rsigma.lint.rules }} lint rules" icon:shield-check ::: ::: tag "All 8 correlations" icon:git-branch ::: {.rsigma-hero-tags}
 
@@ -50,16 +50,29 @@ WHERE "CommandLine" ILIKE '%whoami%'
 ```
 Native PostgreSQL/TimescaleDB, LynxDB, and Fibratus targets, plus 30+ pySigma backends via `sigma-cli`.
 :::
-::: tab "Rust" icon:code
+::: tab "Library" icon:code
 ```rust
 let collection = parse_sigma_yaml(yaml)?;
 let mut engine = Engine::new();
 engine.add_collection(&collection)?;
-let matches = engine.evaluate(
-    &JsonEvent::borrow(&event),
-);
+let matches = engine.evaluate(&JsonEvent::borrow(&event));
 ```
-Workspace of {{ rsigma.crate_count }} published crates on [crates.io](https://crates.io/crates/rsigma), plus [WebAssembly](reference/wasm-abi.md) support.
+```python
+import rsigma
+
+engine = rsigma.Engine()
+engine.add_directory("rules/")
+matches = engine.evaluate({"CommandLine": "cmd /c whoami"})
+```
+{{ rsigma.crate_count }} crates on [crates.io](https://crates.io/crates/rsigma), the [`rsigma` package](library/python.md) on PyPI, and [WebAssembly](reference/wasm-abi.md) support.
+:::
+::: tab "pySigma" icon:plug
+```bash
+sigma plugin install rsigma sysmon
+sigma convert -t rsigma -p sysmon rules/ -o rules.json
+rsigma engine eval -r rules.json < events.ndjson
+```
+pySigma's pipelines, filters, and correlations carry over in an [IR document](guide/ir-documents.md). The backend also adds `RSigmaMatcher`, a drop-in for pySigma's `SigmaMatcher`, and the `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` targets.
 :::
 :::
 :::
@@ -93,6 +106,12 @@ cargo install --locked rsigma
 cargo install --locked rsigma-lsp
 ```
 Requires Rust `{{ rsigma.msrv }}` or newer (`{{ rsigma.edition }}` edition). Add `--all-features` to match the release archives.
+:::
+::: tab "PyPI" icon:boxes
+```bash
+pip install rsigma-cli
+```
+Installs the same `rsigma` binary as the release archives, built with the same features, wherever `pip` works. Add `pip install rsigma` for the [Python library](library/python.md), or `pip install pysigma-backend-rsigma` for the [pySigma backend](guide/pysigma-backend.md). Wheels cover Linux (glibc and musl), macOS, and Windows, and publish with PyPI trusted publishing and attestations. See [Installation](getting-started/installation.md#python).
 :::
 ::: tab "AI agents (MCP + skills)" icon:bot
 ```bash
@@ -138,9 +157,9 @@ Run `engine daemon` with JSON, syslog, logfmt, CEF, EVTX, and OTLP over HTTP, NA
 [Streaming daemon](guide/streaming-detection.md) · [Enrichers](guide/enrichers.md) · [Alert pipeline](guide/alert-pipeline.md)
 :::
 ::: card "Hunt and convert" icon:database
-Compile rules natively to PostgreSQL/TimescaleDB (five output modes including continuous aggregates), LynxDB, and Fibratus, or delegate 30+ SIEM targets to `sigma-cli`. Run read-only `hunt run` queries against archives and feed matches straight back into `rule draft` and `rule backtest`.
+Compile rules natively to PostgreSQL/TimescaleDB (five output modes including continuous aggregates), LynxDB, and Fibratus, or delegate 30+ SIEM targets to `sigma-cli`. Bring pySigma-converted rules in as IR documents, run read-only `hunt run` queries against archives, and feed matches straight back into `rule draft` and `rule backtest`.
 
-[Rule conversion](guide/rule-conversion.md) · [Hunting](guide/hunting.md) · [CLI Reference](cli/index.md)
+[Rule conversion](guide/rule-conversion.md) · [pySigma backend](guide/pysigma-backend.md) · [Hunting](guide/hunting.md)
 :::
 ::: card "Measure and govern" icon:bar-chart-2
 Export MITRE ATT&CK Navigator layers (`rule coverage`), score data-source maturity with DeTT&CT (`rule visibility`), inspect live field drift, fuse signals into keep/tune/retire verdicts (`rule scorecard`), and gate PRs with `timescale/rsigma-action`.
@@ -151,15 +170,15 @@ Export MITRE ATT&CK Navigator layers (`rule coverage`), score data-source maturi
 
 ## Why RSigma {#why-rsigma}
 
-RSigma combines pySigma-style conversion with a stateful streaming evaluator in one self-contained binary.
+RSigma combines pySigma-style conversion with a stateful streaming evaluator in one self-contained binary, and works alongside pySigma: the [pySigma backend](guide/pysigma-backend.md) runs pySigma's output on the RSigma engine, and the [conformance report](reference/python-conformance.md) measures where the two matchers agree.
 
 | | RSigma | pySigma | sigma_engine | sigma-rust |
 |---|---|---|---|---|
-| **Language** | Rust | Python | Rust | Rust |
-| **Runtime evaluation** | Yes (streaming + stateful) | No (converter only) | Yes (stateless) | Yes (stateless) |
-| **Correlation rules** | All 8 types | Partial | No | No |
+| **Language** | Rust, with Python bindings | Python | Rust | Rust |
+| **Runtime evaluation** | Yes (streaming + stateful) | Yes (in-process `SigmaMatcher`) | Yes (stateless) | Yes (stateless) |
+| **Correlation rules** | All 8 types | All 8 types in `SigmaMatcher`; varies by backend | No | No |
 | **Filter rules** | Yes | Yes | No | No |
-| **Conversion backends** | PostgreSQL, LynxDB, Fibratus natively; pySigma backends through sigma-cli | 30+ | No | No |
+| **Conversion backends** | PostgreSQL, LynxDB, Fibratus natively (also as sigma-cli targets); pySigma backends through sigma-cli | 30+ | No | No |
 | **Streaming daemon** | Yes (NATS, HTTP, OTLP) | No | No | No |
 | **Dynamic pipelines** | Yes (HTTP, file, command, NATS) | Yes (HTTP, file, command) | No | No |
 | **Built-in linter** | {{ rsigma.lint.rules }} rules, auto-fix | Limited | No | No |
@@ -266,7 +285,7 @@ Learn how Sigma detection, correlation, and filter rules map to `engine eval`, `
 [Read core concepts](getting-started/concepts.md)
 :::
 ::: card "Library API" icon:code
-Embed `rsigma-parser`, `rsigma-eval`, `rsigma-convert`, `rsigma-runtime`, `rsigma-mcp`, or `rstix` in Rust.
+Embed `rsigma-parser`, `rsigma-eval`, `rsigma-convert`, `rsigma-runtime`, `rsigma-mcp`, or `rstix` in Rust, or `import rsigma` in Python.
 
 [Browse library docs](library/index.md)
 :::
