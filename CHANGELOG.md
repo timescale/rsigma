@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### ECS, CIM, and Falcon pipeline field maps follow the vendor schemas
+### ECS, CIM, and Falcon pipeline field maps follow the vendor schemas (#894)
 
 `ecs_windows` now matches what Winlogbeat and Elastic Agent write. `Details` on `registry_event` rules maps to `registry.data.strings` instead of `winlog.event_data.Details`, which Winlogbeat removes. `Initiated` on `network_connection` rules maps to `network.direction`, with `true` and `false` rewritten to `egress` and `ingress`. Security rules map `IpAddress`, `IpPort`, `WorkstationName`, `ClientAddress`, `ProcessName`, `NewProcessName`, `NewProcessId`, `ParentProcessName`, and `ProcessId` to the ECS fields Winlogbeat moves them to, and also to their event data fields, which Winlogbeat keeps for other event codes and for `-` placeholders. PowerShell rules map `ScriptBlockText`, `Path`, and the other fields Winlogbeat renames to `powershell.*`, `process.*`, and `file.path`. Every other field without a dot now falls through to `winlog.event_data.<field>`, as in pySigma, so Security rules on fields such as `TargetUserName` match. Rules that relied on an unmapped field keeping its bare name under `ecs_windows` now see the prefixed name.
 
