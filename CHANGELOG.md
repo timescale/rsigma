@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Architecture and detection-loop diagrams updated for v0.30.0
+
+The three diagram SVGs in `assets/` (and the rendered `assets/detection-loop.png`) now reflect the features shipped through v0.30.0. `internal_architecture.svg` adds the `rsigma-py` crate with its dependency on `rsigma` (and `rsigma-convert` without the default `daemon` feature), updates `rsigma` to `binary + lib` with `completions` and the embeddable daemon, updates `rsigma-parser` from 91 to 106 lints, and adds IR JSON documents, dynamic source hot-reload, absence/deadman and late-event correlations, and PQ TLS across the crate cards; the Architecture reference page and `docs/_data/vars.yml` are updated to match the ten-crate workspace. `architecture.svg` adds IR documents, the `embedded://` source and sink, dynamic source hot-reload, maintenance windows in the HTTP API, absence/deadman and late-event correlations, PQ TLS, per-tenant NATS offsets and watchlists in SQLite state, batched sink workers, `config reload`, and a third row in the outside-the-daemon bar for `rule lower`, the Python bindings and CLI wheel, `pysigma-backend-rsigma`, and the embeddable Rust daemon. `detection-loop.svg` adds pySigma, IR documents, PyPI, dynamic source hot-reload, and absence/late-event correlations.
+
 ### `sigma plugin install rsigma` in the pySigma backend docs (#890)
 
 `pysigma-backend-rsigma` is in the [pySigma plugin directory](https://github.com/SigmaHQ/pySigma-plugin-directory) as `rsigma`, so sigma-cli users can install it with `sigma plugin install rsigma`. The pySigma backend guide, the IR documents guide, the root README, and the package README now say so, and note that a plugin install leaves out the `engine` and `cli` extras, which still come from pip.

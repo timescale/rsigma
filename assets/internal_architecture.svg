@@ -82,6 +82,7 @@
   <a class="head" href="https://rsigma.io/" target="_top"><text class="title lnk" fill="#0f172a" x="92" y="33" font-size="20" font-weight="bold">RSigma</text></a>
   <text class="sub" fill="#64748b" x="92" y="51" font-size="12.5">Crate dependency graph</text>
 
+  <path class="flow" d="M320,128.0 L353,128.0" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
   <path class="flow" d="M500.0,172 L500.0,194" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
   <path class="flow" d="M460.0,284 L460.0,296.0 L175.0,296.0 L175.0,306" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
   <path class="flow" d="M500.0,284 L500.0,306" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
@@ -92,20 +93,29 @@
   <path class="flow" d="M825.0,172 L825.0,464.0 L647,464.0" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
   <path class="flow" d="M645,576.0 L678,576.0" fill="none" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
   <g class="stage stageR">
+    <rect class="card cardR" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="30" y="84" width="290" height="88" rx="10" filter="url(#soft)"/>
+    <path class="hdrR" fill="#fff7ed" d="M30.5,94 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
+    <a class="head" href="https://rsigma.io/library/python/" target="_top"><text class="tR lnk" fill="#9a3412" x="44" y="103.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-py</tspan></text></a>
+    <text class="ink" fill="#374151" x="44" y="130" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/python/" target="_top">PyO3 bindings (abi3 3.11+): rsigma on PyPI</a></text>
+    <text class="ink" fill="#374151" x="44" y="146" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/python/#evaluate-events" target="_top">Engine</a> · <a class="lnk" href="https://rsigma.io/library/python/#correlate-events" target="_top">CorrelationEngine</a> · <a class="lnk" href="https://rsigma.io/library/python/#convert" target="_top">convert</a> · <a class="lnk" href="https://rsigma.io/library/python/#the-daemon-in-process" target="_top">Daemon</a></text>
+    <text class="muted" fill="#6b7280" x="44" y="162" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/pysigma-backend/" target="_top">backs pysigma-backend-rsigma · RSigmaMatcher</a></text>
+    <text class="annot" fill="#64748b" x="306" y="103.5" font-size="10" text-anchor="end">Python</text>
+  </g>
+  <g class="stage stageR">
     <rect class="card cardR" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="355" y="84" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrR" fill="#fff7ed" d="M355.5,94 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/cli/" target="_top"><text class="tR lnk" fill="#9a3412" x="369" y="103.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma</tspan></text></a>
-    <text class="ink" fill="#374151" x="369" y="130" font-size="10.5"><a class="lnk" href="https://rsigma.io/cli/#command-tree" target="_top">the rsigma command</a>: <a class="lnk" href="https://rsigma.io/cli/engine/daemon/" target="_top">engine</a> · <a class="lnk" href="https://rsigma.io/cli/rule/lint/" target="_top">rule</a> · <a class="lnk" href="https://rsigma.io/cli/backend/convert/" target="_top">backend</a></text>
-    <text class="ink" fill="#374151" x="369" y="146" font-size="10.5"><a class="lnk" href="https://rsigma.io/cli/pipeline/resolve/" target="_top">pipeline</a> · <a class="lnk" href="https://rsigma.io/cli/ruleset/list/" target="_top">ruleset</a> · <a class="lnk" href="https://rsigma.io/cli/hunt/run/" target="_top">hunt</a> · <a class="lnk" href="https://rsigma.io/cli/taxii/sync/" target="_top">taxii</a> · <a class="lnk" href="https://rsigma.io/cli/mcp/serve/" target="_top">mcp</a> · <a class="lnk" href="https://rsigma.io/cli/config/show/" target="_top">config</a></text>
-    <text class="muted" fill="#6b7280" x="369" y="162" font-size="10.5"><a class="lnk" href="https://rsigma.io/getting-started/installation/" target="_top">crates/rsigma-cli</a></text>
-    <text class="annot" fill="#64748b" x="631" y="103.5" font-size="10" text-anchor="end">binary</text>
+    <text class="ink" fill="#374151" x="369" y="130" font-size="10.5"><a class="lnk" href="https://rsigma.io/cli/engine/daemon/" target="_top">engine</a> · <a class="lnk" href="https://rsigma.io/cli/rule/lint/" target="_top">rule</a> · <a class="lnk" href="https://rsigma.io/cli/backend/convert/" target="_top">backend</a> · <a class="lnk" href="https://rsigma.io/cli/pipeline/resolve/" target="_top">pipeline</a> · <a class="lnk" href="https://rsigma.io/cli/ruleset/list/" target="_top">ruleset</a></text>
+    <text class="ink" fill="#374151" x="369" y="146" font-size="10.5"><a class="lnk" href="https://rsigma.io/cli/hunt/run/" target="_top">hunt</a> · <a class="lnk" href="https://rsigma.io/cli/taxii/sync/" target="_top">taxii</a> · <a class="lnk" href="https://rsigma.io/cli/mcp/serve/" target="_top">mcp</a> · <a class="lnk" href="https://rsigma.io/cli/config/show/" target="_top">config</a> · <a class="lnk" href="https://rsigma.io/cli/completions/" target="_top">completions</a></text>
+    <text class="muted" fill="#6b7280" x="369" y="162" font-size="10.5"><a class="lnk" href="https://rsigma.io/getting-started/installation/" target="_top">crates/rsigma-cli</a> · <a class="lnk" href="https://rsigma.io/library/embedding/#the-embedded-daemon" target="_top">embedded daemon</a> · <a class="lnk" href="https://rsigma.io/library/python/" target="_top">PyPI wheel</a></text>
+    <text class="annot" fill="#64748b" x="631" y="103.5" font-size="10" text-anchor="end">binary + lib</text>
   </g>
   <g class="stage stageR">
     <rect class="card cardR" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="680" y="84" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrR" fill="#fff7ed" d="M680.5,94 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/developers/linter-and-lsp/" target="_top"><text class="tR lnk" fill="#9a3412" x="694" y="103.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-lsp</tspan></text></a>
     <text class="ink" fill="#374151" x="694" y="130" font-size="10.5"><a class="lnk" href="https://rsigma.io/developers/linter-and-lsp/#connecting-to-the-lsp" target="_top">language server: diagnostics · completion</a></text>
-    <text class="ink" fill="#374151" x="694" y="146" font-size="10.5"><a class="lnk" href="https://rsigma.io/developers/linter-and-lsp/#extending-the-lsp-itself" target="_top">hover · symbols · code actions · format</a></text>
+    <text class="ink" fill="#374151" x="694" y="146" font-size="10.5"><a class="lnk" href="https://rsigma.io/developers/linter-and-lsp/#extending-the-lsp-itself" target="_top">hover · symbols · actions · format</a> · <a class="lnk" href="https://rsigma.io/guide/ir-documents/#mcp-and-editors" target="_top">IR docs</a></text>
     <text class="muted" fill="#6b7280" x="694" y="162" font-size="10.5"><a class="lnk" href="https://rsigma.io/editors/vscode/" target="_top">VS Code</a> · <a class="lnk" href="https://rsigma.io/editors/neovim/" target="_top">Neovim</a> · <a class="lnk" href="https://rsigma.io/developers/linter-and-lsp/#connecting-to-the-lsp" target="_top">Helix · Zed</a></text>
     <text class="annot" fill="#64748b" x="956" y="103.5" font-size="10" text-anchor="end">binary</text>
   </g>
@@ -113,25 +123,25 @@
     <rect class="card cardL" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="355" y="196" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrL" fill="#eff6ff" d="M355.5,206 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/library/mcp/" target="_top"><text class="tL lnk" fill="#1e3a8a" x="369" y="215.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-mcp</tspan></text></a>
-    <text class="ink" fill="#374151" x="369" y="242" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/mcp-server/" target="_top">MCP server: Engineer tools for rule work</a></text>
-    <text class="ink" fill="#374151" x="369" y="258" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/mcp-server/" target="_top">Operate tools against a running daemon</a></text>
-    <text class="muted" fill="#6b7280" x="369" y="274" font-size="10.5"><a class="lnk" href="https://rsigma.io/cli/mcp/serve/" target="_top">stdio · Streamable HTTP</a></text>
+    <text class="ink" fill="#374151" x="369" y="242" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/mcp-server/" target="_top">MCP server: Engineer tools</a> · <a class="lnk" href="https://rsigma.io/guide/ir-documents/#mcp-and-editors" target="_top">IR lower</a></text>
+    <text class="ink" fill="#374151" x="369" y="258" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/mcp-server/" target="_top">Operate tools: incidents · maintenance · risk</a></text>
+    <text class="muted" fill="#6b7280" x="369" y="274" font-size="10.5"><a class="lnk" href="https://rsigma.io/cli/mcp/serve/" target="_top">stdio · Streamable HTTP</a> · <a class="lnk" href="https://rsigma.io/reference/security/#post-quantum-cryptography" target="_top">PQ TLS</a></text>
     <text class="annot" fill="#64748b" x="631" y="215.5" font-size="10" text-anchor="end">library</text>
   </g>
   <g class="stage stageL">
     <rect class="card cardL" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="30" y="308" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrL" fill="#eff6ff" d="M30.5,318 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/library/runtime/" target="_top"><text class="tL lnk" fill="#1e3a8a" x="44" y="327.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-runtime</tspan></text></a>
-    <text class="ink" fill="#374151" x="44" y="354" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/input-formats/" target="_top">inputs</a> · <a class="lnk" href="https://rsigma.io/library/runtime/#public-surface" target="_top">LogProcessor</a> · <a class="lnk" href="https://rsigma.io/library/runtime/#hot-reload" target="_top">hot-reload</a> · <a class="lnk" href="https://rsigma.io/guide/streaming-detection/#output-sinks" target="_top">sinks</a></text>
-    <text class="ink" fill="#374151" x="44" y="370" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/runtime/#dynamic-source-resolution" target="_top">dynamic sources</a> · <a class="lnk" href="https://rsigma.io/library/runtime/#post-evaluation-enrichment" target="_top">enrichment</a></text>
-    <text class="muted" fill="#6b7280" x="44" y="386" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/risk-based-alerting/" target="_top">risk</a> · <a class="lnk" href="https://rsigma.io/guide/alert-pipeline/" target="_top">alert pipeline</a> · <a class="lnk" href="https://rsigma.io/guide/triage-feedback/" target="_top">dispositions</a></text>
+    <text class="ink" fill="#374151" x="44" y="354" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/input-formats/" target="_top">inputs</a> (<a class="lnk" href="https://rsigma.io/library/embedding/#event-source-and-sink-in-rsigma-runtime" target="_top">embedded</a>) · <a class="lnk" href="https://rsigma.io/library/runtime/#public-surface" target="_top">LogProcessor</a> · <a class="lnk" href="https://rsigma.io/guide/streaming-detection/#output-sinks" target="_top">sinks</a></text>
+    <text class="ink" fill="#374151" x="44" y="370" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/dynamic-sources/#adding-changing-and-removing-sources" target="_top">dynamic sources (hot-reload)</a> · <a class="lnk" href="https://rsigma.io/library/runtime/#post-evaluation-enrichment" target="_top">enrichment</a></text>
+    <text class="muted" fill="#6b7280" x="44" y="386" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/risk-based-alerting/" target="_top">risk</a> · <a class="lnk" href="https://rsigma.io/guide/alert-pipeline/" target="_top">alert pipeline</a> · <a class="lnk" href="https://rsigma.io/guide/triage-feedback/" target="_top">dispositions</a> · <a class="lnk" href="https://rsigma.io/reference/security/#post-quantum-cryptography" target="_top">PQ TLS</a></text>
     <text class="annot" fill="#64748b" x="306" y="327.5" font-size="10" text-anchor="end">library</text>
   </g>
   <g class="stage stageL">
     <rect class="card cardL" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="355" y="308" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrL" fill="#eff6ff" d="M355.5,318 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/library/convert/" target="_top"><text class="tL lnk" fill="#1e3a8a" x="369" y="327.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-convert</tspan></text></a>
-    <text class="ink" fill="#374151" x="369" y="354" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/rule-conversion/" target="_top">rules to backend queries over the HIR</a></text>
+    <text class="ink" fill="#374151" x="369" y="354" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/rule-conversion/" target="_top">rules and IR docs to queries over the HIR</a></text>
     <text class="ink" fill="#374151" x="369" y="370" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/backends/postgres/" target="_top">PostgreSQL</a> · <a class="lnk" href="https://rsigma.io/reference/backends/lynxdb/" target="_top">LynxDB</a> · <a class="lnk" href="https://rsigma.io/reference/backends/fibratus/" target="_top">Fibratus</a></text>
     <text class="muted" fill="#6b7280" x="369" y="386" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/backends/sigma-cli/" target="_top">other targets through sigma-cli</a></text>
     <text class="annot" fill="#64748b" x="631" y="327.5" font-size="10" text-anchor="end">library</text>
@@ -149,8 +159,8 @@
     <rect class="card cardS" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="355" y="420" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrS" fill="#f1f5f9" d="M355.5,430 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/library/eval/" target="_top"><text class="tS lnk" fill="#334155" x="369" y="439.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-eval</tspan></text></a>
-    <text class="ink" fill="#374151" x="369" y="466" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/eval/#with-a-pipeline" target="_top">pipelines</a> · <a class="lnk" href="https://rsigma.io/library/eval/#public-surface" target="_top">compiler · engine</a> · <a class="lnk" href="https://rsigma.io/library/eval/#correlation" target="_top">correlation</a></text>
-    <text class="ink" fill="#374151" x="369" y="482" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/eval/#rule-tuning" target="_top">rule draft and tune (verified YAML)</a></text>
+    <text class="ink" fill="#374151" x="369" y="466" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/eval/#with-a-pipeline" target="_top">pipelines</a> · <a class="lnk" href="https://rsigma.io/library/eval/#public-surface" target="_top">compiler · engine</a> · <a class="lnk" href="https://rsigma.io/guide/correlations/" target="_top">correlation</a></text>
+    <text class="ink" fill="#374151" x="369" y="482" font-size="10.5"><a class="lnk" href="https://rsigma.io/guide/correlations/#missing-events-and-silent-entities" target="_top">absence/deadman</a> · <a class="lnk" href="https://rsigma.io/guide/correlations/#late-and-delayed-events" target="_top">late events</a> · <a class="lnk" href="https://rsigma.io/library/eval/#rule-tuning" target="_top">draft &amp; tune</a></text>
     <text class="muted" fill="#6b7280" x="369" y="498" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/wasm-abi/" target="_top">builds for wasm32</a></text>
     <text class="annot" fill="#64748b" x="631" y="439.5" font-size="10" text-anchor="end">library</text>
   </g>
@@ -159,26 +169,26 @@
     <path class="hdrS" fill="#f1f5f9" d="M355.5,542 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/library/ir/" target="_top"><text class="tS lnk" fill="#334155" x="369" y="551.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-ir</tspan></text></a>
     <text class="ink" fill="#374151" x="369" y="578" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/ir/#lowering-notes" target="_top">HIR: lowering with modifiers resolved</a></text>
-    <text class="ink" fill="#374151" x="369" y="594" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/ir/#optimization-passes" target="_top">optimizer</a> · <a class="lnk" href="https://rsigma.io/library/ir/#hir-cache" target="_top">CBOR cache</a></text>
-    <text class="muted" fill="#6b7280" x="369" y="610" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/architecture/#crate-responsibilities" target="_top">shared by eval and convert</a></text>
+    <text class="ink" fill="#374151" x="369" y="594" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/ir/#optimization-passes" target="_top">optimizer</a> · <a class="lnk" href="https://rsigma.io/library/ir/#hir-cache" target="_top">CBOR cache</a> · <a class="lnk" href="https://rsigma.io/guide/ir-documents/" target="_top">IR JSON docs</a></text>
+    <text class="muted" fill="#6b7280" x="369" y="610" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/architecture/#crate-responsibilities" target="_top">shared by eval, convert, and</a> <a class="lnk" href="https://rsigma.io/guide/pysigma-backend/" target="_top">pySigma</a></text>
     <text class="annot" fill="#64748b" x="631" y="551.5" font-size="10" text-anchor="end">library</text>
   </g>
   <g class="stage stageS">
     <rect class="card cardS" fill="#ffffff" stroke="#e5e7eb" stroke-width="1" x="680" y="532" width="290" height="88" rx="10" filter="url(#soft)"/>
     <path class="hdrS" fill="#f1f5f9" d="M680.5,542 a9.5,9.5 0 0 1 9.5,-9.5 h270 a9.5,9.5 0 0 1 9.5,9.5 v20 h-289 Z"/>
     <a class="head" href="https://rsigma.io/library/parser/" target="_top"><text class="tS lnk" fill="#334155" x="694" y="551.5" font-size="13" font-weight="bold"><tspan class="mono">rsigma-parser</tspan></text></a>
-    <text class="ink" fill="#374151" x="694" y="578" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/parser/#public-surface" target="_top">YAML → AST</a> · <a class="lnk" href="https://rsigma.io/reference/lint-rules/" target="_top">91 lints</a> · <a class="lnk" href="https://rsigma.io/guide/formatting-rules/" target="_top">formatter</a></text>
+    <text class="ink" fill="#374151" x="694" y="578" font-size="10.5"><a class="lnk" href="https://rsigma.io/library/parser/#public-surface" target="_top">YAML → AST</a> · <a class="lnk" href="https://rsigma.io/reference/lint-rules/" target="_top">106 lints</a> · <a class="lnk" href="https://rsigma.io/guide/formatting-rules/" target="_top">formatter</a></text>
     <text class="ink" fill="#374151" x="694" y="594" font-size="10.5"><a class="lnk" href="https://rsigma.io/getting-started/concepts/#the-three-kinds-of-rules" target="_top">rules · correlations · filters</a> · <a class="lnk" href="https://rsigma.io/library/parser/#condition-parsing" target="_top">Pratt</a> · <a class="lnk" href="https://rsigma.io/guide/rulesets/" target="_top">rulesets</a></text>
     <text class="muted" fill="#6b7280" x="694" y="610" font-size="10.5"><a class="lnk" href="https://rsigma.io/reference/architecture/#crate-responsibilities" target="_top">no internal dependencies</a></text>
     <text class="annot" fill="#64748b" x="956" y="551.5" font-size="10" text-anchor="end">library</text>
   </g>
-  <text class="annot" fill="#64748b" x="34" y="98" font-size="10.5" font-weight="bold">Layers</text>
-  <rect class="hdrR" x="34" y="112" width="22" height="12" rx="3" fill="#fff7ed" stroke="#fdba74"/>
-  <text class="ink" fill="#374151" x="64" y="122" font-size="10.5">binaries you run</text>
-  <rect class="hdrL" x="34" y="132" width="22" height="12" rx="3" fill="#eff6ff" stroke="#93c5fd"/>
-  <text class="ink" fill="#374151" x="64" y="142" font-size="10.5">service and integration libraries</text>
-  <rect class="hdrS" x="34" y="152" width="22" height="12" rx="3" fill="#f1f5f9" stroke="#cbd5e1"/>
-  <text class="ink" fill="#374151" x="64" y="162" font-size="10.5">core libraries</text>
-  <text class="muted" fill="#6b7280" x="30" y="650" font-size="10.5">Each arrow points from a crate to a crate it depends on. Edges already implied by a longer path are left out:</text>
-  <text class="muted" fill="#6b7280" x="30" y="666" font-size="10.5">every crate except <tspan class="mono cmdS" fill="#334155">rstix</tspan> reaches <tspan class="mono cmdS" fill="#334155">rsigma-parser</tspan>, and <tspan class="mono cmdS" fill="#334155">rsigma</tspan> reaches every library crate. See <a class="lnk" href="https://rsigma.io/reference/architecture/#crate-responsibilities" target="_top">crate responsibilities</a> for what each one owns.</text>
+  <text class="annot" fill="#64748b" x="34" y="546" font-size="10.5" font-weight="bold">Layers</text>
+  <rect class="hdrR" x="34" y="560" width="22" height="12" rx="3" fill="#fff7ed" stroke="#fdba74"/>
+  <text class="ink" fill="#374151" x="64" y="570" font-size="10.5">binaries and Python bindings</text>
+  <rect class="hdrL" x="34" y="580" width="22" height="12" rx="3" fill="#eff6ff" stroke="#93c5fd"/>
+  <text class="ink" fill="#374151" x="64" y="590" font-size="10.5">service and integration libraries</text>
+  <rect class="hdrS" x="34" y="600" width="22" height="12" rx="3" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text class="ink" fill="#374151" x="64" y="610" font-size="10.5">core libraries</text>
+  <text class="muted" fill="#6b7280" x="30" y="650" font-size="10.5">Each arrow points from a crate to a crate it depends on. Edges already implied by a longer path are left out: every crate except <tspan class="mono cmdS" fill="#334155">rstix</tspan> reaches <tspan class="mono cmdS" fill="#334155">rsigma-parser</tspan>,</text>
+  <text class="muted" fill="#6b7280" x="30" y="666" font-size="10.5"><tspan class="mono cmdS" fill="#334155">rsigma</tspan> reaches every library crate, and <tspan class="mono cmdS" fill="#334155">rsigma-py</tspan> reaches <tspan class="mono cmdS" fill="#334155">rsigma</tspan> (default <tspan class="mono cmdS" fill="#334155">daemon</tspan> feature) or <tspan class="mono cmdS" fill="#334155">rsigma-convert</tspan> without it. See <a class="lnk" href="https://rsigma.io/reference/architecture/#crate-responsibilities" target="_top">crate responsibilities</a>.</text>
 </svg>
