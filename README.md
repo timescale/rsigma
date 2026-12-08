@@ -316,7 +316,7 @@ Or from Python with `pip install rsigma`, which also runs the daemon in process 
 import rsigma
 
 engine = rsigma.Engine()
-engine.add_file("rules/")
+engine.add_directory("rules/")
 matches = engine.evaluate({"CommandLine": "cmd /c whoami"})
 ```
 

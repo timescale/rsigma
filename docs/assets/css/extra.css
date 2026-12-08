@@ -95,6 +95,7 @@ body[data-source-file="content/index.md"] .hero-content .docmd-button:not(:first
 
 body[data-source-file="content/index.md"] .docmd-hero.hero-split .hero-side {
   display: block;
+  flex-grow: 1.15;
 }
 
 body[data-source-file="content/index.md"] .hero-side .docmd-tabs {
@@ -104,8 +105,8 @@ body[data-source-file="content/index.md"] .hero-side .docmd-tabs {
 }
 
 body[data-source-file="content/index.md"] .hero-side .docmd-tabs-nav-item {
-  padding: 0.45rem 0.85rem;
-  font-size: 0.88rem;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.86rem;
 }
 
 body[data-source-file="content/index.md"] .hero-side .docmd-tabs-content {
