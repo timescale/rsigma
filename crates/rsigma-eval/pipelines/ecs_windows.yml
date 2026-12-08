@@ -4,7 +4,10 @@
 # Winlogbeat >= 7 and Elastic Agent. Use this pipeline when evaluating Sigma
 # rules against ECS-formatted Windows events.
 #
-# Derived from pySigma-backend-elasticsearch ecs_windows pipeline.
+# Derived from pySigma-backend-elasticsearch ecs_windows pipeline. Where the
+# two disagree, the mapping follows the Winlogbeat sysmon, security, and
+# powershell ingest pipelines. Fields Winlogbeat keeps in event data fall
+# through to `winlog.event_data.<field>`.
 #
 # Usage:
 #   rsigma engine eval -r rules/ -p ecs_windows -e '{"process.command_line": "whoami"}'
@@ -54,6 +57,49 @@ transformations:
       Image: process.executable
       User: user.name
       ProcessId: process.pid
+      Initiated: network.direction
+    rule_conditions:
+      - type: logsource
+        category: network_connection
+
+  # Winlogbeat replaces Initiated true/false with network.direction egress/ingress.
+  - id: ecs_network_direction_str
+    type: convert_type
+    target_type: str
+    field_name_conditions:
+      - type: include_fields
+        fields:
+          - network.direction
+    rule_conditions:
+      - type: logsource
+        category: network_connection
+
+  - id: ecs_network_direction_egress
+    type: set_value
+    value: egress
+    field_name_conditions:
+      - type: include_fields
+        fields:
+          - network.direction
+    detection_item_conditions:
+      - type: match_string
+        pattern: '(?i)^true$'
+        cond: all
+    rule_conditions:
+      - type: logsource
+        category: network_connection
+
+  - id: ecs_network_direction_ingress
+    type: set_value
+    value: ingress
+    field_name_conditions:
+      - type: include_fields
+        fields:
+          - network.direction
+    detection_item_conditions:
+      - type: match_string
+        pattern: '(?i)^false$'
+        cond: all
     rule_conditions:
       - type: logsource
         category: network_connection
@@ -93,7 +139,7 @@ transformations:
     type: field_name_mapping
     mapping:
       TargetObject: registry.path
-      Details: winlog.event_data.Details
+      Details: registry.data.strings
       Image: process.executable
       EventType: winlog.event_data.EventType
     rule_conditions:
@@ -161,6 +207,80 @@ transformations:
       - type: logsource
         category: process_access
 
+  # -- Security log --
+  # Winlogbeat moves these out of event data only for some event codes, so
+  # each one matches the ECS field or the event data field it stays in.
+  - id: ecs_security_fields
+    type: field_name_mapping
+    mapping:
+      ProcessId: [process.pid, winlog.event_data.ProcessId]
+      ProcessName: [process.executable, winlog.event_data.ProcessName]
+      NewProcessId: [process.pid, winlog.event_data.NewProcessId]
+      NewProcessName: [process.executable, winlog.event_data.NewProcessName]
+      ParentProcessName: [process.parent.executable, winlog.event_data.ParentProcessName]
+      IpAddress: [source.ip, winlog.event_data.IpAddress]
+      IpPort: [source.port, winlog.event_data.IpPort]
+      WorkstationName: [source.domain, winlog.event_data.WorkstationName]
+      ClientAddress: [related.ip, winlog.event_data.ClientAddress]
+    rule_conditions:
+      - type: logsource
+        product: windows
+        service: security
+
+  # -- PowerShell (Event ID 4103/4104 and classic 400/600/800) --
+  - id: ecs_powershell_fields
+    type: field_name_mapping
+    mapping:
+      ScriptBlockText: powershell.file.script_block_text
+      ScriptBlockId: powershell.file.script_block_id
+      Path: file.path
+      ScriptName: file.path
+      HostApplication: process.command_line
+      HostName: process.title
+      HostId: process.entity_id
+      HostID: process.entity_id
+      HostVersion: powershell.process.executable_version
+      EngineVersion: powershell.engine.version
+      PipelineId: powershell.pipeline_id
+      PipelineID: powershell.pipeline_id
+      RunspaceId: powershell.runspace_id
+      RunspaceID: powershell.runspace_id
+      ShellID: powershell.id
+      CommandLine: powershell.command.value
+      CommandName: powershell.command.name
+      CommandPath: powershell.command.path
+      CommandType: powershell.command.type
+      SequenceNumber: event.sequence
+      MessageNumber: powershell.sequence
+      MessageTotal: powershell.total
+      NewEngineState: powershell.engine.new_state
+      PreviousEngineState: powershell.engine.previous_state
+      NewProviderState: powershell.provider.new_state
+      ProviderName: powershell.provider.name
+    rule_cond_op: or
+    rule_conditions:
+      - type: logsource
+        product: windows
+        category: ps_script
+      - type: logsource
+        product: windows
+        category: ps_module
+      - type: logsource
+        product: windows
+        category: ps_classic_start
+      - type: logsource
+        product: windows
+        category: ps_classic_provider_start
+      - type: logsource
+        product: windows
+        category: ps_classic_script
+      - type: logsource
+        product: windows
+        service: powershell
+      - type: logsource
+        product: windows
+        service: powershell-classic
+
   # -- Global Windows field mappings (apply to all Windows rules) --
   - id: ecs_windows_global_fields
     type: field_name_mapping
@@ -169,6 +289,20 @@ transformations:
       Channel: winlog.channel
       Provider_Name: winlog.provider_name
       ComputerName: winlog.computer_name
+    rule_conditions:
+      - type: logsource
+        product: windows
+
+  # -- Fallback: every field not mapped to an ECS path above --
+  - id: ecs_windows_event_data_prefix
+    type: field_name_prefix
+    prefix: winlog.event_data.
+    field_name_conditions:
+      - type: include_fields
+        mode: re
+        fields:
+          - '[^.]*\.'
+    field_name_cond_not: true
     rule_conditions:
       - type: logsource
         product: windows
