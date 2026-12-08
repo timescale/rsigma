@@ -69,7 +69,8 @@ open("rule.json", "w").write(lowered.document)
 
 ```python
 engine = rsigma.Engine(pipelines=["sysmon"])
-engine.add_file("rules/")                  # a file or directory: YAML or IR documents
+engine.add_file("rules/whoami.yml")        # one file: YAML or an IR document
+engine.add_directory("rules/windows/")     # every YAML file and IR document in a directory
 engine.add_ir(open("rules.json").read())   # an IR document as text
 
 matches = engine.evaluate({"CommandLine": "whoami"})

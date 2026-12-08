@@ -3,10 +3,12 @@
 A [pySigma](https://github.com/SigmaHQ/pySigma) backend that emits [rsigma](https://github.com/timescale/rsigma) IR documents, so rules authored and transformed with pySigma run on the rsigma engine.
 
 ```bash
-pip install pysigma-backend-rsigma
+pip install pysigma-backend-rsigma sigma-cli pysigma-pipeline-sysmon
 sigma convert -t rsigma -p sysmon rules/ -o rules.json
 rsigma engine eval --rules rules.json < events.ndjson
 ```
+
+`sigma convert` comes from [sigma-cli](https://github.com/SigmaHQ/sigma-cli), and `-p sysmon` from the pySigma Sysmon pipeline; the backend installs neither. The `rsigma` command comes from the `cli` extra below or any other rsigma install.
 
 For `--output-dir`, pass `--output-filename-template "{stem}.json"` so rsigma recognizes the files. Every file is a self-contained document, and the directory loads with `--rules out/`. The `text` format emits one canonical IR JSON document per rule.
 

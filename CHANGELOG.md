@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Python install and loading examples in the docs
+
+The Python library docs loaded a directory with `Engine.add_file("rules/")` and said it takes a file or a directory, but `add_file` raises on a directory. The example now loads one file with `add_file` and a directory with `add_directory`, which reads every YAML file and IR document in it. The `pysigma-backend-rsigma` README's quick start ran `sigma convert -p sysmon` after installing only the backend, which installs neither sigma-cli nor the Sysmon pipeline; its install line now adds both, and the pySigma backend guide and the IR documents guide say that `sigma convert` comes from sigma-cli.
+
 ## [0.30.0] - 2026-12-08
 
 **TL;DR**
