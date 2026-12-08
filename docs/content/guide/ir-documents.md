@@ -128,7 +128,7 @@ A value that is not a mapping is a conversion error. The evaluator ignores the a
 
 ## pySigma
 
-Install the backend and sigma-cli with `pip install pysigma-backend-rsigma sigma-cli`, then:
+Install the backend and sigma-cli with `pip install pysigma-backend-rsigma sigma-cli`, or run `sigma plugin install rsigma` if you already have sigma-cli. Then:
 
 ```bash
 sigma convert -t rsigma rules/ -o rules.json

@@ -8,7 +8,7 @@ sigma convert -t rsigma -p sysmon rules/ -o rules.json
 rsigma engine eval --rules rules.json < events.ndjson
 ```
 
-`sigma convert` comes from [sigma-cli](https://github.com/SigmaHQ/sigma-cli), and `-p sysmon` from the pySigma Sysmon pipeline; the backend installs neither. The `rsigma` command comes from the `cli` extra below or any other rsigma install.
+`sigma convert` comes from [sigma-cli](https://github.com/SigmaHQ/sigma-cli), and `-p sysmon` from the pySigma Sysmon pipeline; the backend installs neither. If you already have sigma-cli, `sigma plugin install rsigma` installs the backend from the [pySigma plugin directory](https://github.com/SigmaHQ/pySigma-plugin-directory), without extras. The `rsigma` command comes from the `cli` extra below or any other rsigma install.
 
 For `--output-dir`, pass `--output-filename-template "{stem}.json"` so rsigma recognizes the files. Every file is a self-contained document, and the directory loads with `--rules out/`. The `text` format emits one canonical IR JSON document per rule.
 
