@@ -33,7 +33,6 @@ transformations:
       ParentCommandLine: process.parent.command_line
       User: user.name
       IntegrityLevel: winlog.event_data.IntegrityLevel
-      Hashes: winlog.event_data.Hashes
       Company: process.pe.company
       Description: process.pe.description
       Product: process.pe.product
@@ -206,6 +205,53 @@ transformations:
     rule_conditions:
       - type: logsource
         category: process_access
+
+  # -- Hashes (Sysmon Event ID 1, 6, 7, 15, 23, 24, 25, 26, 29) --
+  # Winlogbeat splits Hashes into lowercase per-algorithm fields under
+  # process.hash or file.hash depending on the event, and moves imphash under pe.
+  - id: ecs_process_hashes
+    type: hashes_fields
+    valid_hash_algos: [MD5, SHA1, SHA256, IMPHASH]
+    field_prefix: process.hash.
+    rule_cond_op: or
+    rule_conditions:
+      - type: logsource
+        category: process_creation
+      - type: logsource
+        category: file_delete
+      - type: logsource
+        category: clipboard_capture
+      - type: logsource
+        category: process_tampering
+      - type: logsource
+        category: file_delete_detected
+
+  - id: ecs_file_hashes
+    type: hashes_fields
+    valid_hash_algos: [MD5, SHA1, SHA256, IMPHASH]
+    field_prefix: file.hash.
+    rule_cond_op: or
+    rule_conditions:
+      - type: logsource
+        category: driver_load
+      - type: logsource
+        category: image_load
+      - type: logsource
+        category: create_stream_hash
+      - type: logsource
+        category: file_executable_detected
+
+  - id: ecs_hash_field_names
+    type: field_name_mapping
+    mapping:
+      process.hash.MD5: process.hash.md5
+      process.hash.SHA1: process.hash.sha1
+      process.hash.SHA256: process.hash.sha256
+      process.hash.IMPHASH: process.pe.imphash
+      file.hash.MD5: file.hash.md5
+      file.hash.SHA1: file.hash.sha1
+      file.hash.SHA256: file.hash.sha256
+      file.hash.IMPHASH: file.pe.imphash
 
   # -- Security log --
   # Winlogbeat moves these out of event data only for some event codes, so

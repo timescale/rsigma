@@ -67,6 +67,89 @@ detection:
     assert!(!matches_without_pipeline(rule, &event));
 }
 
+#[test]
+fn process_hashes_split_into_process_hash_fields() {
+    let rule = r#"
+title: Known hacktool
+id: 00000000-0000-0000-0000-0000000000e9
+logsource:
+    product: windows
+    category: process_creation
+detection:
+    selection:
+        Hashes|contains:
+            - 'SHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+            - 'IMPHASH=0B6E2F4A7C3D5E8F9A1B2C3D4E5F6A7B'
+    condition: selection
+"#;
+    let by_sha256 = json!({
+        "event": {"code": "1"},
+        "process": {
+            "executable": "C:\\Users\\Public\\tool.exe",
+            "hash": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        }
+    });
+    assert!(matches(rule, &by_sha256));
+    let by_imphash = json!({
+        "event": {"code": "1"},
+        "process": {"pe": {"imphash": "0b6e2f4a7c3d5e8f9a1b2c3d4e5f6a7b"}}
+    });
+    assert!(matches(rule, &by_imphash));
+    let other = json!({
+        "event": {"code": "1"},
+        "process": {"hash": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+    });
+    assert!(!matches(rule, &other));
+}
+
+#[test]
+fn file_hashes_split_into_file_hash_fields() {
+    let rule = r#"
+title: Vulnerable driver
+id: 00000000-0000-0000-0000-0000000000ea
+logsource:
+    product: windows
+    category: driver_load
+detection:
+    selection:
+        Hashes|contains:
+            - 'MD5=0123456789ABCDEF0123456789ABCDEF'
+            - 'IMPHASH=FEDCBA9876543210FEDCBA9876543210'
+    condition: selection
+"#;
+    let by_md5 = json!({
+        "event": {"code": "6"},
+        "file": {"path": "C:\\Windows\\System32\\drivers\\vuln.sys", "hash": {"md5": "0123456789abcdef0123456789abcdef"}}
+    });
+    assert!(matches(rule, &by_md5));
+    let by_imphash = json!({
+        "event": {"code": "6"},
+        "file": {"pe": {"imphash": "fedcba9876543210fedcba9876543210"}}
+    });
+    assert!(matches(rule, &by_imphash));
+    assert!(!matches_without_pipeline(rule, &by_md5));
+}
+
+#[test]
+fn bare_hash_algorithm_is_inferred_from_length() {
+    let rule = r#"
+title: Stream with known hash
+id: 00000000-0000-0000-0000-0000000000eb
+logsource:
+    product: windows
+    category: create_stream_hash
+detection:
+    selection:
+        Hash: '0123456789abcdef0123456789abcdef01234567'
+    condition: selection
+"#;
+    let event = json!({
+        "event": {"code": "15"},
+        "file": {"path": "C:\\Users\\Public\\a.txt:Zone.Identifier", "hash": {"sha1": "0123456789abcdef0123456789abcdef01234567"}}
+    });
+    assert!(matches(rule, &event));
+}
+
 fn network_rule(initiated: &str) -> String {
     format!(
         r#"
