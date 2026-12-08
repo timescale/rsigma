@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Python, pySigma, and other Sigma engines on the docs home page
+### Python, pySigma, and other Sigma engines on the docs home page (#892)
 
 The home page now covers the Python packages and the pySigma backend. The hero gains a pySigma tab that converts rules with `sigma convert -t rsigma` and evaluates the IR document with `rsigma engine eval`, and its Rust tab becomes a Library tab with the Rust and Python APIs side by side. The install section gains a PyPI tab for `pip install rsigma-cli`. The root README's Python example loads a directory with `add_directory`, since `add_file` raises on a directory.
 
