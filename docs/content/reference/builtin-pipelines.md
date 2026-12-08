@@ -228,7 +228,7 @@ Priority: `20`. Source: [`pipelines/falcon_windows.yml`](https://github.com/time
 
 | Category | Sigma fields to Falcon fields |
 |----------|------------------------------|
-| `process_creation` | `Image` to `ImageFileName`, `CommandLine`, `ParentImage` to `ParentBaseFileName` (file name, not full path), `ParentProcessId`, `ProcessId` to `RawProcessId`; adds `event_simpleName: ProcessRollup2`. `UserName` is not on raw ProcessRollup2 FDR records. |
+| `process_creation` | `Image` to `ImageFileName`, `CommandLine`, `ParentImage` to `ParentBaseFileName` (file name, not full path), `ParentProcessId`, `ProcessId` to `RawProcessId`, `User` to `UserName`; adds `event_simpleName: ProcessRollup2` |
 | `network_connection` | `SourceIp` to `LocalAddressIP4`, `SourcePort` to `LocalPort`, `DestinationIp` to `RemoteAddressIP4`, `DestinationPort` to `RemotePort`, `DestinationHostname` to `DomainName`, `Image` to `ImageFileName`, `ProcessId` to `ContextProcessId`, `User` to `UserName`; adds `event_simpleName: NetworkConnectIP4` |
 | `file_event` | `TargetFilename` to `TargetFileName`, `User` to `UserName`; adds `event_simpleName` in `PeFileWritten`, `FileWritten`, or `NewFileWritten` |
 | `dns_query` | `QueryName` to `DomainName`; adds `event_simpleName: DnsRequest` |

@@ -28,6 +28,7 @@ transformations:
       ParentImage: ParentBaseFileName
       ParentProcessId: ParentProcessId
       ProcessId: RawProcessId
+      User: UserName
     rule_conditions:
       - type: logsource
         product: windows

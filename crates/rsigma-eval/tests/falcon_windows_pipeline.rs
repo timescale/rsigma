@@ -18,7 +18,8 @@ fn falcon_process_event() -> serde_json::Value {
         "ImageFileName": "\\Device\\HarddiskVolume3\\Windows\\System32\\cmd.exe",
         "CommandLine": "cmd.exe /c whoami",
         "ParentBaseFileName": "explorer.exe",
-        "RawProcessId": 4892_u64
+        "RawProcessId": 4892_u64,
+        "UserName": "jdoe"
     })
 }
 
@@ -59,6 +60,7 @@ detection:
         Image|contains: 'System32\\cmd.exe'
         CommandLine|contains: 'whoami'
         ParentImage: 'explorer.exe'
+        User: 'jdoe'
     condition: selection
 "#;
     let pipeline = parse_pipeline(FALCON_PIPELINE).expect("parse pipeline");
