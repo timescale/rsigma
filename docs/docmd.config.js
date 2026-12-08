@@ -330,6 +330,7 @@ export default {
           ],
         },
         { title: "pySigma Conformance", path: "/reference/python-conformance" },
+        { title: "Sigma Engine Comparison", path: "/reference/sigma-engines" },
         { title: "Prometheus Metrics", path: "/reference/metrics" },
         {
           title: "HTTP API",

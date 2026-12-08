@@ -172,19 +172,18 @@ Export MITRE ATT&CK Navigator layers (`rule coverage`), score data-source maturi
 
 RSigma combines pySigma-style conversion with a stateful streaming evaluator in one self-contained binary, and works alongside pySigma: the [pySigma backend](guide/pysigma-backend.md) runs pySigma's output on the RSigma engine, and the [conformance report](reference/python-conformance.md) measures where the two matchers agree.
 
-| | RSigma | pySigma | sigma_engine | sigma-rust |
-|---|---|---|---|---|
-| **Language** | Rust, with Python bindings | Python | Rust | Rust |
-| **Runtime evaluation** | Yes (streaming + stateful) | Yes (in-process `SigmaMatcher`) | Yes (stateless) | Yes (stateless) |
-| **Correlation rules** | All 8 types | All 8 types in `SigmaMatcher`; varies by backend | No | No |
-| **Filter rules** | Yes | Yes | No | No |
-| **Conversion backends** | PostgreSQL, LynxDB, Fibratus natively (also as sigma-cli targets); pySigma backends through sigma-cli | 30+ | No | No |
-| **Streaming daemon** | Yes (NATS, HTTP, OTLP) | No | No | No |
-| **Dynamic pipelines** | Yes (HTTP, file, command, NATS) | Yes (HTTP, file, command) | No | No |
-| **Built-in linter** | {{ rsigma.lint.rules }} rules, auto-fix | Limited | No | No |
-| **LSP and MCP servers** | Yes | No | No | No |
-| **Single binary** | Yes (multi-arch, signed) | No (requires Python) | Library only | Library only |
-| **License** | MIT | LGPL-3.0 | AGPL-3.0 | MIT |
+| | RSigma | pySigma | sigma_engine | Tenzir | Velociraptor |
+|---|---|---|---|---|---|
+| **Language** | Rust, with Python bindings | Python | Rust | C++ | Go |
+| **Form** | CLI, daemon, Rust and Python libraries | Library and sigma-cli | Library | Pipeline operator | Endpoint platform |
+| **Live input** | Streaming daemon (NATS, HTTP, OTLP) | In-process API | In-process API | Streaming pipelines | VQL event queries |
+| **Correlation rules** | All 8 types | All 8 types in `SigmaMatcher`; varies by backend | 7 of 8 | No | 3 of 8 |
+| **Filter rules** | Yes | Yes | No | Yes | No |
+| **Pipelines** | pySigma-compatible, with dynamic sources (HTTP, file, command, NATS) | pySigma pipelines | Partial, applied by the caller | OCSF field projection | VQL field mappings |
+| **Conversion backends** | PostgreSQL, LynxDB, Fibratus natively (also as sigma-cli targets); pySigma backends through sigma-cli | 30+ | No | No | No |
+| **License** | MIT | LGPL-2.1 | MIT | Apache-2.0 | AGPL-3.0 |
+
+RSigma also ships a linter with {{ rsigma.lint.rules }} rules and auto-fixes, LSP and MCP servers, and signed multi-arch binaries. The [Sigma engine comparison](reference/sigma-engines.md) covers eight more engines, including Chainsaw, Hayabusa, Zircolite, sigma-rust, null-sigma, and the Go libraries, with sources for every entry.
 
 ## Built with RSigma {#built-with-rsigma}
 
