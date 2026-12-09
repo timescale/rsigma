@@ -11,7 +11,7 @@
 # need no cross toolchain on the host. LTO is off and codegen units are
 # raised because the workspace release profile exceeds Docker Desktop's
 # default memory when linking the CLI. Set RSIGMA_BIN to an already built
-# binary to skip the build (the docs workflow builds it in its own job).
+# binary to skip the build.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
