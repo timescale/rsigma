@@ -341,3 +341,70 @@ fn ingest_with_an_over_long_line_forwards_nothing() {
     );
     assert_eq!(v["detection_matches"], 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn daemon_keeps_working_after_its_stderr_reader_exits() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let rules = tempfile::tempdir().unwrap();
+    std::fs::write(rules.path().join("a.yml"), SIMPLE_RULE).unwrap();
+    let mut child = Command::new(common::rsigma_bin())
+        .args(["engine", "daemon", "-r", rules.path().to_str().unwrap()])
+        .args(["--input", "http", "--api-addr", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut addr = None;
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if line.contains("API server listening") {
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            addr = v["fields"]["addr"].as_str().map(str::to_owned);
+        }
+        if addr.is_some() && line.contains("Sink started") {
+            break;
+        }
+    }
+    let url = |path: &str| format!("http://{}{path}", addr.as_deref().unwrap());
+
+    // The stderr reader is gone, so every log line from here on hits a
+    // closed pipe. The second reload only applies if the first one left the
+    // reload task alive.
+    for count in [2, 3] {
+        let rule = SIMPLE_RULE
+            .replace("title: Test Rule", &format!("title: Rule {count}"))
+            .replace("000000000001", &format!("00000000000{count}"));
+        std::fs::write(rules.path().join(format!("{count}.yml")), rule).unwrap();
+        let loaded = poll_until(Duration::from_secs(10), || {
+            http_post(&url("/api/v1/reload"), "");
+            std::thread::sleep(Duration::from_millis(200));
+            let (_, body) = http_get(&url("/api/v1/status"));
+            let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+            (v["detection_rules"] == count).then_some(())
+        });
+        if loaded.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("reload to {count} rules never applied");
+        }
+    }
+
+    std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = poll_until(Duration::from_secs(10), || child.try_wait().unwrap());
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "the daemon should shut down cleanly, got {status:?}"
+    );
+}

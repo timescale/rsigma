@@ -2636,6 +2636,9 @@ fn run_daemon(
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        // Reporting a failed log write goes to the same stderr through
+        // `eprintln!`, which panics once the reader has closed the pipe.
+        .log_internal_errors(false)
         .try_init()
         .ok();
 

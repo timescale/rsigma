@@ -26,6 +26,8 @@ pub(crate) mod tls;
 pub(crate) mod watchlist_api;
 pub(crate) mod webhook;
 
+use std::io::Write as _;
+
 pub use server::run_daemon;
 
 /// A daemon failure that stops the run with a CLI exit code.
@@ -60,7 +62,7 @@ impl DaemonExit {
     /// Print the message to stderr unless the log already carries it.
     pub(crate) fn report(&self) {
         if !self.logged && !self.message.is_empty() {
-            eprintln!("{}", self.message);
+            let _ = writeln!(std::io::stderr(), "{}", self.message);
         }
     }
 }

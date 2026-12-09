@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### The daemon keeps running when its stderr reader exits (#900)
+
+When whatever read the daemon's stderr went away, such as `head` in `rsigma engine daemon ... 2>&1 | head -3` or a log shipper that restarts, the next log line panicked. The log subscriber reported the failed write with `eprintln!` to the same closed pipe, which panics. During startup the daemon exited with code 101. After startup the panic killed the reload task, so later reloads answered `reload_already_pending` and never applied, and shutdown aborted with code 134. Log lines that cannot be written are now dropped, for the daemon and for the other commands, and a fatal daemon error that cannot be printed no longer turns into a panic. Fixes #896.
+
 ### De-flaked the silence body limit E2E test (#895)
 
 `oversized_silences_are_refused_before_compiling` posted a 250 KB silence to check the 64 KiB request limit. The daemon answers 413 as soon as the body passes the limit and closes the connection, so on a slow runner the client was still writing the rest of the body and the POST failed with a broken pipe instead of returning the 413. The test now posts a body one byte over the limit, which the daemon reads in full before it replies.
