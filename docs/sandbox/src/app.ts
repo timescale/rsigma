@@ -5,6 +5,7 @@ import { Machine } from "./machine/client";
 import HOSTS from "./machine/hosts?raw";
 import machines from "./machine/machines.json";
 import { CACHE_NAME, type Manifest } from "./machine/protocol";
+import { clearSession, readSession, type SavedSession, sessionKey, writeSession } from "./machine/session";
 import { Switch } from "./net/switch";
 
 const MACHINES: Record<string, { memoryMiB: number; address: string; mac: string; bins: string[] }> = machines;
@@ -43,6 +44,9 @@ class Sandbox implements SandboxApi {
   private scenario = "basics";
   private net = new Switch();
   private panel: "terminal" | "about" = "terminal";
+  /** The saved session this build can resume, if any. */
+  private saved?: SavedSession;
+  private saving?: Promise<void>;
 
   private root = document.createElement("section");
   private el: Record<string, HTMLElement> = {};
@@ -52,7 +56,9 @@ class Sandbox implements SandboxApi {
     onThemeChange(() => this.tabs.forEach((t) => t.applyTheme()));
     this.net.onChange = () => this.renderTopology();
     new ResizeObserver(() => this.active?.resize()).observe(this.el.body);
-    window.addEventListener("beforeunload", () => this.machines.forEach((m) => void m.stop()));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") void this.save();
+    });
   }
 
   toggle(scenario: string): void {
@@ -85,11 +91,13 @@ class Sandbox implements SandboxApi {
     } catch {
       this.manifest = undefined;
     }
+    const saved = this.manifest?.available ? await readSession() : undefined;
+    this.saved = saved && saved.key === sessionKey(this.manifest!) ? saved : undefined;
     this.render();
     return this.manifest;
   }
 
-  private async start(): Promise<void> {
+  private async start(fresh = false): Promise<void> {
     if (this.state !== "idle") return;
     this.state = "starting";
     this.setStatus("checking this browser");
@@ -97,6 +105,8 @@ class Sandbox implements SandboxApi {
     try {
       const manifest = this.manifest ?? (await this.loadManifest());
       if (!manifest?.available) throw new Error("The sandbox is not available in this build of the docs.");
+      if (fresh) await this.discard();
+      if (this.saved && (await this.resume(this.saved))) return;
       await this.machine("soc");
       this.state = "running";
       this.render();
@@ -112,20 +122,95 @@ class Sandbox implements SandboxApi {
     }
   }
 
-  private async stop(): Promise<void> {
+  private async stop(save = true): Promise<void> {
     if (this.state !== "running") return;
     this.state = "stopping";
-    this.setStatus("stopping");
+    this.setStatus(save ? "saving the machines" : "stopping");
     this.render();
+    const saved = save && (await this.save(true));
     await this.stopMachines();
     this.state = "idle";
-    this.setStatus("Stopped. The machines' memory is released; Start boots fresh ones from the cached downloads.");
+    this.setStatus(
+      saved
+        ? "Stopped and saved. Start resumes where you left off; Reset boots fresh machines."
+        : "Stopped. The machines' memory is released; Start boots fresh ones from the cached downloads.",
+    );
     this.render();
   }
 
   private async reset(): Promise<void> {
-    await this.stop();
-    await this.start();
+    await this.stop(false);
+    await this.start(true);
+  }
+
+  /**
+   * Resume the machines and tabs of a saved session. False, with the session
+   * discarded, when a machine cannot be restored: Start then boots fresh ones.
+   */
+  private async resume(saved: SavedSession): Promise<boolean> {
+    this.setStatus("resuming your saved session");
+    try {
+      await Promise.all(saved.machines.map((name) => this.machine(name, saved.savedAt)));
+    } catch (err) {
+      console.warn("rsigma sandbox: could not resume the saved session", err);
+      await this.stopMachines();
+      await this.discard();
+      return false;
+    }
+    for (const name of saved.down) this.net.setLink(name, false);
+    this.state = "running";
+    this.render();
+    for (const tab of saved.tabs) await this.openTab(tab.machine, tab.scenario).catch(() => undefined);
+    if (this.pending) await this.flush();
+    else if (!this.tabs.length) await this.openTab("soc", this.scenario);
+    this.setStatus(`Resumed the session saved ${ago(saved.savedAt)}. Reset boots fresh machines.`);
+    return true;
+  }
+
+  /**
+   * Store every running machine and the window's layout for the next visit.
+   * Runs when the page is hidden (a tab switch, or leaving the site) and on
+   * Stop; a save in progress is not repeated.
+   */
+  private async save(now = false): Promise<boolean> {
+    if (this.saving) {
+      if (!now) return false;
+      await this.saving;
+    }
+    if (this.state === "idle" || !this.manifest || this.booting.size || !this.machines.size) return false;
+    const savedAt = Date.now();
+    const machines = [...this.machines.values()];
+    const session: SavedSession = {
+      key: sessionKey(this.manifest),
+      savedAt,
+      machines: machines.map((m) => m.name),
+      tabs: this.tabs.map((t) => ({ machine: t.machine.name, scenario: t.scenario ?? this.scenario })),
+      down: machines.map((m) => m.name).filter((name) => !this.net.link(name)),
+    };
+    const run = (async () => {
+      await Promise.all(machines.map((m) => m.save(savedAt)));
+      await writeSession(session);
+      this.saved = session;
+    })();
+    this.saving = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      await run;
+      return true;
+    } catch (err) {
+      console.warn("rsigma sandbox: could not save the session", err);
+      return false;
+    } finally {
+      this.saving = undefined;
+    }
+  }
+
+  private async discard(): Promise<void> {
+    this.saved = undefined;
+    await clearSession();
+    this.render();
   }
 
   private async stopMachines(): Promise<void> {
@@ -140,7 +225,7 @@ class Sandbox implements SandboxApi {
   }
 
   /** The named machine, booting it on the switch first if it is not running. */
-  private machine(name: string): Promise<Machine> {
+  private machine(name: string, restore?: number): Promise<Machine> {
     const running = this.machines.get(name);
     if (running) return Promise.resolve(running);
     let boot = this.booting.get(name);
@@ -162,7 +247,7 @@ class Sandbox implements SandboxApi {
         },
         onFrame: (frame) => this.net.forward(name, frame),
       });
-      boot = machine.boot(this.assetsBase, this.manifest!, 80, 24).then((ms) => {
+      boot = machine.boot(this.assetsBase, this.manifest!, 80, 24, restore).then((ms) => {
         this.machines.set(name, machine);
         this.booting.delete(name);
         this.net.attach({ name, deliver: (frame) => machine.deliver(frame) });
@@ -279,6 +364,7 @@ class Sandbox implements SandboxApi {
           <button type="button" role="menuitem" data-act="about">About and licenses</button>
           <button type="button" role="menuitem" data-act="endpoint"></button>
           <button type="button" role="menuitem" data-act="clear">Clear downloads</button>
+          <button type="button" role="menuitem" data-act="discard">Discard the saved session</button>
         </div>
       </header>
       <nav class="rsx-tabs"></nav>
@@ -340,6 +426,12 @@ class Sandbox implements SandboxApi {
         if (typeof caches === "undefined") this.setStatus("This page has no download cache (it needs https).");
         else void caches.delete(CACHE_NAME).then(() => this.setStatus("Cleared the cached downloads."));
         break;
+      case "discard":
+        void this.discard().then(() => this.setStatus("Discarded the saved session."));
+        break;
+      case "fresh":
+        void this.start(true);
+        break;
       case "tab":
         this.select(this.tabs[Number(target.dataset.index)]);
         break;
@@ -388,6 +480,7 @@ class Sandbox implements SandboxApi {
     q("reset").disabled = !running;
     q("endpoint").textContent = this.machines.has("endpoint") ? "Stop the endpoint machine" : "Add the endpoint machine";
     q("endpoint").disabled = !running || this.booting.has("endpoint");
+    q("discard").disabled = !this.saved;
 
     this.el.about.hidden = this.panel !== "about";
     this.el.terms.hidden = this.panel !== "terminal" || !running;
@@ -425,14 +518,17 @@ class Sandbox implements SandboxApi {
   private startHtml(): string {
     const m = this.manifest;
     const size = m?.available ? MiB(MACHINES.soc.bins.reduce((s, name) => s + (m.bins[name]?.size ?? 0), m.kernel.size)) : 0;
+    const resume = this.saved
+      ? `<p>Start resumes the session you saved ${ago(this.saved.savedAt)}, with your files and running services. <button type="button" data-act="fresh" class="rsx-link-button"${this.state !== "idle" ? " disabled" : ""}>Start fresh instead</button></p>`
+      : "";
     const queued = this.pending ? `<p class="rsx-queued">Runs <code>${escapeHtml(this.pending.command.trim().split("\n")[0])}</code> once the machine is up.</p>` : "";
     if (m && !m.available) {
       return `<p>The sandbox is not available in this build of the docs.</p>`;
     }
     return `
       <p><strong>Run RSigma in this tab.</strong> Start boots a small Linux machine in your browser with every feature of the <code>rsigma</code> CLI, the files this page uses, <code>jq</code>, and <code>vi</code>.</p>
-      ${queued}
-      <p class="rsx-muted">${size ? `The first start downloads about ${size} MB, cached for next time. ` : ""}Nothing you type leaves the browser. Stop frees the memory.</p>
+      ${resume}${queued}
+      <p class="rsx-muted">${size ? `The first start downloads about ${size} MB, cached for next time. ` : ""}Nothing you type leaves the browser. Stop saves the machines for your next visit and frees their memory.</p>
       <p><button type="button" data-act="start" class="rsx-primary rsx-big"${this.state !== "idle" ? " disabled" : ""}>${this.state === "starting" ? "Starting…" : "Start"}</button></p>`;
   }
 
@@ -460,6 +556,15 @@ class Sandbox implements SandboxApi {
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+}
+
+function ago(time: number): string {
+  const minutes = Math.round((Date.now() - time) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  return `${Math.round(hours / 24)} days ago`;
 }
 
 async function waitFor(check: () => boolean, ms: number): Promise<void> {

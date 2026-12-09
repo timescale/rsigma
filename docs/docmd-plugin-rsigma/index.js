@@ -758,7 +758,7 @@ const SANDBOX_ATTRS = new Set(["sandbox", "sandbox-machine", "sandbox-exit"]);
  */
 const SANDBOX_PROGRAMS = new Set(
   (
-    "rsigma jq curl vi nats-server bash sh cat echo printf ls cd pwd mkdir cp mv rm ln touch head tail grep wc sort uniq cut tr " +
+    "rsigma jq curl vi nats-server loggen bash sh cat echo printf ls cd pwd mkdir cp mv rm ln touch head tail grep wc sort uniq cut tr " +
     "diff cmp sed awk tee find xargs sleep kill wait wget nc ping ip hostname seq date env export unset gzip gunzip zcat tar " +
     "base64 sha256sum test [ true false set exit return trap read source . basename dirname mktemp chmod nohup timeout " +
     "du stat which command type ps pkill pgrep jobs time watch if then else elif fi for do done while until case esac function"

@@ -31,6 +31,7 @@ export class Machine {
   private worker: Worker;
   private nextId = 1;
   private execs = new Map<number, (r: ExecResult) => void>();
+  private saves = new Map<number, (r: { bytes: number; error?: string }) => void>();
   private sessions = new Map<number, { onData: (data: Uint8Array) => void; end: (code: number | null) => void }>();
   private stopped?: () => void;
 
@@ -39,8 +40,11 @@ export class Machine {
     this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: `rsigma-${opts.name}` });
   }
 
-  /** Downloads what is not cached yet and boots; resolves once the shell can start. */
-  boot(assetsBase: string, manifest: Manifest, cols: number, rows: number): Promise<number> {
+  /**
+   * Downloads what is not cached yet and boots, or resumes the saved session
+   * with timestamp `restore`; resolves once the shell can start.
+   */
+  boot(assetsBase: string, manifest: Manifest, cols: number, rows: number, restore?: number): Promise<number> {
     return new Promise((resolve, reject) => {
       this.worker.onerror = (e) => reject(new Error(e.message || "the machine's worker failed to start"));
       this.worker.onmessage = (event: MessageEvent<FromWorker>) => {
@@ -55,6 +59,10 @@ export class Machine {
             break;
           case "failed":
             reject(new Error(msg.message));
+            break;
+          case "saved":
+            this.saves.get(msg.id)?.({ bytes: msg.bytes, error: msg.error });
+            this.saves.delete(msg.id);
             break;
           case "exec-done":
             this.execs.get(msg.id)?.({ code: msg.code, stdout: msg.stdout, stderr: msg.stderr });
@@ -88,6 +96,7 @@ export class Machine {
         cols,
         rows,
         net: this.opts.net,
+        restore,
       });
     });
   }
@@ -114,6 +123,15 @@ export class Machine {
     };
   }
 
+  /** Store a snapshot of the running machine under `savedAt`; resolves with its compressed size. */
+  save(savedAt: number): Promise<number> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.saves.set(id, (r) => (r.error ? reject(new Error(r.error)) : resolve(r.bytes)));
+      this.send({ t: "save", id, savedAt });
+    });
+  }
+
   /** A frame from the switch for this machine's eth0. */
   deliver(frame: ArrayBuffer): void {
     this.worker.postMessage({ t: "frame", frame } satisfies ToWorker, [frame]);
@@ -127,6 +145,8 @@ export class Machine {
     this.worker.terminate();
     for (const s of this.sessions.values()) s.end(null);
     this.sessions.clear();
+    for (const save of this.saves.values()) save({ bytes: 0, error: "the machine stopped" });
+    this.saves.clear();
   }
 
   private send(msg: ToWorker): void {

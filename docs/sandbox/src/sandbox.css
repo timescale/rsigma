@@ -193,6 +193,16 @@
   opacity: 0.45;
 }
 
+.rsx-link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--link-color);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .rsx-window button[hidden] {
   display: none;
 }

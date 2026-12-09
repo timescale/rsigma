@@ -62,8 +62,6 @@ EOF
 cat > /etc/rsigma/config.yaml <<'EOF'
 daemon:
   rules: /etc/rsigma/rules
-  pipelines:
-    - /etc/rsigma/pipelines/ecs.yml
 EOF
 cat > /etc/rsigma/rsigma.yaml <<'EOF'
 daemon:

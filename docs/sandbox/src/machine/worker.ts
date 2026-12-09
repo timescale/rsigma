@@ -1,10 +1,22 @@
 /// <reference lib="webworker" />
 // One machine: a kernel on this worker's thread, so Stop can terminate the
 // worker and release all of its memory.
-import { checkSupport, createKernel, type FsTree, type Kernel, type KernelHandle, type NetDevice, type Pty } from "unkernel/web";
+import {
+  checkSupport,
+  createKernel,
+  decodeSnapshot,
+  encodeSnapshot,
+  type FsTree,
+  type Kernel,
+  type KernelHandle,
+  MemoryFs,
+  type NetDevice,
+  type Pty,
+} from "unkernel/web";
 import { fetchCached, gunzip, pruneCache } from "./cache";
 import guestSetup from "./guest-setup.sh?raw";
 import type { BootRequest, FromWorker, NetConfig, ScenarioBundle, ToWorker } from "./protocol";
+import { readSnapshot, writeSnapshot } from "./session";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -12,6 +24,7 @@ const post = (msg: FromWorker, transfer: Transferable[] = []) => self.postMessag
 const MiB = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
 
 let vm: KernelHandle | undefined;
+let machineName = "";
 let nic: { kernel?: Kernel } | undefined;
 const ptys = new Map<number, Pty>();
 
@@ -38,6 +51,12 @@ self.onmessage = (event: MessageEvent<ToWorker>) => {
       break;
     case "frame":
       nic?.kernel?.receiveFrame(new Uint8Array(msg.frame));
+      break;
+    case "save":
+      save(msg.savedAt).then(
+        (bytes) => post({ t: "saved", id: msg.id, bytes }),
+        (err) => post({ t: "saved", id: msg.id, bytes: 0, error: err instanceof Error ? err.message : String(err) }),
+      );
       break;
     case "stop":
       void (vm?.stop({ reason: "stopped" }) ?? Promise.resolve()).finally(() => post({ t: "stopped" }));
@@ -79,6 +98,7 @@ function switchPort(config: NetConfig): NetDevice & { kernel?: Kernel } {
 
 async function boot(req: BootRequest): Promise<void> {
   const started = performance.now();
+  machineName = req.name;
   const support = await checkSupport();
   if (!support.ok) throw new Error(`This browser cannot run the sandbox: ${support.problems.join("; ")}`);
   const progress: Record<string, string> = {};
@@ -115,18 +135,21 @@ async function boot(req: BootRequest): Promise<void> {
   const net = req.net ? switchPort(req.net) : undefined;
   nic = net;
 
+  const restore = req.restore === undefined ? undefined : decodeSnapshot(await readSnapshot(req.name, req.restore));
   const kernel = new Response((await kernelBytes) as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/wasm" } });
-  const binTree: FsTree = Object.fromEntries(await bins);
+  const binFs = new MemoryFs();
+  for (const [name, bytes] of await bins) binFs.writeFile(`bin/${name}`, bytes, { mode: 0o755 });
   vm = await createKernel({
     kernel,
     memoryMiB: req.memoryMiB,
     consoleSize: { cols: req.cols, rows: req.rows },
     mounts: {
-      "/opt/sandbox": { fs: { bin: binTree }, readOnly: true },
+      "/opt/sandbox": { fs: binFs, readOnly: true },
       "/mnt/scenarios": { fs: scenarioTree(await scenarios), readOnly: true },
       "/mnt/tls": { fs: await tls, readOnly: true },
     },
     net,
+    restore,
     onProgress: (p) => {
       if (p.stage === "compile") progress.kernel = "compiling kernel";
       else if (p.stage === "start") progress.kernel = "booting";
@@ -138,12 +161,21 @@ async function boot(req: BootRequest): Promise<void> {
   void pruneCache(urls);
   vm.exited.then((exit) => post({ t: "exited", reason: exit.reason ?? String(exit.code) }));
 
-  post({ t: "progress", text: "installing RSigma" });
-  await run(`hostname ${req.name}\n${guestSetup}`);
-  if (req.net) {
-    await run(`ip link set eth0 up && ip addr add ${req.net.address} dev eth0 && cat >> /etc/hosts`, req.net.hosts);
+  if (!restore) {
+    post({ t: "progress", text: "installing RSigma" });
+    await run(`hostname ${req.name}\n${guestSetup}`);
+    if (req.net) {
+      await run(`ip link set eth0 up && ip addr add ${req.net.address} dev eth0 && cat >> /etc/hosts`, req.net.hosts);
+    }
   }
   post({ t: "ready", memoryMiB: vm.memoryMiB, ms: performance.now() - started });
+}
+
+/** A copy of the running machine, stored for a later visit; the guest pauses only while its memory is copied. */
+async function save(savedAt: number): Promise<number> {
+  if (!vm) throw new Error("not running");
+  const snapshot = await vm.snapshot({ dropCaches: true });
+  return writeSnapshot(machineName, savedAt, encodeSnapshot(snapshot) as Uint8Array<ArrayBuffer>);
 }
 
 async function run(script: string, input?: string): Promise<void> {

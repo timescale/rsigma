@@ -42,6 +42,8 @@ export interface BootRequest {
   cols: number;
   rows: number;
   net?: NetConfig;
+  /** Resume this machine from the saved session with this timestamp instead of booting it fresh. */
+  restore?: number;
 }
 
 export type ToWorker =
@@ -52,11 +54,13 @@ export type ToWorker =
   | { t: "resize"; id: number; cols: number; rows: number }
   | { t: "close"; id: number }
   | { t: "frame"; frame: ArrayBuffer }
+  | { t: "save"; id: number; savedAt: number }
   | { t: "stop" };
 
 export type FromWorker =
   | { t: "progress"; text: string }
   | { t: "ready"; memoryMiB: number; ms: number }
+  | { t: "saved"; id: number; bytes: number; error?: string }
   | { t: "failed"; message: string }
   | { t: "exec-done"; id: number; code: number; stdout: string; stderr: string }
   | { t: "output"; id: number; data: Uint8Array }

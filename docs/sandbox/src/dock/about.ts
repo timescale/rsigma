@@ -51,6 +51,7 @@ export function aboutHtml(): string {
     <p>The virtual switch and the two-machine setup follow <a href="https://github.com/gregbell/unlab" target="_blank" rel="noopener">unLAB</a>, by Greg Bell.</p>
     <h3>Privacy</h3>
     <p>Everything runs in this tab. The kernel and programs download from this site, and nothing you type leaves the browser. The machines have no internet access.</p>
+    <p>When you leave the tab or press Stop, the machines are saved in this browser's storage for this site, so Start can resume them later. Reset, or Discard the saved session in this menu, deletes the saved copy.</p>
     <h3>Software in the sandbox</h3>
     <ul class="rsx-notices">${rows}</ul>`;
 }
