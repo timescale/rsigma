@@ -160,6 +160,7 @@ Parsed 0 documents from rules/
   Parse warnings:    0
   Compiled OK:       0
   Compile errors:    0
+  Runtime placeholders: 0
 ```
 
 Parse warnings, such as an invalid `status` or `level` that the parser ignores, do not fail the job. Add `--fail-level warning` to fail on them too, or rely on [`rule lint`](../cli/rule/lint.md), which reports them as errors.

@@ -93,11 +93,13 @@ rsigma backend convert -t postgres \
     rules/
 ```
 
+For a rule matching `eventType` and `actor.alternateId|endswith`, the query starts like this (abridged at each `...`):
+
 ```sql
-SELECT * FROM okta_events
-WHERE data->>'eventType' ILIKE 'group.user\_membership.add'
-  AND data->'actor'->>'alternateId' ILIKE '%@partner.example.com'
+SELECT * FROM okta_events WHERE ((jsonb_typeof(data->'eventType') = 'string' AND data->>'eventType' ILIKE E'group.user\\_membership.add') OR (jsonb_typeof(data->'eventType') IN ('boolean','array') AND ...)) AND (CASE WHEN jsonb_typeof(data->'actor'->'alternateId') = 'string' AND (data->'actor.alternateId') IS NULL THEN data->'actor'->>'alternateId' ILIKE '%@partner.example.com' WHEN ... END)
 ```
+
+Each field keeps a plain `->>` predicate for string values; the abridged parts match arrays, numbers, and booleans the way the evaluator does. See [JSONB mode](../../reference/backends/postgres.md#jsonb-mode).
 
 ### LynxDB SPL2
 

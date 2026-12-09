@@ -49,7 +49,7 @@ Without an `--expectations` file, backtest still runs and prints per-rule statis
 | `--config <PATH>` | unset | Load a specific YAML config file instead of running the discovery chain. |
 | `--dry-run` | off | Print the effective `backtest` section and exit `0` without running. |
 
-The global `--output-format` applies to the report: `table` (the TTY default) renders the human report, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per rule. `--finding-format ocsf` writes one OCSF class-2004 finding per corpus fire to `--findings` and does not replace the report. The backtest summary stays on stderr and `--report` stays native JSON. {{ added "0.28.0" }}
+The global `--output-format` applies to the report. Without an explicit `--output-format`, the report is pretty JSON on a terminal and NDJSON when piped. `table` renders the human report, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per rule. `--finding-format ocsf` writes one OCSF class-2004 finding per corpus fire to `--findings` and does not replace the report. The backtest summary stays on stderr and `--report` stays native JSON. {{ added "0.28.0" }}
 
 ## Expectations file
 
@@ -105,8 +105,10 @@ rsigma rule backtest -r rules/ --corpus ci/corpus/ --expectations ci/expectation
 
 ```bash
 rsigma rule backtest -r rules/ --corpus ci/benign/ \
-    --expectations ci/expectations.yml --unexpected fail
+    --expectations ci/benign-expectations.yml --unexpected fail
 ```
+
+Use an expectations file written for the benign corpus. An expectation scoped to a file under another corpus, such as `at_least: 1` on a malicious sample, counts 0 fires here and fails. A run with no expectations reports no unexpected fires, because there is nothing to diff against.
 
 ### Emit a JUnit report for CI annotation
 

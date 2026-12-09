@@ -46,7 +46,7 @@ rsigma engine status
 ### A specific daemon, table view
 
 ```bash
-rsigma engine status --addr 10.0.0.5:9090 --output-format table
+rsigma engine status --addr daemon.internal:9090 --output-format table
 ```
 
 ```text

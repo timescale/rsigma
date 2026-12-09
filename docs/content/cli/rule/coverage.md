@@ -50,7 +50,7 @@ A rule tagged with a sub-technique (`attack.t1059.001`) counts toward its parent
 
 Bare `--atomics` and `--baseline` fetch their default upstream sources over HTTP and cache them for 7 days under the user cache directory (`~/.cache/rsigma/coverage` on Linux), with a stale-cache fallback when offline. Downloads follow the [`default` egress policy](../../reference/security.md#cli-downloads), so a URL or redirect that leads to a link-local or cloud-metadata address fails. {{ added "0.29.0" }}
 
-The global `--output-format` applies. For `--emit report` (the default): `table` (the TTY default) renders the human report with gap sections, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per technique. For `--emit atomics-plan`: `json` emits the plan document, `ndjson`/`csv`/`tsv` emit one row per runnable test (`TECHNIQUE`, `TEST`, `GUID`, `PLATFORMS`, `INVOCATION`), and `table` renders a human summary grouped by technique.
+The global `--output-format` applies. Without an explicit `--output-format`, the report is pretty JSON on a terminal and NDJSON when piped. For `--emit report` (the default): `table` renders the human report with gap sections, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per technique. For `--emit atomics-plan`: `json` emits the plan document, `ndjson`/`csv`/`tsv` emit one row per runnable test (`TECHNIQUE`, `TEST`, `GUID`, `PLATFORMS`, `INVOCATION`), and `table` renders a human summary grouped by technique.
 
 ## Targets file
 

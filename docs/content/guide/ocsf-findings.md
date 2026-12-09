@@ -131,7 +131,7 @@ An `EvaluationResult` has no event-timestamp field (the native NDJSON has none e
 
 ### Batch commands
 
-`engine eval` accepts `--finding-format ocsf` (and `--ocsf-version 1.1.0|1.3.0`). Each rule fire becomes one OCSF Detection Finding (class 2004). The flag composes with `--output-format json` or `ndjson`; `table`, `csv`, and `tsv` are a config error. `--pretty` pretty-prints each finding when stdout is a TTY.
+`engine eval` accepts `--finding-format ocsf` (and `--ocsf-version 1.1.0|1.3.0`). Each rule fire becomes one OCSF Detection Finding (class 2004). The flag composes with `--output-format json` or `ndjson`; `table`, `csv`, and `tsv` are a config error. Findings are pretty-printed on a terminal and compact when piped; `--pretty` pretty-prints them when piped too.
 
 `rule backtest` accepts the same flags plus `--findings <PATH>`, which must not collide with the corpus, `--report`, or `--junit`. The human summary stays on stderr and `--report` continues to write the native JSON report. {{ added "0.28.0" }} See [Output Formats](../reference/output.md).
 
@@ -163,8 +163,8 @@ A retraction also reaches the incident shapes. An alert-pipeline incident that l
 OCSF has a dedicated class for a grouped incident: **[Incident Finding](https://schema.ocsf.io/1.1.0/classes/incident_finding)** (class 2005), which references the findings it groups instead of describing one detection. Select it per sink with `ocsf_incident_class`:
 
 ```bash
-rsigma engine daemon -r rules/ --alert-pipeline pipeline.yml \
-  --output 'file:///var/log/rsigma/findings.ocsf.ndjson?format=ocsf&ocsf_incident_class=2005'
+rsigma engine daemon -r rules/ --alert-pipeline alert-pipeline.yml \
+  --output 'file:///var/log/rsigma/findings.ocsf.ndjson?format=ocsf&ocsf_incident_class=2005&ocsf_assignee_group=soc'
 ```
 
 | Value | Alert-pipeline and risk incidents become |

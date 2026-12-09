@@ -133,11 +133,11 @@ rsigma rule lint rules/ --disable missing_author,missing_description --fail-leve
 ### Verbose per-file output
 
 ```bash
-rsigma rule lint rules/whoami.yml -v
+rsigma rule lint rules/windows/whoami.yml -v
 ```
 
 ```text
-rules/whoami.yml
+rules/windows/whoami.yml
   info[missing_description]: missing recommended field 'description'
     --> /description
   info[missing_author]: missing recommended field 'author'

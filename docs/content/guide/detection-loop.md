@@ -133,7 +133,7 @@ EOF
 rsigma rule backtest -r rules/ --corpus corpus/ --expectations expectations.yml
 ```
 
-The per-rule fire counts print on stdout as NDJSON, followed by the summary on stderr:
+The per-rule fire counts print on stdout (a pretty JSON report on a terminal, one NDJSON row per rule when piped), followed by the summary on stderr:
 
 ```text
 Backtest: 2 corpus files, 9 events, 2/2 expectations passed, 0 unexpected fires across 0 rules (policy: fail).

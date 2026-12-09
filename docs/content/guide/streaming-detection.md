@@ -186,7 +186,7 @@ Failed deliveries are routed to the dead-letter queue when `--dlq` is configured
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --output stdout --output file:///var/log/rsigma/detections.ndjson \
     --dlq file:///var/log/rsigma/dlq.ndjson
 ```
@@ -241,7 +241,7 @@ When you restart with a NATS replay flag (`--replay-from-sequence`, `--replay-fr
 Override the automatic decision with `--keep-state` (always restore) or `--clear-state` (always start fresh). The two flags are mutually exclusive.
 
 ```bash
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-sequence 1001 --state-db /var/lib/rsigma/state.db
 ```
 

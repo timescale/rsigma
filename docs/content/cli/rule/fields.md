@@ -16,7 +16,7 @@ rsigma rule fields [OPTIONS] [--rules <RULES> | --ruleset <NAME>]
 
 ## Description
 
-Walks every rule under `--rules`, optionally applies one or more processing pipelines, then prints a table by default (or uses `--output-format json|ndjson|csv|tsv` when set) of every distinct field name those rules touch along with the count of rules that reference each field. `--json` is a deprecated alias for `--output-format json`.
+Walks every rule under `--rules`, optionally applies one or more processing pipelines, then prints a table by default (or uses `--output-format json|ndjson|csv|tsv` when set) of every distinct field name those rules touch, sorted by name, with the count of rules that reference each field and the kinds of rule it appears in (`detection`, `correlation`, `filter`). The table is preceded on stderr by a summary line of rule, pipeline, and field counts. `--json` is a deprecated alias for `--output-format json`.
 
 Useful for two operational tasks: confirming your event schema covers every field a ruleset depends on (so you know which fields a pipeline must produce or map to), and auditing rule sets before deploying them against a specific log source.
 
@@ -40,14 +40,18 @@ rsigma rule fields -r rules/
 ```
 
 ```text
-Field                    Rule count
-─────────────────────────────────────
-CommandLine              42
-Image                    38
-ParentImage              12
-User                      7
-EventID                   5
-…
+Rules: 10 detection, 0 correlation, 0 filter | Pipelines: 0 | Unique fields: 8
+
+FIELD               RULES  SOURCES
+------------------  -----  ---------
+CommandLine             6  detection
+EventID                 1  detection
+Image                   5  detection
+User                    1  detection
+eventName               1  detection
+eventSource             1  detection
+eventType               1  detection
+target.displayName      1  detection
 ```
 
 ### See fields as they will look after a pipeline rewrite

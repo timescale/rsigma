@@ -23,7 +23,7 @@ Changing any `daemon.capture.*` key requires a restart; the setting is not hot-r
 
 ## Enable
 
-Capture is off by default. Enabling it also requires dispositions, a `group_by` alert pipeline, and `daemon.capture.spool_dir`.
+Capture is off by default. Enabling it also requires dispositions, a `group_by` alert pipeline, and `daemon.capture.spool_dir`. The spool directory is security-sensitive, so the daemon reads it only from a config file passed with `--config` (or the user or system config), never from a project `rsigma.yaml`. Put the settings in a daemon config such as `daemon.yaml`:
 
 ```yaml
 daemon:
@@ -35,10 +35,10 @@ daemon:
 ```
 
 ```bash
-rsigma engine daemon -r rules/ --alert-pipeline pipeline.yml --config rsigma.yaml --enable-dispositions --enable-capture
+rsigma engine daemon -r rules/ --alert-pipeline alert-pipeline.yml --config daemon.yaml --api-addr 127.0.0.1:9090
 ```
 
-`--enable-capture` turns the feature on for one run. Bounds and `spool_dir` stay config-file-only under `daemon.capture`.
+`--enable-dispositions` and `--enable-capture` turn the features on for one run instead of `enabled: true`. Bounds and `spool_dir` stay config-file-only under `daemon.capture`.
 
 When capture is enabled, the engine retains detection event payloads internally even if you did not pass `--include-event`. Those payloads are stripped before sink delivery unless you independently requested `--include-event`. A rule that sets `rsigma.include_event: "true"` keeps its event, and correlation `events`, `event_refs`, and `event_sources` are never stripped. {{ added "0.28.0" }}
 

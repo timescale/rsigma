@@ -109,23 +109,23 @@ curl -sS http://127.0.0.1:9090/api/v1/incidents
 
 ```json
 {
-  "count": 1,
   "incidents": [
     {
-      "incident_id": "6112491905cfd189ee15d93938676ee0",
+      "incident_id": "d0260e6e01b47fcfd9fa8d6d1569ff66",
       "state": "open",
       "trigger": "snapshot",
       "first_seen": 1719412800,
       "last_seen": 1719412860,
       "max_level": "high",
-      "result_count": 2,
-      "rule_counts": {"rule-1": 2},
-      "group_by": {"match.CommandLine": "malware x"},
-      "refs": [{"rule": "rule-1", "level": "high"}],
+      "result_count": 1,
+      "rule_counts": {"5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a": 1},
+      "group_by": {"rule": "5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a", "event.Computer": "srv-db01"},
+      "refs": [{"rule": "5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a", "level": "high"}],
       "sample_mode": "refs",
       "bundle_ready": true
     }
-  ]
+  ],
+  "count": 1
 }
 ```
 
@@ -141,7 +141,7 @@ Two fields appear only on snapshots, never on emitted incidents:
 One open incident, in the same shape as a list entry. Returns `404` when the id is unknown, which includes an incident that has already resolved and been evicted, and `503` when the alert pipeline has no `group` block.
 
 ```bash
-curl -sS http://127.0.0.1:9090/api/v1/incidents/6112491905cfd189ee15d93938676ee0
+curl -sS http://127.0.0.1:9090/api/v1/incidents/d0260e6e01b47fcfd9fa8d6d1569ff66
 ```
 
 ### `GET /api/v1/incidents/{id}/bundle`
@@ -153,8 +153,8 @@ A self-contained incident report: the incident joined to the [ADS](../guide/dete
 | `format` | `json`, `markdown` (`md`) | `json` | The rendering. JSON is served as `application/json`, Markdown as `text/markdown; charset=utf-8`. |
 
 ```bash
-curl -sS http://127.0.0.1:9090/api/v1/incidents/6112491905cfd189ee15d93938676ee0/bundle
-curl -sS 'http://127.0.0.1:9090/api/v1/incidents/6112491905cfd189ee15d93938676ee0/bundle?format=markdown'
+curl -sS http://127.0.0.1:9090/api/v1/incidents/d0260e6e01b47fcfd9fa8d6d1569ff66/bundle
+curl -sS 'http://127.0.0.1:9090/api/v1/incidents/d0260e6e01b47fcfd9fa8d6d1569ff66/bundle?format=markdown'
 ```
 
 ```json
@@ -162,18 +162,18 @@ curl -sS 'http://127.0.0.1:9090/api/v1/incidents/6112491905cfd189ee15d93938676ee
   "schema_version": 1,
   "generated_at": "2026-07-26T12:00:00Z",
   "sources": {"rules": true, "risk": true},
-  "incident": { "incident_id": "6112491905cfd189ee15d93938676ee0", "...": "as above" },
+  "incident": { "incident_id": "d0260e6e01b47fcfd9fa8d6d1569ff66", "...": "as above" },
   "rules": [
     {
-      "key": "rule-1",
-      "count": 2,
+      "key": "5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a",
+      "count": 1,
       "resolution": "unique",
       "documents": [
         {
-          "identity": {"kind": "detection", "id": "rule-1", "title": "Whoami execution"},
+          "identity": {"kind": "detection", "id": "5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a", "title": "Shadow copy deletion with vssadmin"},
           "level": "high",
-          "tags": ["attack.discovery"],
-          "ads": {"sections": [{"id": "goal", "required": true, "present": true, "carrier": "description", "content": "Detects whoami execution."}]}
+          "tags": ["attack.impact", "attack.t1490"],
+          "ads": {"sections": [{"id": "goal", "required": true, "present": true, "carrier": "description", "content": "Detects vssadmin deleting volume shadow copies, a common step before ransomware encryption."}]}
         }
       ]
     }
@@ -217,7 +217,6 @@ curl -sS http://127.0.0.1:9090/api/v1/risk
 
 ```json
 {
-  "count": 1,
   "entities": [
     {
       "entity_type": "user",
@@ -230,7 +229,8 @@ curl -sS http://127.0.0.1:9090/api/v1/risk
       "window_end": 1719412860,
       "last_fired": 1719412860
     }
-  ]
+  ],
+  "count": 1
 }
 ```
 
@@ -246,7 +246,6 @@ curl -sS http://127.0.0.1:9090/api/v1/silences
 
 ```json
 {
-  "count": 1,
   "silences": [
     {
       "id": "0b6c...",
@@ -256,7 +255,8 @@ curl -sS http://127.0.0.1:9090/api/v1/silences
       "origin": "api",
       "state": "active"
     }
-  ]
+  ],
+  "count": 1
 }
 ```
 
@@ -280,9 +280,11 @@ Size limits are checked before any regex is compiled. A body over 64 KiB returns
 
 The regexes of all API silences may hold 64 MiB together, each counting its compiled size plus a 64 KiB search cache. A silence that would pass that returns `429`; delete silences or use `=` matchers. {{ added "0.29.0" }} With tenancy, one tenant's silences may hold 8 MiB of it and all tenants' silences together 48 MiB, keeping 16 MiB for untenanted (operator) silences, which may use the whole 64 MiB; the `429` error names the budget a silence would pass. A regex runs only against values of at most 4096 bytes, and a longer value never mutes. Silences restored from the state database go through the same checks; one that fails is left out, logged, and counted in `rsigma_alert_pipeline_restore_skipped_total{kind="silence",reason="over_limit"}`, as is one over `max_silences` or the tenant's silence quota. {{ added "0.29.0" }}
 
+This example uses `jq` to end the silence two hours from now:
+
 ```bash
-curl -sS -X POST http://127.0.0.1:9090/api/v1/silences \
-  -d '{"matchers":[{"selector":"rule","op":"=","value":"noisy-rule"}],"ends_at":"2026-11-06T09:00:00Z","comment":"muted"}'
+jq -n '{matchers: [{selector: "rule", op: "=", value: "noisy-rule"}], ends_at: (now + 7200 | todate), comment: "muted"}' |
+  curl -sS -X POST http://127.0.0.1:9090/api/v1/silences -d @-
 ```
 
 ```json
@@ -313,7 +315,6 @@ curl -sS http://127.0.0.1:9090/api/v1/maintenance
 
 ```json
 {
-  "count": 2,
   "windows": [
     {
       "id": "db-01-patching",
@@ -335,7 +336,8 @@ curl -sS http://127.0.0.1:9090/api/v1/maintenance
       "created_by": "rsigma-mcp",
       "origin": "api"
     }
-  ]
+  ],
+  "count": 2
 }
 ```
 
@@ -359,9 +361,11 @@ Create an API window. The body is a JSON object; unknown fields are rejected.
 
 At least one of `rules` and `group` must be set. A window matches a correlation when one of its `rules` names it and every `group` pair is in the alert's group key; an empty `rules` matches every correlation and an empty `group` every group.
 
+This example uses `jq` to end the window two hours from now:
+
 ```bash
-curl -sS -X POST http://127.0.0.1:9090/api/v1/maintenance \
-  -d '{"id":"db-02-reboot","rules":["Host stopped sending heartbeats"],"group":{"host.id":"db-02"},"ends_at":"2026-12-06T12:00:00Z","comment":"kernel update"}'
+jq -n '{id: "db-02-reboot", rules: ["Host stopped sending heartbeats"], group: {"host.id": "db-02"}, ends_at: (now + 7200 | todate), comment: "kernel update"}' |
+  curl -sS -X POST http://127.0.0.1:9090/api/v1/maintenance -d @-
 ```
 
 ```json
@@ -397,13 +401,21 @@ Setting `max_maintenance_duration: 0` in the maintenance file lifts both bounds.
 
 Remove an API window in the caller's tenant scope. Returns `200` with `{"status": "deleted", "id": "<id>"}`, or `404` when no API window in scope has the id. Static windows cannot be deleted here, and return `404`; remove them from the maintenance file and reload.
 
+```bash
+curl -sS -X DELETE http://127.0.0.1:9090/api/v1/maintenance/db-02-reboot
+```
+
+```json
+{ "status": "deleted", "id": "db-02-reboot" }
+```
+
 With tenancy enabled, a tenant token removes only its own tenant's windows. An `all_tenants` token may name the tenant with `?tenant=<id>`; without it, an id that several tenants use returns `409` and nothing is removed:
 
 ```json
 { "error": "several tenants have a maintenance window with id 'db-02-reboot'", "hint": "name one with ?tenant=<id>", "id": "db-02-reboot" }
 ```
 
-```bash
+```bash {sandbox="Needs a daemon with daemon.tenancy.enabled"}
 curl -sS -X DELETE 'http://127.0.0.1:9090/api/v1/maintenance/db-02-reboot?tenant=acme'
 ```
 
@@ -492,7 +504,7 @@ curl -sS http://127.0.0.1:9090/api/v1/dispositions
   "numerator": "fp_only",
   "min_sample": 5,
   "rules": [
-    { "rule_id": "proc-injection", "true_positives": 8, "false_positives": 1, "benign_true_positives": 0, "total": 9, "fp_ratio": 0.111 }
+    { "rule_id": "proc-injection", "tenant_id": null, "true_positives": 8, "false_positives": 1, "benign_true_positives": 0, "total": 9, "fp_ratio": 0.111 }
   ]
 }
 ```

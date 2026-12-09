@@ -41,7 +41,7 @@ rsigma rule condition '(selection_a or selection_b) and not filter'
 ### Quantified expressions
 
 ```bash
-rsigma rule condition '1 of selection_* and not filter_*'
+rsigma rule condition '1 of selection_* and not 1 of filter_*'
 ```
 
 ## Exit codes

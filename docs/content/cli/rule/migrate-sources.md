@@ -41,10 +41,10 @@ Consolidate all sources from a pipeline directory into a single file:
 rsigma rule migrate-sources -p pipelines/ -o sources.yml
 ```
 
-Then update the daemon invocation to load the sources from the new file:
+Then update the daemon invocation to load the sources from the new file. The daemon's `-p` takes one pipeline file per flag, so repeat it for each pipeline:
 
 ```bash
-rsigma engine daemon -r rules/ -p pipelines/ --source sources.yml
+rsigma engine daemon -r rules/ -p pipelines/dynamic.yml --source sources.yml
 ```
 
 Preview what would be extracted without writing:

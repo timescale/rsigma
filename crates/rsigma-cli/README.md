@@ -181,11 +181,11 @@ Parse a Sigma YAML file and output the AST as JSON.
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
 | `path` | positional | required | Path to a Sigma YAML file |
-| `--pretty` / `-p` | flag | `false` | Pretty-print JSON output even when stdout is not a terminal |
+| `--pretty` / `-p` | flag | | Accepted for compatibility; has no effect. Use `--output-format json` for pretty JSON through a pipe |
 
 ```bash
 rsigma rule parse rule.yml                  # pretty JSON on a terminal, compact JSON when piped
-rsigma rule parse rule.yml --pretty | less  # pretty JSON through a pipe
+rsigma rule parse rule.yml --output-format json | less  # pretty JSON through a pipe
 ```
 
 ### `rule validate`: Validate a rule file or a directory of rules
@@ -1186,7 +1186,7 @@ Read Sigma YAML (one or more documents) from stdin and output the AST as JSON.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `--pretty` / `-p` | flag | `false` | Pretty-print JSON output even when stdout is not a terminal |
+| `--pretty` / `-p` | flag | | Accepted for compatibility; has no effect. Use `--output-format json` for pretty JSON through a pipe |
 
 ```bash
 cat rule.yml | rsigma rule stdin
@@ -1278,7 +1278,6 @@ The `event` field is present only when `--include-event` is set.
 - `Event filter: jq 'EXPR'` or `Event filter: jsonpath 'EXPR'` when using `--jq`/`--jsonpath`
 - `No matches.` when a single event yields no matches
 - `Invalid JSON event: ...` on parse error (single event)
-- `Invalid JSON on line N` for NDJSON parse errors (continues processing)
 - `Processed N events, M matches.` (detection-only) or `Processed N events, M detection matches, K correlation matches.` (with correlations)
 
 ## Pipeline Loading

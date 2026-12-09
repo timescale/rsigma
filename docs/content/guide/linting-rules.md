@@ -26,7 +26,7 @@ rsigma rule lint rules/ -v
 ```
 
 ```text
-rules/whoami.yml
+rules/windows/whoami.yml
   info[missing_author]: missing recommended field 'author'
     --> /author
 
@@ -186,10 +186,12 @@ Inline `#` inside quoted YAML strings is not treated as a comment, so `EventID: 
 
 The linter can optionally validate each rule against a JSON schema, surfacing structural issues that the spec-derived rules miss. Two modes:
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ schema"}
 # Download and cache the official SigmaHQ schema for 7 days
 rsigma rule lint rules/ --schema default
+```
 
+```bash
 # Validate against your own local schema
 rsigma rule lint rules/ --schema ./my-schema.json
 ```

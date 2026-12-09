@@ -86,7 +86,7 @@ Run `rule validate` and [`rule lint`](../cli/rule/lint.md) in CI so a broken rul
 Ask the engine why, with [`engine explain`](../cli/engine/explain.md):
 
 ```bash
-rsigma engine explain -r rules/shadow-copy-deletion.yml \
+rsigma engine explain -r rules/windows/shadow-copy-deletion.yml \
   -e '{"process":{"executable":"C:\\Windows\\System32\\vssadmin.exe","command_line":"vssadmin delete shadows /all"}}'
 ```
 

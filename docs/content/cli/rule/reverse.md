@@ -71,7 +71,7 @@ level: medium
 ### Convert a range and a value group from stdin
 
 ```bash
-echo 'DestinationPort:[1024 TO 65535] AND Image:("a.exe" OR "b.exe")' | rsigma rule reverse --title "Range and group"
+echo 'DestinationPort:[1024 TO 65535] AND Image:("a.exe" OR "b.exe")' | rsigma rule reverse --title "Range and group" --logsource-product windows
 ```
 
 ### Batch-convert a directory of queries into a directory of rules

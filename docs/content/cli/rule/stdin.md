@@ -24,14 +24,14 @@ A complete [IR document](../../guide/ir-documents.md) on stdin is decoded instea
 
 | Flag | Description |
 |------|-------------|
-| `-p, --pretty` | Pretty-print JSON output. |
+| `-p, --pretty` | Accepted for compatibility. JSON is already pretty-printed on a terminal, and this flag does not change the compact output when piped or redirected; pass `--output-format json` for pretty JSON there. |
 
 ## Examples
 
 ### Pipe a heredoc
 
 ```bash
-rsigma rule stdin --pretty <<'EOF'
+rsigma rule stdin <<'EOF'
 title: whoami
 id: 8b1d8c97-5b3a-4d77-9b48-7c5f7c8b1a2a
 status: experimental
@@ -56,7 +56,7 @@ generate-sigma --product windows --action whoami | rsigma rule stdin
 
 ```bash
 # Vim: pipe the current buffer into rule stdin
-:%!rsigma rule stdin --pretty
+:%!rsigma rule stdin --output-format json
 ```
 
 ## Exit codes

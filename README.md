@@ -211,7 +211,7 @@ A pass proves the image was signed by the `docker.yml` release workflow of `time
 # Evaluate a single event against Sigma rules
 rsigma engine eval -r rules/ -e '{"CommandLine": "cmd /c whoami"}'
 
-# Stream NDJSON from stdin (auto-selected when stdout is piped)
+# Stream NDJSON from stdin (read when -e is omitted)
 cat events.ndjson | rsigma engine eval -r rules/
 
 # Interactive triage in a terminal: width-aligned table view

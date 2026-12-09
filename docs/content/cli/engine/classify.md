@@ -16,7 +16,7 @@ rsigma engine classify [OPTIONS]
 
 ## Description
 
-Reads events and prints, per event, the schema RSigma recognizes it as (or `unknown`), plus a per-schema summary. Recognition is content-based: it keys off marker fields and values, not the wire format, so it tells ECS, flat Sysmon, rendered Windows Event Log, CEF, OCSF, and the Cloud/SaaS/Container builtins apart even when they all arrive as JSON.
+Reads events and prints, per event, the schema RSigma recognizes it as, plus a per-schema summary. An unrecognized event has `schema: null` in JSON and NDJSON and shows as `unknown` in the table, CSV, and TSV views. Recognition is content-based: it keys off marker fields and values, not the wire format, so it tells ECS, flat Sysmon, rendered Windows Event Log, CEF, OCSF, and the Cloud/SaaS/Container builtins apart even when they all arrive as JSON.
 
 This is a diagnostic for understanding a mixed dataset and for tuning schema signatures before wiring them into a pipeline. It does not load rules or evaluate detections. For the live equivalent on a running daemon, see the `GET /api/v1/schemas` endpoint and the `--observe-schemas` flag on [`engine daemon`](daemon.md). Offline signature proposals for unrecognized shapes are covered by [`engine discover-schemas`](discover-schemas.md).
 
@@ -48,7 +48,7 @@ Host and endpoint shapes:
 
 Cloud, SaaS, and container shapes (always-on): `aws_cloudtrail`, `aws_vpcflow`, `azure_activitylogs`, `azure_auditlogs`, `azure_signinlogs`, `azure` (product-only fallback), `gcp_audit`, `m365_audit`, `github_audit`, `okta_system_log`, `onelogin_events`, `k8s_audit`, `docker_events`, `osquery_result`. Marker fields and shipper recipes are in [Cloud Collection Recipes](../../guide/cloud-collection-recipes.md); specificities are in [Schema Signatures](../../reference/schema-signatures.md#specificity).
 
-An event that matches no signature (for example a field-less object `{}` or a non-JSON line counted as a parse error) is reported as `unknown`. A different-name specificity tie is reported as `ambiguous` on the event and in the summary.
+An event that matches no signature (for example a field-less object `{}` or a non-JSON line counted as a parse error) is reported with `schema: null` (`unknown` in the table, CSV, and TSV views). A different-name specificity tie is reported as `ambiguous` on the event and in the summary.
 
 ## User signatures
 

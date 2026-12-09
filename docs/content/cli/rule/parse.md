@@ -25,28 +25,28 @@ The output is one JSON object with `rules`, `correlations`, and `filters` arrays
 | Flag | Description |
 |------|-------------|
 | `<PATH>` | Path to a Sigma YAML file. An [IR document](../../guide/ir-documents.md) (`.json`) is decoded and its rules and correlations print in the same AST shape; a document that cannot be decoded or loaded exits with code `2`. {{ added "0.30.0" }} |
-| `-p, --pretty` | Pretty-print JSON output (two-space indent). Prefer global `--output-format json\|ndjson` for new scripts; `table`/`csv`/`tsv` warn and fall back to JSON. See [Output Formats](../../reference/output.md). |
+| `-p, --pretty` | Accepted for compatibility. JSON is already pretty-printed on a terminal, and this flag does not change the compact output when piped or redirected; pass `--output-format json` for pretty JSON there. Prefer global `--output-format json\|ndjson` for new scripts; `table`/`csv`/`tsv` warn and fall back to JSON. See [Output Formats](../../reference/output.md). |
 
 ## Examples
 
 ### One-shot AST dump
 
 ```bash
-rsigma rule parse rules/proc_creation_win_whoami.yml --pretty
+rsigma rule parse rules/windows/whoami.yml
 ```
 
 ### Diff two parses
 
 ```bash
-rsigma rule parse rules/before.yml --pretty > before.json
-rsigma rule parse rules/after.yml --pretty  > after.json
+rsigma rule parse rules/before.yml --output-format json > before.json
+rsigma rule parse rules/after.yml --output-format json > after.json
 diff -u before.json after.json
 ```
 
 ### Pipe into `jq` for structured introspection
 
 ```bash
-rsigma rule parse rules/whoami.yml | jq '.rules[0].detection.named.selection'
+rsigma rule parse rules/windows/whoami.yml | jq '.rules[0].detection.named.selection'
 ```
 
 ## Exit codes

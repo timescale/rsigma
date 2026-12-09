@@ -253,7 +253,7 @@ Open incidents are also readable at `GET /api/v1/incidents`, and one at a time a
 An incident names the rules that contributed to it by key and counts them, which is enough to route and dedupe but not enough to act on: nothing in it says what those rules look for, how confident they are, or which entities were already accumulating risk. A **bundle** answers that. It is the incident joined to the [ADS](detection-strategy.md) documentation of every contributing rule and the [risk entities](risk-based-alerting.md) it overlaps, rendered as one self-contained JSON document or Markdown report.
 
 ```bash
-rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 --bundle-format markdown -o incident.md
+rsigma engine incidents export d0260e6e01b47fcfd9fa8d6d1569ff66 --bundle-format markdown -o incident.md
 ```
 
 Because the join happens at read time against the currently loaded rule set, each rule in a bundle also reports how its key resolved: `unique`, `ambiguous` when several loaded rules carry that key with differing documentation, or `missing` when the rule set changed while the incident was open. A rule the bundle could not document is reported with that status instead of being dropped.

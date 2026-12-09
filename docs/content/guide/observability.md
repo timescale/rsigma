@@ -252,9 +252,11 @@ If you want to ship the daemon's `tracing` events into a tracing backend, the st
 ## Quick verification
 
 ```bash
-# Confirm the metrics endpoint is alive.
+# Confirm the metrics endpoint of a running daemon is alive.
 curl -s http://127.0.0.1:9090/metrics | head -20
+```
 
+```bash
 # Confirm structured-log emission with the daemon target.
 rsigma engine daemon -r rules/ 2>&1 | head -3
 ```

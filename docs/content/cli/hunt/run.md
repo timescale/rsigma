@@ -103,8 +103,8 @@ Events are always NDJSON: one raw JSON event object per line, nothing else on st
 
 ### Hunt the last 30 days into an exemplar file
 
-```bash
-rsigma hunt run -r rules/suspicious_curl.yml -t postgres \
+```bash {sandbox="Queries a PostgreSQL archive, which the sandbox does not run"}
+rsigma hunt run -r rules/linux/suspicious_curl.yml -t postgres \
     --dsn postgres://hunter@archive.example/siem \
     --since 30d -o hunted.ndjson
 ```
@@ -120,8 +120,10 @@ rsigma hunt run -r rules/ -t postgres -O table=okta_events -O json_field=data \
 -- timestamp_field: time
 -- json_field: data
 -- rule: Suspicious Curl (id: 00000000-0000-0000-0000-000000000201)
-SELECT * FROM (SELECT * FROM okta_events WHERE data->>'Image' ILIKE '/usr/bin/curl') AS __hunt WHERE time >= '2026-07-01T00:00:00+00:00'::timestamptz ORDER BY time LIMIT 1000;
+SELECT * FROM (SELECT * FROM okta_events WHERE ((jsonb_typeof(data->'Image') = 'string' AND data->>'Image' ILIKE '/usr/bin/curl') OR (jsonb_typeof(data->'Image') IN ('boolean','array') AND ...))) AS __hunt WHERE time >= '2026-07-01T00:00:00+00:00'::timestamptz ORDER BY time LIMIT 1000;
 ```
+
+The `...` abridges the part that matches arrays, numbers, and booleans the way the evaluator does; see [JSONB mode](../../reference/backends/postgres.md#jsonb-mode).
 
 Each query has exactly one `-- rule:` header line. Line breaks and control characters in a rule title or id are written as spaces, so rule text cannot end the comment and add SQL. {{ added "0.29.0" }}
 
