@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### De-flaked the silence body limit E2E test
+### De-flaked the silence body limit E2E test (#895)
 
 `oversized_silences_are_refused_before_compiling` posted a 250 KB silence to check the 64 KiB request limit. The daemon answers 413 as soon as the body passes the limit and closes the connection, so on a slow runner the client was still writing the rest of the body and the POST failed with a broken pipe instead of returning the 413. The test now posts a body one byte over the limit, which the daemon reads in full before it replies.
 
