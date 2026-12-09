@@ -245,11 +245,15 @@ fn oversized_silences_are_refused_before_compiling() {
         "{body}"
     );
 
-    // Thousands of matchers exceed the request body limit before parsing.
-    let (status, text) = http_post(
-        &daemon.url("/api/v1/silences"),
-        &scoped_with(vec![matcher; 5000]).to_string(),
-    );
+    // A body one byte over the request limit is refused before parsing, so
+    // the matcher count never gets checked. Overshooting by more makes the
+    // daemon reply and close while the client is still writing, which fails
+    // the POST with a broken pipe instead of returning the 413.
+    let limit = rsigma_runtime::MAX_SILENCE_REQUEST_BYTES;
+    let mut oversized = scoped_with(vec![matcher; 1000]).to_string();
+    assert!(oversized.len() < limit);
+    oversized.extend(std::iter::repeat_n(' ', limit + 1 - oversized.len()));
+    let (status, text) = http_post(&daemon.url("/api/v1/silences"), &oversized);
     assert_eq!(status, 413, "{text}");
 
     let (_, listed) = common::http_get(&daemon.url("/api/v1/silences"));
