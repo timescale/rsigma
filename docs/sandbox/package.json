@@ -1,0 +1,23 @@
+{
+  "name": "rsigma-docs-sandbox",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && vite build --mode launcher && vite build --mode app && node scripts/stage.mjs",
+    "build:assets": "./build-assets.sh",
+    "smoke": "node test/smoke.mjs",
+    "blocks": "node test/blocks.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "unkernel": "0.3.0-261130-3ef745b"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
+  }
+}

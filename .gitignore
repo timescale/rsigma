@@ -15,7 +15,11 @@ editors/vscode/*.vsix
 # docmd build output and Node toolchain (docs project lives under docs/)
 /docs/site/
 /docs/assets/images/
+/docs/assets/sandbox/
 /docs/node_modules
+/docs/sandbox/node_modules
+/docs/sandbox/.bin/
+/docs/sandbox/.tls/
 /docs/.venv/
 /crates/rsigma-py/.venv/
 /crates/rsigma-py/python/rsigma/*.so
