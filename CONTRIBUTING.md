@@ -175,6 +175,14 @@ The site publishes from `main`, so docs for a change that is not in a release ye
 
 Every page under `docs/content/` starts with YAML frontmatter holding a `description:` of at most 160 characters. It becomes the page's meta description, the text search engines show under the result, the summary in link previews, and the page's entry in `llms.txt`, so write it for someone deciding whether to click: say what the page covers and name the command or feature, and do not repeat another page's description. The docs plugin fails the build when a page has none or it is too long.
 
+The site's [browser sandbox](https://rsigma.io/getting-started/try-in-browser/) gives every shell code block whose first program is in the sandbox (such as `rsigma`, `curl`, or `jq`) a Run button, so examples must work as written in the page's workspace. The workspaces are defined in `docs/sandbox/scenarios/`: `base` holds the shared files (rules, events, pipelines, configs) and each other directory adds files and per-machine setup scripts (`setup.soc.sh`, `setup.endpoint.sh`). A page picks its workspace with `sandbox: <name>` in its frontmatter (`daemon`, `streaming`, `taxii`, `scratch`, and so on), or `sandbox: off` to remove its Run buttons. On a fence, after the language:
+
+- `{sandbox="reason"}` disables the block's Run button and shows the reason, for examples that need what the sandbox lacks, such as internet access or PostgreSQL.
+- `{sandbox-machine="endpoint"}` runs the block on the second machine.
+- `{sandbox-exit=N}` declares that the block exits with `N` on purpose, such as a lint example that reports findings.
+
+After `npm run docs:build`, `cd docs/sandbox && node test/blocks.mjs ../site` runs every runnable block in a VM and reports the ones that fail; pass page paths to run only those pages. It needs Node 26 or later and the guest programs, which `docs/sandbox/build-assets.sh` builds into `docs/sandbox/.bin/` (Docker required).
+
 From `docs/`, run `npm install` once, then `npm run docs:build` and `npm run docs:validate` before pushing docs changes; `.github/workflows/docs.yml` enforces both on every PR. `.github/workflows/docs-audit.yml` also checks the docs catalogues, CLI pages, config schema, MCP tool list, backend samples, and YAML examples against the code on every PR; see [Testing: Docs audit](https://rsigma.io/developers/testing/#docs-audit) for running the two scripts locally.
 
 Each PR adds its `CHANGELOG.md` entry at the top of `## [Unreleased]`, so the section lists the newest change first, as the released sections do. A `CHANGELOG.md` entry under `## [X.Y.Z] - YYYY-MM-DD` is part of the release commit (the same content gets copied to the GitHub Release body). For features with public-API impact, the release notes mention the affected README and `docs/` pages so reviewers can sanity-check the doc sync.

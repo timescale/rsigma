@@ -89,6 +89,7 @@ export default {
       children: [
         { title: "Installation", path: "/getting-started/installation" },
         { title: "Quick Start", path: "/getting-started/quick-start" },
+        { title: "Try in the Browser", path: "/getting-started/try-in-browser" },
         { title: "Core Concepts", path: "/getting-started/concepts" },
         { title: "Troubleshooting", path: "/getting-started/troubleshooting" },
       ],

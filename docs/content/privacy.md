@@ -8,6 +8,12 @@ This documentation site uses Google Analytics 4 to understand how the documentat
 
 Your choice is stored in your browser for 180 days. You can clear the `docmd-cookie-consent` entry from your browser's local storage to reset it.
 
+## Browser sandbox
+
+{{ added "unreleased" }}
+
+The [browser sandbox](getting-started/try-in-browser.md) runs entirely in your browser tab. Its kernel and programs download from this site, and the commands you run and the files you create never leave the browser. Its machines have no internet access. The downloads are kept in the `rsigma-sandbox` entry of your browser's Cache Storage so later visits start faster; the sandbox window's **Clear downloads** menu item removes them. When you leave the tab or press **Stop**, the sandbox also saves its machines, including the files you created and the commands' state, in your browser's origin private file system for this site, so a later visit can resume them. That data stays in your browser and is never sent anywhere. **Reset** or the **Discard the saved session** menu item deletes it. Clearing this site's data in your browser removes both.
+
 See the [Tiger Data Privacy Policy](https://www.tigerdata.com/legal/privacy) for details about how Timescale, Inc. d/b/a Tiger Data handles personal information.
 
 Return to the [documentation home](index.md) or read the [security policy](security-policy.md).
