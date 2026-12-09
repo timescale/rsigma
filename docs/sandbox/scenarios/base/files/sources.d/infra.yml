@@ -1,0 +1,9 @@
+sources:
+  - id: asset_inventory
+    type: file
+    path: feeds/assets.json
+    format: json
+    refresh: once
+    required: false
+    on_error: use_default
+    default: {}

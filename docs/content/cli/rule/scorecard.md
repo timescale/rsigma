@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma rule scorecard: combine backtest, coverage, and triage outputs into a per-rule keep, tune, or retire verdict for detection review."
+sandbox: daemon
 ---
 
 # `rsigma rule scorecard`
@@ -57,7 +58,7 @@ The Prometheus join inherits the caveat documented in [Metrics](../../reference/
 | `--config <PATH>` | unset | Load a specific YAML config file instead of running the discovery chain. |
 | `--dry-run` | off | Print the effective `scorecard` section and exit `0` without running. |
 
-The global `--output-format` applies: `table` (the TTY default) renders the human scorecard grouped by verdict under a summary header, `json` emits the single scorecard document, and `ndjson`/`csv`/`tsv` emit one row per rule. The `table` view writes control characters in rule titles, reasons, and technique ids as visible escapes such as `\x1b`, in the table and in the reason lines under it, so a report cannot send escape sequences to the terminal. {{ added "0.29.0" }}
+The global `--output-format` applies. Without an explicit `--output-format`, the report is pretty JSON on a terminal and NDJSON when piped. `table` renders the human scorecard grouped by verdict under a summary header, `json` emits the single scorecard document, and `ndjson`/`csv`/`tsv` emit one row per rule. The `table` view writes control characters in rule titles, reasons, and technique ids as visible escapes such as `\x1b`, in the table and in the reason lines under it, so a report cannot send escape sequences to the terminal. {{ added "0.29.0" }}
 
 ## Verdict model
 

@@ -37,7 +37,7 @@ The global [`--output-format`](../../reference/output.md) flag selects the rende
 The default human output prints, per rule, the applied transformation ids and a unified diff of the rule AST:
 
 ```text
-Suspicious PowerShell (ps-1)
+Suspicious PowerShell (0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11)
   transformations applied: rename_image
   --- before
   +++ after
@@ -59,7 +59,7 @@ rsigma pipeline diff -r rules/ -p ecs_windows
 Diff one rule and emit the before/after AST as JSON:
 
 ```bash
-rsigma pipeline diff -r rule.yml -p pipeline.yml --rule-id ps-1 --output-format json
+rsigma pipeline diff -r rule.yml -p pipeline.yml --rule-id 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11 --output-format json
 ```
 
 ## Exit codes

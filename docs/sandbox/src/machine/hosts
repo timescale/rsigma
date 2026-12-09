@@ -1,0 +1,4 @@
+127.0.0.1 localhost
+::1 localhost
+10.0.0.10 soc rsigma.internal daemon.internal
+10.0.0.20 endpoint nats.internal nats.example.com otel-collector prometheus

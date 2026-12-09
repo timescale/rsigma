@@ -1,0 +1,8 @@
+name: c2-watchlist
+priority: 20
+
+vars:
+  c2_ips: "${source.c2_ips}"
+
+transformations:
+  - type: value_placeholders

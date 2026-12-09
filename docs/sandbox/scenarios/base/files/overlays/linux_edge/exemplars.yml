@@ -1,0 +1,17 @@
+- id: bbbbbbbb-0000-4000-8000-000000000002
+  set:
+    level: critical
+    custom_attributes:
+      rsigma.exemplars:
+        - name: sudo to root
+          expect: match
+          event:
+            Image: /usr/bin/sudo
+            CommandLine: sudo -i
+        - name: su is a different binary
+          expect: no-match
+          event:
+            Image: /usr/bin/su
+            CommandLine: su -
+  append:
+    tags: [org.tier1]

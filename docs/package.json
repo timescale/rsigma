@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "docs:dev": "docmd dev",
-    "docs:build": "docmd build",
+    "sandbox:build": "npm --prefix sandbox run build",
+    "docs:dev": "npm run sandbox:build && docmd dev",
+    "docs:build": "npm run sandbox:build && docmd build",
     "docs:validate": "docmd validate"
   },
   "devDependencies": {

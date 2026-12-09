@@ -1,0 +1,442 @@
+/* The browser sandbox: header button, Run buttons, and the floating window.
+   Colors come from the docs theme, so light and dark both follow it. */
+
+.rsx-launch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: var(--ui-element-size, 32px);
+  margin-right: var(--space-2, 0.5rem);
+  padding: 0 0.7rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md, 6px);
+  background: transparent;
+  color: var(--text-color);
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.rsx-launch:hover {
+  border-color: var(--link-color);
+  color: var(--link-color);
+}
+
+.rsx-launch svg,
+.rsx-run svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+/* Sits just left of docmd's copy button (2rem wide, 0.5rem from the edge)
+   and mirrors its placement, look, and hover reveal. */
+.rsx-runnable {
+  position: relative;
+}
+
+.rsx-run {
+  position: absolute;
+  top: 0.85rem;
+  inset-inline-end: 2.75rem;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  height: 2rem;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--sidebar-text);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease-in-out, color 0.15s ease;
+}
+
+.rsx-runnable:hover > .rsx-run,
+.rsx-run:focus-visible {
+  opacity: 0.8;
+}
+
+.rsx-run:hover:not(:disabled) {
+  color: var(--text-color);
+  opacity: 1;
+}
+
+.rsx-runnable:hover > .rsx-run:disabled {
+  cursor: help;
+  opacity: 0.45;
+}
+
+.docmd-code-block-header > .rsx-run {
+  top: 50%;
+  inset-inline-end: calc(var(--space-2, 0.5rem) + 2.25rem);
+  transform: translateY(-50%);
+  opacity: 0.8;
+}
+
+.docmd-code-block-header > .rsx-run:disabled {
+  opacity: 0.45;
+}
+
+@media (hover: none) {
+  .rsx-run {
+    opacity: 0.8;
+  }
+
+  .rsx-run:disabled {
+    opacity: 0.45;
+  }
+}
+
+.rsx-window {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, calc(100vw - 2rem));
+  height: min(460px, calc(100vh - 6rem));
+  min-width: 360px;
+  min-height: 220px;
+  resize: both;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--code-bg);
+  color: var(--text-color);
+  box-shadow: 0 18px 50px -12px rgb(0 0 0 / 45%);
+  font-family: var(--font-family-sans);
+  font-size: 0.85rem;
+}
+
+.rsx-window[hidden] {
+  display: none;
+}
+
+.rsx-window.rsx-minimized {
+  height: auto !important;
+  min-height: 0;
+  resize: none;
+}
+
+.rsx-window.rsx-minimized > :not(.rsx-titlebar) {
+  display: none;
+}
+
+.rsx-titlebar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.4rem 0.5rem 0.4rem 0.8rem;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--sidebar-bg);
+  cursor: move;
+  user-select: none;
+}
+
+.rsx-title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rsx-status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rsx-status.rsx-error {
+  color: #ef4444;
+  white-space: normal;
+}
+
+.rsx-controls {
+  display: flex;
+  gap: 0.25rem;
+}
+
+.rsx-window button {
+  font: inherit;
+  cursor: pointer;
+}
+
+.rsx-controls button,
+.rsx-new,
+.rsx-link {
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm, 4px);
+  background: transparent;
+  color: var(--text-color);
+  font-size: 0.78rem;
+}
+
+.rsx-controls button:hover:not(:disabled),
+.rsx-new:hover,
+.rsx-link:hover {
+  border-color: var(--link-color);
+  color: var(--link-color);
+}
+
+.rsx-window button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.rsx-link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--link-color);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.rsx-window button[hidden] {
+  display: none;
+}
+
+.rsx-window .rsx-primary {
+  border-color: var(--link-color);
+  background: var(--link-color);
+  color: var(--bg-color);
+}
+
+.rsx-window .rsx-primary:hover:not(:disabled) {
+  color: var(--bg-color);
+  filter: brightness(1.1);
+}
+
+.rsx-big {
+  padding: 0.4rem 1.4rem !important;
+  border-radius: var(--radius-md, 6px) !important;
+  font-size: 0.9rem !important;
+}
+
+.rsx-menu {
+  position: absolute;
+  right: 0.5rem;
+  top: calc(100% + 0.25rem);
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  min-width: 14rem;
+  padding: 0.25rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md, 6px);
+  background: var(--bg-color);
+  box-shadow: var(--shadow-lg);
+  cursor: default;
+}
+
+.rsx-menu[hidden] {
+  display: none;
+}
+
+.rsx-menu button {
+  padding: 0.35rem 0.6rem;
+  border: 0;
+  border-radius: var(--radius-sm, 4px);
+  background: transparent;
+  color: var(--text-color);
+  text-align: left;
+}
+
+.rsx-menu button:hover:not(:disabled) {
+  background: var(--sidebar-link-active-bg);
+}
+
+.rsx-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.3rem 0.5rem 0;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.rsx-tabs[hidden] {
+  display: none;
+}
+
+.rsx-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: -1px;
+  padding: 0.2rem 0.4rem 0.25rem 0.7rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 4px) var(--radius-sm, 4px) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.rsx-tab.rsx-active {
+  border-color: var(--border-color);
+  border-bottom-color: var(--code-bg);
+  background: var(--code-bg);
+  color: var(--text-color);
+}
+
+.rsx-tab span {
+  padding: 0 0.2rem;
+  border-radius: 3px;
+  opacity: 0.6;
+}
+
+.rsx-tab span:hover {
+  background: var(--sidebar-link-active-bg);
+  opacity: 1;
+}
+
+.rsx-new {
+  margin: 0 0 0.25rem;
+  border-style: dashed !important;
+  color: var(--text-muted) !important;
+}
+
+.rsx-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.rsx-terms,
+.rsx-term,
+.rsx-start,
+.rsx-about {
+  position: absolute;
+  inset: 0;
+}
+
+.rsx-terms[hidden],
+.rsx-term[hidden],
+.rsx-start[hidden],
+.rsx-about[hidden] {
+  display: none;
+}
+
+.rsx-term {
+  padding: 0.35rem 0 0 0.6rem;
+}
+
+.rsx-start,
+.rsx-about {
+  overflow: auto;
+  padding: 1rem 1.25rem;
+  line-height: 1.5;
+}
+
+.rsx-start p,
+.rsx-about p {
+  margin: 0 0 0.75rem;
+}
+
+.rsx-about h3 {
+  margin: 0.25rem 0 0.4rem;
+  font-size: 0.9rem;
+}
+
+.rsx-notices {
+  margin: 0;
+  padding-left: 1.1rem;
+}
+
+.rsx-notices li {
+  margin-bottom: 0.45rem;
+}
+
+.rsx-license {
+  padding: 0 0.3rem;
+  border: 1px solid var(--border-color);
+  border-radius: 3px;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.rsx-window a {
+  color: var(--link-color);
+}
+
+.rsx-window code {
+  padding: 0.05rem 0.25rem;
+  border-radius: 3px;
+  background: var(--sidebar-link-active-bg);
+  font-family: var(--font-family-mono);
+  font-size: 0.8rem;
+}
+
+.rsx-muted {
+  color: var(--text-muted);
+}
+
+.rsx-queued {
+  padding: 0.4rem 0.6rem;
+  border-left: 3px solid var(--link-color);
+  background: var(--sidebar-link-active-bg);
+}
+
+.rsx-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.3rem 0.8rem;
+  border-top: 1px solid var(--border-color);
+  background: var(--sidebar-bg);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.rsx-topology {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.rsx-link {
+  font-size: 0.72rem !important;
+}
+
+.rsx-link::before {
+  content: "●";
+  margin-right: 0.3rem;
+  color: #22c55e;
+}
+
+.rsx-link.rsx-down::before {
+  color: #ef4444;
+}
+
+.rsx-switch {
+  color: var(--text-muted);
+}
+
+@media (max-width: 640px) {
+  .rsx-launch span {
+    display: none;
+  }
+
+  .rsx-window {
+    right: 0.5rem;
+    bottom: 0.5rem;
+    width: calc(100vw - 1rem);
+    min-width: 0;
+  }
+
+  .rsx-credit {
+    display: none;
+  }
+}

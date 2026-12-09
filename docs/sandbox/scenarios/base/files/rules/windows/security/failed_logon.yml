@@ -1,0 +1,32 @@
+title: Failed Logon
+id: 0d8e2f4a-1b3c-4d5e-9f60-7a8b9c0d1e04
+name: failed_logon
+status: test
+description: A failed Windows logon. On its own it is noise; correlations/brute_force.yml counts them.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.credential-access
+    - attack.t1110
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+falsepositives:
+    - Mistyped passwords
+level: informational
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'a failed logon'
+          expect: match
+          event:
+              EventID: 4625
+              TargetUserName: bob
+        - name: 'a successful logon'
+          expect: no-match
+          event:
+              EventID: 4624
+              TargetUserName: bob

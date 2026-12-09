@@ -1,5 +1,6 @@
 ---
 description: "Send Sigma detections from RSigma to Slack, Microsoft Teams, Discord, PagerDuty, or any HTTP endpoint with the templated webhook sink and recipes."
+sandbox: streaming
 ---
 
 # Webhooks

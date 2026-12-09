@@ -112,7 +112,7 @@ fi
 
 Because this check is corpus-global, prefer `rule backtest` once a fixture exercises more than one rule. Referenced correlation inputs are suppressed by default, so a collection containing only correlations and their inputs needs no output flag:
 
-```bash
+```bash {sandbox-exit=1}
 rsigma engine eval -r rules/ --fail-on-detection \
     --correlation-event-mode none < events.ndjson
 ```
@@ -160,6 +160,7 @@ Parsed 0 documents from rules/
   Parse warnings:    0
   Compiled OK:       0
   Compile errors:    0
+  Runtime placeholders: 0
 ```
 
 Parse warnings, such as an invalid `status` or `level` that the parser ignores, do not fail the job. Add `--fail-level warning` to fail on them too, or rely on [`rule lint`](../cli/rule/lint.md), which reports them as errors.

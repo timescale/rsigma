@@ -1,0 +1,1 @@
+{"_time":"2026-11-29T10:03:05Z","dest":"ws-022","user":"CORP\\bob","process_path":"C:\\Windows\\System32\\whoami.exe","process":"whoami /all","parent_process_path":"C:\\Windows\\System32\\cmd.exe"}

@@ -133,7 +133,7 @@ EOF
 rsigma rule backtest -r rules/ --corpus corpus/ --expectations expectations.yml
 ```
 
-The per-rule fire counts print on stdout as NDJSON, followed by the summary on stderr:
+The per-rule fire counts print on stdout (a pretty JSON report on a terminal, one NDJSON row per rule when piped), followed by the summary on stderr:
 
 ```text
 Backtest: 2 corpus files, 9 events, 2/2 expectations passed, 0 unexpected fires across 0 rules (policy: fail).
@@ -363,7 +363,7 @@ EOF
 
 Hunt the last week, reading each event from the `data` JSONB column:
 
-```bash
+```bash {sandbox="Queries a PostgreSQL archive, which the sandbox does not run"}
 rsigma hunt run -r rules/ -t postgres -O json_field=data --since 7d \
   --dsn postgres://postgres:hunt@127.0.0.1:15432/postgres \
   -o corpus/malicious/hunt.ndjson

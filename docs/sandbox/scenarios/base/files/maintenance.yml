@@ -1,0 +1,9 @@
+windows:
+  - id: dc-patching
+    rules: ["Brute Force Against One Account"]
+    group:
+      TargetUserName: bob
+    starts_at: 2026-11-29T09:00:00Z
+    ends_at: 2026-11-29T09:30:00Z
+    comment: monthly patching
+    created_by: ops

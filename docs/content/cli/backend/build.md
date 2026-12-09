@@ -121,14 +121,17 @@ Filter rules are applied during conversion and do not appear in `rules`.
 ### Build every group
 
 ```bash
-rsigma backend build --config rsigma.yaml
+rsigma backend build --config rsigma.yaml --output-format table
 ```
 
 ```text
-GROUP                RULESET     TARGET    RULES  QUERIES  STATUS   OUTPUT
-linux_edge_lynxdb    linux_edge  lynxdb    41     41       written  build/lynxdb/linux_edge.txt
-cloud_audit_postgres cloud_audit postgres  12     12       written  build/postgres/cloud_audit.sql
+GROUP                 RULESET      TARGET    RULES  QUERIES  STATUS   OUTPUT
+--------------------  -----------  --------  -----  -------  -------  ------------------------------
+cloud_audit_postgres  cloud_audit  postgres     12       12  written  build/postgres/cloud_audit.sql
+linux_edge_lynxdb     linux_edge   lynxdb       41       41  written  build/lynxdb/linux_edge.txt
 ```
+
+Without `--output-format`, the report is JSON on a terminal, as in the next example, and NDJSON when piped.
 
 ### Build one group as JSON
 
@@ -155,12 +158,13 @@ rsigma backend build --config rsigma.yaml --group cloud_audit_postgres --output-
 ### Fail CI on drift
 
 ```bash
-rsigma backend build --config rsigma.yaml --check
+rsigma backend build --config rsigma.yaml --check --output-format table
 ```
 
 ```text
-GROUP                PATH
-linux_edge_lynxdb    build/lynxdb/linux_edge.txt
+GROUP              PATH
+-----------------  ---------------------------
+linux_edge_lynxdb  build/lynxdb/linux_edge.txt
 ```
 
 ## Exit codes

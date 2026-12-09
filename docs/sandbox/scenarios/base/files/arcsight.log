@@ -1,0 +1,2 @@
+CEF:0|Microsoft|Sysmon|15.0|1|Process Create|5|rt=Nov 29 2026 10:03:05 dhost=ws-022 suser=CORP\\bob Image=C:\\Windows\\System32\\whoami.exe CommandLine=whoami /all
+CEF:0|Microsoft|Sysmon|15.0|1|Process Create|3|rt=Nov 29 2026 10:04:00 dhost=ws-014 suser=CORP\\alice Image=C:\\Windows\\System32\\notepad.exe CommandLine=notepad.exe

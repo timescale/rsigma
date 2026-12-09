@@ -1,0 +1,1 @@
+{"metadata":{"event_type":"PROCESS_LAUNCH","event_timestamp":"2026-11-29T10:03:05Z"},"principal":{"hostname":"ws-022","user":{"userid":"bob"}},"target":{"process":{"file":{"full_path":"C:\\Windows\\System32\\whoami.exe"},"command_line":"whoami /all"}}}

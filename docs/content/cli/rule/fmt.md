@@ -56,7 +56,7 @@ rsigma rule fmt rules/
 ```
 
 ```text
-Would reformat: rules/whoami.yml
+Would reformat: rules/windows/whoami.yml
 1 would be reformatted, 0 already formatted, 0 skipped (run with --write to apply)
 ```
 
@@ -67,14 +67,14 @@ rsigma rule fmt --check rules/
 ```
 
 ```text
-Would reformat: rules/whoami.yml
+Would reformat: rules/windows/whoami.yml
 1 would be reformatted, 0 already formatted, 0 skipped (run with --write to apply)
 ```
 
 ### Review the changes before applying them
 
 ```bash
-rsigma rule fmt --diff rules/whoami.yml
+rsigma rule fmt --diff rules/windows/whoami.yml
 ```
 
 ### Apply the canonical layout
@@ -84,21 +84,21 @@ rsigma rule fmt --write rules/
 ```
 
 ```text
-Reformatted: rules/whoami.yml
+Reformatted: rules/windows/whoami.yml
 1 reformatted, 0 already formatted, 0 skipped
 ```
 
 ### Format a buffer from an editor or pipe
 
 ```bash
-rsigma rule fmt --stdout rules/whoami.yml > /tmp/whoami.yml
+rsigma rule fmt --stdout rules/windows/whoami.yml > /tmp/whoami.yml
 ```
 
 Read from stdin with `-`. The report and diff modes accept it too:
 
 ```bash
-rsigma rule fmt --stdout - < rules/whoami.yml
-cat rules/whoami.yml | rsigma rule fmt --check -
+rsigma rule fmt --stdout - < rules/windows/whoami.yml
+cat rules/windows/whoami.yml | rsigma rule fmt --check -
 ```
 
 ## Exit codes

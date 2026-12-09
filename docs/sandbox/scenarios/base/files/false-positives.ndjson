@@ -1,0 +1,2 @@
+{"@timestamp":"2026-11-26T01:00:00Z","Computer":"srv-bk01","User":"svc_backup","Image":"C:\\Program Files\\Veeam\\backup.exe","CommandLine":"backup.exe /export \\\\nas01\\nightly"}
+{"@timestamp":"2026-11-27T01:30:00Z","Computer":"vbr-02","User":"svc_backup","Image":"C:\\Program Files\\Veeam\\Backup Agent\\backup.exe","CommandLine":"\"C:\\Program Files\\Veeam\\Backup Agent\\backup.exe\" /full /export D:\\staging"}

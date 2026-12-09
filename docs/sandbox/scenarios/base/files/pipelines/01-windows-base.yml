@@ -1,0 +1,12 @@
+name: windows-base
+priority: 10
+
+transformations:
+  - id: sysmon_process_creation
+    type: add_condition
+    conditions:
+      EventID: 1
+    rule_conditions:
+      - type: logsource
+        product: windows
+        category: process_creation

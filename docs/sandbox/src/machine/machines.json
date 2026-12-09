@@ -1,0 +1,4 @@
+{
+  "soc": { "memoryMiB": 512, "address": "10.0.0.10/24", "mac": "52:54:00:00:00:10", "bins": ["rsigma", "bash", "jq", "curl", "nats-server"] },
+  "endpoint": { "memoryMiB": 384, "address": "10.0.0.20/24", "mac": "52:54:00:00:00:20", "bins": ["rsigma", "bash", "jq", "curl", "nats-server"] }
+}

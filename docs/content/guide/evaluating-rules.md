@@ -1,5 +1,6 @@
 ---
 description: "Evaluate Sigma rules against log events with rsigma engine eval: input modes, envelopes, non-JSON formats, correlation, match detail, and CI exit codes."
+sandbox: daemon
 ---
 
 # Evaluating Rules
@@ -39,7 +40,7 @@ The `@` prefix reads from a file instead of treating the argument as inline JSON
 
 - One JSON object per line (no pretty-printed multiline JSON).
 - Blank lines and lines starting with `//` are silently skipped, matching how detection engineers tend to keep test fixtures.
-- Parse errors on individual lines go to stderr but do not abort the run.
+- Lines that fail to parse are skipped without a message and do not abort the run; they still count toward `Processed N events`.
 - Stderr closes with `Processed N events, M matches.`
 
 To reproduce a miss locally, capture a window from a running daemon with [`rsigma engine tap`](../cli/engine/tap.md) (optionally redacting fields), then replay it:
@@ -280,14 +281,14 @@ rsigma engine explain -r rules/ -e '{"Image":"C:\\Windows\\cmd.exe"}'
 ```
 
 ```text
-Suspicious PowerShell (ps-1): NO MATCH
+Suspicious PowerShell (0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11): NO MATCH
   FAIL all of:
     FAIL selection
-      FAIL Image|endswith "\powershell.exe"  actual="C:\Windows\cmd.exe" (value mismatch)
-      PASS CommandLine|contains "-enc" (matched)
-    FAIL not:
-      PASS filter
-        PASS User|exact "system" (matched)
+      FAIL Image|endswith "\\powershell.exe"  actual="C:\\Windows\\cmd.exe" (value mismatch)
+      FAIL CommandLine|contains "-enc" (field absent)
+    PASS not:
+      FAIL filter
+        FAIL User|exact "system" (field absent)
 ```
 
 Each failed leaf carries a reason: `field absent`, `value mismatch` (with the actual value), `case mismatch`, an existence-check failure, or no keyword match. The verdict always agrees with `engine eval`, since it runs the same matchers. Add `--output-format json` for a machine-readable trace, `--rule-id` to focus one rule, and `-p` to explain through a pipeline (with `--show-pipeline` to print the rewrite first).
@@ -297,7 +298,7 @@ Array object-scope traces include the member index, each predicate, and nested s
 When the field name itself is in doubt, [`pipeline diff`](../cli/pipeline/diff.md) shows how a pipeline rewrites the rule before evaluation:
 
 ```bash
-rsigma pipeline diff -r rules/ -p ecs_windows --rule-id ps-1
+rsigma pipeline diff -r rules/ -p ecs_windows --rule-id 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11
 ```
 
 For correlations, [`engine eval --dump-correlation-state`](../cli/engine/eval.md) prints the final window state after a replay. The daemon exposes the same view live at `GET /api/v1/correlations/state`.

@@ -58,7 +58,6 @@ Parsed 24 documents from rules/
   Filter rules:      0
   Parse errors:      0
   Parse warnings:    0
-  Pipeline applied:  0 pipeline(s)
   Compiled OK:       24
   Compile errors:    0
   Runtime placeholders: 0
@@ -71,7 +70,7 @@ Parsed 24 documents from rules/
 {{ added "0.24.0" }}
 
 ```bash
-rsigma rule validate rules/windows/proc_creation_whoami.yml
+rsigma rule validate rules/windows/whoami.yml
 ```
 
 A YAML syntax error in the file counts as a parse error and exits with code `2`, the same as a broken file inside a directory.

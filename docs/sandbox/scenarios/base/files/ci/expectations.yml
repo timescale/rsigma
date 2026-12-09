@@ -1,0 +1,26 @@
+defaults:
+  unexpected_detections: warn
+expectations:
+  # Whoami Execution
+  - rule: 3c2c1c6e-6f3a-4a57-9c11-2f1c0e4b7a01
+    corpus: malicious.ndjson
+    at_least: 1
+  # Suspicious PowerShell
+  - rule: 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11
+    corpus: malicious.ndjson
+    at_least: 1
+  # Mimikatz Command Line
+  - rule: 5e1b9f0a-7c3d-4e2b-a1f4-8d6c2e9b0f03
+    corpus: malicious.ndjson
+    at_least: 1
+  # Shadow copy deletion with vssadmin
+  - rule: 5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a
+    corpus: malicious.ndjson
+    at_least: 1
+  - rule: 5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a
+    corpus: benign.ndjson
+    exactly: 0
+  # Suspicious Backup Tool
+  - rule: 929a690e-bef0-4204-a928-ef5e620d6fcc
+    corpus: benign.ndjson
+    exactly: 0

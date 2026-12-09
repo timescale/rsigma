@@ -33,14 +33,16 @@ Output uses the global `--output-format` layer. The JSON envelope carries the ro
 ### List rulesets
 
 ```bash
-rsigma ruleset list
+rsigma ruleset list --output-format table
 ```
 
 ```text
-NAME    SOURCES  DETECTION  CORRELATION  FILTER  OVERLAYS  PIPELINES  STATUS  ERROR
-------  -------  ---------  -----------  ------  --------  ---------  ------  -----
-vendor  vendor           4            2       1         3  sysmon     ok
+NAME    SOURCES               DETECTION  CORRELATION  FILTER  OVERLAYS  PIPELINES  STATUS  ERROR
+------  --------------------  ---------  -----------  ------  --------  ---------  ------  -----
+vendor  ./vendor/sigma/rules          4            2       1         3  sysmon     ok
 ```
+
+Without `--output-format`, the rows print as JSON on a terminal and as NDJSON when piped.
 
 ### JSON output
 

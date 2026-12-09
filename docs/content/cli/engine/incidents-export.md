@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma engine incidents export: pull one incident bundle from a running rsigma daemon and write it to stdout or a file for review."
+sandbox: daemon
 ---
 
 # `rsigma engine incidents export`
@@ -43,7 +44,7 @@ The token is read from an environment variable and never taken as an argument, s
 
 ```bash
 export RSIGMA_API_TOKEN="$(cat /run/secrets/rsigma-token)"
-rsigma engine incidents export 6112491905cfd189ee15d93938676ee0
+rsigma engine incidents export d0260e6e01b47fcfd9fa8d6d1569ff66
 ```
 
 ## Examples
@@ -51,7 +52,7 @@ rsigma engine incidents export 6112491905cfd189ee15d93938676ee0
 ### Export to stdout and pick the bundle apart
 
 ```bash
-rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 | jq '.rules[] | {key, count, resolution}'
+rsigma engine incidents export d0260e6e01b47fcfd9fa8d6d1569ff66 | jq '.rules[] | {key, count, resolution}'
 ```
 
 ```json
@@ -64,7 +65,7 @@ rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 | jq '.rules[] |
 ### A Markdown report for a ticket
 
 ```bash
-rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 \
+rsigma engine incidents export d0260e6e01b47fcfd9fa8d6d1569ff66 \
   --bundle-format markdown \
   --output incident-f8bcd62a.md
 ```
@@ -73,13 +74,14 @@ The report cuts any incident or risk entity value longer than 4 KiB, such as a g
 
 ### A remote TLS daemon
 
-```bash
-rsigma engine incidents export 6112491905cfd189ee15d93938676ee0 --addr https://daemon.internal:9443
+```bash {sandbox="Needs a daemon serving TLS on port 9443"}
+rsigma engine incidents export d0260e6e01b47fcfd9fa8d6d1569ff66 --addr https://daemon.internal:9443
 ```
 
 ### Export every open incident
 
 ```bash
+mkdir -p bundles
 curl -sS -H "Authorization: Bearer $RSIGMA_API_TOKEN" \
   http://127.0.0.1:9090/api/v1/incidents \
   | jq -r '.incidents[] | select(.bundle_ready) | .incident_id' \

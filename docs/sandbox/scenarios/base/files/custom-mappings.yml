@@ -1,0 +1,8 @@
+name: custom-mappings
+priority: 40
+
+transformations:
+  - id: org_user_field
+    type: field_name_mapping
+    mapping:
+      user.name: user.id

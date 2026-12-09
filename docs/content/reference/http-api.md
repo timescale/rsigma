@@ -1,5 +1,6 @@
 ---
 description: "RSigma daemon HTTP API reference: health probes, Prometheus metrics, REST control endpoints, event ingest, OTLP, authentication, and permissions."
+sandbox: daemon
 ---
 
 # HTTP API
@@ -179,7 +180,7 @@ A line that is not valid UTF-8 is queued with the invalid bytes replaced by `U+F
 
 ### `GET /api/v1/sources`
 
-Lists every dynamic source registered by the daemon, with its type, declaration site, refresh policy, and `required` flag. The source may be consumed by a dynamic pipeline, a `lookup` enricher, or both.
+Lists every dynamic source registered by the daemon, with its type, declaration site (`origin`: `pipeline:<name>` for a pipeline's `sources:` block, `external:<path>` for a `--source` file), refresh policy, and `required` flag. The source may be consumed by a dynamic pipeline, a `lookup` enricher, or both.
 
 ```bash
 curl -sS http://127.0.0.1:9090/api/v1/sources
@@ -190,14 +191,14 @@ curl -sS http://127.0.0.1:9090/api/v1/sources
   "sources": [
     {
       "source_id": "ip_blocklist",
-      "pipeline": "dynamic_test",
+      "origin": "pipeline:dynamic_test",
       "type": "Http",
       "refresh": "Interval(300s)",
       "required": true
     },
     {
       "source_id": "field_config",
-      "pipeline": "dynamic_test",
+      "origin": "pipeline:dynamic_test",
       "type": "File",
       "refresh": "Once",
       "required": true

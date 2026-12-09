@@ -1,0 +1,1 @@
+{"class_uid":1007,"activity_id":1,"time":1764410585000,"device":{"hostname":"ws-022"},"actor":{"user":{"name":"bob"}},"process":{"file":{"path":"C:\\Windows\\System32\\whoami.exe"},"cmd_line":"whoami /all","parent_process":{"file":{"path":"C:\\Windows\\System32\\cmd.exe"}}}}

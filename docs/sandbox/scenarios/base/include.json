@@ -1,0 +1,12 @@
+{
+  "crates/rsigma-eval/pipelines": "crates/rsigma-eval/pipelines",
+  "crates/rsigma-convert/pipelines": "crates/rsigma-convert/pipelines",
+  "pipelines/ocsf_postgres.yml": "crates/rsigma-convert/pipelines/ocsf_postgres.yml",
+  "pipelines/ocsf_postgres_multi_table.yml": "crates/rsigma-convert/pipelines/ocsf_postgres_multi_table.yml",
+  "security.evtx": "crates/rsigma-runtime/tests/fixtures/security.evtx",
+  "vendor/sigma/rules": "crates/rsigma-cli/tests/fixtures/rulesets/vendor",
+  "overlays/vendor": "crates/rsigma-cli/tests/fixtures/rulesets/overlays",
+  "recipes": "crates/rsigma-cli/tests/fixtures/disposition_recipes",
+  "indicators.json": "crates/rsigma-cli/tests/fixtures/draft-stix/mixed.json",
+  "feeds/indicators.json": "crates/rsigma-cli/tests/fixtures/draft-stix/mixed.json"
+}

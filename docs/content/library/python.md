@@ -60,7 +60,7 @@ open("rule.json", "w").write(lowered.document)
 | `lint_rules()` | The lint catalogue: one dict per lint rule with `name`, `default_severity`, `fix`, and `description`. |
 | `fmt(text)` | The canonical layout of a Sigma file, or the canonical JSON of a document. |
 | `fix(text, config=None)` | `FixResult` with the fixed `text` and the `applied` and `failed` counts. |
-| `lower(text, pipelines=None, skip_unsupported=False)` | `LowerResult` with `document` (the pretty canonical JSON `rsigma rule lower` prints, with producer `rsigma-py <version>`) and `skipped` (dicts with `kind`, `title`, and `message`). YAML that does not parse raises `ParseError`. Without `skip_unsupported`, a rule that cannot be lowered raises `ConvertError` with one `error: rule '<title>': <error>` line per failure. |
+| `lower(text, pipelines=None, skip_unsupported=False)` | `LowerResult` with `document` (the pretty canonical JSON `rsigma rule lower` prints on a terminal, with producer `rsigma-py <version>`) and `skipped` (dicts with `kind`, `title`, and `message`). YAML that does not parse raises `ParseError`. Without `skip_unsupported`, a rule that cannot be lowered raises `ConvertError` with one `error: rule '<title>': <error>` line per failure. |
 | `builtin_pipelines()`, `builtin_pipeline_yaml(name)` | The builtin pipeline names, and one pipeline's YAML. An unknown name raises `PipelineError`. |
 
 `pipelines` arguments everywhere are lists of pipeline YAML strings or builtin names (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`).

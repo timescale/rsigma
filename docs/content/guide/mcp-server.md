@@ -18,7 +18,7 @@ A detection engineer working with an agent wants a grounded write-lint-evaluate 
 
 The server speaks JSON-RPC over **stdio**: stdin and stdout are the transport, so the server keeps stdout clean and sends any diagnostics to stderr. You normally run it under an MCP client, not interactively.
 
-```bash
+```bash {sandbox="Speaks MCP over stdin and stdout to an AI client"}
 rsigma mcp serve --rules-dir /path/to/rules
 ```
 
@@ -89,7 +89,7 @@ Seventeen Engineer-cycle tools always register. When `--daemon-url` (or `mcp.dae
 
 The operate tools are thin wrappers over the daemon control-plane API. They register only when the MCP server is pointed at a daemon, and the three mutating tools take a second explicit gate. An agent discovers what it is allowed to do from `tools/list`.
 
-```bash
+```bash {sandbox="Speaks MCP over stdin and stdout to an AI client"}
 # Read-only triage against a loopback daemon
 rsigma mcp serve --rules-dir /path/to/rules --daemon-url http://127.0.0.1:9090
 

@@ -1,5 +1,6 @@
 ---
 description: "RSigma daemon HTTP API for live observability: field and schema observation, bounded event taps, and live detection tails, with permissions."
+sandbox: daemon
 ---
 
 # HTTP API: Live Observability

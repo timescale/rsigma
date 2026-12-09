@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma rule hygiene: flag silent, noisy, untagged, ownerless, and deprecated Sigma rules as maintenance and retirement candidates in one report."
+sandbox: daemon
 ---
 
 # `rsigma rule hygiene`

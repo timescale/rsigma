@@ -1,0 +1,8 @@
+name: custom
+priority: 40
+
+transformations:
+  - id: hostname_field
+    type: field_name_mapping
+    mapping:
+      ComputerName: Computer

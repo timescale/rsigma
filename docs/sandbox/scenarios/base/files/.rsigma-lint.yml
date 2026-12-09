@@ -1,0 +1,4 @@
+severity_overrides:
+  title_too_long: info
+pipelines:
+  - pipelines/known-dcs.yml

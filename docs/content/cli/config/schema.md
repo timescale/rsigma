@@ -25,7 +25,7 @@ The schema has two main consumers:
 
 ## Output
 
-The schema is printed to stdout as pretty-printed JSON. The global [`--output-format`](../../reference/output.md) selector is accepted but the payload is always the schema JSON (other formats warn).
+The schema is printed to stdout as JSON, pretty-printed on a terminal and compact when redirected; pipe it through `jq .` for an indented file. The global [`--output-format`](../../reference/output.md) selector is accepted but the payload is always the schema JSON (other formats warn).
 
 ```bash
 rsigma config schema | jq '.title'

@@ -1,0 +1,14 @@
+enrichers:
+  - id: runbook
+    kind: detection
+    type: template
+    inject_field: runbook_url
+    template: "https://wiki.internal/runbooks/${detection.rule.id}"
+  - id: asset_owner
+    kind: detection
+    type: lookup
+    inject_field: asset
+    source: asset_inventory
+    extract: '."${detection.fields.Computer}"'
+    extract_type: jq
+    default: "unknown"

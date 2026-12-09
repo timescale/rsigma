@@ -1,5 +1,6 @@
 ---
 description: "Stream events into and detections out of RSigma with NATS JetStream: authentication, at-least-once delivery, replay, consumer groups, and dead-letter queues."
+sandbox: streaming
 ---
 
 # NATS Streaming
@@ -27,7 +28,7 @@ The flags accept full URLs:
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input  nats://nats.internal:4222/events.> \
+    --input  'nats://nats.internal:4222/events.>' \
     --output nats://nats.internal:4222/detections
 ```
 
@@ -39,7 +40,7 @@ You can mix and match: read from NATS, write to stdout; or read from stdin, writ
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --output stdout \
     --output file:///var/log/rsigma/detections.ndjson \
     --output nats://localhost:4222/detections.urgent
@@ -65,14 +66,14 @@ Prefer environment variables for secrets in production so they do not show up in
 
 ```bash
 export NATS_CREDS=/etc/rsigma/nats.creds
-rsigma engine daemon -r rules/ --input nats://nats.example.com:4222/events.>
+rsigma engine daemon -r rules/ --input 'nats://nats.example.com:4222/events.>'
 ```
 
 To force TLS even when the server advertises it as optional, add `--nats-require-tls`:
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://nats.internal:4222/events.> \
+    --input 'nats://nats.internal:4222/events.>' \
     --nats-tls-cert /etc/rsigma/client.pem \
     --nats-tls-key /etc/rsigma/client-key.pem \
     --nats-require-tls
@@ -86,7 +87,7 @@ When a private CA issued the server's certificate, name that CA with `--nats-tls
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://nats.internal:4222/events.> \
+    --input 'nats://nats.internal:4222/events.>' \
     --nats-tls-ca /etc/rsigma/nats-ca.pem
 ```
 
@@ -118,13 +119,13 @@ JetStream consumers can start anywhere in the stream history. The daemon exposes
 | (none) | Resume from the consumer's last ack position. The default. |
 
 ```bash
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-sequence 42
 
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-time 2026-04-30T00:00:00Z
 
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-latest
 ```
 
@@ -147,7 +148,7 @@ The two override flags are mutually exclusive. Use them when you know better tha
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --replay-from-sequence 1001 \
     --state-db /var/lib/rsigma/state.db
 ```
@@ -160,7 +161,7 @@ With `daemon.input.nats_tenants`, each tenant reads its own stream, and each str
 
 A sequence number belongs to one stream, so give it per tenant with `--tenant-replay-from-sequence <TENANT>=<SEQ>`, once for each tenant to replay; the tenants it does not name resume. `--replay-from-sequence` is refused when there is more than one entry. `--replay-from-time` and `--replay-from-latest` apply to every tenant's stream.
 
-```bash
+```bash {sandbox="Needs a config whose daemon.input.nats_tenants reads one stream per tenant"}
 rsigma engine daemon --config rsigma.yaml \
     --tenant-replay-from-sequence globex=901 \
     --state-db /var/lib/rsigma/state.db
@@ -175,7 +176,7 @@ For horizontal scaling, set `--consumer-group NAME` (or `RSIGMA_CONSUMER_GROUP=N
 ```bash
 # On each of N nodes
 RSIGMA_CONSUMER_GROUP=detection-workers \
-    rsigma engine daemon -r rules/ --input nats://nats.internal:4222/events.>
+    rsigma engine daemon -r rules/ --input 'nats://nats.internal:4222/events.>'
 ```
 
 Without `--consumer-group`, the daemon names the consumer `rsigma-daemon-<sanitized-subject>`. Two daemons with the same subject and no explicit group therefore share that durable consumer automatically.
@@ -191,15 +192,15 @@ Events that fail processing (parse errors, sink delivery failures, oversize mess
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --dlq file:///var/log/rsigma/dlq.ndjson
 
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --dlq nats://localhost:4222/dlq.rsigma
 
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --dlq stdout
 ```
 
@@ -247,7 +248,7 @@ NATS_CREDS=/etc/rsigma/nats.creds \
 rsigma engine daemon \
     --rules /etc/rsigma/rules/ \
     --pipeline /etc/rsigma/pipelines/ecs.yml \
-    --input nats://nats.internal:4222/events.> \
+    --input 'nats://nats.internal:4222/events.>' \
     --output nats://nats.internal:4222/detections \
     --output file:///var/log/rsigma/detections.ndjson \
     --dlq nats://nats.internal:4222/dlq.rsigma \

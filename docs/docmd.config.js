@@ -18,7 +18,10 @@ export default {
   favicon: "/assets/images/favicon.svg",
   theme: {
     appearance: "dark",
-    customCss: ["/assets/css/extra.css"],
+    // The browser sandbox, built from sandbox/ into assets/sandbox/ by
+    // `npm run sandbox:build`.
+    customCss: ["/assets/css/extra.css", "/assets/sandbox/sandbox.css"],
+    customJs: ["/assets/sandbox/launcher.js"],
   },
   layout: {
     optionsMenu: {
@@ -86,6 +89,7 @@ export default {
       children: [
         { title: "Installation", path: "/getting-started/installation" },
         { title: "Quick Start", path: "/getting-started/quick-start" },
+        { title: "Try in the Browser", path: "/getting-started/try-in-browser" },
         { title: "Core Concepts", path: "/getting-started/concepts" },
         { title: "Troubleshooting", path: "/getting-started/troubleshooting" },
       ],

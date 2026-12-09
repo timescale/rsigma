@@ -1,0 +1,4 @@
+{"@timestamp":"2026-11-28T09:00:00Z","EventID":1,"Computer":"ws-014","User":"CORP\\alice","Image":"C:\\Windows\\System32\\notepad.exe","CommandLine":"notepad.exe C:\\Users\\alice\\todo.txt"}
+{"@timestamp":"2026-11-28T09:05:00Z","EventID":1,"Computer":"srv-bk01","User":"svc_backup","Image":"C:\\Program Files\\Veeam\\backup.exe","CommandLine":"backup.exe /list"}
+{"@timestamp":"2026-11-28T09:10:00Z","EventID":1,"Computer":"srv-db01","User":"CORP\\dba","Image":"C:\\Windows\\System32\\vssadmin.exe","CommandLine":"vssadmin.exe list shadows"}
+{"@timestamp":"2026-11-28T09:12:00Z","EventID":4624,"Computer":"dc-01","TargetUserName":"alice"}

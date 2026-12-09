@@ -1,0 +1,7 @@
+defaults:
+  unexpected_detections: warn
+expectations:
+  # Suspicious Backup Tool
+  - rule: 929a690e-bef0-4204-a928-ef5e620d6fcc
+    corpus: true-positives.ndjson
+    at_least: 4

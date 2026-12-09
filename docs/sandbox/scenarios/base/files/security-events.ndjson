@@ -1,0 +1,5 @@
+{"@timestamp": "2026-11-29T10:00:00Z", "EventID": 4625, "Channel": "Security", "Computer": "dc-01", "TargetUserName": "bob", "IpAddress": "203.0.113.7", "os": "windows", "svc": "security", "org": "acme"}
+{"@timestamp": "2026-11-29T10:00:40Z", "EventID": 4625, "Channel": "Security", "Computer": "dc-01", "TargetUserName": "bob", "IpAddress": "203.0.113.7", "os": "windows", "svc": "security", "org": "acme"}
+{"@timestamp": "2026-11-29T10:01:15Z", "EventID": 4625, "Channel": "Security", "Computer": "dc-01", "TargetUserName": "bob", "IpAddress": "203.0.113.7", "os": "windows", "svc": "security", "org": "acme"}
+{"@timestamp": "2026-11-29T10:01:50Z", "EventID": 4625, "Channel": "Security", "Computer": "dc-01", "TargetUserName": "bob", "IpAddress": "203.0.113.7", "os": "windows", "svc": "security", "org": "acme"}
+{"@timestamp": "2026-11-29T10:02:30Z", "EventID": 4624, "Channel": "Security", "Computer": "dc-01", "TargetUserName": "bob", "IpAddress": "203.0.113.7", "os": "windows", "svc": "security", "org": "acme"}

@@ -91,7 +91,7 @@ rsigma config show --format yaml > effective.yaml
 
 Diff what your repo's `.rsigmarc` adds on top of the user defaults:
 
-```bash
+```bash {sandbox-exit=1}
 diff <(rsigma config show --config ~/.config/rsigma/config.yaml --format yaml) \
      <(rsigma config show --format yaml)
 ```

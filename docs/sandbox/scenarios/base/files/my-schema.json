@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Local Sigma rule schema",
+  "type": "object",
+  "required": ["title", "id", "logsource", "detection", "level"],
+  "properties": {
+    "title": { "type": "string", "maxLength": 256 },
+    "id": { "type": "string", "format": "uuid" },
+    "level": { "enum": ["informational", "low", "medium", "high", "critical"] },
+    "logsource": { "type": "object" },
+    "detection": { "type": "object", "required": ["condition"] }
+  }
+}

@@ -1,0 +1,63 @@
+rulesets:
+  linux_edge:
+    description: Linux edge hosts
+    sources:
+      - ./rules/linux
+      - ./vendor/sigma/rules/linux
+    include:
+      - tags: ["attack.t1059*", "attack.t1071*"]
+      - logsource: { product: [linux], category: [process_creation] }
+        level: [high, critical]
+    exclude:
+      - status: [deprecated, unsupported]
+    dependencies: include
+    overlays:
+      - dir: ./overlays/linux_edge
+    output: ./build/linux_edge
+  vendor:
+    description: Vendored Windows and Linux detections.
+    sources:
+      - ./vendor/sigma/rules
+    include:
+      - tags: [attack.t1059*]
+      - id: [bbbbbbbb-0000-4000-8000-000000000001]
+    exclude:
+      - status: [deprecated]
+    dependencies: include
+    overlays:
+      - file: ./overlays/vendor/levels.yml
+      - id: aaaaaaaa-0000-4000-8000-000000000001
+        set:
+          level: critical
+      - file: ./overlays/vendor/exemplars.yml
+    pipelines: [sysmon]
+  win_a:
+    description: Windows process creation
+    sources:
+      - ./rules/windows/process_creation
+  win_b:
+    description: Windows security log
+    sources:
+      - ./rules/windows/security
+  production:
+    description: Production Windows detections
+    sources:
+      - ./rules/windows
+  cloud_audit:
+    description: Cloud control-plane audit logs
+    sources:
+      - ./rules/cloud
+
+convert:
+  defaults:
+    format: default
+    skip_unsupported: true
+  groups:
+    linux_edge_lynxdb:
+      ruleset: linux_edge
+      target: lynxdb
+      output: build/lynxdb/linux_edge.txt
+    cloud_audit_postgres:
+      ruleset: cloud_audit
+      target: postgres
+      output: build/postgres/cloud_audit.sql

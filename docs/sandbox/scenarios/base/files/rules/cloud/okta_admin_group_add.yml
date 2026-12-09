@@ -1,0 +1,34 @@
+title: Okta User Added to an Admin Group
+id: 9f6a3c4d-5e7b-4a8c-8d1e-2f3a4b5c6d77
+status: test
+description: Detects a user added to an Okta group whose name marks it as administrative.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.persistence
+    - attack.t1098
+logsource:
+    product: okta
+    service: okta
+detection:
+    selection:
+        eventType: group.user_membership.add
+        target.displayName|contains: Admin
+    condition: selection
+falsepositives:
+    - Planned access reviews
+level: high
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'added to Super Admins'
+          expect: match
+          event:
+              eventType: group.user_membership.add
+              target:
+                  displayName: 'Super Admins'
+        - name: 'added to a team group'
+          expect: no-match
+          event:
+              eventType: group.user_membership.add
+              target:
+                  displayName: Engineering

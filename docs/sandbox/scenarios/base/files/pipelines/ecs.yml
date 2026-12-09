@@ -1,0 +1,14 @@
+name: ecs
+priority: 20
+
+transformations:
+  - id: ecs_process_fields
+    type: field_name_mapping
+    mapping:
+      Image: process.executable
+      CommandLine: process.command_line
+      ParentImage: process.parent.executable
+      User: user.name
+    rule_conditions:
+      - type: logsource
+        category: process_creation

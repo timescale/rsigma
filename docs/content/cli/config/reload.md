@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma config reload: hot-reload rules, pipelines, dynamic sources, enrichers, and TLS material without a restart."
+sandbox: daemon
 ---
 
 # `rsigma config reload`
@@ -46,7 +47,7 @@ rsigma config reload --addr daemon.internal:9090
 
 Reload a TLS-protected daemon:
 
-```bash
+```bash {sandbox="Needs a daemon serving TLS on port 9443"}
 rsigma config reload --addr https://daemon.internal:9443
 ```
 

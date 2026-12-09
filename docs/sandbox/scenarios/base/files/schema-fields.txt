@@ -1,0 +1,7 @@
+CommandLine
+EventID
+Image
+User
+eventName
+eventSource
+eventType

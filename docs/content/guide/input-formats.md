@@ -156,6 +156,9 @@ EVTX files are the binary Windows Event Log format. RSigma parses them directly 
 
 ```bash
 rsigma engine eval -r rules/ -e @security.evtx
+```
+
+```powershell
 rsigma engine eval -r rules/ -e @C:\Windows\System32\winevt\Logs\Security.evtx
 ```
 

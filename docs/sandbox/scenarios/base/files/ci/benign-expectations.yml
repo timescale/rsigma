@@ -1,0 +1,9 @@
+defaults:
+  unexpected_detections: fail
+expectations:
+  # Shadow copy deletion with vssadmin
+  - rule: 5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a
+    exactly: 0
+  # Suspicious Backup Tool
+  - rule: 929a690e-bef0-4204-a928-ef5e620d6fcc
+    exactly: 0

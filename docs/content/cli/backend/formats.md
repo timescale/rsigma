@@ -38,16 +38,16 @@ rsigma backend formats postgres
 
 ```text
 Available formats for 'postgres':
-  default               - Plain PostgreSQL SQL
-  view                  - CREATE OR REPLACE VIEW for each rule
-  timescaledb           - TimescaleDB-optimized queries with time_bucket()
+  default  - Plain PostgreSQL SQL
+  view  - CREATE OR REPLACE VIEW for each rule
+  timescaledb  - TimescaleDB-optimized queries with time_bucket()
   continuous_aggregate  - CREATE MATERIALIZED VIEW ... WITH (timescaledb.continuous)
-  sliding_window        - Correlation queries using window functions for per-row sliding detection
+  sliding_window  - Correlation queries using window functions for per-row sliding detection
 
 Correlation methods for 'postgres' (select with -O correlation_method=NAME, default: sliding):
-  sliding   - Trailing per-event window (default; preserves existing SQL)
+  sliding  - Trailing per-event window (default; preserves existing SQL)
   tumbling  - Fixed boundary-aligned buckets (time_bucket/date_bin)
-  session   - Gaps-and-islands sessionization (requires a gap)
+  session  - Gaps-and-islands sessionization (requires a gap)
 ```
 
 ### LynxDB formats
@@ -71,9 +71,9 @@ rsigma backend formats fibratus
 ```text
 Available formats for 'fibratus':
   default  - one YAML rule document per Sigma rule, --- separated
-  expr     - filter expression only, no YAML envelope
-  yaml     - alias of `default`
-  rule     - alias of `default`
+  expr  - filter expression only, no YAML envelope
+  yaml  - alias of `default`
+  rule  - alias of `default`
 
 Correlation methods for 'fibratus' (select with -O correlation_method=NAME, default: sliding):
   sliding  - Native sliding sequence with `maxspan` (default; the Fibratus sequence DSL's only time-window primitive is a total-span cap, which is a sliding constraint per stage)

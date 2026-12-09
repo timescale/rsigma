@@ -41,10 +41,10 @@ The global [`--output-format`](../../reference/output.md) flag selects the rende
 The default human renderer is an indented tree with `PASS`/`FAIL` markers and a one-line reason per failed leaf:
 
 ```text
-Suspicious PowerShell (ps-1): NO MATCH
+Suspicious PowerShell (0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11): NO MATCH
   FAIL all of:
     FAIL selection
-      FAIL Image|endswith "\powershell.exe"  actual="C:\Windows\cmd.exe" (value mismatch)
+      FAIL Image|endswith "\\powershell.exe"  actual="C:\\Windows\\cmd.exe" (value mismatch)
       PASS CommandLine|contains "-enc" (matched)
     FAIL not:
       PASS filter
@@ -66,7 +66,7 @@ rsigma engine explain -r rules/ -e '{"Image":"C:\\Windows\\cmd.exe"}'
 Read the event from a file and focus one rule:
 
 ```bash
-rsigma engine explain -r rules/ --rule-id ps-1 -e @event.json
+rsigma engine explain -r rules/ --rule-id 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11 -e @event.json
 ```
 
 Explain through a pipeline and show the transformation summary first:

@@ -232,7 +232,7 @@ rsigma engine eval -r rules/ -e @events.ndjson --output-format table
 
 A width-aligned `LEVEL | RULE | TYPE | DETAIL` table appears on stdout. Use `--output-format csv` or `--output-format tsv` to pipe into a spreadsheet instead. See [Output Formats](../../reference/output.md).
 
-Use `--finding-format ocsf` when a downstream collector expects OCSF Detection Finding JSON: stdout receives one class-2004 object per match (compact NDJSON), using the same serializer as the daemon's `?format=ocsf` sink. Add `--ocsf-version 1.3.0` to select the other pinned schema. The flag composes with `--output-format json` or `ndjson` and is rejected with `table`, `csv`, or `tsv`. {{ added "0.28.0" }}
+Use `--finding-format ocsf` when a downstream collector expects OCSF Detection Finding JSON: stdout receives one class-2004 object per match (pretty-printed on a terminal, compact NDJSON when piped), using the same serializer as the daemon's `?format=ocsf` sink. Add `--ocsf-version 1.3.0` to select the other pinned schema. The flag composes with `--output-format json` or `ndjson` and is rejected with `table`, `csv`, or `tsv`. {{ added "0.28.0" }}
 
 ### EVTX file (Windows Event Log)
 
