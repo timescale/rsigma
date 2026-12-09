@@ -48,3 +48,42 @@ fn every_returned_rule_reads_back_the_same() {
         }
     }
 }
+
+#[test]
+fn and_on_one_field_matches_only_events_with_every_term() {
+    use rsigma_eval::{Engine, JsonEvent};
+    use serde_json::json;
+
+    let cases = [
+        (
+            "CommandLine:*vssadmin* AND CommandLine:*shadows*",
+            json!({"CommandLine": "vssadmin delete shadows /all"}),
+            json!({"CommandLine": "vssadmin list writers"}),
+        ),
+        (
+            "EventID:4624 AND EventID:4625",
+            json!({"EventID": [4624, 4625]}),
+            json!({"EventID": 4624}),
+        ),
+        (
+            "Port:[1 TO 10] AND Port:[5 TO 20]",
+            json!({"Port": 7}),
+            json!({"Port": 3}),
+        ),
+    ];
+    for (query, hit, miss) in cases {
+        let output = reverse_collection(&LuceneFrontend, &[query.to_string()], &ctx("T"));
+        assert!(output.errors.is_empty(), "{query}: {:?}", output.errors);
+        let mut engine = Engine::new();
+        engine.add_rule(&output.rules[0].rule).unwrap();
+        assert_eq!(
+            engine.evaluate(&JsonEvent::borrow(&hit)).len(),
+            1,
+            "{query} should match {hit}"
+        );
+        assert!(
+            engine.evaluate(&JsonEvent::borrow(&miss)).is_empty(),
+            "{query} should not match {miss}"
+        );
+    }
+}

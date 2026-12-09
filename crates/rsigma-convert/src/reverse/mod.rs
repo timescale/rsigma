@@ -30,7 +30,9 @@ use rsigma_ir::{
     IrCondition, IrDetection, IrDetectionItem, IrMatcher, IrPattern, IrPatternPart, IrRule,
     IrRuleMetadata, IrStrOp, LowerOptions, RaiseOptions, lower_rule, raise_rule,
 };
-use rsigma_parser::{Level, LogSource, SigmaRule, SigmaString, Status, StringPart};
+use rsigma_parser::{
+    Detection, FieldSpec, Level, LogSource, SigmaRule, SigmaString, Status, StringPart,
+};
 
 use crate::error::{ConvertError, Result};
 
@@ -658,8 +660,8 @@ fn collapse<L>(
 
 /// Turn a resolved boolean tree into an [`IrRule`] with named selections and a
 /// condition. Positive field leaves that share an AND are merged into one
-/// selection; same-field OR leaves collapse into a value list; negated branches
-/// become `filter` selections.
+/// selection, except where they would repeat a key; same-field OR leaves
+/// collapse into a value list; negated branches become `filter` selections.
 pub fn assemble_rule(expr: QueryExpr<QueryLeaf>, ctx: &ReverseCtx) -> Result<IrRule> {
     let mut asm = Assembler::default();
     let condition = asm.build(expr, "selection");
@@ -720,15 +722,15 @@ impl Assembler {
         for child in children {
             match child {
                 QueryExpr::Leaf(QueryLeaf::Field { field, matcher }) => {
-                    field_items.push(field_item(field, matcher));
+                    and_field_leaf(&mut field_items, field, matcher);
                 }
                 other => others.push(other),
             }
         }
 
         let mut conditions = Vec::new();
-        if !field_items.is_empty() {
-            conditions.push(self.add(prefix, IrDetection::AllOf(field_items)));
+        for items in split_repeated_keys(field_items) {
+            conditions.push(self.add(prefix, IrDetection::AllOf(items)));
         }
         for other in others {
             conditions.push(self.build(other, prefix));
@@ -761,6 +763,100 @@ fn field_item(field: String, matcher: IrMatcher) -> IrDetectionItem {
         field: Some(field),
         matcher,
         exists,
+    }
+}
+
+/// AND a field leaf into `items`. A string match joins an earlier one on the
+/// same field with the same operator and case sensitivity as an `|all` value
+/// list.
+fn and_field_leaf(items: &mut Vec<IrDetectionItem>, field: String, matcher: IrMatcher) {
+    let key = str_key(&matcher);
+    let earlier = items.iter_mut().find(|item| {
+        key.is_some()
+            && item.field.as_deref() == Some(field.as_str())
+            && value_list_key(&item.matcher) == key
+    });
+    let Some(item) = earlier else {
+        items.push(field_item(field, matcher));
+        return;
+    };
+    let values = match std::mem::replace(&mut item.matcher, IrMatcher::Null) {
+        IrMatcher::AllOf(mut values) => {
+            values.push(matcher);
+            values
+        }
+        single => vec![single, matcher],
+    };
+    item.matcher = IrMatcher::AllOf(values);
+}
+
+fn str_key(matcher: &IrMatcher) -> Option<(IrStrOp, bool)> {
+    match matcher {
+        IrMatcher::Str {
+            op,
+            case_insensitive,
+            ..
+        } => Some((*op, *case_insensitive)),
+        _ => None,
+    }
+}
+
+fn value_list_key(matcher: &IrMatcher) -> Option<(IrStrOp, bool)> {
+    match matcher {
+        IrMatcher::AllOf(values) => values.first().and_then(str_key),
+        single => str_key(single),
+    }
+}
+
+/// Spread AND-ed items over as many selections as it takes for none to repeat
+/// a `field|modifiers` key, which a YAML mapping cannot hold.
+fn split_repeated_keys(items: Vec<IrDetectionItem>) -> Vec<Vec<IrDetectionItem>> {
+    let mut fields: Vec<&str> = items.iter().filter_map(|i| i.field.as_deref()).collect();
+    fields.sort_unstable();
+    let repeated = fields.windows(2).any(|pair| pair[0] == pair[1]);
+    if !repeated {
+        return if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![items]
+        };
+    }
+
+    let mut selections: Vec<(Vec<FieldSpec>, Vec<IrDetectionItem>)> = Vec::new();
+    for item in items {
+        let key = raised_key(&item);
+        let free = selections
+            .iter()
+            .position(|(keys, _)| key.as_ref().is_none_or(|key| !keys.contains(key)));
+        let index = free.unwrap_or_else(|| {
+            selections.push((Vec::new(), Vec::new()));
+            selections.len() - 1
+        });
+        let (keys, selection) = &mut selections[index];
+        keys.extend(key);
+        selection.push(item);
+    }
+    selections
+        .into_iter()
+        .map(|(_, selection)| selection)
+        .collect()
+}
+
+/// The `field|modifiers` key `item` raises to, or `None` when it does not raise
+/// on its own.
+fn raised_key(item: &IrDetectionItem) -> Option<FieldSpec> {
+    let name = "selection".to_string();
+    let rule = IrRule {
+        metadata: IrRuleMetadata::default(),
+        logsource: LogSource::default(),
+        sigma_version: None,
+        detections: HashMap::from([(name.clone(), IrDetection::AllOf(vec![item.clone()]))]),
+        conditions: vec![IrCondition::Detection(name.clone())],
+    };
+    let raised = raise_rule(&rule, &RaiseOptions::default()).ok()?;
+    match raised.detection.named.get(&name)? {
+        Detection::AllOf(items) => items.first().map(|item| item.field.clone()),
+        _ => None,
     }
 }
 
@@ -959,6 +1055,42 @@ mod tests {
         assert!(out.contains("Image|endswith:"), "{out}");
         assert!(out.contains("CommandLine|contains:"), "{out}");
         assert!(out.contains("condition: selection"), "{out}");
+    }
+
+    #[test]
+    fn same_field_strings_join_an_all_list() {
+        let out = yaml("CommandLine:*vssadmin* AND CommandLine:*shadows*");
+        assert!(
+            out.contains(
+                "CommandLine|contains|all:\n            - vssadmin\n            - shadows\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("condition: selection\n"), "{out}");
+    }
+
+    #[test]
+    fn a_repeated_key_moves_to_its_own_selection() {
+        for query in [
+            "EventID:1 AND EventID:2",
+            "Port:[1 TO 10] AND Port:[5 TO 20]",
+            "CommandLine:/a/ AND CommandLine:/b/",
+        ] {
+            let out = yaml(query);
+            assert!(out.contains("    selection_1:\n"), "{query}: {out}");
+            assert!(
+                out.contains("condition: selection and selection_1\n"),
+                "{query}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn different_modifiers_on_one_field_share_a_selection() {
+        let out = yaml("Image:*\\\\vssadmin.exe AND Image:*\\\\sys*");
+        assert!(out.contains("Image|endswith:"), "{out}");
+        assert!(out.contains("Image|contains:"), "{out}");
+        assert!(out.contains("condition: selection\n"), "{out}");
     }
 
     #[test]

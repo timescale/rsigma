@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `rule reverse` converts an AND of two terms on the same field (#902)
+
+`rule reverse` merged every field term of an `AND` into one selection, so two terms on the same field with the same modifiers, such as `CommandLine:*vssadmin* AND CommandLine:*shadows*` or `EventID:1 AND EventID:2`, repeated a YAML key and the query failed with `duplicate entry with key`. String matches on one field with the same operator and case sensitivity now become an `|all` value list (`CommandLine|contains|all: [vssadmin, shadows]`). Any other term that would repeat a key, such as a second number, range, or regex on the field, moves to its own selection joined with `and`. Terms whose keys differ, such as `Image|endswith` and `Image|contains`, still share one selection. Fixes #898.
+
 ### `rule reverse -o <dir>` writes one rule, and reports failed queries (#901)
 
 `rule reverse` wrote one `<name>.yml` per rule into an existing `-o` directory only when more than one rule converted. With one rule, from a single query or because the other queries failed, it tried to write a bundle to the directory path and exited 3 with `Is a directory`. That error also exited before the failed queries were reported. An existing directory now receives one file per converted rule (`rule_1.yml` for an inline query), failed queries are always reported, and the run exits 2 when a query failed to convert. Fixes #897.
