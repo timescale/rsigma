@@ -1,0 +1,8 @@
+name: dynamic-blocklist
+priority: 20
+
+vars:
+  ip_blocklist: "${source.ip_blocklist}"
+
+transformations:
+  - type: value_placeholders

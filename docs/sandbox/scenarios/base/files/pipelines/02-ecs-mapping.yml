@@ -1,0 +1,11 @@
+name: ecs-mapping
+priority: 20
+
+transformations:
+  - id: ecs_process_fields
+    type: field_name_mapping
+    mapping:
+      EventID: event.code
+      Image: process.executable
+      CommandLine: process.command_line
+      User: user.name

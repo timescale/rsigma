@@ -1,0 +1,36 @@
+title: Suspicious PowerShell
+id: 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11
+status: test
+description: Detects PowerShell started with a base64-encoded command, unless the SYSTEM account runs it.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.execution
+    - attack.t1059.001
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        Image|endswith: '\powershell.exe'
+        CommandLine|contains: '-enc'
+    filter:
+        User: system
+    condition: selection and not filter
+falsepositives:
+    - Software deployment tools
+level: high
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'encoded command from a user session'
+          expect: match
+          event:
+              Image: 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+              CommandLine: 'powershell.exe -nop -enc SQBFAFgA'
+              User: 'CORP\alice'
+        - name: 'the SYSTEM account is filtered out'
+          expect: no-match
+          event:
+              Image: 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+              CommandLine: 'powershell.exe -enc SQBFAFgA'
+              User: system

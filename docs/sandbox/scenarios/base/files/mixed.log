@@ -1,0 +1,4 @@
+{"@timestamp":"2026-11-29T09:58:12Z","EventID":1,"Channel":"Microsoft-Windows-Sysmon/Operational","Computer":"ws-014","User":"CORP\\alice","Image":"C:\\Windows\\System32\\notepad.exe","CommandLine":"notepad.exe C:\\Users\\alice\\todo.txt","ParentImage":"C:\\Windows\\explorer.exe","os":"windows","org":"acme"}
+{"@timestamp":"2026-11-29T10:00:00Z","EventID":4625,"Channel":"Security","Computer":"dc-01","TargetUserName":"bob","IpAddress":"203.0.113.7","os":"windows","svc":"security","org":"acme"}
+ts=2026-11-29T10:00:01Z level=info msg="request served" path=/health status=200
+Nov 29 10:03:05 ws-022 sshd[812]: Accepted publickey for bob from 203.0.113.7 port 51234

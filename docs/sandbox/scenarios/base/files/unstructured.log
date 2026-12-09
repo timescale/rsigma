@@ -1,0 +1,2 @@
+Nov 29 10:03:05 ws-022 sshd[812]: Accepted publickey for bob from 203.0.113.7 port 51234
+Nov 29 10:03:09 ws-022 app: user bob ran whoami /all

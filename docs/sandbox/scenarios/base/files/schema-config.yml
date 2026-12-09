@@ -1,0 +1,14 @@
+schemas:
+  - name: acme_app
+    specificity: 70
+    match:
+      - field_present: svc
+
+routing:
+  on_unknown: warn
+  default_pipelines: []
+  bindings:
+    - schema: ecs
+      pipelines: [ecs_linux]
+    - schema: sysmon
+      pipelines: [sysmon]

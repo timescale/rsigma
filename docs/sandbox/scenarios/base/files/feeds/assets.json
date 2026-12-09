@@ -1,0 +1,1 @@
+{"ws-014": {"owner": "alice", "criticality": "low"}, "ws-022": {"owner": "bob", "criticality": "medium"}, "srv-db01": {"owner": "dba-team", "criticality": "high"}}

@@ -1,0 +1,23 @@
+title: Whoami Execution
+id: 3c2c1c6e-6f3a-4a57-9c11-2f1c0e4b7a01
+status: test
+description: Detects whoami, which attackers run right after initial access to learn which account they landed in.
+references:
+    - https://attack.mitre.org/techniques/T1033/
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.discovery
+    - attack.t1033
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: whoami
+    filter_admin:
+        User|startswith: 'CORP\adm_'
+    condition: selection and not filter_admin
+falsepositives:
+    - Administrators checking their own account
+level: medium

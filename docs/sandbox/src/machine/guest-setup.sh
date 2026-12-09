@@ -39,7 +39,7 @@ cat > /root/.config/rsigma/config.yaml <<'EOF'
 daemon:
   api:
     allow_unauthenticated: true
-    allowed_hosts: [soc, rsigma.internal, daemon.internal]
+    allowed_hosts: [soc, rsigma.internal, daemon.internal, 10.0.0.10]
     tls:
       allow_plaintext: true
 EOF

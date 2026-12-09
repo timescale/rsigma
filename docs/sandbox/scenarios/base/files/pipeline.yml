@@ -1,0 +1,17 @@
+name: org-overrides
+priority: 30
+
+vars:
+  ip_blocklist: "${source.ip_blocklist}"
+
+transformations:
+  - id: rename_image
+    type: field_name_mapping
+    mapping:
+      Image: process.executable
+      CommandLine: process.command_line
+    rule_conditions:
+      - type: logsource
+        category: process_creation
+  - id: blocklist_placeholders
+    type: value_placeholders

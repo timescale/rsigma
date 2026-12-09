@@ -1,0 +1,1 @@
+{"event_simpleName":"ProcessRollup2","timestamp":"1764410585000","ComputerName":"ws-022","UserName":"bob","ImageFileName":"\\Device\\HarddiskVolume3\\Windows\\System32\\whoami.exe","CommandLine":"whoami /all","ParentBaseFileName":"cmd.exe"}

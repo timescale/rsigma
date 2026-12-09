@@ -1,0 +1,34 @@
+title: Suspicious Backup Tool
+id: 929a690e-bef0-4204-a928-ef5e620d6fcc
+status: test
+description: Detects a backup tool exporting data, which attackers abuse to stage files for exfiltration.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.collection
+    - attack.t1560
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        Image|endswith: '\backup.exe'
+        CommandLine|contains: /export
+    condition: selection
+falsepositives:
+    - The nightly Veeam job run by svc_backup
+level: medium
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'export from a temporary directory'
+          expect: match
+          event:
+              Image: 'C:\Users\Public\Temp\backup.exe'
+              CommandLine: 'backup.exe /export \\203.0.113.50\drop'
+              User: 'CORP\alice'
+        - name: 'a backup listing does not export'
+          expect: no-match
+          event:
+              Image: 'C:\Program Files\Veeam\backup.exe'
+              CommandLine: 'backup.exe /list'
+              User: svc_backup

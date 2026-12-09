@@ -1,0 +1,6 @@
+{"group":"incident-1","offset":"0s","event":{"eventType":"user.mfa.factor.reset_all","actor":"alice","factor":"totp","reason":"helpdesk"}}
+{"group":"incident-1","offset":"4m","event":{"eventType":"user.session.start","actor":"alice","newAsn":true,"asn":64512,"client":"web"}}
+{"group":"incident-2","offset":"0s","event":{"eventType":"user.mfa.factor.reset_all","actor":"bob","factor":"totp","reason":"helpdesk"}}
+{"group":"incident-2","offset":"7m","event":{"eventType":"user.session.start","actor":"bob","newAsn":true,"asn":64513,"client":"web"}}
+{"group":"incident-3","offset":"0s","event":{"eventType":"user.mfa.factor.reset_all","actor":"carol","factor":"totp","reason":"helpdesk"}}
+{"group":"incident-3","offset":"2m","event":{"eventType":"user.session.start","actor":"carol","newAsn":true,"asn":64514,"client":"web"}}

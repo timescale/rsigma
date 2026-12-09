@@ -1,0 +1,10 @@
+enrichers:
+  - id: ip_intel
+    kind: detection
+    type: stix
+    inject_field: stix_indicators
+    text_search: "${detection.fields.DestinationIp}"
+    text_match: token
+    type_filter: [indicator]
+    default: []
+    on_error: skip

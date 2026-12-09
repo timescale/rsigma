@@ -1,0 +1,34 @@
+title: Shadow copy deletion with vssadmin
+id: 5c7f3e8a-2b41-4d0e-9a6c-1f2e3d4c5b6a
+status: experimental
+description: Detects vssadmin deleting volume shadow copies, a common step before ransomware encryption.
+author: RSigma docs
+date: 2026-09-30
+tags:
+    - attack.impact
+    - attack.t1490
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        Image|endswith: '\vssadmin.exe'
+        CommandLine|contains|all:
+            - delete
+            - shadows
+    condition: selection
+falsepositives:
+    - Backup software pruning its own old shadow copies
+level: high
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'ransomware wipes every shadow copy'
+          expect: match
+          event:
+              Image: 'C:\Windows\System32\vssadmin.exe'
+              CommandLine: 'vssadmin.exe delete shadows /all /quiet'
+        - name: 'listing shadow copies is benign'
+          expect: no-match
+          event:
+              Image: 'C:\Windows\System32\vssadmin.exe'
+              CommandLine: 'vssadmin.exe list shadows'

@@ -1,0 +1,35 @@
+title: Failed Logon
+id: 0d8e2f4a-1b3c-4d5e-9f60-7a8b9c0d1e04
+name: failed_logon
+status: test
+description: A failed Windows logon.
+author: RSigma docs
+date: 2026-11-29
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4625
+    condition: selection
+level: informational
+---
+title: Brute Force Against One Account
+id: 6f1a3b5c-7d9e-4f20-8a1b-2c3d4e5f6a05
+status: test
+description: Three or more failed logons for the same account within five minutes.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.credential-access
+    - attack.t1110
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    group-by:
+        - TargetUserName
+    timespan: 5m
+    condition:
+        gte: 3
+level: high

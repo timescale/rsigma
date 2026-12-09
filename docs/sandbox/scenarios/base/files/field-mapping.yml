@@ -1,0 +1,10 @@
+name: field-mapping
+priority: 30
+
+transformations:
+  - id: process_fields
+    type: field_name_mapping
+    mapping:
+      CommandLine: process.command_line
+      Image: process.executable
+      ParentImage: process.parent.executable

@@ -1,0 +1,10 @@
+name: known-dcs
+priority: 20
+
+vars:
+  known_cdcs:
+    - dc-01.corp.example
+    - dc-02.corp.example
+
+transformations:
+  - type: value_placeholders

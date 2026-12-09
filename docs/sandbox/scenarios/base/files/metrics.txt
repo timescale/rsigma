@@ -1,0 +1,15 @@
+# HELP rsigma_detection_matches_by_rule_total Detection matches per rule.
+# TYPE rsigma_detection_matches_by_rule_total counter
+rsigma_detection_matches_by_rule_total{rule_title="CloudTrail Logging Stopped",level="high"} 3
+rsigma_detection_matches_by_rule_total{rule_title="Okta User Added to an Admin Group",level="high"} 7
+rsigma_detection_matches_by_rule_total{rule_title="Bash Reverse Shell",level="critical"} 11
+rsigma_detection_matches_by_rule_total{rule_title="Suspicious Curl",level="high"} 15
+rsigma_detection_matches_by_rule_total{rule_title="Suspicious Backup Tool",level="medium"} 19
+rsigma_detection_matches_by_rule_total{rule_title="Mimikatz Command Line",level="critical"} 23
+rsigma_detection_matches_by_rule_total{rule_title="Suspicious PowerShell",level="high"} 27
+rsigma_detection_matches_by_rule_total{rule_title="Failed Logon",level="informational"} 31
+rsigma_detection_matches_by_rule_total{rule_title="Shadow copy deletion with vssadmin",level="high"} 35
+rsigma_detection_matches_by_rule_total{rule_title="Whoami Execution",level="medium"} 39
+# HELP rsigma_correlation_matches_by_rule_total Correlation matches per rule.
+# TYPE rsigma_correlation_matches_by_rule_total counter
+rsigma_correlation_matches_by_rule_total{rule_title="Brute Force Against One Account",level="high"} 2

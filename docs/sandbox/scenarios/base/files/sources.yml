@@ -1,0 +1,29 @@
+sources:
+  - id: ip_blocklist
+    type: file
+    path: feeds/ip_blocklist.txt
+    format: lines
+    refresh: once
+    required: true
+  - id: field_config
+    type: file
+    path: feeds/field_config.json
+    format: json
+    refresh: once
+    required: true
+  - id: c2_ips
+    type: file
+    path: feeds/c2_ips.txt
+    format: lines
+    refresh: once
+    required: false
+    on_error: use_default
+    default: []
+  - id: asset_inventory
+    type: file
+    path: feeds/assets.json
+    format: json
+    refresh: once
+    required: false
+    on_error: use_default
+    default: {}

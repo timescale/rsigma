@@ -1,0 +1,7 @@
+{
+  "rules": [
+    { "rule_id": "3c2c1c6e-6f3a-4a57-9c11-2f1c0e4b7a01", "true_positives": 6, "false_positives": 2, "mttd_seconds": 240, "mttr_seconds": 1800 },
+    { "rule_id": "0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11", "true_positives": 4, "false_positives": 1, "mttd_seconds": 120, "mttr_seconds": 2400 },
+    { "rule_id": "929a690e-bef0-4204-a928-ef5e620d6fcc", "fp_ratio": 0.4 }
+  ]
+}

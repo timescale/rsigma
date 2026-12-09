@@ -1,0 +1,6 @@
+# Techniques the SOC has committed to cover.
+T1033   # System owner discovery
+T1059   # Command and scripting interpreter
+T1003   # OS credential dumping
+T1490   # Inhibit system recovery
+T1110   # Brute force

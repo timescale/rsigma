@@ -1,0 +1,4 @@
+{"@timestamp":"2026-11-28T22:14:03Z","EventID":1,"Computer":"ws-022","User":"CORP\\bob","Image":"C:\\Windows\\System32\\whoami.exe","CommandLine":"whoami /all"}
+{"@timestamp":"2026-11-28T22:14:40Z","EventID":1,"Computer":"ws-022","User":"CORP\\bob","Image":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","CommandLine":"powershell.exe -nop -enc SQBFAFgA"}
+{"@timestamp":"2026-11-28T22:16:10Z","EventID":1,"Computer":"ws-022","User":"CORP\\bob","Image":"C:\\Users\\Public\\m.exe","CommandLine":"m.exe sekurlsa::logonpasswords exit"}
+{"@timestamp":"2026-11-28T22:19:45Z","EventID":1,"Computer":"srv-db01","User":"CORP\\bob","Image":"C:\\Windows\\System32\\vssadmin.exe","CommandLine":"vssadmin.exe delete shadows /all /quiet"}

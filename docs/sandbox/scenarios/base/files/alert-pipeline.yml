@@ -1,0 +1,7 @@
+group:
+  mode: group_by
+  by:
+    - rule
+    - event.Computer
+  group_wait: 1s
+  resolve_timeout: 1h

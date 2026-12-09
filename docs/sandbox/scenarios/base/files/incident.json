@@ -1,0 +1,2 @@
+{"@timestamp":"2026-11-29T10:03:05Z","EventID":1,"Channel":"Microsoft-Windows-Sysmon/Operational","Computer":"ws-022","User":"CORP\\bob","Image":"C:\\Windows\\System32\\whoami.exe","CommandLine":"whoami /all","ParentImage":"C:\\Windows\\System32\\cmd.exe","os":"windows","org":"acme"}
+{"@timestamp":"2026-11-28T22:14:03Z","EventID":1,"Computer":"ws-022","User":"CORP\\bob","Image":"C:\\Windows\\System32\\whoami.exe","CommandLine":"whoami /all"}

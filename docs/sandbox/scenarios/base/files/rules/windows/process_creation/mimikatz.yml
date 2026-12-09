@@ -1,0 +1,33 @@
+title: Mimikatz Command Line
+id: 5e1b9f0a-7c3d-4e2b-a1f4-8d6c2e9b0f03
+status: test
+description: Detects Mimikatz modules that dump credentials from LSASS or the SAM database.
+author: RSigma docs
+date: 2026-11-29
+tags:
+    - attack.credential-access
+    - attack.t1003.001
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains:
+            - 'sekurlsa::'
+            - 'lsadump::'
+    condition: selection
+falsepositives:
+    - Red team exercises
+level: critical
+custom_attributes:
+    rsigma.exemplars:
+        - name: 'logonpasswords dump'
+          expect: match
+          event:
+              Image: 'C:\Users\Public\m.exe'
+              CommandLine: 'm.exe privilege::debug sekurlsa::logonpasswords exit'
+        - name: 'an unrelated tool'
+          expect: no-match
+          event:
+              Image: 'C:\Windows\System32\tasklist.exe'
+              CommandLine: 'tasklist /v'

@@ -1,0 +1,4 @@
+{"group":"routine-1","offset":"0s","event":{"eventType":"user.session.start","actor":"dave","newAsn":false,"asn":64500,"client":"web"}}
+{"group":"routine-1","offset":"3h","event":{"eventType":"user.session.start","actor":"dave","newAsn":false,"asn":64500,"client":"web"}}
+{"group":"routine-2","offset":"0s","event":{"eventType":"user.session.start","actor":"erin","newAsn":true,"asn":64501,"client":"web"}}
+{"group":"routine-2","offset":"9h","event":{"eventType":"user.session.start","actor":"erin","newAsn":true,"asn":64501,"client":"mobile"}}

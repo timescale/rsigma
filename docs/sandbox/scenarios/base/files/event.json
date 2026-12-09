@@ -1,0 +1,1 @@
+{"EventID":1,"Computer":"ws-022","User":"CORP\\bob","Image":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","CommandLine":"powershell.exe -nop -w hidden -enc SQBFAFgA","ParentImage":"C:\\Windows\\System32\\cmd.exe"}
