@@ -60,6 +60,8 @@ jobs:
         with:
           name: sandbox-bins
           path: docs/sandbox/.bin/
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 3
 
   # Verify the docs build on every PR and push, without deploying. Catches
