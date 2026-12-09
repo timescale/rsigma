@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### ECS, CIM, and Falcon pipeline field maps follow the vendor schemas (#894)
+
+`ecs_windows` now matches what Winlogbeat and Elastic Agent write. `Details` on `registry_event` rules maps to `registry.data.strings` instead of `winlog.event_data.Details`, which Winlogbeat removes. `Initiated` on `network_connection` rules maps to `network.direction`, with `true` and `false` rewritten to `egress` and `ingress`. `Hashes` and `Hash` values split into the per-algorithm fields Winlogbeat writes (`process.hash.*` or `file.hash.*`, and `*.pe.imphash`) instead of mapping to `winlog.event_data.Hashes`, which Winlogbeat removes. Security rules map `IpAddress`, `IpPort`, `WorkstationName`, `ClientAddress`, `ProcessName`, `NewProcessName`, `NewProcessId`, `ParentProcessName`, and `ProcessId` to the ECS fields Winlogbeat moves them to, and also to their event data fields, which Winlogbeat keeps for other event codes and for `-` placeholders. PowerShell rules map `ScriptBlockText`, `Path`, and the other fields Winlogbeat renames to `powershell.*`, `process.*`, and `file.path`. Every other field without a dot now falls through to `winlog.event_data.<field>`, as in pySigma, so Security rules on fields such as `TargetUserName` match. Rules that relied on an unmapped field keeping its bare name under `ecs_windows` now see the prefixed name.
+
+`cim_events.yml` maps `ProcessGuid`, `ParentProcessGuid`, `CurrentDirectory`, `IntegrityLevel`, `OriginalFileName`, and `Computer` on `process_creation` rules to the CIM Endpoint.Processes fields. `falcon_windows.yml` maps `User` to `UserName` on `process_creation` rules, as it already did for network and file events.
+
 ### Python, pySigma, and other Sigma engines on the docs home page (#892)
 
 The home page now covers the Python packages and the pySigma backend. The hero gains a pySigma tab that converts rules with `sigma convert -t rsigma` and evaluates the IR document with `rsigma engine eval`, and its Rust tab becomes a Library tab with the Rust and Python APIs side by side. The install section gains a PyPI tab for `pip install rsigma-cli`. The root README's Python example loads a directory with `add_directory`, since `add_file` raises on a directory.

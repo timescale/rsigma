@@ -22,7 +22,7 @@ The builtin registry is the source of truth (`ecs_windows`, `ecs_linux`, `fibrat
 
 ## `ecs_windows`
 
-Maps generic Sigma/Sysmon field names to Elastic Common Schema (ECS) as produced by [Winlogbeat](https://www.elastic.co/beats/winlogbeat) and [Elastic Agent](https://www.elastic.co/elastic-agent). Derived from `pySigma-backend-elasticsearch`'s `ecs_windows` pipeline.
+Maps generic Sigma/Sysmon field names to Elastic Common Schema (ECS) as produced by [Winlogbeat](https://www.elastic.co/beats/winlogbeat) and [Elastic Agent](https://www.elastic.co/elastic-agent). Derived from `pySigma-backend-elasticsearch`'s `ecs_windows` pipeline. Where the two disagree, the mapping follows what the Winlogbeat `sysmon`, `security`, and `powershell` ingest pipelines write.
 
 ```bash
 rsigma engine eval -r rules/ -p ecs_windows \
@@ -33,21 +33,29 @@ Priority: `20`. Source: [`pipelines/ecs_windows.yml`](https://github.com/timesca
 
 ### What it maps
 
-Each transformation is gated by `rule_conditions: logsource.category` so only the relevant logsource categories receive each rename.
+Each transformation is gated by `rule_conditions` on the logsource category or service, so only the relevant rules receive each rename. A last step prefixes every remaining field without a dot with `winlog.event_data.`, where Winlogbeat keeps the event data it does not rename (for example `TargetUserName` becomes `winlog.event_data.TargetUserName`). {{ added "unreleased" }}
 
 | Category | Sigma fields → ECS fields |
 |----------|---------------------------|
-| `process_creation` (Sysmon Event ID 1) | `CommandLine` → `process.command_line`, `Image` → `process.executable`, `OriginalFileName` → `process.pe.original_file_name`, `CurrentDirectory` → `process.working_directory`, `ProcessGuid` → `process.entity_id`, `ProcessId` → `process.pid`, `ParentProcessGuid` → `process.parent.entity_id`, `ParentProcessId` → `process.parent.pid`, `ParentImage` → `process.parent.executable`, `ParentCommandLine` → `process.parent.command_line`, `User` → `user.name`, `IntegrityLevel` → `winlog.event_data.IntegrityLevel`, `Hashes` → `winlog.event_data.Hashes`, `Company` → `process.pe.company`, `Description` → `process.pe.description`, `Product` → `process.pe.product`, `FileVersion` → `process.pe.file_version` |
-| `network_connection` (Sysmon Event ID 3) | `SourceIp` → `source.ip`, `SourceHostname` → `source.domain`, `SourcePort` → `source.port`, `DestinationIp` → `destination.ip`, `DestinationHostname` → `destination.domain`, `DestinationPort` → `destination.port`, `DestinationPortName` → `network.protocol`, `Protocol` → `network.transport`, `Image` → `process.executable`, `User` → `user.name`, `ProcessId` → `process.pid` |
+| `process_creation` (Sysmon Event ID 1) | `CommandLine` → `process.command_line`, `Image` → `process.executable`, `OriginalFileName` → `process.pe.original_file_name`, `CurrentDirectory` → `process.working_directory`, `ProcessGuid` → `process.entity_id`, `ProcessId` → `process.pid`, `ParentProcessGuid` → `process.parent.entity_id`, `ParentProcessId` → `process.parent.pid`, `ParentImage` → `process.parent.executable`, `ParentCommandLine` → `process.parent.command_line`, `User` → `user.name`, `IntegrityLevel` → `winlog.event_data.IntegrityLevel`, `Company` → `process.pe.company`, `Description` → `process.pe.description`, `Product` → `process.pe.product`, `FileVersion` → `process.pe.file_version` |
+| `network_connection` (Sysmon Event ID 3) | `SourceIp` → `source.ip`, `SourceHostname` → `source.domain`, `SourcePort` → `source.port`, `DestinationIp` → `destination.ip`, `DestinationHostname` → `destination.domain`, `DestinationPort` → `destination.port`, `DestinationPortName` → `network.protocol`, `Protocol` → `network.transport`, `Image` → `process.executable`, `User` → `user.name`, `ProcessId` → `process.pid`, `Initiated` → `network.direction` (`true` → `egress`, `false` → `ingress`) |
 | `image_load` (Sysmon Event ID 7) | `ImageLoaded` → `file.path`, `Image` → `process.executable`, `Signed`/`SignatureStatus`/`Signature` → `file.code_signature.*`, `Imphash` → `file.pe.imphash`, `Company`/`Description`/`Product`/`FileVersion`/`OriginalFileName` → `file.pe.*` |
 | `file_event` (Sysmon Event ID 11) | `TargetFilename` → `file.path`, `Image` → `process.executable`, `User` → `user.name` |
-| `registry_event` (Sysmon Event ID 12/13/14) | `TargetObject` → `registry.path`, `Details`/`EventType` → `winlog.event_data.*`, `Image` → `process.executable` |
+| `registry_event` (Sysmon Event ID 12/13/14) | `TargetObject` → `registry.path`, `Details` → `registry.data.strings`, `EventType` → `winlog.event_data.EventType`, `Image` → `process.executable` |
 | `dns_query` (Sysmon Event ID 22) | `QueryName` → `dns.question.name`, `QueryStatus` → `sysmon.dns.status`, `Image` → `process.executable` |
 | `pipe_created` (Sysmon Event ID 17/18) | `PipeName` → `file.name`, `Image` → `process.executable` |
 | `driver_load` (Sysmon Event ID 6) | `ImageLoaded` → `file.path`, `Signed`/`SignatureStatus`/`Signature`/`Imphash` → `file.code_signature.*` and `file.pe.*` |
 | `create_remote_thread` (Sysmon Event ID 8) | `SourceImage` → `process.executable`, `SourceProcessId` → `process.pid`, `TargetImage`/`TargetProcessId`/`StartFunction` → `winlog.event_data.*` |
 | `process_access` (Sysmon Event ID 10) | `SourceImage` → `process.executable`, `SourceProcessId` → `process.pid`, `TargetImage`/`TargetProcessId`/`GrantedAccess`/`CallTrace` → `winlog.event_data.*` |
+| `Hashes` and `Hash` (Sysmon Event ID 1, 6, 7, 15, 23 to 26, 29) | Each `ALGO=value` (or a bare value whose algorithm follows from its length) becomes its own field: `MD5`, `SHA1`, and `SHA256` → `process.hash.*` on `process_creation`, `file_delete`, `clipboard_capture`, `process_tampering`, and `file_delete_detected`, and → `file.hash.*` on `driver_load`, `image_load`, `create_stream_hash`, and `file_executable_detected`; `IMPHASH` → `process.pe.imphash` or `file.pe.imphash`. A value with any other algorithm fails the rule. {{ added "unreleased" }} |
+| `service: security` | `ProcessId` → `process.pid`, `ProcessName` and `NewProcessName` → `process.executable`, `NewProcessId` → `process.pid`, `ParentProcessName` → `process.parent.executable`, `IpAddress` → `source.ip`, `IpPort` → `source.port`, `WorkstationName` → `source.domain`, `ClientAddress` → `related.ip`. Winlogbeat moves these only for some event codes and keeps `-` placeholders in event data, so each one also matches its `winlog.event_data.*` field. {{ added "unreleased" }} |
+| PowerShell (`ps_script`, `ps_module`, `ps_classic_*` categories, `powershell` and `powershell-classic` services) | `ScriptBlockText` → `powershell.file.script_block_text`, `ScriptBlockId` → `powershell.file.script_block_id`, `Path` and `ScriptName` → `file.path`, `HostApplication` → `process.command_line`, `HostName` → `process.title`, `HostId` → `process.entity_id`, `CommandLine` → `powershell.command.value`, `CommandName`/`CommandPath`/`CommandType` → `powershell.command.*`, `EngineVersion` → `powershell.engine.version`, and the other fields Winlogbeat renames under `powershell.*` {{ added "unreleased" }} |
 | any Windows rule | `EventID` → `event.code`, `Channel` → `winlog.channel`, `Provider_Name` → `winlog.provider_name`, `ComputerName` → `winlog.computer_name` |
+
+Some fields do not survive Winlogbeat in a shape the pipeline maps. {{ added "unreleased" }}
+
+- Winlogbeat rewrites registry `DWORD` and `QWORD` values in `registry.data.strings` as decimal numbers, so a `Details: 'DWORD (0x00000001)'` value does not match.
+- Winlogbeat parses and then removes `ContextInfo` and `Payload` (PowerShell Event ID 4103) and the classic PowerShell `Data` field, so rules on those fields match only events that still carry them under `winlog.event_data`.
 
 ### Pair with the right input
 
@@ -188,7 +196,7 @@ Priority: `20`. Source: [`pipelines/cim_events.yml`](https://github.com/timescal
 
 | Category | Sigma fields to CIM fields |
 |----------|---------------------------|
-| `process_creation` | `CommandLine` to `process`, `Image` to `process_path`, `ProcessId` to `process_id`, `User` to `user`, `ParentCommandLine` to `parent_process`, `ParentImage` to `parent_process_path`, `ParentProcessId` to `parent_process_id` |
+| `process_creation` | `CommandLine` to `process`, `Image` to `process_path`, `ProcessId` to `process_id`, `User` to `user`, `ParentCommandLine` to `parent_process`, `ParentImage` to `parent_process_path`, `ParentProcessId` to `parent_process_id`, `ProcessGuid` to `process_guid`, `ParentProcessGuid` to `parent_process_guid`, `CurrentDirectory` to `process_current_directory`, `IntegrityLevel` to `process_integrity_level`, `OriginalFileName` to `original_file_name`, `Computer` to `dest` |
 | `network_connection` | `SourceIp` to `src_ip`, `SourceHostname` to `src`, `SourcePort` to `src_port`, `DestinationIp` to `dest_ip`, `DestinationHostname` to `dest`, `DestinationPort` to `dest_port`, `DestinationPortName` to `app`, `Protocol` to `transport`, `User` to `user` |
 | `file_event` | `TargetFilename` to `file_path`, `Image` to `image`, `User` to `user` |
 | `image_load` | `ImageLoaded` to `loaded_file`, `Image` to `process_path`, `User` to `user` |
@@ -228,7 +236,7 @@ Priority: `20`. Source: [`pipelines/falcon_windows.yml`](https://github.com/time
 
 | Category | Sigma fields to Falcon fields |
 |----------|------------------------------|
-| `process_creation` | `Image` to `ImageFileName`, `CommandLine`, `ParentImage` to `ParentBaseFileName` (file name, not full path), `ParentProcessId`, `ProcessId` to `RawProcessId`; adds `event_simpleName: ProcessRollup2`. `UserName` is not on raw ProcessRollup2 FDR records. |
+| `process_creation` | `Image` to `ImageFileName`, `CommandLine`, `ParentImage` to `ParentBaseFileName` (file name, not full path), `ParentProcessId`, `ProcessId` to `RawProcessId`, `User` to `UserName`; adds `event_simpleName: ProcessRollup2` |
 | `network_connection` | `SourceIp` to `LocalAddressIP4`, `SourcePort` to `LocalPort`, `DestinationIp` to `RemoteAddressIP4`, `DestinationPort` to `RemotePort`, `DestinationHostname` to `DomainName`, `Image` to `ImageFileName`, `ProcessId` to `ContextProcessId`, `User` to `UserName`; adds `event_simpleName: NetworkConnectIP4` |
 | `file_event` | `TargetFilename` to `TargetFileName`, `User` to `UserName`; adds `event_simpleName` in `PeFileWritten`, `FileWritten`, or `NewFileWritten` |
 | `dns_query` | `QueryName` to `DomainName`; adds `event_simpleName: DnsRequest` |
