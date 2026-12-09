@@ -88,9 +88,9 @@ pub(crate) struct ReverseArgs {
     #[arg(long)]
     pub logsource_service: Option<String>,
 
-    /// Write output instead of stdout. With multiple rules, an existing
-    /// directory receives one `<name>.yml` per query; any other path receives a
-    /// single multi-document bundle.
+    /// Write output instead of stdout. An existing directory receives one
+    /// `<name>.yml` per query (`rule_<n>.yml` for a query without a file
+    /// name); any other path receives a single multi-document bundle.
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 }
@@ -190,15 +190,17 @@ pub(crate) fn cmd_reverse(args: ReverseArgs, ctx: OutputCtx) {
         rules.push((gathered.name.clone(), result.yaml));
     }
 
-    if !rules.is_empty()
-        && let Err(e) = write_rules(&rules, args.output.as_deref())
-    {
-        eprintln!("{e}");
-        process::exit(crate::exit_code::CONFIG_ERROR);
-    }
-
+    let written = if rules.is_empty() {
+        Ok(())
+    } else {
+        write_rules(&rules, args.output.as_deref())
+    };
     for (source, err) in &failures {
         eprintln!("Error converting {source}: {err}");
+    }
+    if let Err(e) = written {
+        eprintln!("{e}");
+        process::exit(crate::exit_code::CONFIG_ERROR);
     }
     if !failures.is_empty() {
         process::exit(crate::exit_code::RULE_ERROR);
@@ -329,7 +331,7 @@ fn write_rules(rules: &[(Option<String>, String)], output: Option<&Path>) -> Res
             print!("{}", bundle(rules));
             Ok(())
         }
-        Some(path) if rules.len() > 1 && path.is_dir() => {
+        Some(path) if path.is_dir() => {
             for (index, (name, yaml)) in rules.iter().enumerate() {
                 let stem = name
                     .clone()

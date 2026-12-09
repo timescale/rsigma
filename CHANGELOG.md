@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `rule reverse -o <dir>` writes one rule, and reports failed queries (#901)
+
+`rule reverse` wrote one `<name>.yml` per rule into an existing `-o` directory only when more than one rule converted. With one rule, from a single query or because the other queries failed, it tried to write a bundle to the directory path and exited 3 with `Is a directory`. That error also exited before the failed queries were reported. An existing directory now receives one file per converted rule (`rule_1.yml` for an inline query), failed queries are always reported, and the run exits 2 when a query failed to convert. Fixes #897.
+
 ### The daemon keeps running when its stderr reader exits (#900)
 
 When whatever read the daemon's stderr went away, such as `head` in `rsigma engine daemon ... 2>&1 | head -3` or a log shipper that restarts, the next log line panicked. The log subscriber reported the failed write with `eprintln!` to the same closed pipe, which panics. During startup the daemon exited with code 101. After startup the panic killed the reload task, so later reloads answered `reload_already_pending` and never applied, and shutdown aborted with code 134. Log lines that cannot be written are now dropped, for the daemon and for the other commands, and a fatal daemon error that cannot be printed no longer turns into a panic. Fixes #896.

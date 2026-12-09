@@ -42,7 +42,7 @@ Explicit `--output-format` is unsupported and warns: output is always Sigma YAML
 | `--logsource-product <P>` | unset | Logsource product (e.g. `windows`). |
 | `--logsource-category <C>` | unset | Logsource category (e.g. `process_creation`). |
 | `--logsource-service <S>` | unset | Logsource service (e.g. `sysmon`). |
-| `-o, --output <PATH>` | stdout | Write output instead of stdout. With multiple rules, an existing directory receives one `<name>.yml` per query; any other path receives a single multi-document bundle. |
+| `-o, --output <PATH>` | stdout | Write output instead of stdout. An existing directory receives one `<name>.yml` per query (`rule_<n>.yml` for a query without a file name); any other path receives a single multi-document bundle. |
 
 ## Examples
 
