@@ -54,6 +54,9 @@ install -m 755 "$tmp/nats-server-v$nats_version-linux-arm64/nats-server" "$out/n
 curl_tar="curl-$curl_version.tar.gz"
 curl -fsSL -o "$tmp/$curl_tar" "https://curl.se/download/$curl_tar"
 check "$curl_sha256" "$tmp/$curl_tar"
+# The containers run as root, so they hand their output to the invoking user
+# and remove their build tree; otherwise the cleanup trap cannot delete it.
+owner="$(id -u):$(id -g)"
 docker run --rm --platform linux/arm64 -v "$tmp:/work" -w /work "$alpine_image" sh -ec "
   apk add --no-cache build-base >/dev/null
   tar -xzf $curl_tar && cd curl-$curl_version
@@ -63,6 +66,7 @@ docker run --rm --platform linux/arm64 -v "$tmp:/work" -w /work "$alpine_image" 
     --disable-gopher --disable-mqtt --disable-ntlm --disable-docs --disable-manual
   make -j\$(nproc) LDFLAGS=-all-static >/dev/null
   strip src/curl && cp src/curl /work/curl-static
+  cd /work && rm -rf curl-$curl_version && chown $owner curl-static
 "
 install -m 755 "$tmp/curl-static" "$out/curl"
 
@@ -81,6 +85,7 @@ else
       apk add --no-cache musl-dev gcc g++ make perl cmake clang linux-headers >/dev/null
       cargo build --locked --release -p rsigma --bin rsigma --all-features
       cp /build/release/rsigma /out/rsigma
+      chown $owner /out/rsigma
     "
 fi
 ls -lh "$out"
