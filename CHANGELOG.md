@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### De-flaked the silence body limit E2E test (#895)
+
+`oversized_silences_are_refused_before_compiling` posted a 250 KB silence to check the 64 KiB request limit. The daemon answers 413 as soon as the body passes the limit and closes the connection, so on a slow runner the client was still writing the rest of the body and the POST failed with a broken pipe instead of returning the 413. The test now posts a body one byte over the limit, which the daemon reads in full before it replies.
+
 ### ECS, CIM, and Falcon pipeline field maps follow the vendor schemas (#894)
 
 `ecs_windows` now matches what Winlogbeat and Elastic Agent write. `Details` on `registry_event` rules maps to `registry.data.strings` instead of `winlog.event_data.Details`, which Winlogbeat removes. `Initiated` on `network_connection` rules maps to `network.direction`, with `true` and `false` rewritten to `egress` and `ingress`. `Hashes` and `Hash` values split into the per-algorithm fields Winlogbeat writes (`process.hash.*` or `file.hash.*`, and `*.pe.imphash`) instead of mapping to `winlog.event_data.Hashes`, which Winlogbeat removes. Security rules map `IpAddress`, `IpPort`, `WorkstationName`, `ClientAddress`, `ProcessName`, `NewProcessName`, `NewProcessId`, `ParentProcessName`, and `ProcessId` to the ECS fields Winlogbeat moves them to, and also to their event data fields, which Winlogbeat keeps for other event codes and for `-` placeholders. PowerShell rules map `ScriptBlockText`, `Path`, and the other fields Winlogbeat renames to `powershell.*`, `process.*`, and `file.path`. Every other field without a dot now falls through to `winlog.event_data.<field>`, as in pySigma, so Security rules on fields such as `TargetUserName` match. Rules that relied on an unmapped field keeping its bare name under `ecs_windows` now see the prefixed name.
