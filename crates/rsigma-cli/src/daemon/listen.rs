@@ -155,6 +155,13 @@ mod tests {
     }
 
     #[test]
+    fn the_default_address_needs_no_opt_in() {
+        let addr: SocketAddr = crate::config::defaults::API_ADDR.parse().unwrap();
+        assert!(enforce_plaintext_policy(addr, false).is_ok());
+        assert!(enforce_auth_policy(addr, false, false).is_ok());
+    }
+
+    #[test]
     fn loopback_bypasses_auth_check() {
         assert!(enforce_auth_policy("127.0.0.1:0".parse().unwrap(), false, false).is_ok());
         assert!(enforce_auth_policy("[::1]:0".parse().unwrap(), false, false).is_ok());

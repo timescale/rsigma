@@ -4,7 +4,7 @@ description: "RSigma daemon HTTP API reference: health probes, Prometheus metric
 
 # HTTP API
 
-The `engine daemon` binds a single Axum HTTP server on `--api-addr` (default `0.0.0.0:9090`) that handles probes, metrics, REST control endpoints, an HTTP event ingest endpoint, and (with the `daemon-otlp` feature) OTLP log ingestion.
+The `engine daemon` binds a single Axum HTTP server on `--api-addr` (default `127.0.0.1:9090`) that handles probes, metrics, REST control endpoints, an HTTP event ingest endpoint, and (with the `daemon-otlp` feature) OTLP log ingestion.
 
 All bodies are JSON unless otherwise noted. All responses include a `Content-Type` header. Error responses are JSON objects with an `error` key.
 

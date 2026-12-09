@@ -4,6 +4,18 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### The daemon API listens on loopback by default (#903)
+
+**Breaking:** the default `--api-addr` (config `daemon.api.addr`) is now `127.0.0.1:9090` instead of `0.0.0.0:9090`. Every build refuses a plaintext or unauthenticated listener on a non-loopback address, so `rsigma engine daemon -r rules/` with no address, TLS, or opt-in flags exited 3, and so did most daemon examples in the docs. It now starts and serves its API on loopback. To accept connections from other hosts or through a container's published port, pass the address explicitly, for example `--api-addr 0.0.0.0:9090`, together with TLS or `--allow-plaintext` and authentication or `--allow-unauthenticated`. The deployment guides already do. Fixes #899.
+
+### `rule reverse` converts an AND of two terms on the same field (#902)
+
+`rule reverse` merged every field term of an `AND` into one selection, so two terms on the same field with the same modifiers, such as `CommandLine:*vssadmin* AND CommandLine:*shadows*` or `EventID:1 AND EventID:2`, repeated a YAML key and the query failed with `duplicate entry with key`. String matches on one field with the same operator and case sensitivity now become an `|all` value list (`CommandLine|contains|all: [vssadmin, shadows]`). Any other term that would repeat a key, such as a second number, range, or regex on the field, moves to its own selection joined with `and`. Terms whose keys differ, such as `Image|endswith` and `Image|contains`, still share one selection. Fixes #898.
+
+### `rule reverse -o <dir>` writes one rule, and reports failed queries (#901)
+
+`rule reverse` wrote one `<name>.yml` per rule into an existing `-o` directory only when more than one rule converted. With one rule, from a single query or because the other queries failed, it tried to write a bundle to the directory path and exited 3 with `Is a directory`. That error also exited before the failed queries were reported. An existing directory now receives one file per converted rule (`rule_1.yml` for an inline query), failed queries are always reported, and the run exits 2 when a query failed to convert. Fixes #897.
+
 ### The daemon keeps running when its stderr reader exits (#900)
 
 When whatever read the daemon's stderr went away, such as `head` in `rsigma engine daemon ... 2>&1 | head -3` or a log shipper that restarts, the next log line panicked. The log subscriber reported the failed write with `eprintln!` to the same closed pipe, which panics. During startup the daemon exited with code 101. After startup the panic killed the reload task, so later reloads answered `reload_already_pending` and never applied, and shutdown aborted with code 134. Log lines that cannot be written are now dropped, for the daemon and for the other commands, and a fatal daemon error that cannot be printed no longer turns into a panic. Fixes #896.

@@ -75,7 +75,7 @@ pub(crate) struct DaemonArgs {
     pub pretty: bool,
 
     /// Address for the health, metrics, and API server. A TCP `host:port`
-    /// (default 0.0.0.0:9090), or on Unix `unix:///path/to.sock` for a
+    /// (default 127.0.0.1:9090), or on Unix `unix:///path/to.sock` for a
     /// permission-gated local socket (TLS is rejected on a unix:// address;
     /// the socket file is the trust boundary).
     #[arg(long = "api-addr", default_value = config::defaults::API_ADDR)]

@@ -314,7 +314,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--jsonpath` | string | none | JSONPath (RFC 9535) query (conflicts with `--jq`) |
 | `--include-event` | flag | `false` | Include full event JSON in each detection match. Enrichers that read `${detection.fields.*}` or `${detection.event.*}` do not need it; the daemon retains events for them and strips them before delivery |
 | `--pretty` | flag | `false` | Pretty-print JSON output |
-| `--api-addr` | string | `0.0.0.0:9090` | Address for health, metrics, and management API server |
+| `--api-addr` | string | `127.0.0.1:9090` | Address for health, metrics, and management API server |
 | `--api-token-env` | string | none | Require bearer-token auth on the API; the named environment variable holds the single accepted token (full admin permissions). For per-token roles and granular `resource:action` permissions use the `daemon.api.auth` config block instead (mutually exclusive). `GET /healthz` and `GET /readyz` stay open. |
 | `--allow-plaintext` | flag | `false` | Permit plaintext on a non-loopback `--api-addr`. Loopback and `unix://` always allow plaintext. |
 | `--allow-unauthenticated` | flag | `false` | Permit an unauthenticated API on a non-loopback `--api-addr`. Without it, a public bind needs bearer tokens or `--tls-client-ca`. |
