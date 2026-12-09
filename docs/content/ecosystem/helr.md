@@ -1,5 +1,6 @@
 ---
 description: "Helr is an HTTP API audit log collector that polls Okta, GitHub, Slack, and other SaaS APIs and feeds NDJSON straight into the RSigma detection daemon."
+sandbox: streaming
 ---
 
 # Helr (HTTP API log collector)

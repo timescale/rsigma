@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma rule scorecard: combine backtest, coverage, and triage outputs into a per-rule keep, tune, or retire verdict for detection review."
+sandbox: daemon
 ---
 
 # `rsigma rule scorecard`

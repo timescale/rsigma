@@ -1,5 +1,6 @@
 ---
 description: "Turn analyst verdicts into regression corpora with RSigma: true positives feed rule backtest and false positives feed rule tune for Sigma rule upkeep."
+sandbox: daemon
 ---
 
 # Verdict-Driven Corpora

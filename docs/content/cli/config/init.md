@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma config init: write a commented YAML configuration template to disk as a starting point for the daemon, eval, and other commands."
+sandbox: config-init
 ---
 
 # `rsigma config init`

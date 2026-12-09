@@ -1,5 +1,6 @@
 ---
 description: "Stream events into and detections out of RSigma with NATS JetStream: authentication, at-least-once delivery, replay, consumer groups, and dead-letter queues."
+sandbox: streaming
 ---
 
 # NATS Streaming
@@ -160,7 +161,7 @@ With `daemon.input.nats_tenants`, each tenant reads its own stream, and each str
 
 A sequence number belongs to one stream, so give it per tenant with `--tenant-replay-from-sequence <TENANT>=<SEQ>`, once for each tenant to replay; the tenants it does not name resume. `--replay-from-sequence` is refused when there is more than one entry. `--replay-from-time` and `--replay-from-latest` apply to every tenant's stream.
 
-```bash
+```bash {sandbox="Needs a config whose daemon.input.nats_tenants reads one stream per tenant"}
 rsigma engine daemon --config rsigma.yaml \
     --tenant-replay-from-sequence globex=901 \
     --state-db /var/lib/rsigma/state.db

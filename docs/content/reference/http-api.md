@@ -1,5 +1,6 @@
 ---
 description: "RSigma daemon HTTP API reference: health probes, Prometheus metrics, REST control endpoints, event ingest, OTLP, authentication, and permissions."
+sandbox: daemon
 ---
 
 # HTTP API

@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma engine daemon: run Sigma detection as a long-running service with hot-reload, health checks, Prometheus metrics, and persistent state."
+sandbox: streaming
 ---
 
 # `rsigma engine daemon`

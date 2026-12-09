@@ -50,7 +50,7 @@ Each cross-reference is optional and additive. Combine as many as you like in on
 
 ### Atomic Red Team
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics
 ```
 
@@ -61,7 +61,7 @@ A bare `--atomics` fetches the upstream [Atomic Red Team](https://github.com/red
 
 ### SigmaHQ baseline
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ coverage baseline"}
 rsigma rule coverage -r rules/ --baseline --output-format json | jq '.baseline'
 ```
 
@@ -90,7 +90,7 @@ The report's `targets.uncovered` is the list to work down.
 
 `atomics_without_rule` is the set of techniques you could validate with Atomic Red Team today but have no detection for. `--emit atomics-plan` turns that list into a file: per uncovered technique, the test names, `auto_generated_guid`s, supported platforms, and ready-to-paste `Invoke-AtomicTest` invocations.
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics --emit atomics-plan --platforms windows \
     --output-format tsv > atomics-plan.tsv
 ```

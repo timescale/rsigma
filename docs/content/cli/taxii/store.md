@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma taxii store: import a local STIX 2.1 bundle JSON file into an on-disk STIX object store for threat intelligence workflows."
+sandbox: taxii
 ---
 
 # `rsigma taxii store`
@@ -74,7 +75,7 @@ rsigma taxii store \
 
 Import MITRE ATT&CK Enterprise release JSON (custom types):
 
-```bash
+```bash {sandbox="Needs the MITRE ATT&CK bundle, which the sandbox cannot download"}
 rsigma taxii store \
   --bundle ./enterprise-attack-19.2.json \
   --store ./attck-store \
@@ -83,7 +84,7 @@ rsigma taxii store \
 
 Pipe bundle JSON from another tool:
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the bundle"}
 curl -fsS https://example.com/bundle.json | rsigma taxii store --bundle - --store ./stix-store
 ```
 

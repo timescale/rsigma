@@ -1,5 +1,6 @@
 ---
 description: "Observe the RSigma daemon and CLI with tracing logs, Prometheus metrics, and health endpoints, and learn which signals to alert on in production."
+sandbox: daemon
 ---
 
 # Observability

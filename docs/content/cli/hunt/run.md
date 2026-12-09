@@ -129,7 +129,7 @@ Each query has exactly one `-- rule:` header line. Line breaks and control chara
 
 ### Feed a draft
 
-```bash
+```bash {sandbox="Queries a PostgreSQL archive, which the sandbox does not run"}
 rsigma hunt run -r hunts/okta_group_add.yml -t postgres --since 7d -o /tmp/tp.ndjson
 rsigma rule draft -e @/tmp/tp.ndjson
 ```

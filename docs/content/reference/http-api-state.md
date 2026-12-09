@@ -1,5 +1,6 @@
 ---
 description: "RSigma daemon HTTP API for detection state: counters, correlation windows, incidents, risk, silences, audit trail, and analyst dispositions."
+sandbox: daemon
 ---
 
 # HTTP API: Detection State

@@ -43,7 +43,7 @@ Write the artifact with `--report scorecard.md` (or `.html`) and attach it to th
 
 The scorecard is a reporting command by default (`--fail-on none`), but `--fail-on` turns it into a gate. Use it as the metrics gate atop the backtest and coverage steps:
 
-```bash
+```bash {sandbox="Reads metrics from a Prometheus server, which the sandbox does not run"}
 # 1. Backtest the rules against the corpus, writing the JSON report.
 rsigma rule backtest -r rules/ --corpus ci/corpus/ \
     --expectations ci/expectations.yml --report backtest.json

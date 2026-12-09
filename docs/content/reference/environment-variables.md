@@ -1,5 +1,6 @@
 ---
 description: "Every environment variable rsigma reads: secret-bearing names for NATS and TLS, the RSIGMA_SECTION__KEY config overrides, and how CLI flags take precedence."
+sandbox: streaming
 ---
 
 # Environment Variables

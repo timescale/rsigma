@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma rule parse: parse a single Sigma rule YAML file and print its abstract syntax tree as JSON for inspection or tooling."
+sandbox: parse
 ---
 
 # `rsigma rule parse`
@@ -37,7 +38,7 @@ rsigma rule parse rules/windows/whoami.yml
 
 ### Diff two parses
 
-```bash
+```bash {sandbox-exit=1}
 rsigma rule parse rules/before.yml --output-format json > before.json
 rsigma rule parse rules/after.yml --output-format json > after.json
 diff -u before.json after.json

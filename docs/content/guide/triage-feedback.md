@@ -1,5 +1,6 @@
 ---
 description: "Capture analyst verdicts on Sigma alerts and compute a live per-rule false-positive ratio with RSigma's triage feedback loop, the key SOC quality metric."
+sandbox: daemon
 ---
 
 # Triage Feedback Loop

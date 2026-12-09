@@ -70,7 +70,7 @@ rsigma rule fields -r rules/ --output-format json | jq '.fields[].field'
 
 ### Cross-check against an event schema
 
-```bash
+```bash {sandbox-exit=1}
 rsigma rule fields -r rules/ --output-format json --no-filters \
     | jq -r '.fields[].field' > rule-fields.txt
 diff <(sort rule-fields.txt) <(sort schema-fields.txt)

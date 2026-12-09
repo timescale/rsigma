@@ -1,5 +1,6 @@
 ---
 description: "Keep a Sigma rule set healthy with rsigma rule hygiene: find silent, noisy, untagged, and ownerless rules, read the report, and gate retirement in CI."
+sandbox: daemon
 ---
 
 # Rule Hygiene
@@ -43,7 +44,7 @@ rsigma rule hygiene --rules ./rules --metrics http://localhost:9090/metrics
 
 A point-in-time scrape establishes silence by absence: a rule whose counter has never registered has never fired in that process. For a true last-fired timestamp, point `--metrics` at a Prometheus query-API base and pass `--metrics-window`:
 
-```bash
+```bash {sandbox="Queries a Prometheus server, which the sandbox does not run"}
 rsigma rule hygiene --rules ./rules \
     --metrics http://prometheus:9090 --metrics-window 90d \
     --silent-threshold 90d

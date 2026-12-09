@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma engine incidents export: pull one incident bundle from a running rsigma daemon and write it to stdout or a file for review."
+sandbox: daemon
 ---
 
 # `rsigma engine incidents export`

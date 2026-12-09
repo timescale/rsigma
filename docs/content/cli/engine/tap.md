@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma engine tap: record a bounded, optionally redacted window of a daemon's live event stream into a replayable NDJSON fixture."
+sandbox: daemon
 ---
 
 # `rsigma engine tap`

@@ -1,5 +1,6 @@
 ---
 description: "Emit Sigma detections and incidents as OCSF Detection Finding (2004) and Incident Finding (2005) JSON for Splunk, Elastic, Security Lake, and Datadog."
+sandbox: streaming
 ---
 
 # OCSF Findings

@@ -120,7 +120,7 @@ git diff
 
 ### Validate against the official Sigma schema
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ schema"}
 rsigma rule lint rules/ --schema default
 ```
 

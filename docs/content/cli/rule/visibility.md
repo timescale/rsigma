@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma rule visibility: score telemetry visibility and export DeTT&CT data source YAML and an ATT&CK Navigator visibility layer."
+sandbox: daemon
 ---
 
 # `rsigma rule visibility`

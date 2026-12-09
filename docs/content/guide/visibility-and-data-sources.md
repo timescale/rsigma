@@ -1,5 +1,6 @@
 ---
 description: "Check which telemetry your Sigma rules depend on with RSigma: score data source visibility and export DeTT&CT YAML and an ATT&CK Navigator layer."
+sandbox: daemon
 ---
 
 # Visibility and Data Sources

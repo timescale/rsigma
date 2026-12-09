@@ -112,7 +112,7 @@ fi
 
 Because this check is corpus-global, prefer `rule backtest` once a fixture exercises more than one rule. Referenced correlation inputs are suppressed by default, so a collection containing only correlations and their inputs needs no output flag:
 
-```bash
+```bash {sandbox-exit=1}
 rsigma engine eval -r rules/ --fail-on-detection \
     --correlation-event-mode none < events.ndjson
 ```

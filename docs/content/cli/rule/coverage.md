@@ -108,20 +108,20 @@ Open `coverage.json` in the [ATT&CK Navigator](https://mitre-attack.github.io/at
 
 ### Diff your coverage against the SigmaHQ baseline
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ coverage baseline"}
 rsigma rule coverage -r rules/ --baseline --output-format json | jq '.baseline'
 ```
 
 ### Find techniques with atomics but no detection rule
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics --output-format json \
     | jq '.atomics.atomics_without_rule'
 ```
 
 ### Emit a runnable Atomic Red Team test plan
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics --emit atomics-plan --output-format tsv \
     | cut -f5 | tail -n +2
 ```

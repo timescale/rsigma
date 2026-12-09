@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma engine status: fetch a running daemon's counters, such as rules loaded, events processed, detections fired, and uptime, in one snapshot."
+sandbox: daemon
 ---
 
 # `rsigma engine status`
@@ -66,7 +67,7 @@ When the daemon runs named rulesets, the table adds `rulesets.<name>.detection_r
 
 ### A TLS deployment
 
-```bash
+```bash {sandbox="Needs a daemon serving TLS on port 9443"}
 rsigma engine status --addr https://daemon.internal:9443
 ```
 

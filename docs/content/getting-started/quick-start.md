@@ -1,5 +1,6 @@
 ---
 description: "RSigma quick start: write a Sigma rule, evaluate it against a JSON event, run the streaming daemon with hot-reload, and convert the rule to SQL."
+sandbox: scratch
 ---
 
 # Quick Start

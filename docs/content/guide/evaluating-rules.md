@@ -1,5 +1,6 @@
 ---
 description: "Evaluate Sigma rules against log events with rsigma engine eval: input modes, envelopes, non-JSON formats, correlation, match detail, and CI exit codes."
+sandbox: daemon
 ---
 
 # Evaluating Rules

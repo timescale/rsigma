@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma engine tail: stream a running rsigma daemon's live Sigma detections and correlations to your terminal as they happen."
+sandbox: daemon
 ---
 
 # `rsigma engine tail`

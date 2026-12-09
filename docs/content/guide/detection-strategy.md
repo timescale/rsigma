@@ -1,5 +1,6 @@
 ---
 description: "Store Palantir Alerting and Detection Strategy (ADS) context on Sigma rules with RSigma, so goals, blind spots, and response plans are linted in CI."
+sandbox: daemon
 ---
 
 # Detection Strategy (ADS)

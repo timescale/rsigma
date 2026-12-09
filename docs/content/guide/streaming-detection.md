@@ -1,5 +1,6 @@
 ---
 description: "Run real-time Sigma detection with the RSigma daemon: inputs, sinks, hot-reload, correlation state persistence, and the HTTP API for health and metrics."
+sandbox: streaming
 ---
 
 # Streaming Detection

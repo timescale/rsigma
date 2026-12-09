@@ -124,7 +124,7 @@ rsigma taxii sync \
 
 List available collections (Enterprise, ICS, Mobile share the same ids across API roots):
 
-```bash
+```bash {sandbox="The sandbox has no internet access to reach a TAXII server"}
 curl -sS \
   -H 'Accept: application/taxii+json;version=2.1' \
   'https://attack-taxii.mitre.org/api/v21/collections/' \
