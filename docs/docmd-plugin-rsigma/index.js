@@ -745,6 +745,177 @@ function plainTextFences(md) {
   };
 }
 
+/** Fence languages whose blocks the browser sandbox can run. */
+export const SANDBOX_LANGUAGES = new Set(["sh", "bash", "shell", "console"]);
+
+/** Fence attributes the sandbox reads; they are not rendered. */
+const SANDBOX_ATTRS = new Set(["sandbox", "sandbox-machine", "sandbox-exit"]);
+
+/**
+ * Programs and shell keywords a sandbox machine has: RSigma, jq, curl, vi,
+ * nats-server, bash, and the BusyBox base system. A block that calls anything
+ * else gets no Run button.
+ */
+const SANDBOX_PROGRAMS = new Set(
+  (
+    "rsigma jq curl vi nats-server bash sh cat echo printf ls cd pwd mkdir cp mv rm ln touch head tail grep wc sort uniq cut tr " +
+    "diff cmp sed awk tee find xargs sleep kill wait wget nc ping ip hostname seq date env export unset gzip gunzip zcat tar " +
+    "base64 sha256sum test [ true false set exit return trap read source . basename dirname mktemp chmod nohup timeout " +
+    "du stat which command type ps pkill pgrep jobs time watch if then else elif fi for do done while until case esac function"
+  ).split(" "),
+);
+
+/**
+ * Decide whether a shell fence is runnable in the browser sandbox, and what
+ * to run: the commands without `$ ` prompts or the output lines that follow
+ * them. Runnable means the block has no placeholders or elisions and every
+ * program it calls is one a sandbox machine has. Heredoc bodies are data,
+ * and a quoted string (a jq program, say) is one word even across lines.
+ *
+ * @param {string} body
+ * @returns {string | null} the script to run, or null
+ */
+export function sandboxScript(body) {
+  const lines = body.replace(/\n$/, "").split("\n");
+  const prompted = lines.some((l) => /^\s*\$ /.test(l));
+  const script = prompted ? lines.filter((l) => /^\s*\$ /.test(l)).map((l) => l.replace(/^\s*\$ /, "")) : lines;
+  const text = script.join("\n");
+  if (/(?<!<)<[A-Za-z_][^<>\n]*>(?!>)|\.\.\.|…/.test(text)) {
+    return null;
+  }
+  const heredocStart = /(?<!<)<<(?!<)-?\s*['"]?(\w+)['"]?/;
+  const commands = [];
+  let heredoc = null;
+  for (const line of text.split("\n")) {
+    if (heredoc) {
+      if (line.trim() === heredoc) heredoc = null;
+      continue;
+    }
+    heredoc = line.match(heredocStart)?.[1] ?? null;
+    commands.push(line.replace(new RegExp(heredocStart, "g"), ""));
+  }
+  const code = commands
+    .join("\n")
+    .replace(/\\\n/g, " ")
+    .replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+  let calls = false;
+  for (const line of code.split("\n")) {
+    const segments = line
+      .replace(/(^|\s)#.*$/, "")
+      .replace(/\d*>&\d*|&>/g, " ")
+      .split(/\|\||&&|[|;&]/);
+    for (const segment of segments) {
+      const words = segment.trim().replace(/^[!({]\s*/, "").split(/\s+/).filter(Boolean);
+      while (words.length && /^\w+=/.test(words[0])) words.shift();
+      if (!words.length || /^[})]+$/.test(words[0])) continue;
+      if (!SANDBOX_PROGRAMS.has(words[0])) return null;
+      calls = true;
+    }
+  }
+  return calls ? text : null;
+}
+
+/**
+ * Mark shell fences the browser sandbox can run: the `<pre>` gets
+ * `data-sandbox-command` with the script, and the launcher adds a Run
+ * button. `{sandbox="reason"}` after the fence language opts a block out
+ * (the button is disabled with the reason as its tooltip),
+ * `{sandbox-machine="endpoint"}` runs it on the second machine, and
+ * `{sandbox-exit=2}` tells the docs check (sandbox/test/blocks.mjs, which
+ * runs every marked block of the built site) which exit code the block
+ * shows on purpose.
+ *
+ * @param {any} md markdown-it instance
+ */
+function sandboxFences(md) {
+  // docmd calls markdownSetup more than once on the same instance.
+  if (md.__rsigmaSandboxFences) {
+    return;
+  }
+  md.__rsigmaSandboxFences = true;
+  const render = md.renderer.rules.fence;
+  md.renderer.rules.fence = (tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    const lang = (token.info || "").trim().split(/\s+/)[0];
+    const skip = token.attrGet("sandbox");
+    const machine = token.attrGet("sandbox-machine");
+    const exit = token.attrGet("sandbox-exit");
+    token.attrs = (token.attrs ?? []).filter(([name]) => !SANDBOX_ATTRS.has(name));
+    const html = render(tokens, idx, options, env, self);
+    if (!SANDBOX_LANGUAGES.has(lang)) {
+      return html;
+    }
+    const script = sandboxScript(token.content);
+    if (!script) {
+      return html;
+    }
+    const escape = md.utils.escapeHtml;
+    const attrs =
+      ` data-sandbox data-sandbox-command="${escape(script)}"` +
+      (skip ? ` data-sandbox-skip="${escape(skip)}"` : "") +
+      (machine ? ` data-sandbox-machine="${escape(machine)}"` : "") +
+      (exit ? ` data-sandbox-exit="${escape(exit)}"` : "");
+    return html.replace(/<pre\b/, `<pre${attrs}`);
+  };
+}
+
+/**
+ * Sandbox scenarios the docs can name in a page's `sandbox:` frontmatter:
+ * `basics` (the shared files) and each overlay directory.
+ *
+ * @param {string} docsRoot
+ * @returns {Set<string>}
+ */
+function sandboxScenarios(docsRoot) {
+  const dir = path.join(docsRoot, "sandbox", "scenarios");
+  const names = new Set(["basics"]);
+  if (fs.existsSync(dir)) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name !== "base") names.add(entry.name);
+    }
+  }
+  return names;
+}
+
+/**
+ * Tag each page's swapped content with the sandbox scenario its code blocks
+ * run in (frontmatter `sandbox:`, default `basics`), and fail the build on a
+ * name with no scenario directory. `sandbox: off` removes the page's Run
+ * buttons, for pages that quote commands from older releases.
+ *
+ * @param {any[]} pages
+ * @param {string} outputDir
+ * @param {string} docsRoot
+ * @returns {number} pages tagged
+ */
+function tagSandboxScenarios(pages, outputDir, docsRoot) {
+  const known = sandboxScenarios(docsRoot);
+  const unknown = [];
+  let tagged = 0;
+  for (const page of pages) {
+    const scenario = page.frontmatter?.sandbox ?? "basics";
+    const off = scenario === false || scenario === "off";
+    if (!off && !known.has(scenario)) {
+      unknown.push(`${page.outputPath}: sandbox: ${scenario}`);
+      continue;
+    }
+    const file = path.join(outputDir, page.outputPath);
+    if (!fs.existsSync(file)) continue;
+    const html = fs.readFileSync(file, "utf8");
+    const next = off
+      ? html.replace(/<pre\b[^>]*>/g, (tag) => tag.replace(/ data-sandbox(?:-[a-z]+)?(?:="[^"]*")?/g, ""))
+      : html.replace('<div class="main-content">', `<div class="main-content" data-sandbox-scenario="${scenario}">`);
+    if (next !== html) {
+      fs.writeFileSync(file, next);
+      tagged += 1;
+    }
+  }
+  if (unknown.length > 0) {
+    throw new Error(`docmd-plugin-rsigma: unknown sandbox scenarios (add a directory under docs/sandbox/scenarios/):\n  ${unknown.join("\n  ")}`);
+  }
+  return tagged;
+}
+
 /** Search engines cut meta descriptions off at about this many characters. */
 const MAX_DESCRIPTION_LENGTH = 160;
 
@@ -1166,6 +1337,7 @@ export default {
 
   markdownSetup(md) {
     plainTextFences(md);
+    sandboxFences(md);
   },
 
   async onConfigResolved(config) {
@@ -1265,6 +1437,7 @@ export default {
         fs.writeFileSync(file, next);
       }
     }
+    const sandboxPages = tagSandboxScenarios(pages, outputDir, docsRoot);
     const dated = addSitemapLastmod(path.join(outputDir, "sitemap.xml"), pages, root);
     const notesHtml = path.join(outputDir, "release-notes", "index.html");
     if (emittedReleaseAnchors.size > 0 && fs.existsSync(notesHtml)) {
@@ -1288,7 +1461,7 @@ export default {
     }
     validateInternalAnchors(outputDir);
     log(
-      `docmd-plugin-rsigma: stripped <base> tag from ${stripped} pages, rendered Markdown in ${titlesRendered} page titles, added ${aliasCount} flat anchor aliases, checked ${emittedReleaseAnchors.size} version-tag anchors, dated ${dated} sitemap entries`,
+      `docmd-plugin-rsigma: stripped <base> tag from ${stripped} pages, rendered Markdown in ${titlesRendered} page titles, added ${aliasCount} flat anchor aliases, checked ${emittedReleaseAnchors.size} version-tag anchors, dated ${dated} sitemap entries, tagged ${sandboxPages} pages with a sandbox scenario`,
     );
   },
 };
