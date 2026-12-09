@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### The daemon API listens on loopback by default (#903)
+
+**Breaking:** the default `--api-addr` (config `daemon.api.addr`) is now `127.0.0.1:9090` instead of `0.0.0.0:9090`. Every build refuses a plaintext or unauthenticated listener on a non-loopback address, so `rsigma engine daemon -r rules/` with no address, TLS, or opt-in flags exited 3, and so did most daemon examples in the docs. It now starts and serves its API on loopback. To accept connections from other hosts or through a container's published port, pass the address explicitly, for example `--api-addr 0.0.0.0:9090`, together with TLS or `--allow-plaintext` and authentication or `--allow-unauthenticated`. The deployment guides already do. Fixes #899.
+
 ### `rule reverse` converts an AND of two terms on the same field (#902)
 
 `rule reverse` merged every field term of an `AND` into one selection, so two terms on the same field with the same modifiers, such as `CommandLine:*vssadmin* AND CommandLine:*shadows*` or `EventID:1 AND EventID:2`, repeated a YAML key and the query failed with `duplicate entry with key`. String matches on one field with the same operator and case sensitivity now become an `|all` value list (`CommandLine|contains|all: [vssadmin, shadows]`). Any other term that would repeat a key, such as a second number, range, or regex on the field, moves to its own selection joined with `and`. Terms whose keys differ, such as `Image|endswith` and `Image|contains`, still share one selection. Fixes #898.

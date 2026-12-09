@@ -115,3 +115,30 @@ fn opt_outs_are_honored_from_the_config_file() {
     let (status, _) = http_get(&daemon.url("/healthz"));
     assert_eq!(status, 200);
 }
+
+#[test]
+fn a_bare_daemon_serves_its_api_on_loopback() {
+    // Another process on the default port would fail this test for a reason
+    // unrelated to the listener policy.
+    if std::net::TcpListener::bind("127.0.0.1:9090").is_err() {
+        eprintln!("skipping: 127.0.0.1:9090 is in use");
+        return;
+    }
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let output = common::rsigma_isolated()
+        .args(["engine", "daemon", "-r", rule.path().to_str().unwrap()])
+        .write_stdin("{\"CommandLine\":\"benign\"}\n")
+        .timeout(Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let listening = stderr
+        .lines()
+        .find(|line| line.contains("API server listening"))
+        .unwrap_or_else(|| panic!("no listening line in: {stderr}"));
+    assert!(
+        listening.contains("\"addr\":\"127.0.0.1:9090\""),
+        "{listening}"
+    );
+}

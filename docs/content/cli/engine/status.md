@@ -18,7 +18,7 @@ rsigma engine status [OPTIONS]
 
 Fetches a one-shot snapshot of engine counters (rules loaded, events processed, detections fired, correlation state entries, uptime, and the dynamic-source summary when configured) from a running [`engine daemon`](daemon.md) and prints it. It is the read-only client counterpart to the daemon: the same information served at `GET /api/v1/status`, formatted for a human instead of `curl`.
 
-The command uses a synchronous HTTP client and does not need the `daemon` build feature, so a lightweight build can still inspect a remote daemon. It follows the same address convention as [`config reload`](../config/reload.md): `--addr` defaults to `daemon.api.addr` from the resolved config (compiled default `0.0.0.0:9090`), and wildcard bind addresses (`0.0.0.0`, `[::]`) are mapped to loopback so the client can connect to a daemon that advertised every interface.
+The command uses a synchronous HTTP client and does not need the `daemon` build feature, so a lightweight build can still inspect a remote daemon. It follows the same address convention as [`config reload`](../config/reload.md): `--addr` defaults to `daemon.api.addr` from the resolved config (compiled default `127.0.0.1:9090`), and wildcard bind addresses (`0.0.0.0`, `[::]`) are mapped to loopback so the client can connect to a daemon that advertised every interface.
 
 The client does not send an `Authorization` header. Against a daemon with [API authentication](../../reference/http-api.md#authentication) enabled, either leave the API open, grant anonymous `status:read` (or a broader read role), or query the endpoint with `curl` and a bearer token. HTTP 401/403 still exit `3`.
 

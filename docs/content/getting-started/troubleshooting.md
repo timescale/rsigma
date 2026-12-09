@@ -34,9 +34,9 @@ The [prebuilt binaries](installation.md#prebuilt-binaries) and the Docker image 
 refusing to bind plaintext on non-loopback address 0.0.0.0:9090; pass --tls-cert/--tls-key to enable TLS, or pass --allow-plaintext to opt out (e.g. when terminating TLS at a sidecar reverse proxy)
 ```
 
-The API listens on `0.0.0.0:9090` by default, and every build refuses plaintext on a non-loopback address. {{ added "0.25.0" }} Pick one:
+Every build refuses plaintext on a non-loopback address such as `--api-addr 0.0.0.0:9090`. {{ added "0.25.0" }} The default address is loopback (`127.0.0.1:9090`), which needs no opt-in. {{ added "unreleased" }} Pick one:
 
-- Local use: `--api-addr 127.0.0.1:9090`. Loopback always allows plaintext.
+- Local use: drop `--api-addr`, or pass a loopback address. Loopback always allows plaintext.
 - Serve TLS: `--tls-cert` and `--tls-key` (prebuilt binaries and the image; `cargo install` needs `--features daemon-tls`). See [TLS termination](../reference/security.md#tls-termination-for-the-api-listener).
 - TLS is handled elsewhere (a reverse proxy, a service mesh, a private network): `--allow-plaintext`.
 
@@ -145,7 +145,7 @@ rsigma config show
 ```
 
 ```text
-daemon.api.addr = 0.0.0.0:9090  (default)
+daemon.api.addr = 127.0.0.1:9090  (default)
 ...
 ```
 

@@ -213,7 +213,7 @@ daemon:
   # risk: /etc/rsigma/risk.yml                       # risk-based alerting (see the Risk-Based Alerting guide)
   # stall_after: 5m        # stall a watched tenant with no input for this long (must be > 0)
   api:
-    addr: "0.0.0.0:9090"   # TCP host:port, or unix:///run/rsigma/api.sock (Unix; no TLS)
+    addr: "127.0.0.1:9090" # TCP host:port, or unix:///run/rsigma/api.sock (Unix; no TLS)
                            # non-loopback TCP needs TLS (or tls.allow_plaintext) and auth, tls.client_ca, or allow_unauthenticated
     # allow_unauthenticated: false
     # allowed_hosts: [rsigma.internal]   # extra Host values; "*" accepts any host and needs auth without anonymous_permissions

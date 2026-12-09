@@ -14,7 +14,7 @@ use super::schema::{
 
 pub(crate) const CONFIG_VERSION: u32 = 1;
 pub(crate) const LOG_FORMAT: &str = "text";
-pub(crate) const API_ADDR: &str = "0.0.0.0:9090";
+pub(crate) const API_ADDR: &str = "127.0.0.1:9090";
 pub(crate) const INPUT_SOURCE: &str = "stdin";
 pub(crate) const STDIN_MODE: &str = "batch";
 pub(crate) const INPUT_FORMAT: &str = "auto";

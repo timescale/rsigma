@@ -11,7 +11,7 @@ RSigma ships as a single self-contained binary on every supported platform. Pick
 - **Platform**: Linux, macOS, or Windows on x86_64 or arm64.
 - **Disk**: ~25 MB (varies with enabled features).
 - **Runtime deps**: none beyond system libc (statically linked otherwise).
-- **Daemon**: inbound port for the management/metrics API (default `0.0.0.0:9090`).
+- **Daemon**: inbound port for the management/metrics API (default `127.0.0.1:9090`; other hosts need an explicit `--api-addr`). {{ added "unreleased" }}
 - **From source**: Rust `{{ rsigma.msrv }}` or newer (`{{ rsigma.edition }}` edition).
 
 ## Prebuilt binaries

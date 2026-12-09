@@ -57,7 +57,7 @@ daemon:
     # allow_unauthenticated). Loopback and unix:// addresses are exempt. A
     # project file (./rsigma.yaml, .rsigmarc) may only set a loopback address
     # or a unix:// path inside the project.
-    # addr: "0.0.0.0:9090"
+    # addr: "127.0.0.1:9090"
     # Serve an unauthenticated API on a non-loopback address. Use only behind
     # an authenticating proxy or network policy.
     # allow_unauthenticated: false

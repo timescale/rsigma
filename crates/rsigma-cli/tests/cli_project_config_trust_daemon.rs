@@ -116,19 +116,33 @@ fn project_config_cannot_open_an_unauthenticated_public_listener() {
     )
     .unwrap();
 
-    rsigma()
-        .current_dir(dir.path())
-        .env("XDG_CONFIG_HOME", xdg.path())
-        .args(["engine", "daemon", "-r", "rule.yml", "--input", "http"])
-        .timeout(Duration::from_secs(10))
+    let daemon = || {
+        let mut command = rsigma();
+        command
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .args(["engine", "daemon", "-r", "rule.yml", "--input", "http"])
+            .timeout(Duration::from_secs(10));
+        command
+    };
+    let ignored =
+        |key: &str| predicate::str::contains(format!("ignoring '{key}' from project config"));
+
+    daemon()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(ignored("daemon.api.addr"))
+        .stderr(ignored("daemon.api.allow_unauthenticated"))
+        .stderr(ignored("daemon.api.tls.allow_plaintext"))
+        .stdout(predicate::str::contains("  addr: 127.0.0.1:9090\n"))
+        .stdout(predicate::str::contains("  allow_unauthenticated: false\n"));
+
+    daemon()
+        .args(["--api-addr", "0.0.0.0:0"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains(
-            "ignoring 'daemon.api.allow_unauthenticated' from project config",
-        ))
-        .stderr(predicate::str::contains(
-            "ignoring 'daemon.api.tls.allow_plaintext' from project config",
-        ))
+        .stderr(ignored("daemon.api.tls.allow_plaintext"))
         .stderr(predicate::str::contains(
             "refusing to bind plaintext on non-loopback address",
         ));
