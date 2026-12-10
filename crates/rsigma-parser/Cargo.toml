@@ -16,7 +16,7 @@ fmt = ["dep:tree-sitter", "dep:tree-sitter-yaml"]
 schema = ["dep:schemars"]
 
 [dependencies]
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 globset = "0.4"
 log = "0.4"
 pest = "2"
