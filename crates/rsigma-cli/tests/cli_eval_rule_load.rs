@@ -1,5 +1,6 @@
 //! How `engine eval` treats rules that fail to parse: skipped when others
-//! load, and refused when every rule fails.
+//! load, refused when every rule fails, and refused on any failure with
+//! strict rule loading.
 
 use crate::common;
 
@@ -94,7 +95,50 @@ fn loads_a_directory_with_no_rules() {
 }
 
 #[test]
-fn rulesets_refuse_every_rule_failing() {
+fn strict_rules_refuses_any_parse_error() {
+    let dir = rules_dir(&[("good.yml", SIMPLE_RULE), ("broken.yml", BROKEN_RULE)]);
+    rsigma()
+        .args(["engine", "eval", "--strict-rules", "-r"])
+        .arg(dir.path())
+        .args(["-e", EVENT])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(contains(
+            "1 rule parse error(s) with strict rule loading enabled",
+        ));
+}
+
+#[test]
+fn strict_rules_accepts_a_clean_load() {
+    let dir = rules_dir(&[("good.yml", SIMPLE_RULE)]);
+    rsigma()
+        .args(["engine", "eval", "--strict-rules", "-r"])
+        .arg(dir.path())
+        .args(["-e", EVENT])
+        .assert()
+        .success()
+        .stdout(contains("Test Rule"));
+}
+
+#[test]
+fn strict_rules_from_the_config_file() {
+    let dir = rules_dir(&[("good.yml", SIMPLE_RULE), ("broken.yml", BROKEN_RULE)]);
+    let config = dir.path().join("rsigma.yaml");
+    std::fs::write(&config, "eval:\n  strict_rules: true\n").unwrap();
+    rsigma_isolated()
+        .args(["engine", "eval", "--config"])
+        .arg(&config)
+        .arg("-r")
+        .arg(dir.path())
+        .args(["-e", EVENT])
+        .assert()
+        .code(2)
+        .stderr(contains("with strict rule loading enabled"));
+}
+
+#[test]
+fn rulesets_refuse_every_rule_failing_and_strict_loads() {
     let dir = TempDir::new().unwrap();
     let broken = dir.path().join("broken");
     let mixed = dir.path().join("mixed");
@@ -133,6 +177,12 @@ fn rulesets_refuse_every_rule_failing() {
         .assert()
         .success()
         .stdout(contains("Test Rule"));
+    eval(&["--ruleset", "mixed", "--strict-rules"])
+        .assert()
+        .code(2)
+        .stderr(contains(
+            "ruleset 'mixed': 1 rule parse error(s) with strict rule loading enabled",
+        ));
 }
 
 #[test]

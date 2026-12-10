@@ -788,26 +788,37 @@ pub(crate) fn load_collection(path: &std::path::Path) -> SigmaCollection {
     };
 
     report_load_diagnostics(&collection);
-    refuse_failed_rule_load(&collection, None);
+    refuse_failed_rule_load(&collection, false, None);
 
     collection
 }
 
 /// Exit with `RULE_ERROR` when every rule of a loaded collection failed to
-/// parse. A collection with no rules and no parse errors is left to the
-/// caller. `scope` names the ruleset the collection came from, if any.
-pub(crate) fn refuse_failed_rule_load(collection: &SigmaCollection, scope: Option<&str>) {
+/// parse, or, with `strict`, when any rule did. A collection with no rules
+/// and no parse errors is left to the caller. `scope` names the ruleset the
+/// collection came from, if any.
+pub(crate) fn refuse_failed_rule_load(
+    collection: &SigmaCollection,
+    strict: bool,
+    scope: Option<&str>,
+) {
     let errors = collection.error_count();
-    if errors == 0 || !(collection.rules.is_empty() && collection.correlations.is_empty()) {
+    if errors == 0 {
         return;
     }
     let scope = scope
         .map(|name| format!("ruleset '{name}': "))
         .unwrap_or_default();
-    eprintln!(
-        "error: {scope}no rules loaded: every rule failed to parse ({errors} parse error(s))"
-    );
-    process::exit(exit_code::RULE_ERROR);
+    if strict {
+        eprintln!("error: {scope}{errors} rule parse error(s) with strict rule loading enabled");
+        process::exit(exit_code::RULE_ERROR);
+    }
+    if collection.rules.is_empty() && collection.correlations.is_empty() {
+        eprintln!(
+            "error: {scope}no rules loaded: every rule failed to parse ({errors} parse error(s))"
+        );
+        process::exit(exit_code::RULE_ERROR);
+    }
 }
 
 /// Load and merge a Sigma collection from one or more file/directory paths.
@@ -854,7 +865,7 @@ pub(crate) fn load_collection_multi(paths: &[PathBuf]) -> SigmaCollection {
         }
     }
     report_load_diagnostics(&collection);
-    refuse_failed_rule_load(&collection, None);
+    refuse_failed_rule_load(&collection, false, None);
     if collection.rules.is_empty() && collection.correlations.is_empty() {
         eprintln!("No rules found in specified path(s)");
         process::exit(exit_code::RULE_ERROR);

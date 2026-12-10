@@ -310,6 +310,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
             output: None,
             fail_on_detection: Some(false),
+            strict_rules: Some(false),
             runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
             runtime_placeholder_budget: Some(
                 rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,

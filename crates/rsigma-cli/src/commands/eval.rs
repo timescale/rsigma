@@ -239,6 +239,12 @@ pub(crate) struct EvalArgs {
     #[arg(long = "fail-on-detection")]
     pub fail_on_detection: bool,
 
+    /// Refuse to evaluate when any rule fails to parse (exit 2). Without it,
+    /// rules that fail to parse are reported and skipped, and only a load in
+    /// which every rule fails is refused.
+    #[arg(long = "strict-rules")]
+    pub strict_rules: bool,
+
     /// What to do with rules that fill `expand` placeholders from event
     /// fields at match time, which an event without those fields never
     /// matches: `allow` loads them silently, `warn` (the default) prints one
@@ -507,6 +513,11 @@ fn overlay_eval_config(
         {
             args.fail_on_detection = v;
         }
+        if !explicit("strict_rules")
+            && let Some(v) = eval.strict_rules
+        {
+            args.strict_rules = v;
+        }
         if !explicit("runtime_placeholders")
             && let Some(v) = eval.runtime_placeholders
         {
@@ -628,6 +639,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         syslog_tz,
         syslog_strip_bom,
         fail_on_detection: _,
+        strict_rules,
         runtime_placeholders,
         runtime_placeholder_budget,
         bloom_prefilter,
@@ -662,6 +674,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
 
     let rules_label = input.label();
     let collection = input.single_path_collection(&ctx);
+    crate::refuse_failed_rule_load(&collection, strict_rules, None);
     let pipelines = crate::load_pipelines(&pipeline_paths);
 
     if pipelines.iter().any(|p| p.is_dynamic()) && ctx.show_progress() {
@@ -929,6 +942,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         syslog_tz,
         syslog_strip_bom,
         fail_on_detection: _,
+        strict_rules,
         runtime_placeholders,
         runtime_placeholder_budget,
         bloom_prefilter,
@@ -1123,7 +1137,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
         let resolved = crate::ruleset::resolve_or_exit(name, &spec, renderer.ctx());
         let collection = resolved.collection;
-        crate::refuse_failed_rule_load(&collection, Some(name));
+        crate::refuse_failed_rule_load(&collection, strict_rules, Some(name));
         let mut router = build_schema_router(
             &collection,
             schema_config.as_deref(),
@@ -1152,7 +1166,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             let (name, spec) = crate::ruleset::load_named(&name, config.as_deref());
             let resolved = crate::ruleset::resolve_or_exit(&name, &spec, renderer.ctx());
             let collection = resolved.collection;
-            crate::refuse_failed_rule_load(&collection, Some(&name));
+            crate::refuse_failed_rule_load(&collection, strict_rules, Some(&name));
 
             let pipeline_paths = if !pipeline_paths.is_empty() {
                 pipeline_paths.clone()
@@ -2666,6 +2680,25 @@ mod tests {
             partial("eval:\n  runtime_placeholders: reject\n"),
         );
         assert_eq!(args.runtime_placeholders, "allow");
+    }
+
+    #[test]
+    fn strict_rules_from_config_file_or_flag() {
+        let (mut args, matches) = parse(&["eval", "--rules", "/r"]);
+        assert!(!args.strict_rules);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  strict_rules: true\n"),
+        );
+        assert!(args.strict_rules);
+        let (mut args, matches) = parse(&["eval", "--rules", "/r", "--strict-rules"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  strict_rules: false\n"),
+        );
+        assert!(args.strict_rules);
     }
 
     #[test]
