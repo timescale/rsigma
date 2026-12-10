@@ -1123,6 +1123,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
         let resolved = crate::ruleset::resolve_or_exit(name, &spec, renderer.ctx());
         let collection = resolved.collection;
+        crate::refuse_failed_rule_load(&collection, Some(name));
         let mut router = build_schema_router(
             &collection,
             schema_config.as_deref(),
@@ -1151,6 +1152,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             let (name, spec) = crate::ruleset::load_named(&name, config.as_deref());
             let resolved = crate::ruleset::resolve_or_exit(&name, &spec, renderer.ctx());
             let collection = resolved.collection;
+            crate::refuse_failed_rule_load(&collection, Some(&name));
 
             let pipeline_paths = if !pipeline_paths.is_empty() {
                 pipeline_paths.clone()
