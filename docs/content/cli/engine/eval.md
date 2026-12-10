@@ -178,6 +178,7 @@ These flags may also be supplied via the `eval.logsource_routing` block in a [co
 | Flag | Description |
 |------|-------------|
 | `--fail-on-detection` | Exit with code `1` when any detection or correlation fires. |
+| `--strict-rules` | Exit with code `2` when any rule fails to parse, instead of skipping it. Config key: `eval.strict_rules`. {{ added "unreleased" }} |
 
 ## Several rulesets
 
@@ -281,9 +282,9 @@ rsigma engine eval -r rules/ --suppress 5m --action reset \
 
 | Code | Meaning |
 |------|---------|
-| `0` | Events processed cleanly. With `--fail-on-detection`, no rule fired. Per-rule parse errors are logged as warnings but do not change the exit code. |
+| `0` | Events processed cleanly. With `--fail-on-detection`, no rule fired. Rules that fail to parse are logged as warnings and skipped, as long as at least one rule loads. |
 | `1` | With `--fail-on-detection`, at least one detection or correlation fired. |
-| `2` | The rules path or `--event @path` file could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "0.29.0" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
+| `2` | The rules path or `--event @path` file could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "0.29.0" }} Every rule failed to parse, or, with `--strict-rules`, any rule did. {{ added "unreleased" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
 | `3` | Configuration error: missing `--rules`/`--ruleset`/`eval.rules`/`eval.ruleset`/`eval.rulesets`, an unknown or broken ruleset, a duplicate name, an unknown `when` schema, an invalid schema-routing combination, bad `-p`, malformed `--suppress`, invalid `--jq` filter, bad logsource options, etc. A malformed `--absence-max-lag`, `--absence-retract`, or `--reorder-window` duration, or a `--maintenance` file that fails to load. {{ added "0.30.0" }} |
 
 ## See also

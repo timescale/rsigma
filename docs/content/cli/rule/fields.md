@@ -80,8 +80,8 @@ diff <(sort rule-fields.txt) <(sort schema-fields.txt)
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success. Per-rule parse errors are reported as a stderr warning but do not change the exit code. |
-| `2` | Rules path could not be read. |
+| `0` | Success. Rules that fail to parse are reported as a stderr warning and skipped, as long as at least one rule loads. |
+| `2` | Rules path could not be read, or every rule failed to parse. {{ added "unreleased" }} |
 | `3` | Pipeline file could not be loaded. |
 
 For a strict gate that fails on per-rule parse or compile errors, use [`rule validate`](validate.md).
