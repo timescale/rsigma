@@ -97,6 +97,7 @@ jobs:
         run: |
           npm ci
           npm ci --prefix sandbox
+          npm ci --prefix home-diagram
 
       - name: Build site
         run: npm run docs:build

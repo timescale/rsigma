@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "sandbox:build": "npm --prefix sandbox run build",
-    "docs:dev": "npm run sandbox:build && docmd dev",
-    "docs:build": "npm run sandbox:build && docmd build",
+    "diagram:build": "npm --prefix home-diagram run build",
+    "docs:dev": "npm run sandbox:build && npm run diagram:build && docmd dev",
+    "docs:build": "npm run sandbox:build && npm run diagram:build && docmd build",
     "docs:validate": "docmd validate"
   },
   "devDependencies": {

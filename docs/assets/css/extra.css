@@ -41,35 +41,31 @@
 
 /* Home page layout and hero polish (scoped via body[data-source-file="content/index.md"]). */
 body[data-source-file="content/index.md"] .docmd-hero {
-  margin: 0.5rem 0 2rem;
-  padding: 1.25rem 0 1.5rem;
+  margin: 0 0 1.25rem;
+  padding: 1.5rem 0 0.5rem;
   max-width: 100%;
 }
 
-body[data-source-file="content/index.md"] .docmd-hero.hero-split {
-  align-items: flex-start;
-  gap: 2rem;
-}
-
-body[data-source-file="content/index.md"] .docmd-hero.hero-split .hero-content,
-body[data-source-file="content/index.md"] .docmd-hero.hero-split .hero-side {
-  min-width: 0;
-  max-width: 100%;
+body[data-source-file="content/index.md"] .docmd-hero.hero-banner .hero-content {
+  max-width: 50rem;
 }
 
 body[data-source-file="content/index.md"] .hero-content h1 {
-  font-size: clamp(1.9rem, 3vw, 2.65rem);
+  font-size: clamp(1.85rem, 4vw, 2.75rem);
   font-weight: 800;
   line-height: 1.12;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.025em;
   margin-top: 0;
   margin-bottom: 0.9rem;
+  text-wrap: balance;
 }
 
 body[data-source-file="content/index.md"] .hero-content > p:first-of-type {
-  font-size: 1.05rem;
-  line-height: 1.55;
-  margin-bottom: 1rem;
+  max-width: 46rem;
+  margin: 0 auto 1rem;
+  font-size: 1.04rem;
+  line-height: 1.6;
+  text-wrap: pretty;
 }
 
 body[data-source-file="content/index.md"] .hero-content p {
@@ -78,7 +74,7 @@ body[data-source-file="content/index.md"] .hero-content p {
 }
 
 body[data-source-file="content/index.md"] .hero-content .docmd-tag {
-  margin: 0.15rem 0.35rem 0.35rem 0;
+  margin: 0.15rem 0.2rem 0.35rem;
   padding: 0.2rem 0.65rem;
   border: 1px solid var(--border-color);
   background-color: var(--sidebar-bg);
@@ -86,7 +82,7 @@ body[data-source-file="content/index.md"] .hero-content .docmd-tag {
 }
 
 body[data-source-file="content/index.md"] .hero-content .docmd-button {
-  margin: 0.25rem 0.45rem 0.25rem 0;
+  margin: 0.25rem 0.25rem;
   padding: 0.52rem 1rem;
   font-size: 0.92rem;
 }
@@ -102,36 +98,22 @@ body[data-source-file="content/index.md"] .hero-content .docmd-button:not(:first
   color: var(--link-color);
 }
 
-body[data-source-file="content/index.md"] .docmd-hero.hero-split .hero-side {
-  display: block;
-  flex-grow: 1.15;
+/* Section rhythm below the interactive diagram */
+body[data-source-file="content/index.md"] .main-content h2 {
+  margin-top: 2.75rem;
 }
 
-body[data-source-file="content/index.md"] .hero-side .docmd-tabs {
-  width: 100%;
+body[data-source-file="content/index.md"] #examples + .docmd-tabs {
   max-width: 100%;
-  margin: 0;
 }
 
-body[data-source-file="content/index.md"] .hero-side .docmd-tabs-nav-item {
-  padding: 0.45rem 0.7rem;
-  font-size: 0.86rem;
-}
-
-body[data-source-file="content/index.md"] .hero-side .docmd-tabs-content {
-  padding: 0.9rem 1rem;
-}
-
-body[data-source-file="content/index.md"] .hero-side .docmd-tabs-content pre {
-  margin: 0.45rem 0;
-  font-size: 0.8rem;
+body[data-source-file="content/index.md"] #examples + .docmd-tabs .docmd-tabs-content pre {
   max-width: 100%;
   overflow-x: auto;
 }
 
-body[data-source-file="content/index.md"] .hero-side .docmd-tabs-content p:last-child {
+body[data-source-file="content/index.md"] #examples + .docmd-tabs .docmd-tabs-content p:last-child {
   margin-bottom: 0;
-  font-size: 0.88rem;
   color: var(--text-muted);
 }
 
@@ -182,22 +164,12 @@ body[data-source-file="content/index.md"] .docmd-container.grids .card li:last-c
   margin-bottom: 0;
 }
 
-@media (max-width: 1120px) {
-  body[data-source-file="content/index.md"] .docmd-hero.hero-split {
-    flex-direction: column;
-    align-items: stretch;
-    text-align: left;
-    gap: 1.5rem;
+@media (max-width: 640px) {
+  body[data-source-file="content/index.md"] .docmd-hero {
+    padding-top: 0.75rem;
   }
 
-  body[data-source-file="content/index.md"] .docmd-hero.hero-split .hero-content,
-  body[data-source-file="content/index.md"] .docmd-hero.hero-split .hero-side {
-    flex: none;
-    width: 100%;
-    max-width: 100%;
-  }
-
-  body[data-source-file="content/index.md"] .hero-content h1 {
-    font-size: 2rem;
+  body[data-source-file="content/index.md"] .hero-content > p:first-of-type {
+    font-size: 0.98rem;
   }
 }
