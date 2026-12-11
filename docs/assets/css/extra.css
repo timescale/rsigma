@@ -30,6 +30,15 @@
   height: auto;
 }
 
+/* Below 400px the page header's buttons (Try it live, search, theme, focus
+   mode) are wider than the screen and scroll the page sideways. Focus mode
+   hides the sidebar, which phones already do. */
+@media (max-width: 400px) {
+  .page-header .focus-mode-toggle-button {
+    display: none;
+  }
+}
+
 /* Home page layout and hero polish (scoped via body[data-source-file="content/index.md"]). */
 body[data-source-file="content/index.md"] .docmd-hero {
   margin: 0.5rem 0 2rem;
