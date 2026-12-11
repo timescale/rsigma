@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Docs workflow changes no longer run the build and test jobs
+### Docs workflow changes no longer run the build and test jobs (#915)
 
 A PR that changed the docs or docs audit workflow, or the Dependabot config, counted as a code change, so it ran the Rust, Python, and pySigma backend build and test jobs. Those files now count as documentation, like the docs themselves. The Docs and Docs audit workflows still run on such a PR and test the change.
 
