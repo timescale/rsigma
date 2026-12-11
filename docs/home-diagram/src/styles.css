@@ -1,0 +1,1101 @@
+/* Interactive engine diagram on the home page (docs/home-diagram/). Every rule
+   is scoped to #rsigma-flow or .rsigma-flow, and the palette follows docmd's
+   html[data-theme] switch without a reload. Sizes inside the flow are design
+   units: the viewport zoom scales them with the container. */
+
+#rsigma-flow {
+  margin: 0 0 2.5rem;
+  container-type: inline-size;
+}
+
+/* Until the app loads, reserve the height it will mount at: the flow scales
+   with the width (1000x396 wide, 400x472 narrow) inside an 18px stage frame,
+   plus the toolbar and caption, which wrap as the width shrinks. */
+#rsigma-flow:empty::before {
+  content: "";
+  display: block;
+  height: calc((100cqw - 18px) * 0.396 + 99px);
+}
+
+@container (max-width: 850px) {
+  #rsigma-flow:empty::before {
+    height: calc((100cqw - 18px) * 0.396 + 136px);
+  }
+}
+
+@container (max-width: 759.98px) {
+  #rsigma-flow:empty::before {
+    height: calc((100cqw - 18px) * 1.18 + 137px);
+  }
+}
+
+@container (max-width: 600px) {
+  #rsigma-flow:empty::before {
+    height: calc((100cqw - 18px) * 1.18 + 186px);
+  }
+}
+
+.rsigma-flow {
+  --rsig-ink: #1f2937;
+  --rsig-muted: #64748b;
+  --rsig-wire: #94a3b8;
+  --rsig-card: #ffffff;
+  --rsig-card-line: #dbe2ea;
+  --rsig-surface: #f8fafc;
+  --rsig-panel: #ffffff;
+  --rsig-blue: #3b82f6;
+  --rsig-blue-ink: #1d4ed8;
+  --rsig-blue-tint: #eff6ff;
+  --rsig-orange: #fb8002;
+  --rsig-orange-ink: #c2410c;
+  --rsig-orange-tint: #fff7ed;
+  --rsig-engine: #fffbf5;
+  --rsig-engine-line: #fb8002;
+  --rsig-slate: #94a3b8;
+  --rsig-logo-ink: #111827;
+  --rsig-shadow: 0 14px 34px -14px rgba(15, 23, 42, 0.35);
+  --rsig-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  position: relative;
+  max-width: 100%;
+  color: var(--rsig-ink);
+  font-size: 0.9rem;
+}
+
+:root:not([data-theme="light"]) .rsigma-flow {
+  --rsig-ink: #cbd5e1;
+  --rsig-muted: #8b9ab0;
+  --rsig-wire: #475569;
+  --rsig-card: #111b2e;
+  --rsig-card-line: #22314d;
+  --rsig-surface: #0b1220;
+  --rsig-panel: #0f1729;
+  --rsig-blue: #60a5fa;
+  --rsig-blue-ink: #93c5fd;
+  --rsig-blue-tint: #142647;
+  --rsig-orange: #fb8002;
+  --rsig-orange-ink: #fdba74;
+  --rsig-orange-tint: #33200f;
+  --rsig-engine: #120f0c;
+  --rsig-engine-line: #c2560a;
+  --rsig-slate: #64748b;
+  --rsig-logo-ink: #f1f5f9;
+  --rsig-shadow: 0 14px 34px -12px rgba(0, 0, 0, 0.6);
+}
+
+.rsigma-flow *,
+.rsigma-flow *::before,
+.rsigma-flow *::after {
+  box-sizing: border-box;
+}
+
+.rsigma-flow button {
+  font: inherit;
+}
+
+/* toolbar */
+
+.rsigma-flow .rsig-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.6rem;
+}
+
+.rsigma-flow .rsig-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 6px;
+  background: var(--rsig-card);
+  color: var(--rsig-ink);
+  font-size: 0.85rem;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.rsigma-flow .rsig-btn:hover {
+  border-color: var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-btn:active {
+  transform: translateY(1px);
+}
+
+.rsigma-flow .rsig-btn:focus-visible,
+.rsigma-flow .rsig-ins-tab:focus-visible,
+.rsigma-flow .rsig-copy:focus-visible,
+.rsigma-flow .rsig-ins-pre:focus-visible,
+.rsigma-flow .rsig-ins-close:focus-visible,
+.rsigma-flow .rsig-ins-title:focus-visible,
+.rsigma-flow .rsig-stage:focus-visible {
+  outline: 2px solid var(--rsig-orange);
+  outline-offset: 2px;
+}
+
+.rsigma-flow .rsig-play {
+  min-width: 5.6rem;
+  justify-content: center;
+  font-weight: 600;
+}
+
+.rsigma-flow .rsig-play svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.rsigma-flow.is-paused .rsig-play {
+  border-color: var(--rsig-orange);
+  color: var(--rsig-orange-ink);
+}
+
+.rsigma-flow .rsig-speed {
+  display: inline-flex;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 6px;
+  background: var(--rsig-card);
+  overflow: hidden;
+}
+
+.rsigma-flow .rsig-speed-btn {
+  margin: 0;
+  min-width: 2.6rem;
+  padding: 0.35rem 0.55rem;
+  border: 0;
+  border-left: 1px solid var(--rsig-card-line);
+  background: transparent;
+  color: var(--rsig-muted);
+  font-family: var(--rsig-mono);
+  font-size: 0.78rem;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.rsigma-flow .rsig-speed-btn:first-child {
+  border-left: 0;
+}
+
+.rsigma-flow .rsig-speed-btn:hover {
+  color: var(--rsig-ink);
+}
+
+.rsigma-flow .rsig-speed-btn[aria-pressed="true"] {
+  background: var(--rsig-orange-tint);
+  color: var(--rsig-orange-ink);
+  font-weight: 600;
+}
+
+.rsigma-flow .rsig-speed-btn:focus-visible {
+  outline: 2px solid var(--rsig-orange);
+  outline-offset: -2px;
+}
+
+.rsigma-flow .rsig-triggers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.rsigma-flow .rsig-triggers-label {
+  margin-right: 0.15rem;
+  color: var(--rsig-muted);
+  font-size: 0.82rem;
+}
+
+.rsigma-flow .rsig-trig {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.05rem;
+  padding: 0.3rem 0.7rem;
+}
+
+.rsigma-flow .rsig-trig-name {
+  font-weight: 600;
+  font-size: 0.83rem;
+}
+
+.rsigma-flow .rsig-trig-hint {
+  color: var(--rsig-muted);
+  font-family: var(--rsig-mono);
+  font-size: 0.7rem;
+}
+
+.rsigma-flow .rsig-trig.is-running {
+  border-color: var(--rsig-orange);
+  background: var(--rsig-orange-tint);
+}
+
+/* stage and React Flow */
+
+.rsigma-flow .rsig-canvas {
+  position: relative;
+}
+
+.rsigma-flow .rsig-stage {
+  padding: 0.5rem;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 10px;
+  background: var(--rsig-surface);
+  overflow: hidden;
+}
+
+.rsigma-flow .rsig-flowbox {
+  position: relative;
+  width: 100%;
+}
+
+.rsigma-flow .react-flow {
+  --xy-background-color: transparent;
+  background: transparent;
+}
+
+.rsigma-flow .react-flow__pane {
+  cursor: default;
+}
+
+.rsigma-flow .react-flow__node {
+  cursor: default;
+}
+
+.rsigma-flow .react-flow__viewport-portal {
+  z-index: 10;
+  pointer-events: none;
+}
+
+.rsigma-flow .react-flow__attribution {
+  padding: 0 4px;
+  background: transparent;
+  font-size: 9px;
+  opacity: 0.7;
+}
+
+.rsigma-flow .react-flow__attribution a {
+  color: var(--rsig-muted);
+}
+
+.rsigma-flow .react-flow__panel.bottom {
+  margin: 0 0 2px;
+}
+
+.rsigma-flow .rsig-handle {
+  width: 0;
+  min-width: 0;
+  height: 0;
+  min-height: 0;
+  border: 0;
+  background: none;
+  opacity: 0;
+}
+
+.rsigma-flow .rsig-wire {
+  fill: none;
+  stroke: var(--rsig-wire);
+  stroke-width: 1.4;
+}
+
+.rsigma-flow .rsig-arrowhead {
+  fill: var(--rsig-wire);
+}
+
+.rsigma-flow .rsig-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* nodes */
+
+/* React Flow turns pointer events off on nodes that are neither draggable
+   nor selectable; the buttons inside opt back in. */
+.rsigma-flow .rsig-node,
+.rsigma-flow .rsig-engine {
+  pointer-events: auto;
+}
+
+.rsigma-flow .rsig-node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0 10px 0 14px;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 8px;
+  background: var(--rsig-card);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-node {
+  padding: 0 7px 0 10px;
+}
+
+.rsigma-flow .rsig-node-accent {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 3px;
+  border-radius: 1.5px;
+  background: var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-node-out .rsig-node-accent {
+  background: var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-node-title,
+.rsigma-flow .rsig-node-sub {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rsigma-flow .rsig-node-title {
+  color: var(--rsig-blue-ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.rsigma-flow .rsig-node-out .rsig-node-title {
+  color: var(--rsig-orange-ink);
+}
+
+.rsigma-flow .rsig-node-sub {
+  color: var(--rsig-muted);
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-node-title {
+  font-size: 12.5px;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-node-sub {
+  font-size: 10.5px;
+}
+
+.rsigma-flow .rsig-node:hover,
+.rsigma-flow .rsig-node:focus-visible {
+  border-color: var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-node-out:hover,
+.rsigma-flow .rsig-node-out:focus-visible {
+  border-color: var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-node:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.4px var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-node-out:focus-visible {
+  box-shadow: 0 0 0 1.4px var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-node.is-selected {
+  border-color: var(--rsig-blue);
+  background: var(--rsig-blue-tint);
+  box-shadow: 0 0 0 0.8px var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-node-out.is-selected {
+  border-color: var(--rsig-orange);
+  background: var(--rsig-orange-tint);
+  box-shadow: 0 0 0 0.8px var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-hit {
+  position: absolute;
+  inset: -1px;
+  border: 2.4px solid transparent;
+  border-radius: 8px;
+  pointer-events: none;
+}
+
+.rsigma-flow .rsig-hit.is-hit {
+  animation: rsig-hit-blue calc(900ms / var(--rsig-rate, 1)) ease-out;
+}
+
+.rsigma-flow .rsig-hit.is-hit-signal {
+  animation: rsig-hit-orange calc(900ms / var(--rsig-rate, 1)) ease-out;
+}
+
+@keyframes rsig-hit-blue {
+  0%, 35% { border-color: var(--rsig-blue); background: color-mix(in srgb, var(--rsig-blue-tint) 70%, transparent); }
+}
+
+@keyframes rsig-hit-orange {
+  0%, 35% { border-color: var(--rsig-orange); background: color-mix(in srgb, var(--rsig-orange-tint) 70%, transparent); }
+}
+
+/* engine */
+
+.rsigma-flow .rsig-engine {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 1.6px solid var(--rsig-engine-line);
+  border-radius: 14px;
+  background: var(--rsig-engine);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rsigma-flow .rsig-engine:hover,
+.rsigma-flow .rsig-engine.is-selected {
+  border-color: var(--rsig-orange);
+  box-shadow: 0 0 0 0.6px var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-engine:focus-visible {
+  outline: none;
+  border-color: var(--rsig-orange);
+  box-shadow: 0 0 0 1.6px var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-ring,
+.rsigma-flow .rsig-ripple {
+  position: absolute;
+  inset: -1.6px;
+  border: 2px solid transparent;
+  border-radius: 14px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.rsigma-flow .rsig-ring {
+  border-color: var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-ripple {
+  border-color: var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-ring.is-on {
+  animation: rsig-ring calc(900ms / var(--rsig-rate, 1)) ease-out;
+}
+
+.rsigma-flow .rsig-ripple.is-on {
+  animation: rsig-ripple calc(1300ms / var(--rsig-rate, 1)) ease-out;
+}
+
+@keyframes rsig-ring {
+  0% { opacity: 0.9; transform: scale(1); border-width: 3px; }
+  100% { opacity: 0; transform: scale(1.06, 1.12); border-width: 1px; }
+}
+
+@keyframes rsig-ripple {
+  0% { opacity: 0.9; transform: scale(1); }
+  45% { opacity: 0.5; transform: scale(1.05, 1.1); }
+  100% { opacity: 0; transform: scale(1.1, 1.2); }
+}
+
+.rsigma-flow .rsig-eh {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px 0 17px;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-eh {
+  gap: 7px;
+  padding: 0 10px 0 11px;
+}
+
+.rsigma-flow .rsig-logo {
+  flex: none;
+  height: 28px;
+  width: auto;
+  color: var(--rsig-logo-ink);
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-logo {
+  height: 22px;
+}
+
+.rsigma-flow .rsig-eh-text,
+.rsigma-flow .rsig-eh-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rsigma-flow .rsig-eh-text {
+  flex: 1 1 auto;
+}
+
+.rsigma-flow .rsig-eh-meta {
+  flex: none;
+  align-items: flex-end;
+}
+
+.rsigma-flow .rsig-engine-title {
+  color: var(--rsig-ink);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.rsigma-flow .rsig-engine-sub,
+.rsigma-flow .rsig-reloads,
+.rsigma-flow .rsig-chip {
+  color: var(--rsig-muted);
+  font-family: var(--rsig-mono);
+  font-size: 10.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.rsigma-flow .rsig-engine-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rsigma-flow .rsig-chip {
+  font-weight: 600;
+}
+
+.rsigma-flow .rsig-chip.is-live {
+  color: var(--rsig-orange-ink);
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-engine-title {
+  font-size: 13.5px;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-engine-sub,
+.rsigma-flow[data-layout="narrow"] .rsig-reloads,
+.rsigma-flow[data-layout="narrow"] .rsig-chip {
+  font-size: 9.5px;
+}
+
+.rsigma-flow .rsig-st {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 4px 9px;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 7px;
+  background: var(--rsig-card);
+  text-align: center;
+  transition: background-color 300ms ease, border-color 300ms ease;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-st {
+  flex-direction: row;
+  align-items: center;
+  padding: 0 10px 0 28px;
+  text-align: left;
+}
+
+.rsigma-flow .rsig-st-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rsigma-flow .rsig-st-label {
+  color: var(--rsig-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.rsigma-flow .rsig-st-detail {
+  align-self: stretch;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--rsig-muted);
+  font-family: var(--rsig-mono);
+  font-size: 10px;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rsigma-flow .rsig-st.is-blue {
+  border-color: var(--rsig-blue);
+  background: var(--rsig-blue-tint);
+  transition: none;
+}
+
+.rsigma-flow .rsig-st.is-orange {
+  border-color: var(--rsig-orange);
+  background: var(--rsig-orange-tint);
+  transition: none;
+}
+
+.rsigma-flow .rsig-st.is-slate {
+  border-color: var(--rsig-slate);
+  transition: none;
+}
+
+.rsigma-flow .rsig-st.is-blue .rsig-st-detail { color: var(--rsig-blue-ink); }
+.rsigma-flow .rsig-st.is-orange .rsig-st-detail { color: var(--rsig-orange-ink); }
+
+.rsigma-flow .rsig-cells {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-cells {
+  margin: 0 0 0 auto;
+}
+
+.rsigma-flow .rsig-cell {
+  width: 12px;
+  height: 7px;
+  border: 1px solid var(--rsig-wire);
+  border-radius: 2px;
+}
+
+.rsigma-flow .rsig-cell.is-full {
+  border-color: var(--rsig-blue);
+  background: var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-cell.is-fired {
+  border-color: var(--rsig-orange);
+  background: var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-bus {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.rsigma-flow .rsig-bus path {
+  fill: none;
+  stroke: var(--rsig-wire);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+
+.rsigma-flow .rsig-bus circle {
+  fill: var(--rsig-wire);
+}
+
+.rsigma-flow .rsig-status {
+  position: absolute;
+  overflow: hidden;
+  color: var(--rsig-muted);
+  font-family: var(--rsig-mono);
+  font-size: 11px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translateY(-50%);
+}
+
+.rsigma-flow .rsig-status.is-middle {
+  text-align: center;
+}
+
+.rsigma-flow[data-layout="narrow"] .rsig-status {
+  font-size: 10px;
+}
+
+.rsigma-flow .rsig-status.is-signal {
+  color: var(--rsig-orange-ink);
+  font-weight: 600;
+}
+
+.rsigma-flow .rsig-status.is-context {
+  color: var(--rsig-blue-ink);
+  font-weight: 600;
+}
+
+/* packets */
+
+.rsigma-flow .rsig-packets {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.rsigma-flow .rsig-geo {
+  visibility: hidden;
+}
+
+.rsigma-flow .rsig-geo path {
+  fill: none;
+  stroke: none;
+}
+
+.rsigma-flow .rsig-pk {
+  transition: opacity calc(400ms / var(--rsig-rate, 1)) ease;
+}
+
+.rsigma-flow .rsig-pk-event {
+  fill: var(--rsig-slate);
+}
+
+.rsigma-flow .rsig-pk-context {
+  fill: var(--rsig-blue);
+}
+
+.rsigma-flow .rsig-pk-signal {
+  fill: var(--rsig-orange);
+}
+
+.rsigma-flow .rsig-pk-incident {
+  fill: var(--rsig-orange);
+  stroke: var(--rsig-orange-tint);
+  stroke-width: 2;
+}
+
+.rsigma-flow .rsig-pk.is-fading {
+  opacity: 0;
+}
+
+.rsigma-flow.is-paused .rsig-pk-event,
+.rsigma-flow.is-paused .rsig-pk-context {
+  opacity: 0.55;
+}
+
+.rsigma-flow .rsig-caption {
+  margin: 0.45rem 0 0;
+  color: var(--rsig-muted);
+  font-size: 0.8rem;
+}
+
+/* inspector: a card floating over the diagram. It is at least as tall as the
+   diagram and grows with the prose, which never scrolls. The artifact panel
+   takes the space left over (flex-basis 0, so long artifacts do not stretch
+   the card) and scrolls instead. */
+
+.rsigma-flow .rsig-inspector {
+  position: absolute;
+  z-index: 20;
+  top: 0.5rem;
+  right: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  width: min(30rem, calc(50% - 0.75rem));
+  min-height: max(21rem, calc(100% - 1rem));
+  padding: 0.8rem 0.9rem 0.9rem;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 10px;
+  background: var(--rsig-panel);
+  box-shadow: var(--rsig-shadow);
+  animation: rsig-card-in 160ms ease-out;
+}
+
+.rsigma-flow .rsig-inspector[hidden] {
+  display: none;
+}
+
+.rsigma-flow .rsig-inspector[data-side="left"] {
+  right: auto;
+  left: 0.5rem;
+}
+
+/* Below the top row: stage padding and border, the row, then a 0.5rem gap. */
+.rsigma-flow .rsig-inspector[data-low] {
+  top: calc(var(--rsig-top-row) + 1rem + 1px);
+  min-height: max(21rem, calc(100% - var(--rsig-top-row) - 1.5rem - 1px));
+}
+
+.rsigma-flow .rsig-inspector[data-side="full"] {
+  top: 0.35rem;
+  right: 0.35rem;
+  left: 0.35rem;
+  width: auto;
+  min-height: max(21rem, calc(100% - 0.7rem));
+}
+
+@keyframes rsig-card-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+.rsigma-flow .rsig-ins-head {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.rsigma-flow .rsig-ins-close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  margin: -0.2rem -0.3rem 0 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--rsig-muted);
+  cursor: pointer;
+}
+
+.rsigma-flow .rsig-ins-close svg {
+  width: 14px;
+  height: 14px;
+}
+
+.rsigma-flow .rsig-ins-close:hover {
+  border-color: var(--rsig-card-line);
+  color: var(--rsig-ink);
+}
+
+.rsigma-flow .rsig-ins-title:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.rsigma-flow .rsig-ins-text {
+  flex: none;
+}
+
+.rsigma-flow .rsig-ins-kicker {
+  margin: 0 0 0.1rem;
+  color: var(--rsig-blue-ink);
+  font-size: 0.78rem;
+}
+
+.rsigma-flow .rsig-inspector[data-tone="orange"] .rsig-ins-kicker {
+  color: var(--rsig-orange-ink);
+}
+
+.rsigma-flow .rsig-ins-title {
+  margin: 0;
+  color: var(--rsig-ink);
+  font-size: 1.02rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.rsigma-flow .rsig-ins-about {
+  margin: 0 0 0.5rem;
+  font-size: 0.86rem;
+  line-height: 1.55;
+}
+
+.rsigma-flow .rsig-ins-about code {
+  font-size: 0.82em;
+}
+
+.rsigma-flow .rsig-ins-links {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.rsigma-flow .rsig-ins-links-label {
+  color: var(--rsig-muted);
+}
+
+.rsigma-flow .rsig-ins-art {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 8px;
+  background: var(--rsig-surface);
+  overflow: hidden;
+}
+
+.rsigma-flow .rsig-ins-tabs {
+  display: flex;
+  flex: none;
+  gap: 0.1rem;
+  padding: 0.3rem 0.35rem 0;
+  border-bottom: 1px solid var(--rsig-card-line);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.rsigma-flow .rsig-ins-tab {
+  flex: none;
+  margin: 0 0 -1px;
+  padding: 0.3rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: none;
+  color: var(--rsig-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.rsigma-flow .rsig-ins-tab:hover {
+  color: var(--rsig-ink);
+}
+
+.rsigma-flow .rsig-ins-tab[aria-selected="true"] {
+  border-color: var(--rsig-card-line);
+  border-bottom-color: var(--rsig-surface);
+  background: var(--rsig-surface);
+  color: var(--rsig-ink);
+  font-weight: 600;
+}
+
+.rsigma-flow .rsig-ins-filerow {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 1.9rem;
+  padding: 0.2rem 0.45rem 0.2rem 0.75rem;
+}
+
+.rsigma-flow .rsig-ins-file {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--rsig-blue-ink);
+  font-family: var(--rsig-mono);
+  font-size: 0.72rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rsigma-flow .rsig-copy {
+  flex: none;
+  margin: 0;
+  padding: 0.12rem 0.5rem;
+  border: 1px solid var(--rsig-card-line);
+  border-radius: 5px;
+  background: var(--rsig-card);
+  color: var(--rsig-muted);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.rsigma-flow .rsig-copy:hover {
+  color: var(--rsig-ink);
+}
+
+.rsigma-flow .rsig-ins-pre {
+  flex: 1 1 0;
+  min-height: 7rem;
+  margin: 0;
+  padding: 0.2rem 0.75rem 0.7rem;
+  overflow: auto;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--rsig-ink);
+  font-family: var(--rsig-mono);
+  font-size: 0.76rem;
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.rsigma-flow .rsig-ins-pre.is-wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rsigma-flow .rsig-ins-pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: inherit;
+}
+
+@media (max-width: 560px) {
+  #rsigma-flow:empty::before {
+    height: calc((100cqw - 7px) * 1.18 + 211px);
+  }
+
+  @container (max-width: 400px) {
+    #rsigma-flow:empty::before {
+      height: calc((100cqw - 7px) * 1.18 + 231px);
+    }
+  }
+
+  .rsigma-flow .rsig-toolbar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .rsigma-flow .rsig-play,
+  .rsigma-flow .rsig-speed {
+    justify-self: start;
+  }
+
+  .rsigma-flow .rsig-triggers {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .rsigma-flow .rsig-triggers-label {
+    grid-column: 1 / -1;
+  }
+
+  .rsigma-flow .rsig-trig {
+    min-height: 2.75rem;
+  }
+
+  .rsigma-flow .rsig-stage {
+    padding: 0.35rem 0.15rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rsigma-flow .rsig-ring.is-on,
+  .rsigma-flow .rsig-ripple.is-on,
+  .rsigma-flow .rsig-hit.is-hit,
+  .rsigma-flow .rsig-hit.is-hit-signal {
+    animation-timing-function: steps(1, end);
+  }
+
+  .rsigma-flow .rsig-inspector {
+    animation: none;
+  }
+
+  .rsigma-flow .rsig-btn,
+  .rsigma-flow .rsig-pk,
+  .rsigma-flow .rsig-st,
+  .rsigma-flow .rsig-node {
+    transition: none;
+  }
+}
