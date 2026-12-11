@@ -90,7 +90,7 @@ The JSON document (`--output-format json`, or written via `--report`) has a stab
 |------|---------|
 | `0` | All expectations met, and no unexpected fires under the `fail` policy. |
 | `1` | At least one expectation failed, or unexpected fires occurred under the `fail` policy. |
-| `2` | The rules path could not be read or compiled. |
+| `2` | The rules path could not be read or compiled, or every rule failed to parse. {{ added "unreleased" }} |
 | `3` | Bad expectations file, missing corpus path, or an invalid flag. |
 
 ## Examples

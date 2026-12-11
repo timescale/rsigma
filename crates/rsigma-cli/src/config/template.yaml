@@ -398,6 +398,9 @@ eval:
   # Write results to a file instead of stdout (NDJSON unless --output-format is set).
   # output: ./detections.ndjson
   fail_on_detection: false
+  # Refuse to evaluate when any rule fails to parse (exit 2). Off: rules that
+  # fail to parse are skipped; a load in which every rule fails is refused.
+  strict_rules: false
   # Rules that fill expand placeholders from event fields at match time:
   # allow (no warning), warn (one warning per rule), or reject (exit 2).
   runtime_placeholders: warn

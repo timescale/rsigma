@@ -1411,6 +1411,11 @@ pub(crate) struct EvalPartial {
     pub output: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_on_detection: Option<bool>,
+    /// Refuse to evaluate when any rule fails to parse (`--strict-rules`).
+    /// Default: false, so rules that fail to parse are skipped and only a
+    /// load in which every rule fails is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_rules: Option<bool>,
     /// What to do with rules that fill `expand` placeholders from event
     /// fields at match time: `allow`, `warn` (default), or `reject`
     /// (`--runtime-placeholders`).
@@ -1452,6 +1457,7 @@ impl Merge for EvalPartial {
             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
             output: over.output.or(self.output),
             fail_on_detection: over.fail_on_detection.or(self.fail_on_detection),
+            strict_rules: over.strict_rules.or(self.strict_rules),
             runtime_placeholders: over.runtime_placeholders.or(self.runtime_placeholders),
             runtime_placeholder_budget: over
                 .runtime_placeholder_budget

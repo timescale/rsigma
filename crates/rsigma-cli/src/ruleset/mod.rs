@@ -132,7 +132,8 @@ impl RuleInput<'_> {
 
     /// Like [`collection`](Self::collection), but a single explicit path loads
     /// through [`crate::load_collection`], which accepts a path holding no
-    /// detection rules. For the commands whose `--rules` takes one path.
+    /// detection rules but not one whose rules all fail to parse. For the
+    /// commands whose `--rules` takes one path.
     pub(crate) fn single_path_collection(&self, ctx: &OutputCtx) -> SigmaCollection {
         match (self.resolved(ctx), self.rules) {
             (Some(resolved), _) => resolved.collection,

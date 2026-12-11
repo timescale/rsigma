@@ -65,6 +65,7 @@ mod cli_embed;
 mod cli_eval;
 mod cli_eval_ir_document;
 mod cli_eval_output;
+mod cli_eval_rule_load;
 mod cli_eval_rulesets;
 mod cli_explain;
 mod cli_fields;

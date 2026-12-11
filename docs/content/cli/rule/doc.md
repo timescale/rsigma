@@ -73,7 +73,7 @@ rsigma rule doc --scaffold rules/windows/whoami.yml --in-place
 |------|---------|
 | `0` | Success. Every requested rule met the bar, or a plain render, or a scaffold. |
 | `1` | `--fail-on-missing` found at least one rule below the configured ADS bar. |
-| `2` | A rule path could not be read. |
+| `2` | A rule path could not be read, or every rule failed to parse. {{ added "unreleased" }} |
 | `3` | A bad flag (e.g. `--scaffold` on a directory) or unreadable config. |
 
 ## See also

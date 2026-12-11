@@ -148,8 +148,9 @@ fn windash_budget_outcome_agrees_across_commands() {
         .arg(&rule)
         .write_stdin("{\"CommandLine\": \"x\"}\n")
         .assert()
+        .code(2)
         .stderr(contains("rule 'Windash Bomb'"))
-        .stderr(contains("Loaded 0 rules"));
+        .stderr(contains("every rule failed to parse"));
     rsigma()
         .args(["backend", "convert", "-t", "postgres"])
         .arg(&rule)
