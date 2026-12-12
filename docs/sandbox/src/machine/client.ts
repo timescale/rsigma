@@ -17,7 +17,6 @@ export interface Session {
 export interface MachineOptions {
   name: string;
   memoryMiB: number;
-  bins: string[];
   net?: NetConfig;
   onProgress(text: string): void;
   onExit(reason: string): void;
@@ -91,7 +90,6 @@ export class Machine {
         name: this.name,
         assetsBase,
         manifest,
-        bins: this.opts.bins,
         memoryMiB: this.opts.memoryMiB,
         cols,
         rows,

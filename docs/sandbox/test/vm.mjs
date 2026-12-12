@@ -1,8 +1,10 @@
 // Boots sandbox machines under Node the way the page's workers do: the guest
-// programs and scenarios on read-only mounts, guest-setup.sh, then eth0 on
-// a shared switch. Used by smoke.mjs and blocks.mjs.
+// programs' image over HTTP ranges, the scenarios on a read-only mount,
+// guest-setup.sh, then eth0 on a shared switch. Used by smoke.mjs and
+// blocks.mjs.
 import { readFileSync } from "node:fs";
-import { createKernel, MemoryFs } from "unkernel/node";
+import { createServer } from "node:http";
+import { createKernel } from "unkernel/node";
 import { bundleScenarios } from "../scripts/stage.mjs";
 import { sandboxTls } from "../scripts/tls.mjs";
 import { Switch } from "../src/net/switch.ts";
@@ -11,11 +13,25 @@ const source = (path) => readFileSync(new URL(`../src/machine/${path}`, import.m
 export const MACHINES = JSON.parse(source("machines.json"));
 const HOSTS = source("hosts");
 const guestSetup = readFileSync(new URL("../src/machine/guest-setup.sh", import.meta.url), "utf8");
-const bins = (names) => {
-  const fs = new MemoryFs();
-  for (const name of names) fs.writeFile(`bin/${name}`, readFileSync(new URL(`../.bin/${name}`, import.meta.url)), { mode: 0o755 });
-  return fs;
-};
+
+/** Serves .bin/programs.erofs with Range support, as the docs site does; resolves to its URL. */
+async function serveImage() {
+  const image = readFileSync(new URL("../.bin/programs.erofs", import.meta.url));
+  const server = createServer((req, res) => {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? "");
+    if (!m) {
+      res.writeHead(200, { "accept-ranges": "bytes", "content-length": image.length });
+      return res.end(req.method === "HEAD" ? undefined : image);
+    }
+    const start = Number(m[1]);
+    const end = m[2] ? Math.min(Number(m[2]), image.length - 1) : image.length - 1;
+    res.writeHead(206, { "accept-ranges": "bytes", "content-length": end - start + 1, "content-range": `bytes ${start}-${end}/${image.length}` });
+    res.end(req.method === "HEAD" ? undefined : image.subarray(start, end + 1));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  server.unref();
+  return `http://127.0.0.1:${server.address().port}/programs.erofs`;
+}
 
 function scenarioTree(bundle) {
   const root = {};
@@ -36,6 +52,7 @@ export function lab() {
   const net = new Switch();
   const scenarios = scenarioTree(bundleScenarios());
   const tls = sandboxTls();
+  const imageUrl = serveImage();
 
   /** Boot a machine, or resume it from `restore` (a KernelSnapshot); throws if its setup fails. */
   async function boot(name, restore) {
@@ -51,8 +68,8 @@ export function lab() {
     };
     const vm = await createKernel({
       memoryMiB: spec.memoryMiB,
+      disks: [{ kind: "http", url: await imageUrl, readOnly: true, ignoreValidator: true }],
       mounts: {
-        "/opt/sandbox": { fs: bins(spec.bins), readOnly: true },
         "/mnt/scenarios": { fs: scenarios, readOnly: true },
         "/mnt/tls": { fs: tls, readOnly: true },
       },

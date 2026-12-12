@@ -16,7 +16,7 @@ There are two ways in:
 - **Try it live** in the page header opens the sandbox window. Press **Start** to boot the machines and get a shell in the page's workspace.
 - **Run** on a code block (it appears next to **Copy** when you hover over the block) starts the sandbox if needed and runs the block in a terminal.
 
-The first start downloads the kernel and programs (about 45 MB compressed) and keeps them in your browser's cache, so later visits start without downloading again. A machine boots in a few seconds.
+The first start downloads the kernel and then only the parts of the programs that the machines run, about 20 MB, and your browser caches them, so later visits start without downloading again. A command that uses a part of a program not run before fetches that part the first time. A machine boots in a few seconds.
 
 The buttons only appear in browsers that support WebAssembly JavaScript Promise Integration (JSPI): Chrome and Edge 137 or later, Firefox 153 or later, and Safari 27 or later, including any browser on iOS and iPadOS 27. Other browsers show the docs without them.
 
@@ -70,13 +70,13 @@ The window floats over the page and follows you across pages, so you can read on
 - **Start** boots the machines, or resumes the saved session. **Stop** saves the machines and stops them, which frees their memory. **Reset** replaces them with fresh ones.
 - **+ soc** and **+ endpoint** open more terminals on a machine.
 - **×** hides the window, and the machines keep running. **−** minimizes it.
-- The **⋯** menu adds the endpoint machine, clears the downloaded files from the browser cache, discards the saved session, and shows the credits and the licenses of the software in the sandbox.
+- The **⋯** menu adds the endpoint machine, clears the downloaded kernel and workspace files from the browser cache, discards the saved session, and shows the credits and the licenses of the software in the sandbox.
 
 Each machine has one CPU and a few hundred megabytes of memory, so large corpora and benchmarks belong on a real host.
 
 ## Privacy
 
-Everything runs in your browser tab. The kernel and programs download from this site, nothing you type leaves the browser, and the machines cannot reach the internet. The downloads stay in your browser's cache, and a saved session in its storage for this site, until you clear them from the window's menu or your browser settings. See [Privacy](../privacy.md).
+Everything runs in your browser tab. The kernel and programs download from this site, nothing you type leaves the browser, and the machines cannot reach the internet. The downloads stay in your browser's caches, and a saved session in its storage for this site, until you clear them in your browser settings. The window's menu clears the kernel and workspace files and discards the saved session. See [Privacy](../privacy.md).
 
 ## Credits
 

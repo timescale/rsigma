@@ -8,7 +8,7 @@ import { CACHE_NAME, type Manifest } from "./machine/protocol";
 import { clearSession, readSession, type SavedSession, sessionKey, writeSession } from "./machine/session";
 import { Switch } from "./net/switch";
 
-const MACHINES: Record<string, { memoryMiB: number; address: string; mac: string; bins: string[] }> = machines;
+const MACHINES: Record<string, { memoryMiB: number; address: string; mac: string }> = machines;
 
 export interface SandboxApi {
   /** Show the window, or hide it when it is showing. */
@@ -17,7 +17,6 @@ export interface SandboxApi {
   run(command: string, scenario: string, machine?: string): void;
 }
 
-const MiB = (bytes: number) => Math.round(bytes / 1024 / 1024);
 const STARTS_DAEMON = /(^|[\s;&|(])rsigma\s+engine\s+daemon\b(?![^\n]*--dry-run)/m;
 // Also stops a daemon a scenario's setup started, which no tab holds.
 const STOP_DAEMONS =
@@ -235,7 +234,6 @@ class Sandbox implements SandboxApi {
       const machine = new Machine({
         name,
         memoryMiB: spec.memoryMiB,
-        bins: spec.bins,
         net: { mac: spec.mac, address: spec.address, hosts: HOSTS },
         onProgress: (text) => {
           progress[name] = `${name}: ${text}`;
@@ -517,7 +515,6 @@ class Sandbox implements SandboxApi {
 
   private startHtml(): string {
     const m = this.manifest;
-    const size = m?.available ? MiB(MACHINES.soc.bins.reduce((s, name) => s + (m.bins[name]?.size ?? 0), m.kernel.size)) : 0;
     const resume = this.saved
       ? `<p>Start resumes the session you saved ${ago(this.saved.savedAt)}, with your files and running services. <button type="button" data-act="fresh" class="rsx-link-button"${this.state !== "idle" ? " disabled" : ""}>Start fresh instead</button></p>`
       : "";
@@ -528,7 +525,7 @@ class Sandbox implements SandboxApi {
     return `
       <p><strong>Run RSigma in this tab.</strong> Start boots a small Linux machine in your browser with every feature of the <code>rsigma</code> CLI, the files this page uses, <code>jq</code>, and <code>vi</code>.</p>
       ${resume}${queued}
-      <p class="rsx-muted">${size ? `The first start downloads about ${size} MB, cached for next time. ` : ""}Nothing you type leaves the browser. Stop saves the machines for your next visit and frees their memory.</p>
+      <p class="rsx-muted">The first start downloads the kernel and then only the parts of the programs that run, cached for next time. Nothing you type leaves the browser. Stop saves the machines for your next visit and frees their memory.</p>
       <p><button type="button" data-act="start" class="rsx-primary rsx-big"${this.state !== "idle" ? " disabled" : ""}>${this.state === "starting" ? "Starting…" : "Start"}</button></p>`;
   }
 

@@ -1,8 +1,11 @@
-# Runs once in a freshly booted machine. The guest programs and the docs
-# scenarios are read-only host mounts at /opt/sandbox and /mnt/scenarios.
-# The programs run from the mount, so they take no space in guest memory.
+# Runs once in a freshly booted machine. The guest programs are an erofs
+# image on the first disk, read from the host as the guest touches it, and
+# the docs scenarios are a read-only host mount at /mnt/scenarios. The
+# programs run from the image, so guest memory holds only the parts that run.
 set -e
-for f in /opt/sandbox/bin/*; do
+mkdir -p /opt/sandbox
+mount -t erofs -o ro /dev/wda /opt/sandbox
+for f in /opt/sandbox/*; do
   ln -sf "$f" "/usr/bin/${f##*/}"
 done
 ln -sf /usr/bin/bash /bin/bash

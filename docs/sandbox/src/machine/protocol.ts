@@ -4,8 +4,8 @@ export interface Manifest {
   available: boolean;
   /** The unkernel kernel and base initramfs. */
   kernel: { url: string; size: number };
-  /** Guest programs, gzipped, keyed by their name in /usr/bin. */
-  bins: Record<string, { url: string; size: number }>;
+  /** The guest programs' erofs image, read over HTTP ranges and mounted at /opt/sandbox; absent when `available` is false. */
+  programs?: { url: string; size: number };
   /** Every scenario's files in one JSON document (ScenarioBundle). */
   scenarios: string;
   /** The sandbox's CA, server and client certificates (file name to PEM), mounted at /mnt/tls. */
@@ -36,8 +36,6 @@ export interface BootRequest {
   /** The URL manifest.json and the files it names are relative to. */
   assetsBase: string;
   manifest: Manifest;
-  /** The manifest's guest programs this machine installs. */
-  bins: string[];
   memoryMiB: number;
   cols: number;
   rows: number;
