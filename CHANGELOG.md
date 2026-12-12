@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Parallel file evaluation in `engine eval` and `rule backtest`
+### Parallel file evaluation in `engine eval` and `rule backtest` (#924)
 
 Both commands evaluate regular NDJSON and EVTX files in bounded batches. Detection and EVTX decoding run in parallel while correlation and output follow input order. `engine eval` still processes stdin one event at a time, including redirected files. The CLI-only `--detect-threads` flag sets the worker count, followed by `RAYON_NUM_THREADS` and then Rayon's default.
 
