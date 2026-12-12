@@ -1,23 +1,21 @@
 // Publishes what the sandbox downloads next to the bundle in
 // docs/assets/sandbox/: the scenarios as one JSON document, the guest
-// programs gzipped, and manifest.json naming them by content hash, so Cache
-// Storage entries never go stale.
+// programs' erofs image, and manifest.json naming them by content hash, so
+// cached copies never go stale.
 //
-// Guest programs come from docs/sandbox/.bin/ (build-assets.sh, or the docs
-// workflow's musl build). Without them the manifest says the sandbox is not
+// The image comes from docs/sandbox/.bin/ (build-assets.sh, or the docs
+// workflow's musl build). Without it the manifest says the sandbox is not
 // available, and the docs still build.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { gzipSync } from "node:zlib";
 import { sandboxTls } from "./tls.mjs";
 
 const here = new URL("..", import.meta.url).pathname;
 const repoRoot = join(here, "../..");
 const out = join(here, "../assets/sandbox");
-const binDir = join(here, ".bin");
+const image = join(here, ".bin/programs.erofs");
 const scenariosDir = join(here, "scenarios");
-const BINS = ["rsigma", "bash", "jq", "curl", "nats-server"];
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 12);
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -103,21 +101,10 @@ function main() {
   const kernelFile = readdirSync(join(out, "chunks")).find((f) => /^unkernel-.*\.wasm$/.test(f));
   if (!kernelFile) throw new Error("stage: no unkernel wasm in the app build; run vite build --mode app first");
 
-  const bins = {};
-  const available = BINS.filter((name) => name !== "nats-server").every((name) => existsSync(join(binDir, name)));
-  const keep = new Set();
-  if (available) {
-    for (const name of BINS) {
-      const path = join(binDir, name);
-      if (!existsSync(path)) continue;
-      const gz = gzipSync(readFileSync(path), { level: 9 });
-      const file = `bin/${name}-${hash(gz)}.gz`;
-      keep.add(file.slice(4));
-      if (!existsSync(join(out, file))) writeFileSync(join(out, file), gz);
-      bins[name] = { url: file, size: gz.length };
-    }
-  }
-  for (const old of readdirSync(join(out, "bin")).filter((f) => !keep.has(f))) rmSync(join(out, "bin", old));
+  const available = existsSync(image);
+  const programs = available ? { url: `bin/programs-${hash(readFileSync(image))}.erofs`, size: statSync(image).size } : undefined;
+  if (programs && !existsSync(join(out, programs.url))) copyFileSync(image, join(out, programs.url));
+  for (const old of readdirSync(join(out, "bin")).filter((f) => `bin/${f}` !== programs?.url)) rmSync(join(out, "bin", old));
 
   const machines = Object.fromEntries(
     Object.entries(bundle)
@@ -127,15 +114,15 @@ function main() {
   const manifest = {
     available,
     kernel: { url: `chunks/${kernelFile}`, size: statSync(join(out, "chunks", kernelFile)).size },
-    bins,
+    ...(programs ? { programs } : {}),
     scenarios: scenariosName,
     tls: tlsName,
     machines,
   };
   writeFileSync(join(out, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-  const total = Object.values(bins).reduce((s, b) => s + b.size, manifest.kernel.size);
+  const mib = (n) => `${(n / 1048576).toFixed(1)} MiB`;
   console.log(
-    `stage: ${Object.keys(bundle).length} scenarios, ${available ? `${Object.keys(bins).join(", ")}; ${(total / 1048576).toFixed(1)} MiB to download` : "no guest programs (the sandbox is unavailable in this build)"}`,
+    `stage: ${Object.keys(bundle).length} scenarios, ${programs ? `a ${mib(manifest.kernel.size)} kernel and a ${mib(programs.size)} program image` : "no guest programs (the sandbox is unavailable in this build)"}`,
   );
 }
 

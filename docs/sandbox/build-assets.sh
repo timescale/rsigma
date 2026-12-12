@@ -6,6 +6,8 @@
 #   nats-server  NATS Server's static aarch64 release binary
 #   curl         a static aarch64-musl build of curl's release source, plain
 #                HTTP only, for the docs' daemon API examples
+#   programs.erofs  the five programs above in the image the page mounts at
+#                /opt/sandbox
 #
 # rsigma builds in an arm64 Alpine container so the bundled C dependencies
 # need no cross toolchain on the host. LTO is off and codegen units are
@@ -28,6 +30,7 @@ nats_sha256="4a2088b3ec7103bf79d6484f55e80ab5d10204811d9ae6f7a33e8544d98dd45d"
 curl_version="8.24.0"
 curl_sha256="879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4"
 alpine_image="alpine:3.22"
+debian_image="debian:trixie-slim"
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 check() { echo "$1  $2" | sha256 -c - >/dev/null; }
@@ -88,4 +91,17 @@ else
       chown $owner /out/rsigma
     "
 fi
+
+# The page reads the programs from one erofs image over HTTP ranges, so a
+# first start fetches only the parts of each program that run. lzma with
+# 64 KiB clusters is the smallest image the kernel reads (it has no deflate
+# decompressor); the fixed UUID and timestamps keep the image, and so its
+# content-hashed URL, the same until a program changes.
+mkdir "$tmp/programs"
+for name in rsigma bash jq curl nats-server; do cp "$out/$name" "$tmp/programs/$name"; done
+docker run --rm --platform linux/arm64 -v "$tmp/programs:/in:ro" -v "$out:/out" -e DEBIAN_FRONTEND=noninteractive "$debian_image" sh -ec "
+  apt-get update -qq >/dev/null && apt-get install -y -qq erofs-utils >/dev/null
+  mkfs.erofs --quiet -L programs -zlzma,109 -C65536 --all-root -T0 -U 00000000-0000-0000-0000-000000000000 /out/programs.erofs /in
+  chown $owner /out/programs.erofs
+"
 ls -lh "$out"

@@ -14,7 +14,7 @@
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
-    "unkernel": "0.3.0-261130-3ef745b"
+    "unkernel": "0.3.0-261208-e33fa0c"
   },
   "devDependencies": {
     "typescript": "7.0.2",

@@ -34,8 +34,9 @@ env:
 
 jobs:
   # The static aarch64 programs the browser sandbox boots (rsigma with every
-  # feature, bash, jq, curl, nats-server), built natively on an arm runner and
-  # cached until the Rust sources or the build script change.
+  # feature, bash, jq, curl, nats-server) and their erofs image, built natively
+  # on an arm runner and cached until the Rust sources or the build script
+  # change.
   sandbox-bins:
     name: Build sandbox programs
     runs-on: ubuntu-24.04-arm

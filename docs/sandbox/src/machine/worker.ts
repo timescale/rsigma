@@ -9,11 +9,10 @@ import {
   type FsTree,
   type Kernel,
   type KernelHandle,
-  MemoryFs,
   type NetDevice,
   type Pty,
 } from "unkernel/web";
-import { fetchCached, gunzip, pruneCache } from "./cache";
+import { fetchCached, pruneCache } from "./cache";
 import guestSetup from "./guest-setup.sh?raw";
 import type { BootRequest, FromWorker, NetConfig, ScenarioBundle, ToWorker } from "./protocol";
 import { readSnapshot, writeSnapshot } from "./session";
@@ -111,17 +110,7 @@ async function boot(req: BootRequest): Promise<void> {
     return url;
   };
 
-  const bins = Promise.all(
-    req.bins.map(async (name) => {
-      const bin = req.manifest.bins[name];
-      if (!bin) throw new Error(`this build has no ${name}`);
-      const gz = await fetchCached(resolve(bin.url), (loaded) => {
-        progress[name] = `${name} ${MiB(loaded)}/${MiB(bin.size)} MiB`;
-        report();
-      });
-      return [name, await gunzip(gz)] as const;
-    }),
-  );
+  if (!req.manifest.programs) throw new Error("this build has no guest programs");
   const scenarios = fetchCached(resolve(req.manifest.scenarios)).then(
     (bytes) => JSON.parse(new TextDecoder().decode(bytes)) as ScenarioBundle,
   );
@@ -137,14 +126,14 @@ async function boot(req: BootRequest): Promise<void> {
 
   const restore = req.restore === undefined ? undefined : decodeSnapshot(await readSnapshot(req.name, req.restore));
   const kernel = new Response((await kernelBytes) as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/wasm" } });
-  const binFs = new MemoryFs();
-  for (const [name, bytes] of await bins) binFs.writeFile(`bin/${name}`, bytes, { mode: 0o755 });
   vm = await createKernel({
     kernel,
     memoryMiB: req.memoryMiB,
+    zram: true,
     consoleSize: { cols: req.cols, rows: req.rows },
+    // GitHub Pages' edge nodes disagree on a file's ETag; the content hash in the URL names the image.
+    disks: [{ kind: "http", url: new URL(req.manifest.programs.url, base).href, readOnly: true, ignoreValidator: true }],
     mounts: {
-      "/opt/sandbox": { fs: binFs, readOnly: true },
       "/mnt/scenarios": { fs: scenarioTree(await scenarios), readOnly: true },
       "/mnt/tls": { fs: await tls, readOnly: true },
     },

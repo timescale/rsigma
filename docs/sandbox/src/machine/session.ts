@@ -19,7 +19,7 @@ export interface SavedSession {
 
 /** What a snapshot depends on: the kernel, the guest programs, and the mounted files. */
 export function sessionKey(manifest: Manifest): string {
-  return JSON.stringify([manifest.kernel.url, Object.values(manifest.bins).map((b) => b.url), manifest.scenarios, manifest.tls]);
+  return JSON.stringify([manifest.kernel.url, manifest.programs?.url, manifest.scenarios, manifest.tls]);
 }
 
 const snapshotFile = (machine: string, savedAt: number) => `${machine}.${savedAt}.snap.gz`;
