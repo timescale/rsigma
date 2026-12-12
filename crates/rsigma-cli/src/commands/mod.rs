@@ -3,6 +3,7 @@ mod backtest;
 mod classify;
 mod completions;
 mod convert;
+mod corpus;
 mod coverage;
 #[cfg(feature = "daemon")]
 mod daemon;
@@ -14,6 +15,7 @@ mod draft;
 #[cfg(feature = "stix-draft")]
 mod draft_stix;
 mod eval;
+mod eval_input;
 mod eval_stream;
 pub(crate) mod evtx;
 mod explain;

@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 
 use crate::fsutil::{path_within, project_write_refusal, with_suffix};
 
-#[cfg(feature = "daemon")]
-pub(crate) use schema::TenantQuotasPartial;
 pub(crate) use schema::{
     ConvertGroupPartial, GlobalPartial, Merge, RsigmaConfigPartial, RulesetEntryPartial,
-    WhenPartial, manifest_path,
+    manifest_path,
 };
+#[cfg(feature = "daemon")]
+pub(crate) use schema::{TenantQuotasPartial, WhenPartial};
 
 /// Load the config files and fold them with the compiled defaults and the
 /// `RSIGMA_*` environment layer into one typed partial (precedence:

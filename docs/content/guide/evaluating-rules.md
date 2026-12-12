@@ -7,17 +7,18 @@ sandbox: daemon
 
 `rsigma engine eval` runs Sigma rules against events as a one-shot command. Use it for ad-hoc hunting, forensic replay, and CI gates. For a long-running daemon with hot-reload and metrics, see [Streaming Detection](streaming-detection.md).
 
-This page covers the four event input modes, envelopes and non-JSON formats, correlation flags in eval, stdout shape (`--include-event`, `--match-detail`), debugging misses with `engine explain`, and exit codes for CI.
+This page covers event inputs, envelopes and non-JSON formats, correlation flags in eval, stdout shape (`--include-event`, `--match-detail`), debugging misses with `engine explain`, and exit codes for CI.
 
 ## Modes of input
 
-`engine eval` reads events from one of four places. The mode is chosen by which flags you pass:
+Use `-e` (`--event`) to select file inputs or one inline event. Omit it to read stdin.
 
 | Mode | How to invoke | Behavior |
 |------|---------------|----------|
 | Inline JSON | `--event '{"...": "..."}'` | Parse the argument as a single JSON object and evaluate it. |
 | NDJSON file | `--event @path/to/events.ndjson` | Read the file line by line, one event per line. Blank lines are skipped. |
 | EVTX file | `--event @path/to/log.evtx` | Parse the Windows Event Log binary file and evaluate each record. Requires the `evtx` feature. |
+| Directories and files | `-e @samples/ -e @events.ndjson` | Read each path in argument order. Walk directories recursively, sorting files by relative path. {{ added "unreleased" }} |
 | stdin NDJSON | omit `--event` | Evaluate each event as it arrives. Exit after EOF. |
 
 Every mode produces the same `EvaluationResult` JSON on stdout, one object per match (a single event can fire many rules). Stderr carries status lines.
@@ -51,6 +52,20 @@ To reproduce a miss locally, capture a window from a running daemon with [`rsigm
 rsigma engine tap -o fixture.ndjson
 rsigma engine eval -r candidate-rules/ -e @fixture.ndjson
 ```
+
+### Directories and multiple files
+
+{{ added "unreleased" }}
+
+Pass `-e @samples/` to read a directory. Repeat `-e` with an `@` before each path to include more files or directories. Inline JSON must be the only `-e` argument.
+
+```bash
+rsigma engine eval -r rules/ -e @samples/ -e @events.ndjson -o matches.ndjson
+```
+
+If `samples/` contains `incident.ndjson` and `normal-day.ndjson`, eval reads them in that order, then reads `events.ndjson`. Each file uses its own [input format](input-formats.md#file-inputs). Keep `-o` outside every input directory. Eval checks all inputs before opening the output and rejects links to input files.
+
+Files are independent. For example, two failed logins in one file and three in the next cannot satisfy a five-login threshold. To correlate across files, feed the events in the desired order as a single NDJSON stream on stdin.
 
 ### EVTX (Windows Event Log) files
 
@@ -134,7 +149,9 @@ See [Input Formats](input-formats.md) for the full matrix and flags.
 
 ## Correlation in eval mode
 
-Correlation rules build state in memory for the duration of the run. That state is discarded when eval exits; use the daemon with `--state-db` when windows must survive restarts. [Correlation Rules](correlations.md) explains the correlation types, windows, and chaining.
+Correlation rules keep state in memory for one file or stdin stream. At each file boundary, eval drains any reordered events, finalizes pending correlations once, and starts the next file with empty windows. This also applies to schema routing and named rulesets. {{ added "unreleased" }}
+
+Use the daemon with `--state-db` when windows must survive restarts. [Correlation Rules](correlations.md) explains the correlation types, windows, and chaining.
 
 ```bash
 rsigma engine eval -r rules/ --suppress 5m < events.ndjson

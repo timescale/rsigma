@@ -24,6 +24,7 @@ use clap::{ArgMatches, Args};
 use rsigma_eval::{CorrelationConfig, CorrelationEngine, Engine, EvaluationResult, Pipeline};
 use rsigma_parser::SigmaCollection;
 
+use super::corpus::{CorpusFile, CorpusKind, walk_dir};
 #[cfg(feature = "evtx")]
 use super::eval_stream::stream_evtx_events;
 use super::eval_stream::{
@@ -568,43 +569,6 @@ fn build_correlation_engine(
     engine
 }
 
-// ---------------------------------------------------------------------------
-// Corpus traversal
-// ---------------------------------------------------------------------------
-
-/// How a corpus file is parsed, decided by its extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CorpusKind {
-    /// `.ndjson` / `.jsonl`: forced JSON parsing.
-    Ndjson,
-    /// `.evtx`: the feature-gated Windows Event Log adapter.
-    Evtx,
-    /// Anything else: parsed through `--input-format`.
-    Other,
-}
-
-/// A discovered corpus file plus its report key (path relative to the
-/// `--corpus` root, with `/` separators for cross-platform stability).
-#[derive(Debug)]
-struct CorpusFile {
-    key: String,
-    path: PathBuf,
-    kind: CorpusKind,
-}
-
-fn classify(path: &Path) -> CorpusKind {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("ndjson" | "jsonl") => CorpusKind::Ndjson,
-        Some("evtx") => CorpusKind::Evtx,
-        _ => CorpusKind::Other,
-    }
-}
-
 /// `--findings` must not name a corpus input, a report output, or a file
 /// inside a corpus directory. Path spelling (`./x` and `x`) does not matter.
 /// Returns a process exit code when the path is refused.
@@ -646,43 +610,13 @@ fn collect_corpus_files(roots: &[PathBuf]) -> Result<Vec<CorpusFile>, String> {
             return Err(format!("corpus path not found: {}", root.display()));
         }
         if root.is_file() {
-            let key = root
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
-            out.push(CorpusFile {
-                key,
-                kind: classify(root),
-                path: root.clone(),
-            });
+            out.push(CorpusFile::single(root));
         } else if root.is_dir() {
             walk_dir(root, &mut out)?;
         }
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(out)
-}
-
-fn walk_dir(root: &Path, out: &mut Vec<CorpusFile>) -> Result<(), String> {
-    let options = crate::walk_options().accept(rsigma_parser::walk::any_file);
-    let walk = rsigma_parser::walk::walk_files(root, &options)
-        .map_err(|e| format!("could not read corpus directory {}: {e}", root.display()))?;
-    for skipped in &walk.skipped {
-        eprintln!("Warning: {skipped}");
-    }
-    for file in walk.files {
-        let path = file.path;
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let key = rel
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        out.push(CorpusFile {
-            key,
-            kind: classify(&path),
-            path,
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -747,24 +681,19 @@ mod tests {
     }
 
     #[test]
-    fn classify_by_extension() {
-        assert_eq!(classify(Path::new("a.ndjson")), CorpusKind::Ndjson);
-        assert_eq!(classify(Path::new("a.jsonl")), CorpusKind::Ndjson);
-        assert_eq!(classify(Path::new("a.evtx")), CorpusKind::Evtx);
-        assert_eq!(classify(Path::new("a.log")), CorpusKind::Other);
-        assert_eq!(classify(Path::new("noext")), CorpusKind::Other);
-    }
-
-    #[test]
     fn corpus_walk_is_sorted_and_relative() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.ndjson"), "{}").unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub").join("a.ndjson"), "{}").unwrap();
 
-        let files = collect_corpus_files(&[dir.path().to_path_buf()]).unwrap();
+        let files = collect_corpus_files(&[
+            dir.path().to_path_buf(),
+            dir.path().join("sub").join("a.ndjson"),
+        ])
+        .unwrap();
         let keys: Vec<&str> = files.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, vec!["b.ndjson", "sub/a.ndjson"]);
+        assert_eq!(keys, vec!["a.ndjson", "b.ndjson", "sub/a.ndjson"]);
     }
 
     #[test]

@@ -121,7 +121,9 @@ The pattern-count cap per field is 100,000; a field above that cap gets no autom
 
 {{ added "unreleased" }}
 
-For a regular NDJSON or EVTX file, [`engine eval`](../cli/engine/eval.md) and [`rule backtest`](../cli/rule/backtest.md) run detection across events in parallel. They limit each batch by payload count and size after `--jq` or `--jsonpath` extraction. Correlation runs sequentially and results stay in input order. The last partial batch runs before the file is finalized.
+For regular NDJSON and EVTX files, [`engine eval`](../cli/engine/eval.md) and [`rule backtest`](../cli/rule/backtest.md) run detection across events in parallel. They limit each batch by payload count and size after `--jq` or `--jsonpath` extraction. Correlation runs sequentially and results stay in input order.
+
+For many small files, use [a directory or repeated `-e @path` arguments](evaluating-rules.md#directories-and-multiple-files) to avoid starting a process per file. Detection-only runs reuse the compiled engine and can batch events across files with compatible settings. With correlations, eval finishes the last batch, finalizes each file, and rebuilds the engine for the next file so windows never span files.
 
 Use `-e @events.ndjson` to batch a file. If you redirect the same file with `< events.ndjson` or pipe it to stdin, `engine eval` evaluates each event immediately without waiting for a batch or EOF.
 

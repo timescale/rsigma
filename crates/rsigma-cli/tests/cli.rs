@@ -63,6 +63,7 @@ mod cli_draft_stix;
 mod cli_dump_correlation_state;
 mod cli_embed;
 mod cli_eval;
+mod cli_eval_inputs;
 mod cli_eval_ir_document;
 mod cli_eval_output;
 mod cli_eval_rule_load;

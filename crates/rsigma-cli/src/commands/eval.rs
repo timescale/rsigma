@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -8,26 +7,21 @@ use std::sync::Arc;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args};
 use rsigma_eval::{
-    CorrelationConfig, CorrelationEngine, Engine, EvaluationResult, FieldObserver, JsonEvent,
-    LogSourceExtractor, MatchDetailLevel, OnUnknown, Pipeline, ResultBody, RouteOutcome,
+    CorrelationConfig, CorrelationEngine, Engine, EvaluationResult, FieldObserver,
+    LogSourceExtractor, MatchDetailLevel, OnUnknown, Pipeline, ResultBody, RoutingConfig,
     RoutingPlan, RuleFieldSet, RulesetEngines, RulesetUnit, SchemaClassifier, SchemaRouter,
     UnitEngine, load_schema_config,
 };
 use rsigma_parser::SigmaCollection;
 
-#[cfg(feature = "evtx")]
-use super::eval_stream::stream_evtx_events;
-use super::eval_stream::{
-    CorrelationProcessor, DetectionProcessor, LineInput, RoutingProcessor, RulesetsProcessor,
-    configure_detection_pool, stream_events,
-};
+use super::eval_input::resolve_event_source;
+use super::eval_stream::configure_detection_pool;
 use super::evtx::{self, EvtxArgs, EvtxShape, NestedWarning, TimestampOrder};
-use crate::EventFilter;
 use crate::config;
 use crate::exit_code;
-use crate::output::{
-    DelimitedWriter, OutputCtx, OutputFile, OutputFormat, Tabular, same_output_path,
-};
+use crate::output::{DelimitedWriter, OutputCtx, OutputFile, OutputFormat, Tabular};
+
+mod execution;
 
 /// Arguments for `rsigma engine eval` (and the deprecated `rsigma eval`).
 #[derive(Args, Debug)]
@@ -63,11 +57,11 @@ pub(crate) struct EvalArgs {
     #[arg(skip)]
     pub config_pipelines: Vec<PathBuf>,
 
-    /// A single event as a JSON string, or @path to read from a file.
-    /// Supports NDJSON files and .evtx (Windows Event Log) files.
-    /// If omitted, reads NDJSON from stdin.
+    /// A single JSON event, or @path for a file or directory.
+    /// Repeat -e @path to read inputs in order. Each file has independent
+    /// correlation state. If omitted, reads from stdin.
     #[arg(short, long)]
-    pub event: Option<String>,
+    pub event: Vec<String>,
 
     #[command(flatten)]
     pub evtx: EvtxArgs,
@@ -379,56 +373,6 @@ pub(crate) struct EvalArgs {
     pub dump_correlation_state: bool,
 }
 
-/// Resolved event source from the `--event` flag.
-enum EventSource {
-    /// Inline JSON string (e.g. `-e '{"key":"value"}'`).
-    SingleJson(String),
-    /// NDJSON from a file (e.g. `-e @events.ndjson`).
-    NdjsonFile(PathBuf),
-    /// EVTX binary file (e.g. `-e @security.evtx`).
-    #[cfg(feature = "evtx")]
-    EvtxFile(PathBuf, EvtxShape),
-    /// NDJSON from stdin (no `--event` flag).
-    Stdin,
-}
-
-impl EventSource {
-    fn evtx_shape(&self) -> Option<EvtxShape> {
-        #[cfg(feature = "evtx")]
-        if let Self::EvtxFile(_, shape) = self {
-            return Some(*shape);
-        }
-        None
-    }
-}
-
-/// Resolve the `--event` argument into an `EventSource`.
-/// Detects `@path` prefix for file-based input. Files with a `.evtx`
-/// extension are routed to the EVTX adapter (requires the `evtx` feature).
-fn resolve_event_source(event_json: Option<String>, evtx: EvtxArgs) -> EventSource {
-    #[cfg(not(feature = "evtx"))]
-    let _ = evtx;
-    match event_json {
-        Some(s) if s.starts_with('@') => {
-            let path = PathBuf::from(&s[1..]);
-            if !path.exists() {
-                eprintln!("Event file not found: {}", path.display());
-                process::exit(crate::exit_code::RULE_ERROR);
-            }
-            #[cfg(feature = "evtx")]
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("evtx"))
-            {
-                return EventSource::EvtxFile(path, evtx.evtx_shape);
-            }
-            EventSource::NdjsonFile(path)
-        }
-        Some(s) => EventSource::SingleJson(s),
-        None => EventSource::Stdin,
-    }
-}
-
 /// Overlay the `eval` config section (defaults < file < env) onto `args` for
 /// any flag the operator did not set explicitly. Handles `--dry-run` by
 /// printing the effective config and exiting. Called before `cmd_eval` so the
@@ -644,26 +588,16 @@ fn overlay_eval_config(
 /// Returns `true` if any detection or correlation matched.
 pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
     configure_detection_pool(args.detect_threads);
-    if !args.ruleset_entries.is_empty() {
-        return cmd_eval_rulesets(args, ctx);
-    }
-
+    let named = !args.ruleset_entries.is_empty();
+    let rules = load_rules(&args, &ctx);
     let EvalArgs {
-        config,
-        dry_run: _,
-        rules: rules_opt,
-        rulesets: _,
-        ruleset_entries: _,
-        config_pipelines: _,
-        event: event_json,
+        event,
         evtx,
-        detect_threads: _,
         pretty,
         output,
         output_project,
         finding_format,
         ocsf_version,
-        pipelines: pipeline_paths,
         jq,
         jsonpath,
         suppress,
@@ -688,8 +622,6 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         input_format,
         syslog_tz,
         syslog_strip_bom,
-        fail_on_detection: _,
-        strict_rules,
         runtime_placeholders,
         runtime_placeholder_budget,
         bloom_prefilter,
@@ -707,37 +639,25 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         logsource_field_map,
         event_logsource,
         dump_correlation_state,
+        ..
     } = args;
 
-    let rules_path: Vec<PathBuf> = rules_opt.into_iter().collect();
-    let input = crate::ruleset::RuleInput {
-        rules: &rules_path,
-        ruleset: None,
-        config: config.as_deref(),
-    };
-    if input.rules.is_empty() {
-        eprintln!(
-            "error: no rules path; set --rules, --ruleset, eval.rules, eval.ruleset, or eval.rulesets in the config file"
-        );
-        process::exit(exit_code::CONFIG_ERROR);
-    }
-
-    let rules_label = input.label();
-    let collection = input.single_path_collection(&ctx);
-    crate::refuse_failed_rule_load(&collection, strict_rules, None);
-    let pipelines = crate::load_pipelines(&pipeline_paths);
-
-    if pipelines.iter().any(|p| p.is_dynamic()) && ctx.show_progress() {
+    if ctx.show_progress()
+        && rules
+            .iter()
+            .flat_map(|r| &r.pipelines)
+            .any(|p| p.is_dynamic())
+    {
         eprintln!("{DYNAMIC_SOURCES_NOTE}");
     }
 
-    let has_correlations = !collection.correlations.is_empty();
+    let has_correlations = rules.iter().any(|r| !r.collection.correlations.is_empty());
     let maintenance = load_maintenance_windows(maintenance.as_deref());
-    if maintenance.is_some() && !has_correlations {
+    if !named && maintenance.is_some() && !has_correlations {
         eprintln!("warning: --maintenance applies to correlation rules, and none are loaded");
     }
 
-    if dump_correlation_state && (schema_routing || !has_correlations) {
+    if !named && dump_correlation_state && (schema_routing || !has_correlations) {
         eprintln!(
             "warning: --dump-correlation-state needs correlation rules and is not supported with \
              --schema-routing; ignoring"
@@ -751,22 +671,33 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
 
     let event_filter = crate::build_event_filter(jq, jsonpath);
 
-    let event_source = resolve_event_source(event_json, evtx);
-
-    // EVTX-only format-derived default: a `.evtx` input implies `product:
-    // windows` when no explicit or static product is configured.
-    let evtx_input = event_source.evtx_shape().is_some();
-    let logsource_extractor = match crate::logsource_opts::build_logsource_extractor(
-        logsource_routing,
-        logsource_field_map.as_deref(),
-        event_logsource.as_deref(),
-        evtx_input,
-    ) {
-        Ok(extractor) => extractor,
-        Err(e) => {
+    let event_source = resolve_event_source(
+        event,
+        evtx,
+        output.as_deref(),
+        observe_fields_report.as_deref(),
+    );
+    let extractor = |evtx_default| {
+        crate::logsource_opts::build_logsource_extractor(
+            logsource_routing,
+            logsource_field_map.as_deref(),
+            event_logsource.as_deref(),
+            evtx_default,
+        )
+        .unwrap_or_else(|e| {
             eprintln!("error: {e}");
             process::exit(exit_code::CONFIG_ERROR);
-        }
+        })
+    };
+    let logsource_extractor = extractor(false);
+    let explicit_product = event_logsource
+        .as_deref()
+        .and_then(|value| crate::logsource_opts::parse_logsource_kv(value).ok())
+        .is_some_and(|dims| dims.product.is_some());
+    let evtx_extractor = if logsource_routing && !explicit_product {
+        extractor(true)
+    } else {
+        None
     };
 
     if no_detections {
@@ -792,22 +723,21 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_reorder_events,
     );
 
-    // Field observability context, built once before evaluation and
-    // shared across the eval helpers. None unless `--observe-fields`
-    // is set. The rule field set is computed from the collection +
-    // pipelines so the report matches what the engine evaluates
-    // against; ownership of the collection is preserved because
-    // `add_collection` borrows it.
-    let observe_ctx: Option<ObserveContext> = if observe_fields {
-        Some(ObserveContext {
+    let observe_ctx = observe_fields.then(|| {
+        let mut rule_field_set = RuleFieldSet::default();
+        for unit in &rules {
+            rule_field_set.extend(RuleFieldSet::collect(
+                &unit.collection,
+                &unit.pipelines,
+                true,
+            ));
+        }
+        ObserveContext {
             observer: Arc::new(FieldObserver::new(observe_fields_max_keys.get())),
-            rule_field_set: RuleFieldSet::collect(&collection, &pipelines, true),
+            rule_field_set,
             report_path: observe_fields_report,
-        })
-    } else {
-        None
-    };
-    let observe_ref = observe_ctx.as_ref();
+        }
+    });
 
     // The match renderer encapsulates the selected output format. `--pretty`
     // is honoured for backwards compatibility: it implies the JSON branch and
@@ -839,17 +769,14 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         #[cfg(not(feature = "ocsf"))]
         let _ = version;
     }
-    let output = output.map(|path| {
-        ensure_output_is_not_input(&path, &event_source);
-        OutputFile::open(path, output_project.as_ref())
-    });
+    let output = output.map(|path| OutputFile::open(path, output_project.as_ref()));
     let mut renderer = MatchRenderer::new(
         ctx,
         pretty,
         output,
         finding_ocsf,
         ocsf_version.as_deref(),
-        false,
+        named,
     );
 
     let engine_options = EngineOptions {
@@ -867,150 +794,85 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         logsource_extractor,
     };
 
-    if schema_routing {
-        let mut router = build_schema_router(
-            &collection,
+    let routing = schema_routing.then(|| {
+        load_routing(
             schema_config.as_deref(),
             on_unknown.as_deref(),
-            corr_config,
-            include_event,
-            match_detail,
-            engine_options.logsource_extractor.clone(),
             schema_partition_rules,
-            event_source.evtx_shape(),
-        );
-        engine_options.apply_to_router(&mut router);
-        if let Some(windows) = &maintenance {
-            router.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
-        }
-        engine_options.report_runtime_placeholders(&router.rules_with_runtime_placeholders());
-        let had_matches = cmd_eval_routed(
-            event_source,
-            &mut renderer,
-            &mut router,
-            &event_filter,
-            &input_format,
-            &syslog_tz,
-            syslog_strip_bom,
-            observe_ref,
-        );
-        engine_options.report_budget_run_outs(&router.runtime_placeholder_budget_exceeded_rules());
-        renderer.flush();
-        if let Some(octx) = observe_ref {
-            render_field_report(octx);
-        }
-        return had_matches;
-    }
-
-    let had_matches = if has_correlations {
-        cmd_eval_with_correlations(
-            collection,
-            &rules_label,
-            event_source,
-            &mut renderer,
-            &pipelines,
-            &event_filter,
-            corr_config,
-            &engine_options,
-            &input_format,
-            &syslog_tz,
-            syslog_strip_bom,
-            observe_ref,
-            dump_correlation_state,
-            maintenance,
         )
-    } else {
-        cmd_eval_detection_only(
-            collection,
-            &rules_label,
-            event_source,
-            &mut renderer,
-            &pipelines,
-            &event_filter,
-            &engine_options,
-            &input_format,
-            &syslog_tz,
-            syslog_strip_bom,
-            observe_ref,
-        )
+    });
+    let classifier = rules
+        .iter()
+        .any(|unit| !unit.when_schemas.is_empty())
+        .then(|| {
+            let (classifier, routing) = load_schema(schema_config.as_deref());
+            Arc::new(match routing {
+                Some(routing) => classifier.with_aliases(&routing.aliases),
+                None => classifier,
+            })
+        });
+    let setup = EngineSetup {
+        rules,
+        named,
+        routing,
+        classifier,
+        corr_config,
+        maintenance,
+        dump_correlation_state,
+        options: engine_options,
+        evtx_extractor,
     };
+    let stream = execution::Stream {
+        event_filter,
+        input_format,
+        syslog_tz,
+        syslog_strip_bom,
+        observer: observe_ctx.as_ref().map(|ctx| ctx.observer.as_ref()),
+    };
+    let had_matches = stream.run(event_source, &setup, &mut renderer);
 
     renderer.flush();
 
-    if let Some(octx) = observe_ref {
+    if let Some(octx) = &observe_ctx {
         render_field_report(octx);
     }
 
     had_matches
 }
 
-/// Evaluate several named rulesets side by side.
-fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
-    let EvalArgs {
-        config,
-        dry_run: _,
-        rules: _,
-        rulesets: _,
-        ruleset_entries,
-        config_pipelines,
-        event: event_json,
-        evtx,
-        detect_threads: _,
-        pretty,
-        output,
-        output_project,
-        finding_format,
-        ocsf_version,
-        pipelines: pipeline_paths,
-        jq,
-        jsonpath,
-        suppress,
-        action,
-        emit_detections,
-        no_detections,
-        include_event,
-        match_detail,
-        correlation_event_mode,
-        max_correlation_events,
-        max_state_entries,
-        max_absence_entries,
-        absence_max_lag,
-        absence_retract,
-        reorder_window,
-        max_reorder_events,
-        maintenance,
-        max_group_entries,
-        max_future_skew,
-        timestamp_fields,
-        timestamp_fallback,
-        input_format,
-        syslog_tz,
-        syslog_strip_bom,
-        fail_on_detection: _,
-        strict_rules,
-        runtime_placeholders,
-        runtime_placeholder_budget,
-        bloom_prefilter,
-        bloom_max_bytes,
-        #[cfg(feature = "daachorse-index")]
-        cross_rule_ac,
-        observe_fields,
-        observe_fields_max_keys,
-        observe_fields_report,
-        schema_routing,
-        schema_partition_rules,
-        schema_config,
-        on_unknown,
-        logsource_routing,
-        logsource_field_map,
-        event_logsource,
-        dump_correlation_state,
-    } = args;
-    let maintenance = load_maintenance_windows(maintenance.as_deref());
+struct LoadedRules {
+    label: Arc<str>,
+    when_schemas: Vec<String>,
+    collection: SigmaCollection,
+    pipelines: Vec<Pipeline>,
+}
+
+fn load_rules(args: &EvalArgs, ctx: &OutputCtx) -> Vec<LoadedRules> {
+    if args.ruleset_entries.is_empty() {
+        let input = crate::ruleset::RuleInput {
+            rules: args.rules.as_slice(),
+            ruleset: None,
+            config: args.config.as_deref(),
+        };
+        if input.rules.is_empty() {
+            eprintln!(
+                "error: no rules path; set --rules, --ruleset, eval.rules, eval.ruleset, or eval.rulesets in the config file"
+            );
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+        let collection = input.single_path_collection(ctx);
+        crate::refuse_failed_rule_load(&collection, args.strict_rules, None);
+        return vec![LoadedRules {
+            label: input.label().into(),
+            when_schemas: Vec::new(),
+            collection,
+            pipelines: crate::load_pipelines(&args.pipelines),
+        }];
+    }
 
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
-    for entry in ruleset_entries {
+    for entry in &args.ruleset_entries {
         let (name, when_schemas) = match entry {
             crate::config::RulesetEntryPartial::Name(name) => (name, Vec::new()),
             crate::config::RulesetEntryPartial::Bound {
@@ -1032,435 +894,67 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                     );
                     process::exit(exit_code::CONFIG_ERROR);
                 }
-                let when = when.unwrap_or(crate::config::WhenPartial {
-                    schemas: Vec::new(),
-                    unknown: Default::default(),
-                });
-                if !when.unknown.is_empty() {
+                if let Some(when) = when
+                    && !when.unknown.is_empty()
+                {
                     eprintln!(
                         "error: ruleset '{name}' has unknown `when` keys: {}",
                         when.unknown.keys().cloned().collect::<Vec<_>>().join(", ")
                     );
                     process::exit(exit_code::CONFIG_ERROR);
                 }
-                (name, when.schemas)
+                (
+                    name,
+                    when.as_ref().map(|w| w.schemas.clone()).unwrap_or_default(),
+                )
             }
         };
-        if !seen.insert(name.clone()) {
+        if !seen.insert(name) {
             eprintln!("error: duplicate ruleset name '{name}'");
             process::exit(exit_code::CONFIG_ERROR);
         }
         entries.push((name, when_schemas));
     }
 
-    if no_detections {
-        eprintln!(
-            "warning: --no-detections is deprecated; correlation-only detections are suppressed by default"
-        );
+    if args.schema_routing && entries.len() != 1 {
+        eprintln!("error: --schema-routing supports exactly one --ruleset");
+        process::exit(exit_code::CONFIG_ERROR);
     }
-
-    // `value_parser` restricts this to off/summary/full, so parsing cannot fail.
-    let match_detail = match_detail
-        .parse::<MatchDetailLevel>()
-        .unwrap_or(MatchDetailLevel::Off);
-    let event_filter = crate::build_event_filter(jq, jsonpath);
-    let event_source = resolve_event_source(event_json, evtx);
-    let evtx_input = event_source.evtx_shape().is_some();
-    let logsource_extractor = match crate::logsource_opts::build_logsource_extractor(
-        logsource_routing,
-        logsource_field_map.as_deref(),
-        event_logsource.as_deref(),
-        evtx_input,
-    ) {
-        Ok(extractor) => extractor,
-        Err(e) => {
-            eprintln!("error: {e}");
-            process::exit(exit_code::CONFIG_ERROR);
-        }
-    };
-    let corr_config = crate::build_correlation_config(
-        suppress,
-        action,
-        emit_detections,
-        correlation_event_mode,
-        max_correlation_events,
-        max_state_entries,
-        max_absence_entries,
-        max_group_entries,
-        &max_future_skew,
-        timestamp_fields,
-        &timestamp_fallback,
-        &absence_max_lag,
-        absence_retract.as_deref(),
-        &reorder_window,
-        max_reorder_events,
-    );
-    let finding_ocsf = finding_format.as_deref() == Some("ocsf");
-    if finding_ocsf
-        && matches!(
-            ctx.format,
-            OutputFormat::Csv | OutputFormat::Tsv | OutputFormat::Table
-        )
-    {
-        eprintln!("error: --finding-format ocsf requires --output-format json or ndjson");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
-    }
-    ctx.ensure_finding_ocsf_available("engine eval", finding_ocsf);
-    if let Some(version) = &ocsf_version {
-        if !finding_ocsf {
-            eprintln!("error: --ocsf-version requires --finding-format ocsf");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        }
-        #[cfg(feature = "ocsf")]
-        if version
-            .parse::<rsigma_runtime::ocsf::OcsfVersion>()
-            .is_err()
-        {
-            eprintln!("error: --ocsf-version must be 1.1.0 or 1.3.0");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        }
-        #[cfg(not(feature = "ocsf"))]
-        let _ = version;
-    }
-    let output = output.map(|path| {
-        ensure_output_is_not_input(&path, &event_source);
-        OutputFile::open(path, output_project.as_ref())
-    });
-    let mut renderer = MatchRenderer::new(
-        ctx,
-        pretty,
-        output,
-        finding_ocsf,
-        ocsf_version.as_deref(),
-        true,
-    );
-
-    let engine_options = EngineOptions {
-        runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
-            &runtime_placeholders,
-        ),
-        runtime_placeholder_budget,
-        quiet: renderer.ctx().quiet,
-        include_event,
-        match_detail,
-        bloom_prefilter,
-        bloom_max_bytes,
-        #[cfg(feature = "daachorse-index")]
-        cross_rule_ac,
-        logsource_extractor,
-    };
-
-    let mut units = Vec::new();
-    let mut observe_field_set = RuleFieldSet::default();
-    let mut dynamic_pipelines = false;
-
-    if schema_routing {
-        if entries.len() != 1 {
-            eprintln!("error: --schema-routing supports exactly one --ruleset");
-            process::exit(exit_code::CONFIG_ERROR);
-        }
-        let (name, when_schemas) = &entries[0];
-        if !when_schemas.is_empty() {
+    let mut rules = Vec::with_capacity(entries.len());
+    for (name, when_schemas) in entries {
+        if args.schema_routing && !when_schemas.is_empty() {
             eprintln!("error: ruleset '{name}' cannot use `when` with --schema-routing");
             process::exit(exit_code::CONFIG_ERROR);
         }
-        let (_, spec) = crate::ruleset::load_named(name, config.as_deref());
-        if !spec.pipelines.is_empty() {
+        let (_, spec) = crate::ruleset::load_named(name, args.config.as_deref());
+        if args.schema_routing && !spec.pipelines.is_empty() {
             eprintln!(
                 "error: ruleset '{name}' has pipelines, which conflict with --schema-routing"
             );
             process::exit(exit_code::CONFIG_ERROR);
         }
-        let resolved = crate::ruleset::resolve_or_exit(name, &spec, renderer.ctx());
-        let collection = resolved.collection;
-        crate::refuse_failed_rule_load(&collection, strict_rules, Some(name));
-        let mut router = build_schema_router(
-            &collection,
-            schema_config.as_deref(),
-            on_unknown.as_deref(),
-            corr_config,
-            include_event,
-            match_detail,
-            engine_options.logsource_extractor.clone(),
-            schema_partition_rules,
-            event_source.evtx_shape(),
-        );
-        engine_options.apply_to_router(&mut router);
-        if let Some(windows) = &maintenance {
-            router.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
-        }
-        let field_set = RuleFieldSet::collect(&collection, &[], true);
-        observe_field_set.extend(field_set.clone());
-        units.push(RulesetUnit {
-            name: Arc::from(name.as_str()),
-            when_schemas: Vec::new(),
-            tenants: Vec::new(),
-            engine: UnitEngine::Routed(Box::new(router)),
-            field_set,
+        let collection = crate::ruleset::resolve_or_exit(name, &spec, ctx).collection;
+        crate::refuse_failed_rule_load(&collection, args.strict_rules, Some(name));
+        let pipelines = if args.schema_routing {
+            Vec::new()
+        } else if !args.pipelines.is_empty() {
+            crate::load_pipelines(&args.pipelines)
+        } else if !spec.pipelines.is_empty() {
+            crate::load_pipelines(&crate::ruleset::ruleset_pipelines(&spec))
+        } else {
+            crate::load_pipelines(&args.config_pipelines)
+        };
+        rules.push(LoadedRules {
+            label: Arc::from(name.as_str()),
+            when_schemas,
+            collection,
+            pipelines,
         });
-    } else {
-        let shape = event_source.evtx_shape();
-        let mut warning = NestedWarning::default();
-        let mut corr_config = corr_config;
-        let timestamps = TimestampOrder::prepare(shape, &mut corr_config);
-        for (name, when_schemas) in entries {
-            let (name, spec) = crate::ruleset::load_named(&name, config.as_deref());
-            let resolved = crate::ruleset::resolve_or_exit(&name, &spec, renderer.ctx());
-            let collection = resolved.collection;
-            crate::refuse_failed_rule_load(&collection, strict_rules, Some(&name));
-
-            let pipeline_paths = if !pipeline_paths.is_empty() {
-                pipeline_paths.clone()
-            } else if !spec.pipelines.is_empty() {
-                crate::ruleset::ruleset_pipelines(&spec)
-            } else {
-                config_pipelines.clone()
-            };
-            let pipelines = crate::load_pipelines(&pipeline_paths);
-            dynamic_pipelines |= pipelines.iter().any(|p| p.is_dynamic());
-            let field_set = RuleFieldSet::collect(&collection, &pipelines, true);
-            observe_field_set.extend(field_set.clone());
-
-            let engine = if !collection.correlations.is_empty() || dump_correlation_state {
-                let mut engine = CorrelationEngine::new(corr_config.clone());
-                engine_options.apply_to_correlation(&mut engine);
-                for pipeline in &pipelines {
-                    engine.add_pipeline(pipeline.clone());
-                }
-                if let Err(e) = engine.add_collection(&collection) {
-                    eprintln!("Error compiling rules for ruleset '{name}': {e}");
-                    process::exit(exit_code::RULE_ERROR);
-                }
-                timestamps.apply(engine.timestamp_fields_mut());
-                warning.check(shape, || evtx::correlation_uses_nested(&engine));
-                if let Some(windows) = &maintenance {
-                    engine.set_maintenance_windows(
-                        rsigma_eval::MaintenanceOrigin::Static,
-                        windows.clone(),
-                    );
-                }
-                UnitEngine::Correlation(Box::new(engine))
-            } else {
-                let mut engine = Engine::new();
-                engine_options.apply_to_engine(&mut engine);
-                for pipeline in &pipelines {
-                    engine.add_pipeline(pipeline.clone());
-                }
-                if let Err(e) = engine.add_collection(&collection) {
-                    eprintln!("Error compiling rules for ruleset '{name}': {e}");
-                    process::exit(exit_code::RULE_ERROR);
-                }
-                warning.check(shape, || evtx::detection_uses_nested(&engine));
-                UnitEngine::Detection(Box::new(engine))
-            };
-
-            units.push(RulesetUnit {
-                name: Arc::from(name.as_str()),
-                when_schemas,
-                tenants: Vec::new(),
-                engine,
-                field_set,
-            });
-        }
     }
-
-    let classifier = if units.iter().any(|unit| !unit.when_schemas.is_empty()) {
-        Some(Arc::new(load_schema_classifier(schema_config.as_deref())))
-    } else {
-        None
-    };
-    let mut engines = match RulesetEngines::new(units, classifier) {
-        Ok(engines) => engines,
-        Err(error) => {
-            eprintln!("error: {error}");
-            process::exit(exit_code::CONFIG_ERROR);
-        }
-    };
-
-    engine_options.report_runtime_placeholders(&rsigma_eval::RuntimePlaceholderRule::merge(
-        engines
-            .units()
-            .iter()
-            .map(|unit| unit.engine.rules_with_runtime_placeholders()),
-    ));
-    if dynamic_pipelines && renderer.ctx().show_progress() {
-        eprintln!("{DYNAMIC_SOURCES_NOTE}");
-    }
-    if renderer.ctx().show_progress() {
-        for stats in engines.ruleset_stats() {
-            eprintln!(
-                "Loaded {} detection rules + {} correlation rules from ruleset {}",
-                stats.detection_rules, stats.correlation_rules, stats.name
-            );
-        }
-    }
-
-    let observe_ctx: Option<ObserveContext> = if observe_fields {
-        Some(ObserveContext {
-            observer: Arc::new(FieldObserver::new(observe_fields_max_keys.get())),
-            rule_field_set: observe_field_set,
-            report_path: observe_fields_report,
-        })
-    } else {
-        None
-    };
-    let observe_ref = observe_ctx.as_ref();
-
-    let unit_names: Vec<Arc<str>> = engines.units().iter().map(|u| u.name.clone()).collect();
-    let name_to_index: HashMap<Arc<str>, usize> = unit_names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
-    let mut counts: Vec<(u64, u64)> = vec![(0, 0); unit_names.len()];
-    let mut events = 0u64;
-    let mut had_matches = false;
-
-    match event_source {
-        EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Invalid JSON event: {e}");
-                    process::exit(crate::exit_code::RULE_ERROR);
-                }
-            };
-            for payload in crate::apply_event_filter(value, &event_filter) {
-                events += 1;
-                let event = JsonEvent::borrow(&payload);
-                if let Some(octx) = observe_ref {
-                    octx.observer.observe(&event);
-                }
-                let results = engines.process_event(&event);
-                if results.is_empty() && renderer.ctx().show_progress() {
-                    eprintln!("No matches.");
-                }
-                for m in &results {
-                    had_matches = true;
-                    count_ruleset_match(&mut counts, &name_to_index, m);
-                    renderer.emit(m);
-                }
-            }
-            for m in &engines.finalize() {
-                had_matches = true;
-                count_ruleset_match(&mut counts, &name_to_index, m);
-                renderer.emit(m);
-            }
-        }
-        EventSource::NdjsonFile(path) => {
-            let file = File::open(&path).unwrap_or_else(|e| {
-                eprintln!("Error opening event file '{}': {e}", path.display());
-                process::exit(crate::exit_code::RULE_ERROR);
-            });
-            let observer = observe_ref.map(|c| c.observer.as_ref());
-            let mut processor = RulesetsProcessor {
-                engines: &mut engines,
-            };
-            events = stream_events(
-                LineInput::file(file),
-                &event_filter,
-                &input_format,
-                &syslog_tz,
-                syslog_strip_bom,
-                observer,
-                &mut processor,
-                &mut |m| {
-                    had_matches = true;
-                    count_ruleset_match(&mut counts, &name_to_index, m);
-                    renderer.emit(m);
-                },
-            );
-        }
-        #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path, shape) => {
-            let observer = observe_ref.map(|c| c.observer.as_ref());
-            let mut processor = RulesetsProcessor {
-                engines: &mut engines,
-            };
-            events = stream_evtx_events(
-                &path,
-                shape,
-                &event_filter,
-                observer,
-                &mut processor,
-                &mut |m| {
-                    had_matches = true;
-                    count_ruleset_match(&mut counts, &name_to_index, m);
-                    renderer.emit(m);
-                },
-            );
-        }
-        EventSource::Stdin => {
-            let stdin = io::stdin();
-            let observer = observe_ref.map(|c| c.observer.as_ref());
-            let mut processor = RulesetsProcessor {
-                engines: &mut engines,
-            };
-            events = stream_events(
-                LineInput::stream(stdin.lock()),
-                &event_filter,
-                &input_format,
-                &syslog_tz,
-                syslog_strip_bom,
-                observer,
-                &mut processor,
-                &mut |m| {
-                    had_matches = true;
-                    count_ruleset_match(&mut counts, &name_to_index, m);
-                    renderer.emit(m);
-                },
-            );
-        }
-    }
-
-    if dump_correlation_state {
-        match serde_json::to_string_pretty(&engines.introspect()) {
-            Ok(json) => eprintln!("--- correlation state snapshot ---\n{json}"),
-            Err(e) => eprintln!("failed to serialize correlation state snapshot: {e}"),
-        }
-    }
-
-    let total_det: u64 = counts.iter().map(|(det, _)| det).sum();
-    let total_corr: u64 = counts.iter().map(|(_, corr)| corr).sum();
-    let route_counts = engines.route_counts();
-    if renderer.ctx().show_stats() {
-        eprintln!(
-            "Processed {events} events, {total_det} detection matches, {total_corr} correlation matches, {} unknown schema, {} dropped.",
-            route_counts.unknown,
-            route_counts.dropped + route_counts.errored
-        );
-        let skipped = engines.skipped_totals();
-        for (index, (name, (det, corr))) in unit_names.iter().zip(counts.iter()).enumerate() {
-            let skipped = skipped
-                .iter()
-                .find(|(unit, _)| unit == name)
-                .map(|(_, count)| *count)
-                .unwrap_or(0);
-            if engines.units()[index].when_schemas.is_empty() {
-                eprintln!("ruleset {name}: {det} detection matches, {corr} correlation matches");
-            } else {
-                eprintln!(
-                    "ruleset {name}: {det} detection matches, {corr} correlation matches, {skipped} events skipped by when"
-                );
-            }
-        }
-        print_schema_pruning(&engines.schema_pruning_summary());
-    }
-    engine_options.report_budget_run_outs(&rsigma_eval::BudgetRunOut::merge(
-        engines
-            .units()
-            .iter()
-            .map(|unit| unit.engine.runtime_placeholder_budget_exceeded_rules()),
-    ));
-
-    renderer.flush();
-    if let Some(octx) = observe_ref {
-        render_field_report(octx);
-    }
-    had_matches
+    rules
 }
 
-fn load_schema_classifier(schema_config: Option<&Path>) -> SchemaClassifier {
+fn load_schema(schema_config: Option<&Path>) -> (SchemaClassifier, Option<RoutingConfig>) {
     let (signatures, routing) = match schema_config {
         Some(path) => match load_schema_config(path) {
             Ok(value) => value,
@@ -1476,10 +970,7 @@ fn load_schema_classifier(schema_config: Option<&Path>) -> SchemaClassifier {
     } else {
         SchemaClassifier::with_user_signatures(signatures)
     };
-    match routing {
-        Some(routing) => classifier.with_aliases(&routing.aliases),
-        None => classifier,
-    }
+    (classifier, routing)
 }
 
 /// Parse the `--on-unknown` policy string.
@@ -1498,37 +989,21 @@ fn parse_on_unknown(s: &str) -> OnUnknown {
     }
 }
 
-/// Build a [`SchemaRouter`] from the schema config (signatures + routing
-/// bindings) and the resolved pipeline-sets.
-#[allow(clippy::too_many_arguments)]
-fn build_schema_router(
-    collection: &SigmaCollection,
+struct Routing {
+    classifier: SchemaClassifier,
+    plan: RoutingPlan,
+    pipeline_sets: Vec<Vec<Pipeline>>,
+    partition_rules: bool,
+}
+
+/// Resolve schema configuration and pipeline files once, even when each
+/// input needs a new correlation store.
+fn load_routing(
     schema_config: Option<&Path>,
     on_unknown_override: Option<&str>,
-    mut corr_config: CorrelationConfig,
-    include_event: bool,
-    match_detail: MatchDetailLevel,
-    logsource_extractor: Option<LogSourceExtractor>,
     partition_rules: bool,
-    shape: Option<EvtxShape>,
-) -> SchemaRouter {
-    let (signatures, routing) = match schema_config {
-        Some(path) => match load_schema_config(path) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("Error loading schema config: {e}");
-                process::exit(exit_code::CONFIG_ERROR);
-            }
-        },
-        None => (Vec::new(), None),
-    };
-
-    let classifier = if signatures.is_empty() {
-        SchemaClassifier::builtin()
-    } else {
-        SchemaClassifier::with_user_signatures(signatures)
-    };
-
+) -> Routing {
+    let (classifier, routing) = load_schema(schema_config);
     let mut routing = routing.unwrap_or_default();
     if let Some(policy) = on_unknown_override {
         routing.on_unknown = parse_on_unknown(policy);
@@ -1550,172 +1025,12 @@ fn build_schema_router(
         })
         .collect();
 
-    let timestamps = TimestampOrder::prepare(shape, &mut corr_config);
-    let mut router = match SchemaRouter::build(
-        collection,
+    Routing {
         classifier,
         plan,
         pipeline_sets,
-        corr_config,
-        include_event,
-        match_detail,
-        logsource_extractor,
         partition_rules,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error building schema router: {e}");
-            process::exit(exit_code::RULE_ERROR);
-        }
-    };
-    if let Some(fields) = router.timestamp_fields_mut() {
-        timestamps.apply(fields);
     }
-    NestedWarning::default().check(shape, || evtx::router_uses_nested(&router));
-    router
-}
-
-/// Routed evaluation: classify each event and dispatch to the per-schema
-/// engine, feeding detections into the shared correlation store. Returns
-/// `true` if any match fired.
-#[allow(clippy::too_many_arguments)]
-fn cmd_eval_routed(
-    event_source: EventSource,
-    renderer: &mut MatchRenderer,
-    router: &mut SchemaRouter,
-    event_filter: &EventFilter,
-    input_format_str: &str,
-    syslog_tz_str: &str,
-    syslog_strip_bom: bool,
-    observe: Option<&ObserveContext>,
-) -> bool {
-    let mut det_count = 0u64;
-    let mut corr_count = 0u64;
-    let mut unknown = 0u64;
-    let mut dropped = 0u64;
-    let events: u64;
-
-    match event_source {
-        EventSource::SingleJson(json_str) => {
-            events = 1;
-            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Invalid JSON event: {e}");
-                    process::exit(crate::exit_code::RULE_ERROR);
-                }
-            };
-            for payload in crate::apply_event_filter(value, event_filter) {
-                let event = JsonEvent::borrow(&payload);
-                if let Some(octx) = observe {
-                    octx.observer.observe(&event);
-                }
-                let routed = router.route(&event);
-                match routed.outcome {
-                    RouteOutcome::EvaluatedUnknown => unknown += 1,
-                    RouteOutcome::Dropped | RouteOutcome::Errored => dropped += 1,
-                    RouteOutcome::Evaluated => {}
-                }
-                for m in &routed.results {
-                    if m.is_correlation() {
-                        corr_count += 1;
-                    } else {
-                        det_count += 1;
-                    }
-                    renderer.emit(m);
-                }
-            }
-            for m in &router.finalize() {
-                if m.is_correlation() {
-                    corr_count += 1;
-                } else {
-                    det_count += 1;
-                }
-                renderer.emit(m);
-            }
-        }
-        EventSource::NdjsonFile(path) => {
-            let file = File::open(&path).unwrap_or_else(|e| {
-                eprintln!("Error opening event file '{}': {e}", path.display());
-                process::exit(crate::exit_code::RULE_ERROR);
-            });
-            let observer = observe.map(|c| c.observer.as_ref());
-            let mut processor = RoutingProcessor::new(router);
-            events = stream_events(
-                LineInput::file(file),
-                event_filter,
-                input_format_str,
-                syslog_tz_str,
-                syslog_strip_bom,
-                observer,
-                &mut processor,
-                &mut |m| {
-                    if m.is_correlation() {
-                        corr_count += 1;
-                    } else {
-                        det_count += 1;
-                    }
-                    renderer.emit(m);
-                },
-            );
-            unknown = processor.unknown;
-            dropped = processor.dropped + processor.errored;
-        }
-        #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path, shape) => {
-            let observer = observe.map(|c| c.observer.as_ref());
-            let mut processor = RoutingProcessor::new(router);
-            events = stream_evtx_events(
-                &path,
-                shape,
-                event_filter,
-                observer,
-                &mut processor,
-                &mut |m| {
-                    if m.is_correlation() {
-                        corr_count += 1;
-                    } else {
-                        det_count += 1;
-                    }
-                    renderer.emit(m);
-                },
-            );
-            unknown = processor.unknown;
-            dropped = processor.dropped + processor.errored;
-        }
-        EventSource::Stdin => {
-            let stdin = io::stdin();
-            let observer = observe.map(|c| c.observer.as_ref());
-            let mut processor = RoutingProcessor::new(router);
-            events = stream_events(
-                LineInput::stream(stdin.lock()),
-                event_filter,
-                input_format_str,
-                syslog_tz_str,
-                syslog_strip_bom,
-                observer,
-                &mut processor,
-                &mut |m| {
-                    if m.is_correlation() {
-                        corr_count += 1;
-                    } else {
-                        det_count += 1;
-                    }
-                    renderer.emit(m);
-                },
-            );
-            unknown = processor.unknown;
-            dropped = processor.dropped + processor.errored;
-        }
-    }
-
-    if renderer.ctx().show_stats() {
-        eprintln!(
-            "Processed {events} events, {det_count} detection matches, {corr_count} correlation matches, {unknown} unknown schema, {dropped} dropped."
-        );
-        print_schema_pruning(&router.schema_pruning_summary());
-    }
-    det_count > 0 || corr_count > 0
 }
 
 const DYNAMIC_SOURCES_NOTE: &str = "  note: dynamic sources are not resolved by `rsigma engine eval`. \
@@ -1732,23 +1047,6 @@ fn print_schema_pruning(pruning: &[rsigma_eval::SchemaPruning]) {
             "  {}: {} eligible, {} pruned",
             entry.schema, entry.eligible, entry.pruned
         );
-    }
-}
-
-/// Count one match against its ruleset's detection or correlation total.
-fn count_ruleset_match(
-    counts: &mut [(u64, u64)],
-    name_to_index: &HashMap<Arc<str>, usize>,
-    result: &EvaluationResult,
-) {
-    if let Some(name) = &result.header.ruleset
-        && let Some(index) = name_to_index.get(name)
-    {
-        if result.is_correlation() {
-            counts[*index].1 += 1;
-        } else {
-            counts[*index].0 += 1;
-        }
     }
 }
 
@@ -1853,202 +1151,127 @@ fn load_maintenance_windows(
     })
 }
 
-/// Evaluation with correlations (stateful). Returns `true` if any match fired.
-#[allow(clippy::too_many_arguments)]
-fn cmd_eval_with_correlations(
-    collection: SigmaCollection,
-    rules_label: &str,
-    event_source: EventSource,
-    renderer: &mut MatchRenderer,
-    pipelines: &[Pipeline],
-    event_filter: &EventFilter,
-    mut config: rsigma_eval::CorrelationConfig,
-    options: &EngineOptions,
-    input_format_str: &str,
-    syslog_tz_str: &str,
-    syslog_strip_bom: bool,
-    observe: Option<&ObserveContext>,
-    dump_correlation_state: bool,
+struct EngineSetup {
+    rules: Vec<LoadedRules>,
+    named: bool,
+    routing: Option<Routing>,
+    classifier: Option<Arc<SchemaClassifier>>,
+    corr_config: CorrelationConfig,
     maintenance: Option<Vec<rsigma_eval::MaintenanceWindow>>,
-) -> bool {
-    let shape = event_source.evtx_shape();
-    let timestamps = TimestampOrder::prepare(shape, &mut config);
-    let mut engine = CorrelationEngine::new(config);
-    options.apply_to_correlation(&mut engine);
-    for p in pipelines {
-        engine.add_pipeline(p.clone());
-    }
-    if let Err(e) = engine.add_collection(&collection) {
-        eprintln!("Error compiling rules: {e}");
-        process::exit(crate::exit_code::RULE_ERROR);
-    }
-    timestamps.apply(engine.timestamp_fields_mut());
-    NestedWarning::default().check(shape, || evtx::correlation_uses_nested(&engine));
-    if let Some(windows) = maintenance {
-        engine.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows);
-    }
-    options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
+    dump_correlation_state: bool,
+    options: EngineOptions,
+    evtx_extractor: Option<LogSourceExtractor>,
+}
 
-    if renderer.ctx().show_progress() {
-        eprintln!(
-            "Loaded {} detection rules + {} correlation rules from {}",
-            engine.detection_rule_count(),
-            engine.correlation_rule_count(),
-            rules_label,
-        );
+enum Engines {
+    Direct(UnitEngine),
+    Named(RulesetEngines),
+}
+
+impl EngineSetup {
+    fn uses_correlation_engine(&self, unit: &LoadedRules) -> bool {
+        !unit.collection.correlations.is_empty()
+            || (self.named && self.routing.is_none() && self.dump_correlation_state)
     }
-    tracing::info!(
-        detection_rules = engine.detection_rule_count(),
-        correlation_rules = engine.correlation_rule_count(),
-        rules_label = %rules_label,
-        "Rules loaded",
-    );
 
-    let had_matches = match event_source {
-        EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Invalid JSON event: {e}");
-                    process::exit(crate::exit_code::RULE_ERROR);
-                }
-            };
-
-            let mut had_matches = false;
-            for payload in crate::apply_event_filter(value, event_filter) {
-                let event = JsonEvent::borrow(&payload);
-                if let Some(octx) = observe {
-                    octx.observer.observe(&event);
-                }
-                let result = engine.process_event(&event);
-
-                if result.is_empty() {
-                    if renderer.ctx().show_progress() {
-                        eprintln!("No matches.");
-                    }
-                } else {
-                    had_matches = true;
-                    for m in &result {
-                        renderer.emit(m);
-                    }
-                }
-            }
-            for m in &engine.finalize() {
-                had_matches = true;
-                renderer.emit(m);
-            }
-            had_matches
+    fn compile(&self, shape: Option<EvtxShape>) -> Engines {
+        let mut options = self.options.clone();
+        if shape.is_some()
+            && let Some(extractor) = &self.evtx_extractor
+        {
+            options.logsource_extractor = Some(extractor.clone());
         }
-        EventSource::NdjsonFile(path) => {
-            let file = File::open(&path).unwrap_or_else(|e| {
-                eprintln!("Error opening event file '{}': {e}", path.display());
-                process::exit(crate::exit_code::RULE_ERROR);
+        if !self.named {
+            return Engines::Direct(self.compile_unit(&self.rules[0], &options, shape));
+        }
+        let units = self.rules.iter().map(|unit| RulesetUnit {
+            name: unit.label.clone(),
+            when_schemas: unit.when_schemas.clone(),
+            tenants: Vec::new(),
+            engine: self.compile_unit(unit, &options, shape),
+            // The invocation's observer owns the combined field set across rebuilds.
+            field_set: RuleFieldSet::default(),
+        });
+        let engines =
+            RulesetEngines::new(units.collect(), self.classifier.clone()).unwrap_or_else(|error| {
+                eprintln!("error: {error}");
+                process::exit(exit_code::CONFIG_ERROR);
             });
-            let mut det_count = 0u64;
-            let mut corr_count = 0u64;
-            let line_num = {
-                let observer = observe.map(|c| c.observer.as_ref());
-                let mut processor = CorrelationProcessor {
-                    engine: &mut engine,
-                };
-                stream_events(
-                    LineInput::file(file),
-                    event_filter,
-                    input_format_str,
-                    syslog_tz_str,
-                    syslog_strip_bom,
-                    observer,
-                    &mut processor,
-                    &mut |m| {
-                        if m.is_detection() {
-                            det_count += 1;
-                        } else {
-                            corr_count += 1;
-                        }
-                        renderer.emit(m);
-                    },
-                )
-            };
-            if renderer.ctx().show_stats() {
-                eprintln!(
-                    "Processed {line_num} events, {det_count} detection matches, {corr_count} correlation matches."
-                );
-            }
-            det_count > 0 || corr_count > 0
-        }
-        #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path, shape) => {
-            let mut det_count = 0u64;
-            let mut corr_count = 0u64;
-            let rec_count = {
-                let observer = observe.map(|c| c.observer.as_ref());
-                let mut processor = CorrelationProcessor {
-                    engine: &mut engine,
-                };
-                stream_evtx_events(
-                    &path,
-                    shape,
-                    event_filter,
-                    observer,
-                    &mut processor,
-                    &mut |m| {
-                        if m.is_detection() {
-                            det_count += 1;
-                        } else {
-                            corr_count += 1;
-                        }
-                        renderer.emit(m);
-                    },
-                )
-            };
-            if renderer.ctx().show_stats() {
-                eprintln!(
-                    "Processed {rec_count} EVTX records, {det_count} detection matches, {corr_count} correlation matches."
-                );
-            }
-            det_count > 0 || corr_count > 0
-        }
-        EventSource::Stdin => {
-            let stdin = io::stdin();
-            let mut det_count = 0u64;
-            let mut corr_count = 0u64;
-            let line_num = {
-                let observer = observe.map(|c| c.observer.as_ref());
-                let mut processor = CorrelationProcessor {
-                    engine: &mut engine,
-                };
-                stream_events(
-                    LineInput::stream(stdin.lock()),
-                    event_filter,
-                    input_format_str,
-                    syslog_tz_str,
-                    syslog_strip_bom,
-                    observer,
-                    &mut processor,
-                    &mut |m| {
-                        if m.is_detection() {
-                            det_count += 1;
-                        } else {
-                            corr_count += 1;
-                        }
-                        renderer.emit(m);
-                    },
-                )
-            };
-            if renderer.ctx().show_stats() {
-                eprintln!(
-                    "Processed {line_num} events, {det_count} detection matches, {corr_count} correlation matches."
-                );
-            }
-            det_count > 0 || corr_count > 0
-        }
-    };
-
-    if dump_correlation_state {
-        dump_correlation_snapshot(&engine);
+        Engines::Named(engines)
     }
-    options.report_budget_run_outs(&engine.runtime_placeholder_budget_exceeded_rules());
-    had_matches
+
+    fn compile_unit(
+        &self,
+        unit: &LoadedRules,
+        options: &EngineOptions,
+        shape: Option<EvtxShape>,
+    ) -> UnitEngine {
+        let collection = &unit.collection;
+        let compile_error = |e| {
+            if self.named {
+                eprintln!("Error compiling rules for ruleset '{}': {e}", unit.label);
+            } else {
+                eprintln!("Error compiling rules: {e}");
+            }
+            process::exit(exit_code::RULE_ERROR);
+        };
+        if self.routing.is_none() && !self.uses_correlation_engine(unit) {
+            let mut engine = Engine::new();
+            options.apply_to_engine(&mut engine);
+            for pipeline in &unit.pipelines {
+                engine.add_pipeline(pipeline.clone());
+            }
+            engine
+                .add_collection(collection)
+                .unwrap_or_else(compile_error);
+            return UnitEngine::Detection(Box::new(engine));
+        }
+
+        let mut config = self.corr_config.clone();
+        let timestamps = TimestampOrder::prepare(shape, &mut config);
+        if let Some(routing) = &self.routing {
+            let mut router = SchemaRouter::build(
+                collection,
+                routing.classifier.clone(),
+                routing.plan.clone(),
+                routing.pipeline_sets.clone(),
+                config,
+                options.include_event,
+                options.match_detail,
+                options.logsource_extractor.clone(),
+                routing.partition_rules,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Error building schema router: {e}");
+                process::exit(exit_code::RULE_ERROR);
+            });
+            if let Some(fields) = router.timestamp_fields_mut() {
+                timestamps.apply(fields);
+            }
+            options.apply_to_router(&mut router);
+            if let Some(windows) = &self.maintenance {
+                router.set_maintenance_windows(
+                    rsigma_eval::MaintenanceOrigin::Static,
+                    windows.clone(),
+                );
+            }
+            return UnitEngine::Routed(Box::new(router));
+        }
+
+        let mut engine = CorrelationEngine::new(config);
+        options.apply_to_correlation(&mut engine);
+        for pipeline in &unit.pipelines {
+            engine.add_pipeline(pipeline.clone());
+        }
+        engine
+            .add_collection(collection)
+            .unwrap_or_else(compile_error);
+        timestamps.apply(engine.timestamp_fields_mut());
+        if let Some(windows) = &self.maintenance {
+            engine.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows.clone());
+        }
+        UnitEngine::Correlation(Box::new(engine))
+    }
 }
 
 /// Print the final correlation window snapshot to stderr as pretty JSON, so a
@@ -2080,162 +1303,64 @@ fn dump_correlation_snapshot(engine: &CorrelationEngine) {
     }
 }
 
-/// Evaluation without correlations (stateless). Returns `true` if any match fired.
-#[allow(clippy::too_many_arguments)]
-fn cmd_eval_detection_only(
-    collection: SigmaCollection,
-    rules_label: &str,
-    event_source: EventSource,
-    renderer: &mut MatchRenderer,
-    pipelines: &[Pipeline],
-    event_filter: &EventFilter,
-    options: &EngineOptions,
-    input_format_str: &str,
-    syslog_tz_str: &str,
-    syslog_strip_bom: bool,
-    observe: Option<&ObserveContext>,
-) -> bool {
-    let mut engine = Engine::new();
-    options.apply_to_engine(&mut engine);
-    for p in pipelines {
-        engine.add_pipeline(p.clone());
-    }
-    if let Err(e) = engine.add_collection(&collection) {
-        eprintln!("Error compiling rules: {e}");
-        process::exit(crate::exit_code::RULE_ERROR);
-    }
-    NestedWarning::default().check(event_source.evtx_shape(), || {
-        evtx::detection_uses_nested(&engine)
-    });
-    options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
+impl Engines {
+    /// The same rules and pipelines are used across all files, so check and
+    /// announce them only once, including EVTX inputs later in the corpus.
+    fn report_loaded(&self, setup: &EngineSetup, ctx: &OutputCtx, shape: Option<EvtxShape>) {
+        let uses_nested = |engine: &UnitEngine| match engine {
+            UnitEngine::Detection(engine) => evtx::detection_uses_nested(engine),
+            UnitEngine::Correlation(engine) => evtx::correlation_uses_nested(engine),
+            UnitEngine::Routed(router) => evtx::router_uses_nested(router),
+            _ => false,
+        };
+        NestedWarning::default().check(shape, || match self {
+            Self::Direct(engine) => uses_nested(engine),
+            Self::Named(engines) => engines.units().iter().any(|unit| uses_nested(&unit.engine)),
+        });
+        let placeholders = match self {
+            Self::Direct(engine) => engine.rules_with_runtime_placeholders(),
+            Self::Named(engines) => rsigma_eval::RuntimePlaceholderRule::merge(
+                engines
+                    .units()
+                    .iter()
+                    .map(|unit| unit.engine.rules_with_runtime_placeholders()),
+            ),
+        };
+        setup.options.report_runtime_placeholders(&placeholders);
 
-    if renderer.ctx().show_progress() {
-        eprintln!("Loaded {} rules from {}", engine.rule_count(), rules_label);
-    }
-    tracing::info!(
-        detection_rules = engine.rule_count(),
-        correlation_rules = 0,
-        rules_label = %rules_label,
-        "Rules loaded",
-    );
-
-    let had_matches = match event_source {
-        EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("Invalid JSON event: {e}");
-                    process::exit(crate::exit_code::RULE_ERROR);
+        let rules_label = &setup.rules[0].label;
+        let (detection_rules, correlation_rules) = match self {
+            Self::Direct(UnitEngine::Detection(engine)) => {
+                if ctx.show_progress() {
+                    eprintln!("Loaded {} rules from {}", engine.rule_count(), rules_label);
                 }
-            };
-
-            let mut had_matches = false;
-            let payloads = crate::apply_event_filter(value, event_filter);
-            if payloads.is_empty() {
-                if renderer.ctx().show_progress() {
-                    eprintln!("No matches.");
+                (engine.rule_count(), 0)
+            }
+            Self::Direct(UnitEngine::Correlation(engine)) => {
+                let det = engine.detection_rule_count();
+                let corr = engine.correlation_rule_count();
+                if ctx.show_progress() {
+                    eprintln!(
+                        "Loaded {det} detection rules + {corr} correlation rules from {rules_label}"
+                    );
                 }
-            } else {
-                for payload in &payloads {
-                    let event = JsonEvent::borrow(payload);
-                    if let Some(octx) = observe {
-                        octx.observer.observe(&event);
-                    }
-                    let matches = engine.evaluate(&event);
-
-                    if matches.is_empty() {
-                        if renderer.ctx().show_progress() {
-                            eprintln!("No matches.");
-                        }
-                    } else {
-                        had_matches = true;
-                        for m in &matches {
-                            renderer.emit(m);
-                        }
+                (det, corr)
+            }
+            Self::Named(engines) => {
+                if ctx.show_progress() {
+                    for stats in engines.ruleset_stats() {
+                        eprintln!(
+                            "Loaded {} detection rules + {} correlation rules from ruleset {}",
+                            stats.detection_rules, stats.correlation_rules, stats.name
+                        );
                     }
                 }
+                return;
             }
-            had_matches
-        }
-        EventSource::NdjsonFile(path) => {
-            let file = File::open(&path).unwrap_or_else(|e| {
-                eprintln!("Error opening event file '{}': {e}", path.display());
-                process::exit(crate::exit_code::RULE_ERROR);
-            });
-            let mut match_count = 0u64;
-            let line_num = {
-                let observer = observe.map(|c| c.observer.as_ref());
-                let mut processor = DetectionProcessor { engine: &engine };
-                stream_events(
-                    LineInput::file(file),
-                    event_filter,
-                    input_format_str,
-                    syslog_tz_str,
-                    syslog_strip_bom,
-                    observer,
-                    &mut processor,
-                    &mut |m| {
-                        match_count += 1;
-                        renderer.emit(m);
-                    },
-                )
-            };
-            if renderer.ctx().show_stats() {
-                eprintln!("Processed {line_num} events, {match_count} matches.");
-            }
-            match_count > 0
-        }
-        #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path, shape) => {
-            let mut match_count = 0u64;
-            let rec_count = {
-                let observer = observe.map(|c| c.observer.as_ref());
-                let mut processor = DetectionProcessor { engine: &engine };
-                stream_evtx_events(
-                    &path,
-                    shape,
-                    event_filter,
-                    observer,
-                    &mut processor,
-                    &mut |m| {
-                        match_count += 1;
-                        renderer.emit(m);
-                    },
-                )
-            };
-            if renderer.ctx().show_stats() {
-                eprintln!("Processed {rec_count} EVTX records, {match_count} matches.");
-            }
-            match_count > 0
-        }
-        EventSource::Stdin => {
-            let stdin = io::stdin();
-            let mut match_count = 0u64;
-            let line_num = {
-                let observer = observe.map(|c| c.observer.as_ref());
-                let mut processor = DetectionProcessor { engine: &engine };
-                stream_events(
-                    LineInput::stream(stdin.lock()),
-                    event_filter,
-                    input_format_str,
-                    syslog_tz_str,
-                    syslog_strip_bom,
-                    observer,
-                    &mut processor,
-                    &mut |m| {
-                        match_count += 1;
-                        renderer.emit(m);
-                    },
-                )
-            };
-            if renderer.ctx().show_stats() {
-                eprintln!("Processed {line_num} events, {match_count} matches.");
-            }
-            match_count > 0
-        }
-    };
-    options.report_budget_run_outs(&engine.runtime_placeholder_budget_exceeded_rules());
-    had_matches
+            Self::Direct(_) => return,
+        };
+        tracing::info!(detection_rules, correlation_rules, rules_label = %rules_label, "Rules loaded");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2369,25 +1494,6 @@ struct MatchRenderer {
     file: Option<OutputFile>,
     /// Prefix tabular rows with the ruleset name.
     ruleset_column: bool,
-}
-
-/// Refuse an `--output` path that names the `--event` input file, which
-/// would otherwise be truncated before it is read. `./x` and `x` are the
-/// same file.
-fn ensure_output_is_not_input(output: &Path, source: &EventSource) {
-    let input = match source {
-        EventSource::NdjsonFile(p) => p,
-        #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(p, _) => p,
-        EventSource::SingleJson(_) | EventSource::Stdin => return,
-    };
-    if same_output_path(output, input) {
-        eprintln!(
-            "error: --output '{}' is the --event input file",
-            output.display()
-        );
-        process::exit(exit_code::CONFIG_ERROR);
-    }
 }
 
 enum RenderState {
