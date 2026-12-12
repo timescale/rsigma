@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### CI runs fewer, shorter jobs on every pull request
+### CI runs fewer, shorter jobs on every pull request (#923)
 
 A code PR ran about 42 CI jobs, 9 of them on macOS, where the organization's 5 concurrent macOS runners kept them queued for up to two hours. A dependency PR ran 92. The pull request workflows now build each thing once per job and drop to 2 macOS jobs per code PR.
 
