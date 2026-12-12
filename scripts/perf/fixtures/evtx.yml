@@ -1,0 +1,23 @@
+title: Successful Windows Logon
+id: bbfcc295-469a-47cb-a08f-a42cbdf2643a
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        Event.System.EventID: 4624
+        Event.EventData.TargetUserName|exists: true
+    condition: selection
+level: informational
+---
+title: Windows Special Privileges Assigned to a Logon
+id: f5ab52b1-8256-4f0e-8dfa-554d838d4c69
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        Event.System.EventID: 4672
+        Event.EventData.PrivilegeList|contains: 'SeDebugPrivilege'
+    condition: selection
+level: informational

@@ -1583,6 +1583,7 @@ dependencies = [
  "jiff 0.2.46",
  "log",
  "memchr",
+ "rayon",
  "serde_json",
  "sonic-rs",
  "thiserror",

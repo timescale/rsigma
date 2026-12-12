@@ -136,6 +136,17 @@ pub struct RouteCounts {
     pub errored: u64,
 }
 
+impl RouteCounts {
+    fn record(&mut self, outcome: RouteOutcome) {
+        match outcome {
+            RouteOutcome::Evaluated => {}
+            RouteOutcome::EvaluatedUnknown => self.unknown += 1,
+            RouteOutcome::Dropped => self.dropped += 1,
+            RouteOutcome::Errored => self.errored += 1,
+        }
+    }
+}
+
 /// Introspection of one ruleset's correlation state, as returned per ruleset
 /// by [`RulesetEngines::introspect`].
 pub type CorrelationIntrospection = CorrelationStateSnapshot;
@@ -328,9 +339,10 @@ impl RulesetEngines {
             .collect()
     }
 
-    /// Routing outcomes counted by [`Self::process_event`] for a routed unit.
+    /// Routing outcomes counted by [`Self::process_event`] and
+    /// [`Self::process_batch_counted`] for a routed unit.
     ///
-    /// The batch methods do not update these counts; a routed unit reports its
+    /// The other batch methods do not update these counts; a routed unit reports its
     /// outcomes through its router on those paths.
     pub fn route_counts(&self) -> RouteCounts {
         self.route_counts
@@ -507,12 +519,7 @@ impl RulesetEngines {
                 UnitEngine::Correlation(engine) => engine.process_event_for_tenant(event, tenant),
                 UnitEngine::Routed(router) => {
                     let routed = router.route_for_tenant(event, tenant);
-                    match routed.outcome {
-                        RouteOutcome::Evaluated => {}
-                        RouteOutcome::EvaluatedUnknown => self.route_counts.unknown += 1,
-                        RouteOutcome::Dropped => self.route_counts.dropped += 1,
-                        RouteOutcome::Errored => self.route_counts.errored += 1,
-                    }
+                    self.route_counts.record(routed.outcome);
                     routed.results
                 }
             };
@@ -530,6 +537,12 @@ impl RulesetEngines {
         self.process_batch_for_tenants(events, &[])
     }
 
+    /// Process a batch and accumulate [`Self::route_counts`] as if each
+    /// accepted event had been passed to [`Self::process_event`].
+    pub fn process_batch_counted<E: Event + Sync>(&mut self, events: &[&E]) -> Vec<ProcessResult> {
+        self.process_batch_inner(events, &[], true)
+    }
+
     /// Process a batch with a parallel tenant slice, scattering results back
     /// to their event positions.
     ///
@@ -539,6 +552,15 @@ impl RulesetEngines {
         &mut self,
         events: &[&E],
         tenants: &[Option<TenantId>],
+    ) -> Vec<ProcessResult> {
+        self.process_batch_inner(events, tenants, false)
+    }
+
+    fn process_batch_inner<E: Event + Sync>(
+        &mut self,
+        events: &[&E],
+        tenants: &[Option<TenantId>],
+        count_routes: bool,
     ) -> Vec<ProcessResult> {
         if !tenants.is_empty() && tenants.len() != events.len() {
             debug_assert!(
@@ -581,6 +603,17 @@ impl RulesetEngines {
                 UnitEngine::Detection(engine) => engine.evaluate_batch(&sub_events),
                 UnitEngine::Correlation(engine) => {
                     engine.process_batch_for_tenants(&sub_events, &sub_tenants)
+                }
+                UnitEngine::Routed(router) if count_routes => {
+                    debug_assert!(tenants.is_empty());
+                    router
+                        .process_batch_with_outcomes(&sub_events)
+                        .into_iter()
+                        .map(|(results, outcome)| {
+                            self.route_counts.record(outcome);
+                            results
+                        })
+                        .collect()
                 }
                 UnitEngine::Routed(router) => {
                     router.process_batch_for_tenants(&sub_events, &sub_tenants)
@@ -1771,6 +1804,24 @@ correlation:
         let value = serde_json::json!({"Image": "whoami"});
         let event = JsonEvent::borrow(&value);
         assert!(engines.detect_batch(&[&event]).is_none());
+    }
+
+    #[test]
+    fn counted_batch_preserves_nonmatching_outcomes_without_changing_plain_batches() {
+        let event = JsonEvent::owned(serde_json::json!({"foo": "bar"}));
+        for policy in [OnUnknown::Warn, OnUnknown::Drop, OnUnknown::Error] {
+            let mut sequential = routed_engine(policy);
+            let mut batched = routed_engine(policy);
+            let events = [&event; 16];
+            batched.process_batch(&events);
+            assert_eq!(batched.route_counts(), RouteCounts::default());
+            for e in events {
+                sequential.process_event(e);
+            }
+            let results = batched.process_batch_counted(&events);
+            assert_eq!(results.len(), events.len());
+            assert_eq!(batched.route_counts(), sequential.route_counts());
+        }
     }
 
     #[test]

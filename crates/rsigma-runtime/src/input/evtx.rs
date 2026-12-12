@@ -27,10 +27,12 @@ pub struct EvtxFileReader {
 impl EvtxFileReader {
     /// Open an EVTX file for reading.
     ///
-    /// Validates the EVTX header on open. Uses single-threaded parsing
-    /// (records are consumed sequentially by the eval loop).
+    /// Validates the header on open. Chunks are decoded in the shared Rayon
+    /// pool and yielded in file order.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvtxError> {
-        let settings = ParserSettings::default().num_threads(1);
+        // The setter resolves zero to the current pool size. Leaving the
+        // default zero untouched instead selects the inline chunk path.
+        let settings = ParserSettings::default().num_threads(0);
         let parser = EvtxParser::from_path(path)?.with_configuration(settings);
         Ok(Self { parser })
     }

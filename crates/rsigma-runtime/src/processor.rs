@@ -20,16 +20,7 @@ use crate::metrics::MetricsHook;
 use crate::ruleset::RuleSource;
 use crate::tap::{TapPayload, TapRegistry, TapStage};
 
-/// Build the global Rayon pool that runs parallel parsing and detection with
-/// `threads` workers. Call it before any batch is processed: the pool can be
-/// built once per process, and an error is returned if it already exists.
-pub fn init_detection_pool(threads: usize) -> Result<(), String> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|index| format!("rsigma-detect-{index}"))
-        .build_global()
-        .map_err(|e| e.to_string())
-}
+pub use rsigma_eval::init_detection_pool;
 
 /// Number of workers in the pool that runs parallel parsing and detection.
 /// Without [`init_detection_pool`], this builds the default pool, which

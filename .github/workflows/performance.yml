@@ -39,6 +39,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
+      - name: Test offline benchmark controls
+        run: python3 scripts/perf/test_baseline_eval.py
       - name: Prepare artifact directory
         run: mkdir -p "${RUNNER_TEMP}/performance"
       - name: Materialize pinned fixtures
@@ -52,14 +54,18 @@ jobs:
           CARGO_TARGET_DIR="${RUNNER_TEMP}/base-target" \
             cargo build --manifest-path "${RUNNER_TEMP}/base/Cargo.toml" \
               --release --all-features --locked -p rsigma
-      - name: Measure base and PR
+      - name: Measure stdin and NDJSON files on base and PR
+        env:
+          FILE_WORKERS: "1 4"
+          REPEAT: "5"
+          RUNS: "3"
         run: |
-          RSIGMA="${RUNNER_TEMP}/base-target/release/rsigma" REPEAT=5 RUNS=3 \
+          RSIGMA="${RUNNER_TEMP}/base-target/release/rsigma" \
           SAMPLES_FILE="${RUNNER_TEMP}/performance/base-samples.tsv" \
             scripts/perf/baseline-eval.sh "${RUNNER_TEMP}/fixtures" \
               raw_windows structured_windows cisco_syslog sysmon_file_event \
               > "${RUNNER_TEMP}/performance/base.tsv"
-          RSIGMA="${GITHUB_WORKSPACE}/target/release/rsigma" REPEAT=5 RUNS=3 \
+          RSIGMA="${GITHUB_WORKSPACE}/target/release/rsigma" \
           SAMPLES_FILE="${RUNNER_TEMP}/performance/head-samples.tsv" \
             scripts/perf/baseline-eval.sh "${RUNNER_TEMP}/fixtures" \
               raw_windows structured_windows cisco_syslog sysmon_file_event \
@@ -68,6 +74,21 @@ jobs:
             "${RUNNER_TEMP}/performance/base.tsv" \
             "${RUNNER_TEMP}/performance/head.tsv" \
             --minimum-ratio 0.5
+      - name: Check native EVTX counts on base and PR
+        env:
+          FILE_WORKERS: "1 4"
+          RUNS: "1"
+        run: |
+          RSIGMA="${RUNNER_TEMP}/base-target/release/rsigma" \
+            scripts/perf/baseline-eval.sh "${RUNNER_TEMP}/fixtures" evtx \
+            > "${RUNNER_TEMP}/performance/evtx-smoke-base.tsv"
+          RSIGMA="${GITHUB_WORKSPACE}/target/release/rsigma" \
+            scripts/perf/baseline-eval.sh "${RUNNER_TEMP}/fixtures" evtx \
+            > "${RUNNER_TEMP}/performance/evtx-smoke-head.tsv"
+          scripts/perf/check-regression.py \
+            "${RUNNER_TEMP}/performance/evtx-smoke-base.tsv" \
+            "${RUNNER_TEMP}/performance/evtx-smoke-head.tsv" \
+            --minimum-ratio 0
       - name: Measure stdin daemon base and PR
         env:
           EVENTS: "200000"
@@ -124,6 +145,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release --all-features --locked -p rsigma
       - name: Run offline matrix
+        env:
+          FILE_WORKERS: "1 4"
         run: |
           REPEAT=10 RUNS=5 \
           SAMPLES_FILE="${RUNNER_TEMP}/performance/offline-samples.tsv" \
@@ -131,6 +154,8 @@ jobs:
             "${RUNNER_TEMP}/fixtures" \
             raw_windows structured_windows cisco_syslog sysmon_file_event \
             > "${RUNNER_TEMP}/performance/offline.tsv"
+          RUNS=1 scripts/perf/baseline-eval.sh "${RUNNER_TEMP}/fixtures" evtx \
+            > "${RUNNER_TEMP}/performance/evtx-smoke.tsv"
       - name: Run daemon matrix
         env:
           BATCH_SIZE: "128"

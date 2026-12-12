@@ -22,7 +22,7 @@ Use the representative baseline below, not the synthetic tables, to size deploym
 **Corpus**: SigmaHQ `rules/` at `994da166` (3,132 detection rules, the SHA pinned in CI)
 **Fixtures**: `scripts/perf/fetch-fixtures.sh` (pinned corpus + deterministic event lanes), run via `scripts/perf/baseline-eval.sh` and `scripts/perf/daemon-matrix.sh`, both against the same two binaries via their `RSIGMA` override. The offline harness now reports the median of three measured runs; the daemon matrix also covers `--include-event` and a handcrafted correlation lane. `scripts/perf/image-compare.sh` races two container images over the same fixtures instead of two native binaries, which is how cost that only the released artifact carries becomes visible; it needs Docker but no Rust toolchain and no local k6.
 
-**Method**: each lane is concatenated to 100,000 events and the reported rate is net of rule load. Loading the pinned corpus costs ~0.3 s, which is a fixed startup cost; leaving it in a per-event figure over a single 10k-event pass made a faster evaluator look slower than it is, and earlier captures of this section understated throughput by roughly 2x for that reason. Both columns are printed by the harness so the split stays visible. `engine eval` is single-threaded: `RAYON_NUM_THREADS` makes no measurable difference to it, so these are per-core numbers.
+**Method**: each lane is concatenated to 100,000 events and the reported rate is net of rule load. Loading the pinned corpus costs ~0.3 s, which is a fixed startup cost; leaving it in a per-event figure over a single 10k-event pass made a faster evaluator look slower than it is, and earlier captures of this section understated throughput by roughly 2x for that reason. Both columns are printed by the harness so the split stays visible. These measurements used redirected stdin and represent single-core throughput.
 
 Offline `engine eval`, single core, before and after witness-based candidate indexing. Match counts are identical in every cell, which is what makes the comparison a throughput measurement rather than a behavior change:
 
@@ -86,6 +86,38 @@ The witness audit (`cargo run --release -p rsigma-eval --example witness_audit`)
 Match volume depends on flags because logsource routing is also a correctness filter: on the raw-blob lane the default configuration reports ~3 matches per event (mostly cross-product keyword false positives), while `--logsource-routing` drops that to ~0.02 per event.
 
 The daemon matrix measures `--include-event` both with and without routing, including the match-heavy lane, because cloning the complete input into each result is material at ~3 matches per event and nearly free at ~0.02. Its checked-in correlation lane exercises event count, value count, value sum, and ordered temporal processing instead of relying on SigmaHQ, because the pinned corpus contains no correlation rules.
+
+### Comparing stdin and offline files
+
+`scripts/perf/baseline-eval.sh` runs all four NDJSON flag variants through redirected stdin with one worker. Set `FILE_WORKERS="1 8"` to add baseline `-e @file` runs on the same bytes. This keeps the file comparison independent of routing and prefilter changes. The harness sets `RAYON_NUM_THREADS` for each invocation so it can also drive older binaries. A worker count is a request, not evidence that a given release uses that many threads.
+
+Run both binaries through the same checkout of the harness and the same fixtures:
+
+```bash
+scripts/perf/fetch-fixtures.sh target/perf-fixtures 10000
+for rev in base head; do
+    RSIGMA="./target/$rev/release/rsigma" FILE_WORKERS="1 8" RUNS=5 \
+        SAMPLES_FILE="target/$rev-samples.tsv" \
+        scripts/perf/baseline-eval.sh target/perf-fixtures structured_windows \
+        > "target/$rev.tsv"
+done
+scripts/perf/check-regression.py target/base.tsv target/head.tsv
+```
+
+The file matrix appends `input_mode` (`stdin`, `ndjson`, `evtx`), `workers` and launch-to-exit `wall_s` to the summary and raw samples. The checker keys rows by lane, variant, input mode and workers, rejects duplicates and requires identical event and match counts. Without file controls, the original stdin TSV columns stay unchanged. The checker also accepts `stdin-daemon.sh` summaries.
+
+For more than 10,000 NDJSON events, `eval_s` and EPS exclude the median of three empty-input runs after a warm-up, with the same flags, input mode and workers. Shorter passes, including the 10,000-event PR gate, and all native EVTX runs include startup (`load_s=0`). Compare `wall_s` for end-to-end latency. `REPEAT` concatenates only NDJSON.
+
+For a native EVTX smoke check, run `FILE_WORKERS="1 8" RUNS=1 scripts/perf/baseline-eval.sh . evtx`. This needs an EVTX-enabled binary but no downloaded fixtures. The `evtx_smoke` lane checks 2,261 records and 963 matches on `security.evtx` with two dotted-path rules in `scripts/perf/fixtures/evtx.yml`. The harness probes `engine eval --help` before timing and explicitly selects nested records when the binary offers a shape selector. It takes the record count from the CLI summary and counts NDJSON output lines separately. CI checks these counts at one and four workers without gating on timing for this small file.
+
+For a large native workload, supply a real file and rules mapped to its nested fields. Use identical files and rules for both binaries and keep each corpus's TSVs separate:
+
+```bash
+EVTX_FILE=/data/windows.evtx EVTX_RULES=/data/nested-rules FILE_WORKERS="1 8" RUNS=5 \
+    SAMPLES_FILE=target/native-samples.tsv scripts/perf/baseline-eval.sh . evtx
+```
+
+This produces a separate `evtx` lane. Neither the fixture's throughput nor repeated launches on it measure scaling on large logs.
 
 ## Running
 

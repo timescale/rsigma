@@ -47,9 +47,17 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `transform_rule(rule: &SigmaRule)` | Apply the engine's pipelines and return the rewritten rule as a `TransformedRule`, without compiling or loading (inspection only) |
 | `transform_collection(collection: &SigmaCollection)` | Per-rule `transform_rule` over a collection, in collection order |
 
+### Parallel detection and routing
+
+With the `parallel` feature, call `rsigma_eval::init_detection_pool(threads: usize) -> Result<(), String>` before any code uses the global Rayon pool. It returns an error if the pool already exists. Without an explicit count, Rayon uses `RAYON_NUM_THREADS` or its default.
+
+`SchemaRouter::process_batch_with_outcomes(events) -> Vec<(ProcessResult, RouteOutcome)>` returns one pair per event in input order, including events with no matches. Use `process_batch` for results alone.
+
 ### Ruleset fan-out
 
 `RulesetEngines` evaluates several independent rulesets over the same events. Each `RulesetUnit` owns its compiled engine, pipelines, and correlation state; `process_event` and `process_batch` stamp the ruleset name on every result, apply optional `when` schema bindings, and count skipped events (`skipped_totals` reads the running totals, `take_skipped` drains the counts since its last call); `process_event` also counts routing outcomes for a routed unit. Classification runs once per event, and only when a unit has a `when` binding. `export_state` and `import_state` carry per-ruleset correlation state, a single-engine snapshot imports into a fan-out with one unit, and `rule_field_set` unions the units' field sets. A unit can also list `tenants`; a bound unit accepts only events carrying one of them. `RulesetEngines::set_include_event`, `UnitEngine::set_include_event`, and `SchemaRouter::set_include_event` change event retention on a built engine for the next event evaluated.
+
+`RulesetEngines::process_batch_counted(events) -> Vec<ProcessResult>` returns the same ordered results as `process_batch` and also updates `route_counts()` for each routed unit, as `process_event` does. `process_batch` leaves the unknown, dropped, and errored counts unchanged.
 
 ### Tenants
 

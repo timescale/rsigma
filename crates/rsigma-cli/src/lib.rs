@@ -1133,29 +1133,49 @@ pub(crate) fn apply_event_filter(
     value: serde_json::Value,
     filter: &EventFilter,
 ) -> Vec<serde_json::Value> {
+    if matches!(filter, EventFilter::None) {
+        return vec![value];
+    }
+    let mut values = Vec::new();
+    visit_event_filter(value, filter, |result| match result {
+        Ok(payload) => values.push(payload),
+        Err(message) => eprintln!("{message}"),
+    });
+    values
+}
+
+/// Yield expanded payloads individually so a single record cannot fill an
+/// unbounded vector of owned events before the stream loop gets control.
+fn visit_event_filter(
+    value: serde_json::Value,
+    filter: &EventFilter,
+    mut visit: impl FnMut(Result<serde_json::Value, String>),
+) {
     match filter {
-        EventFilter::None => vec![value],
+        EventFilter::None => visit(Ok(value)),
 
         EventFilter::Jq(f) => {
             let input = json_to_val(value);
             let ctx = Ctx::<data::JustLut<Val>>::new(&f.lut, Vars::new([]));
-            f.id.run((ctx, input))
-                .filter_map(|r| match r {
-                    Ok(val) => val_to_json(&val),
-                    Err(exn) => {
-                        match exn.get_err() {
-                            Ok(e) => eprintln!("jq runtime error: {e}"),
-                            Err(_) => eprintln!("jq runtime error: the filter stopped"),
+            for result in f.id.run((ctx, input)) {
+                match result {
+                    Ok(val) => {
+                        if let Some(payload) = val_to_json(&val) {
+                            visit(Ok(payload));
                         }
-                        None
                     }
-                })
-                .collect()
+                    Err(exn) => visit(Err(match exn.get_err() {
+                        Ok(e) => format!("jq runtime error: {e}"),
+                        Err(_) => "jq runtime error: the filter stopped".to_owned(),
+                    })),
+                }
+            }
         }
 
         EventFilter::JsonPath(path) => {
-            let nodes = path.query(&value);
-            nodes.all().into_iter().cloned().collect()
+            for node in path.query(&value).all() {
+                visit(Ok(node.clone()));
+            }
         }
     }
 }

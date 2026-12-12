@@ -6,7 +6,7 @@ description: "Tune RSigma Sigma evaluation throughput: how the candidate index p
 
 How fast RSigma evaluates depends on how much of your corpus the candidate index can prune. The index works from rule witnesses: necessary conditions, at least one of which must hold on any event the rule can match. Exact field values, substring needles, keywords, mandatory regex literals, and bare field presence all yield witnesses, so most of a real corpus is prunable and an event is only evaluated against the rules it could plausibly match. Rules whose conditions admit no witness, in practice the ones whose only required branch is negated, are evaluated against every event and cost time linear in their count. For each surviving rule, condition evaluation first computes only the boolean verdict, allowing `any` and threshold selectors to stop once decided; matched-selection details are collected only when the rule matches.
 
-On the full SigmaHQ ruleset (~3,100 rules) expect roughly 19-66k events/s per core for offline `engine eval`, rising to 30-106k with `--logsource-routing`, and 88-287k end-to-end through the daemon (114-401k with routing) on a 12-core machine. Where a workload lands in those ranges depends on event shape: wide structured events are the slow end, narrowly tagged syslog the fast end. The [SigmaHQ corpus baseline](../benchmarks.md#sigmahq-corpus-baseline-representative) in Benchmarks documents the full matrix with before-and-after numbers. Small or exact-match-heavy rulesets are considerably faster still.
+On the full SigmaHQ ruleset (~3,100 rules), `engine eval` reading from stdin processed roughly 19-66k events/s per core, rising to 30-106k with `--logsource-routing`. The daemon processed 88-287k events/s end-to-end (114-401k with routing) on a 12-core machine. Where a workload lands in those ranges depends on event shape: wide structured events are the slow end, narrowly tagged syslog the fast end. The [SigmaHQ corpus baseline](../benchmarks.md#sigmahq-corpus-baseline-representative) in Benchmarks documents the full matrix with before-and-after numbers. Small or exact-match-heavy rulesets are considerably faster still.
 
 This page covers the cases where the defaults stop being optimal: very large rule sets, substring-heavy threat-intel feeds, high-throughput daemon ingestion, and memory-constrained deployments. For SigmaHQ-scale corpora the single biggest lever is `--logsource-routing`, which is also a correctness filter because it stops cross-product keyword false positives. `--cross-rule-ac` is no longer worth enabling alongside it: the candidate index already does that substring work over a smaller rule population, and layering the cross-rule automaton on top of routing costs 20-35% on every measured lane, offline and end-to-end. The daemon now batches up to 128 events by default, which gives `Engine::evaluate_batch` enough work to fan detection across rayon without requiring manual tuning. The bloom pre-filter (`--bloom-prefilter`) is off by default for a reason and should be benchmarked before flipping it on.
 
@@ -117,9 +117,26 @@ Those numbers predate witness-based candidate indexing, which closed most of the
 
 The pattern-count cap per field is 100,000; a field above that cap gets no automaton, rules with a needle on it are kept unfiltered, and the rule load logs a warning naming the field. Rules with an empty substring value are kept unfiltered too.
 
+## Offline file evaluation
+
+{{ added "unreleased" }}
+
+For a regular NDJSON or EVTX file, [`engine eval`](../cli/engine/eval.md) and [`rule backtest`](../cli/rule/backtest.md) run detection across events in parallel. They limit each batch by payload count and size after `--jq` or `--jsonpath` extraction. Correlation runs sequentially and results stay in input order. The last partial batch runs before the file is finalized.
+
+Use `-e @events.ndjson` to batch a file. If you redirect the same file with `< events.ndjson` or pipe it to stdin, `engine eval` evaluates each event immediately without waiting for a batch or EOF.
+
+`--detect-threads` sets the number of Rayon workers for detection and EVTX decoding. Both commands use `RAYON_NUM_THREADS` when the flag is absent, then Rayon's default. The `daemon.runtime.detect_threads` key applies only to the daemon. More workers can increase memory use because the EVTX reader decodes chunks ahead of the current record.
+
+To measure scaling, compare the same file and output destination with one worker and several workers:
+
+```bash
+rsigma engine eval -r rules/ -e @events.ndjson --detect-threads 1
+rsigma engine eval -r rules/ -e @events.ndjson --detect-threads 4
+```
+
 ## Daemon throughput knobs
 
-These knobs only matter for the streaming daemon, not for `engine eval`.
+Only `--detect-threads` also applies to offline file evaluation. The other settings below control the streaming daemon.
 
 | Flag | Default | Effect |
 |------|---------|--------|

@@ -81,6 +81,7 @@ mod cli_mcp_operate;
 mod cli_mcp_serve;
 mod cli_migrate_sources;
 mod cli_nats_sources;
+mod cli_offline_eval;
 mod cli_output_controls;
 mod cli_output_format;
 mod cli_parse;

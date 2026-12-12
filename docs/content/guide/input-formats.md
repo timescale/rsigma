@@ -6,7 +6,7 @@ description: "Choose an event input format for RSigma: JSON, syslog, plain text,
 
 RSigma can read events in seven formats, with auto-detection as the default. This page covers when to choose each format, the parser specifics, the timestamps extracted, and the format-specific flags.
 
-Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`/`cef`) work in both `engine eval` and `engine daemon` via `--input-format`. EVTX is eval-only (`-e @file.evtx`). OTLP is daemon-only (`POST /v1/logs` or gRPC). Without `--input-format`, auto-detect tries JSON, then syslog (when the line starts with `<`), then plain text on every line.
+Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`/`cef`) work in both `engine eval` and `engine daemon` via `--input-format`. For EVTX, pass a file to `engine eval` (`-e @file.evtx`) or `rule backtest` (`--corpus file.evtx`). OTLP is daemon-only (`POST /v1/logs` or gRPC). Without `--input-format`, auto-detect tries JSON, then syslog (when the line starts with `<`), then plain text on every line.
 
 ## Format summary
 
@@ -16,7 +16,7 @@ Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`
 | Syslog (RFC 3164/5424) | `syslog` | always on | Network appliances, traditional Unix logs |
 | logfmt | `logfmt` | `logfmt` | Go services (HashiCorp, Grafana, kubelet logs) |
 | CEF | `cef` | `cef` | ArcSight, McAfee, vendor SIEM-friendly format |
-| EVTX | (auto-detected by `.evtx` extension) | `evtx` | Windows Event Log binary files (`engine eval` only) |
+| EVTX | (auto-detected by `.evtx` extension) | `evtx` | Windows Event Log binary files |
 | OTLP | (separate `/v1/logs` endpoint) | `daemon-otlp` | OpenTelemetry-compatible agents (Alloy, Vector, Fluent Bit, OTel Collector; daemon only) |
 | Plain text | `plain` | always on | Unstructured lines, fallback for keyword-only rules |
 | Auto-detect | `auto` (default) | always on | When you do not know what you will get |
@@ -208,9 +208,9 @@ Build with the `evtx` feature (not on by default for `cargo install`; included i
 cargo install --locked rsigma --features evtx
 ```
 
-EVTX is read in streaming mode, so the file can be larger than memory. Records are evaluated one at a time and a `Processed N EVTX records, M matches.` summary lands on stderr at the end.
+The EVTX reader decodes chunks in parallel and yields records in file order without loading the whole file. `engine eval` and `rule backtest` evaluate detections in bounded batches on regular files. See [Offline file evaluation](performance-tuning.md#offline-file-evaluation) to set the worker count. {{ added "unreleased" }}
 
-EVTX is only supported through the `@file` syntax. There is no `--input-format evtx` for stdin, since the format is binary and stdin streaming would not interact well with the chunked record layout.
+Use `engine eval -e @file.evtx` or `rule backtest --corpus file.evtx`. There is no `--input-format evtx` for stdin. `engine eval` prints its summary to stderr when the file ends.
 
 ## OTLP (daemon only, feature-gated)
 

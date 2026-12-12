@@ -8,6 +8,18 @@
 #[cfg(feature = "parallel")]
 use std::time::{Duration, Instant};
 
+/// Configure the global Rayon pool shared by parsing and detection.
+/// Call once before opening a parallel reader or processing a batch.
+/// Returns an error if a pool has already been initialized.
+#[cfg(feature = "parallel")]
+pub fn init_detection_pool(threads: usize) -> Result<(), String> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("rsigma-detect-{index}"))
+        .build_global()
+        .map_err(|e| e.to_string())
+}
+
 /// Projected batch cost at which the remaining items are mapped in parallel.
 #[cfg(feature = "parallel")]
 const PARALLEL_THRESHOLD: Duration = Duration::from_micros(500);

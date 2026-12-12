@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -18,7 +18,8 @@ use rsigma_parser::SigmaCollection;
 #[cfg(feature = "evtx")]
 use super::eval_stream::stream_evtx_events;
 use super::eval_stream::{
-    CorrelationProcessor, DetectionProcessor, RoutingProcessor, RulesetsProcessor, stream_events,
+    CorrelationProcessor, DetectionProcessor, LineInput, RoutingProcessor, RulesetsProcessor,
+    configure_detection_pool, stream_events,
 };
 use crate::EventFilter;
 use crate::config;
@@ -66,6 +67,11 @@ pub(crate) struct EvalArgs {
     /// If omitted, reads NDJSON from stdin.
     #[arg(short, long)]
     pub event: Option<String>,
+
+    /// Worker threads for file detection and EVTX decoding (at least 1).
+    /// Defaults to RAYON_NUM_THREADS, then Rayon's default.
+    #[arg(long, value_name = "N")]
+    pub detect_threads: Option<std::num::NonZeroUsize>,
 
     /// Pretty-print JSON output
     #[arg(long)]
@@ -597,6 +603,7 @@ fn overlay_eval_config(
 
 /// Returns `true` if any detection or correlation matched.
 pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
+    configure_detection_pool(args.detect_threads);
     if !args.ruleset_entries.is_empty() {
         return cmd_eval_rulesets(args, ctx);
     }
@@ -609,6 +616,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         ruleset_entries: _,
         config_pipelines: _,
         event: event_json,
+        detect_threads: _,
         pretty,
         output,
         output_project,
@@ -912,6 +920,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         ruleset_entries,
         config_pipelines,
         event: event_json,
+        detect_threads: _,
         pretty,
         output,
         output_project,
@@ -1313,7 +1322,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                 engines: &mut engines,
             };
             events = stream_events(
-                BufReader::new(file),
+                LineInput::file(file),
                 &event_filter,
                 &input_format,
                 &syslog_tz,
@@ -1346,7 +1355,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                 engines: &mut engines,
             };
             events = stream_events(
-                stdin.lock(),
+                LineInput::stream(stdin.lock()),
                 &event_filter,
                 &input_format,
                 &syslog_tz,
@@ -1584,7 +1593,7 @@ fn cmd_eval_routed(
             let observer = observe.map(|c| c.observer.as_ref());
             let mut processor = RoutingProcessor::new(router);
             events = stream_events(
-                BufReader::new(file),
+                LineInput::file(file),
                 event_filter,
                 input_format_str,
                 syslog_tz_str,
@@ -1623,7 +1632,7 @@ fn cmd_eval_routed(
             let observer = observe.map(|c| c.observer.as_ref());
             let mut processor = RoutingProcessor::new(router);
             events = stream_events(
-                stdin.lock(),
+                LineInput::stream(stdin.lock()),
                 event_filter,
                 input_format_str,
                 syslog_tz_str,
@@ -1875,7 +1884,6 @@ fn cmd_eval_with_correlations(
                 eprintln!("Error opening event file '{}': {e}", path.display());
                 process::exit(crate::exit_code::RULE_ERROR);
             });
-            let reader = BufReader::new(file);
             let mut det_count = 0u64;
             let mut corr_count = 0u64;
             let line_num = {
@@ -1884,7 +1892,7 @@ fn cmd_eval_with_correlations(
                     engine: &mut engine,
                 };
                 stream_events(
-                    reader,
+                    LineInput::file(file),
                     event_filter,
                     input_format_str,
                     syslog_tz_str,
@@ -1943,7 +1951,7 @@ fn cmd_eval_with_correlations(
                     engine: &mut engine,
                 };
                 stream_events(
-                    stdin.lock(),
+                    LineInput::stream(stdin.lock()),
                     event_filter,
                     input_format_str,
                     syslog_tz_str,
@@ -2084,13 +2092,12 @@ fn cmd_eval_detection_only(
                 eprintln!("Error opening event file '{}': {e}", path.display());
                 process::exit(crate::exit_code::RULE_ERROR);
             });
-            let reader = BufReader::new(file);
             let mut match_count = 0u64;
             let line_num = {
                 let observer = observe.map(|c| c.observer.as_ref());
                 let mut processor = DetectionProcessor { engine: &engine };
                 stream_events(
-                    reader,
+                    LineInput::file(file),
                     event_filter,
                     input_format_str,
                     syslog_tz_str,
@@ -2131,7 +2138,7 @@ fn cmd_eval_detection_only(
                 let observer = observe.map(|c| c.observer.as_ref());
                 let mut processor = DetectionProcessor { engine: &engine };
                 stream_events(
-                    stdin.lock(),
+                    LineInput::stream(stdin.lock()),
                     event_filter,
                     input_format_str,
                     syslog_tz_str,

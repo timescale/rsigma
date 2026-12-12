@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Parallel file evaluation in `engine eval` and `rule backtest`
+
+Both commands evaluate regular NDJSON and EVTX files in bounded batches. Detection and EVTX decoding run in parallel while correlation and output follow input order. `engine eval` still processes stdin one event at a time, including redirected files. The CLI-only `--detect-threads` flag sets the worker count, followed by `RAYON_NUM_THREADS` and then Rayon's default.
+
+With the `parallel` feature, `rsigma_eval::init_detection_pool` configures the same pool as `rsigma_runtime::init_detection_pool`. `SchemaRouter::process_batch_with_outcomes` returns each event's routing outcome alongside its result. `RulesetEngines::process_batch_counted` updates `route_counts()` for routed units. Existing `process_batch` calls are unchanged.
+
 ### CI runs fewer, shorter jobs on every pull request (#923)
 
 A code PR ran about 42 CI jobs, 9 of them on macOS, where the organization's 5 concurrent macOS runners kept them queued for up to two hours. A dependency PR ran 92. The pull request workflows now build each thing once per job and drop to 2 macOS jobs per code PR.
