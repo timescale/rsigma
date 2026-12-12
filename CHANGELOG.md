@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### An interactive engine diagram on the docs homepage (#914)
+
+The docs homepage opens with an animated diagram of the detection engine. Events flow from the inputs (OTLP, HTTP, NATS, syslog, EVTX, and stdin) through format detection, rule evaluation, correlation windows, and alerting to the sinks, while rules, pipelines, and dynamic intel feed in from above. Selecting any box opens a card over the diagram, on the side away from that box, that shows what it does, a working config or command, and links to its docs. Four scenarios replay real runs: a single rule match, a brute-force correlation that fills its window and fires, a hot reload of a rule and a watchlist, and benign events that match nothing. Playback runs at 0.5×, 1×, or 2×. The diagram follows the light and dark theme, starts paused when the reader prefers reduced motion, and pauses with Space. It is built with React Flow and loads only on the homepage. On phones the header no longer scrolls sideways, because the focus mode button is hidden below 400px.
+
 ### Docs workflow changes no longer run the build and test jobs (#915)
 
 A PR that changed the docs or docs audit workflow, or the Dependabot config, counted as a code change, so it ran the Rust, Python, and pySigma backend build and test jobs. Those files now count as documentation, like the docs themselves. The Docs and Docs audit workflows still run on such a PR and test the change.

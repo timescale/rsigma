@@ -97,9 +97,11 @@ updates:
     cooldown:
       default-days: 7
 
-  # The docmd site build that GitHub Pages publishes.
+  # The docmd site build that GitHub Pages publishes, and the home page diagram.
   - package-ecosystem: npm
-    directory: "/docs"
+    directories:
+      - "/docs"
+      - "/docs/home-diagram"
     schedule:
       interval: weekly
     groups:

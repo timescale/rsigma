@@ -16,8 +16,10 @@ editors/vscode/*.vsix
 /docs/site/
 /docs/assets/images/
 /docs/assets/sandbox/
+/docs/assets/home-diagram/
 /docs/node_modules
 /docs/sandbox/node_modules
+/docs/home-diagram/node_modules
 /docs/sandbox/.bin/
 /docs/sandbox/.tls/
 /docs/.venv/

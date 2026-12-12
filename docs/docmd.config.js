@@ -18,10 +18,11 @@ export default {
   favicon: "/assets/images/favicon.svg",
   theme: {
     appearance: "dark",
-    // The browser sandbox, built from sandbox/ into assets/sandbox/ by
-    // `npm run sandbox:build`.
-    customCss: ["/assets/css/extra.css", "/assets/sandbox/sandbox.css"],
-    customJs: ["/assets/sandbox/launcher.js"],
+    // The home page diagram, built from home-diagram/ into assets/home-diagram/
+    // by `npm run diagram:build`, and the browser sandbox, built from sandbox/
+    // into assets/sandbox/ by `npm run sandbox:build`.
+    customCss: ["/assets/css/extra.css", "/assets/home-diagram/home-diagram.css", "/assets/sandbox/sandbox.css"],
+    customJs: ["/assets/home-diagram/loader.js", "/assets/sandbox/launcher.js"],
   },
   layout: {
     optionsMenu: {

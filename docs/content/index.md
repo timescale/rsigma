@@ -5,7 +5,7 @@ description: "RSigma is a Rust toolkit for Sigma detection rules: parse, lint, e
 toc: false
 ---
 
-::: hero layout:split glow:true
+::: hero glow:true
 # Sigma detection engineering in one Rust binary
 
 Parse, lint, evaluate, correlate, and convert [Sigma](https://sigmahq.io/) rules from one self-contained binary, a Rust workspace, or [Python](library/python.md), and run [pySigma](guide/pysigma-backend.md) output on the same engine. Built on open standards: [Sigma v2.1.0](https://github.com/SigmaHQ/sigma-specification/tree/0c857d07da0e71eaaab2d667b3cce6f2c8469578/specification), [OpenTelemetry](guide/otlp-integration.md), [STIX](library/rstix.md), [TAXII](cli/taxii/sync.md) and [OCSF](guide/ocsf-findings.md).
@@ -13,8 +13,11 @@ Parse, lint, evaluate, correlate, and convert [Sigma](https://sigmahq.io/) rules
 ::: tag "v{{ rsigma.version }}" icon:tag ::: ::: tag "MIT" icon:scale ::: ::: tag "{{ rsigma.lint.rules }} lint rules" icon:shield-check ::: ::: tag "All 8 correlations" icon:git-branch ::: {.rsigma-hero-tags}
 
 ::: button "Quick Start" url:"./getting-started/quick-start/" icon:rocket ::: ::: button "Install" url:"./getting-started/installation/" icon:download ::: ::: button "GitHub" url:"https://github.com/timescale/rsigma" icon:external-link :::
+:::
 
-== side
+<div id="rsigma-flow"></div>
+
+## Evaluate, stream, convert, or embed {#examples}
 
 ::: tabs
 ::: tab "Evaluate" icon:terminal
@@ -73,7 +76,6 @@ sigma convert -t rsigma -p sysmon rules/ -o rules.json
 rsigma engine eval -r rules.json < events.ndjson
 ```
 pySigma's pipelines, filters, and correlations carry over in an [IR document](guide/ir-documents.md). The backend also adds `RSigmaMatcher`, a drop-in for pySigma's `SigmaMatcher`, and the `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` targets.
-:::
 :::
 :::
 
