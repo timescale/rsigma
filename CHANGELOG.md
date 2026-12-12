@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Docs workflow changes no longer run the build and test jobs (#915)
+
+A PR that changed the docs or docs audit workflow, or the Dependabot config, counted as a code change, so it ran the Rust, Python, and pySigma backend build and test jobs. Those files now count as documentation, like the docs themselves. The Docs and Docs audit workflows still run on such a PR and test the change.
+
 ### `engine eval` refuses a load in which every rule fails to parse (#913)
 
 `engine eval -r <path>` skipped rules that failed to parse, as it should, but it also went on when none were left: it printed `Loaded 0 rules`, evaluated the events against nothing, and exited 0, so a CI step or script that runs one rule through eval could not tell a broken rule from one that does not match. It now exits 2 with `no rules loaded: every rule failed to parse`, the same refusal the daemon has applied since 0.26.0. A path with no rules and no parse errors still loads. The same check applies to every named ruleset in `eval --ruleset`, and to `rule fields`, `rule doc`, `rule tune`, and `rule backtest` when they load one rules path. New `--strict-rules` (config `eval.strict_rules`) makes eval exit 2 on any parse error instead of skipping the rule, matching the daemon flag of the same name.

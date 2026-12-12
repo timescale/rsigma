@@ -25,13 +25,15 @@ if ! files="$(git diff --name-only "$base" "$head")"; then
 fi
 
 # Markdown under a tests/ directory is a test input (golden output files), so
-# it counts as code.
+# it counts as code. The docs workflows test their own changes, and the
+# Dependabot config changes no build, so neither needs the code jobs.
 code=false
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   case "$file" in
     */tests/*) code=true ;;
     docs/* | assets/* | *.md | LICENSE | .gitignore) ;;
+    .github/workflows/docs.yml | .github/workflows/docs-audit.yml | .github/dependabot.yml) ;;
     *) code=true ;;
   esac
   if [ "$code" = true ]; then
