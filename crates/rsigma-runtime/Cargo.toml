@@ -104,7 +104,7 @@ async-nats = { version = "0.53", optional = true, default-features = false, feat
 ] }
 futures = { version = "0.3", optional = true }
 time = { version = "0.3", optional = true }
-evtx = { version = "0.15.1", optional = true, default-features = false }
+evtx = { version = "0.16.1", optional = true, default-features = false }
 maxminddb = { version = "0.33", optional = true }
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"], optional = true }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "with-serde"], optional = true }
@@ -127,7 +127,7 @@ tower-http = { version = "0.7", features = ["timeout"], optional = true }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
-jsonschema = "0.63"
+jsonschema = "0.64"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 time = "0.3"
