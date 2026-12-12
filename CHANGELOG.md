@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Breaking: EVTX records use flat fields by default
+### Breaking: EVTX records use flat fields by default (#925)
 
 `engine eval`, `rule backtest`, `rule draft`, and `rule tune` now read `EventID` and `TargetUserName` at the top level of `.evtx` records. **Add `--evtx-shape nested` to restore the previous layout** for rules, filters, and pipelines that use `Event.System.*` or `Event.EventData.*`. For mixed rules, use `--evtx-shape both`. `engine eval` also accepts `eval.evtx_shape` in config. Flat and combined records use `TimeCreated` ahead of generic correlation timestamps unless explicitly overridden.
 
