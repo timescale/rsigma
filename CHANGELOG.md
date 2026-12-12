@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Docs pull requests test only the sandbox examples they change
+### Docs pull requests test only the sandbox examples they change (#919)
 
 The Docs workflow ran every runnable block of the site in the sandbox, about 18 minutes, on every pull request. A pull request now runs only the blocks of the pages it changes, and none when it changes no pages. Every block still runs on pushes to `main`, on manual runs, and on pull requests that change something every page depends on: the sandbox, the docs plugin, `docs/_data/`, the docmd config or packages, the Docs workflow, or the rsigma build. `test/blocks.mjs` gains `--exact`, which matches whole page paths instead of any page whose path contains the filter.
 
