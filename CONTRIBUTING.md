@@ -125,7 +125,7 @@ In CI each engine has its own job in `.github/workflows/engines.yml`, which runs
 
 ### Python bindings
 
-`crates/rsigma-py` builds the `rsigma` Python package with [maturin](https://www.maturin.rs/). It is a Python extension module, so a Rust test binary that links it needs a Python interpreter to link against; its tests are written in Python instead. The CI steps that link Rust test binaries for the whole workspace (`cargo nextest`, `cargo test --doc`, the interop run, and coverage) pass `--exclude rsigma-py`, and locally `cargo test --workspace --exclude rsigma-py` does the same. `.github/workflows/python.yml` builds and tests the bindings.
+`crates/rsigma-py` builds the `rsigma` Python package with [maturin](https://www.maturin.rs/). It is a Python extension module, so a Rust test binary that links it needs a Python interpreter to link against; its tests are written in Python instead. The CI steps that link Rust test binaries for the whole workspace (`cargo nextest`, `cargo test --doc`, the interop run, and coverage) pass `--exclude rsigma-py`, and locally `cargo test --workspace --exclude rsigma-py` does the same. `.github/workflows/python.yml` builds and tests the bindings and the pySigma backend.
 
 Build and test them with [uv](https://docs.astral.sh/uv/), which installs the dev tools pinned in `crates/rsigma-py/uv.lock`. `UV_NO_SYNC=1` keeps `uv run` from rebuilding over what `maturin develop` installed:
 
@@ -157,7 +157,7 @@ uv run pytest -m "not corpus and not engine and not cli"
 SIGMA_CORPUS=/path/to/sigma RSIGMA_BIN=../../target/debug/rsigma uv run pytest -m corpus
 ```
 
-With the bindings installed, `uv run python ../../scripts/pysigma/run_upstream_matching.py` runs pySigma's own matching tests against `RSigmaMatcher` from a temporary clone, with the deselections in `tests/conformance/upstream_deselect.txt`. Differences between `SigmaMatcher` and `RSigmaMatcher` in the conformance suite must be listed in `tests/conformance/expectations.yaml`. `uv run ruff check .`, `uv run ruff format --check .`, and `uv run mypy --strict sigma` lint the package. `.github/workflows/pysigma-backend.yml` runs the tests with the binary, with the bindings, and with neither.
+With the bindings installed, `uv run python ../../scripts/pysigma/run_upstream_matching.py` runs pySigma's own matching tests against `RSigmaMatcher` from a temporary clone, with the deselections in `tests/conformance/upstream_deselect.txt`. Differences between `SigmaMatcher` and `RSigmaMatcher` in the conformance suite must be listed in `tests/conformance/expectations.yaml`. `uv run ruff check .`, `uv run ruff format --check .`, and `uv run mypy --strict sigma` lint the package. `.github/workflows/python.yml` runs the tests with the binary, with the bindings, and with neither.
 
 ## Documentation
 
@@ -183,7 +183,7 @@ The site's [browser sandbox](https://rsigma.io/getting-started/try-in-browser/) 
 
 After `npm run docs:build`, `cd docs/sandbox && node test/blocks.mjs ../site` runs every runnable block in a VM and reports the ones that fail; pass page paths to run only the pages whose paths contain them, or add `--exact` to run only the pages with exactly those paths (such as `/` or `cli/`). It needs Node 26 or later and the guest programs, which `docs/sandbox/build-assets.sh` builds into `docs/sandbox/.bin/` (Docker required). In CI, a pull request runs the blocks of the pages it changes. Every block runs on pushes to `main`, on manual runs of the Docs workflow, and on pull requests that change the sandbox, the docs plugin, `docs/_data/`, the docmd config or packages, the Docs workflow, or the rsigma build.
 
-From `docs/`, run `npm install` once, then `npm run docs:build` and `npm run docs:validate` before pushing docs changes; `.github/workflows/docs.yml` enforces both on every PR. `.github/workflows/docs-audit.yml` also checks the docs catalogues, CLI pages, config schema, MCP tool list, backend samples, and YAML examples against the code on every PR; see [Testing: Docs audit](https://rsigma.io/developers/testing/#docs-audit) for running the two scripts locally.
+From `docs/`, run `npm install` once, then `npm run docs:build` and `npm run docs:validate` before pushing docs changes; `.github/workflows/docs.yml` enforces both on every PR. The `cli-smoke` job in `.github/workflows/ci.yml` also checks the docs catalogues, CLI pages, config schema, MCP tool list, backend samples, and YAML examples against the code on every PR; see [Testing: Docs audit](https://rsigma.io/developers/testing/#docs-audit) for running the two scripts locally.
 
 Each PR adds its `CHANGELOG.md` entry at the top of `## [Unreleased]`, so the section lists the newest change first, as the released sections do. A `CHANGELOG.md` entry under `## [X.Y.Z] - YYYY-MM-DD` is part of the release commit (the same content gets copied to the GitHub Release body). For features with public-API impact, the release notes mention the affected README and `docs/` pages so reviewers can sanity-check the doc sync.
 
