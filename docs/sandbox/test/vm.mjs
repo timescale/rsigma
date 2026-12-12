@@ -68,6 +68,7 @@ export function lab() {
     };
     const vm = await createKernel({
       memoryMiB: spec.memoryMiB,
+      zram: true,
       disks: [{ kind: "http", url: await imageUrl, readOnly: true, ignoreValidator: true }],
       mounts: {
         "/mnt/scenarios": { fs: scenarios, readOnly: true },

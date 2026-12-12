@@ -129,6 +129,7 @@ async function boot(req: BootRequest): Promise<void> {
   vm = await createKernel({
     kernel,
     memoryMiB: req.memoryMiB,
+    zram: true,
     consoleSize: { cols: req.cols, rows: req.rows },
     // GitHub Pages' edge nodes disagree on a file's ETag; the content hash in the URL names the image.
     disks: [{ kind: "http", url: new URL(req.manifest.programs.url, base).href, readOnly: true, ignoreValidator: true }],
