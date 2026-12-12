@@ -116,7 +116,7 @@ fn run_cases(label: &str, cases: Vec<Case>) -> Vec<(Case, Result<Outcome, String
 }
 
 #[test]
-#[ignore = "engine test: needs Docker; run by the LynxDB engine workflow"]
+#[ignore = "engine test: needs Docker; run by the LynxDB engine job"]
 fn lynxdb_executes_cases() {
     let results = run_cases(
         "cases",
@@ -128,7 +128,7 @@ fn lynxdb_executes_cases() {
 /// Differential test against eval over the SigmaHQ rules whose conditions
 /// need grouping (see `engines::corpus`).
 #[test]
-#[ignore = "engine test: needs Docker and a SigmaHQ checkout in RSIGMA_SIGMA_CORPUS; run by the LynxDB engine workflow"]
+#[ignore = "engine test: needs Docker and a SigmaHQ checkout in RSIGMA_SIGMA_CORPUS; run by the LynxDB engine job"]
 fn lynxdb_agrees_with_eval_on_sigma_corpus() {
     let Some(corpus) = std::env::var_os("RSIGMA_SIGMA_CORPUS") else {
         assert!(

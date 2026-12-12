@@ -121,7 +121,7 @@ The PostgreSQL and LynxDB runs also check SigmaHQ rules whose conditions need gr
 RSIGMA_SIGMA_CORPUS=/path/to/sigma cargo test -p rsigma-convert --test engine_postgres -- --ignored
 RSIGMA_SIGMA_CORPUS=/path/to/sigma cargo test -p rsigma-convert --test engine_lynxdb -- --ignored
 ```
-In CI each engine has its own workflow (`.github/workflows/engine-*.yml`) that runs only when its backend, its harness, the shared cases, or the conversion core changes.
+In CI each engine has its own job in `.github/workflows/engines.yml`, which runs only when its backend, its harness, the shared cases, or the conversion core changes. `scripts/ci-engine-changes.sh` holds each job's path list.
 
 ### Python bindings
 
