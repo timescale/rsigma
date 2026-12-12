@@ -5,7 +5,7 @@ sandbox: scratch
 
 # Try in the Browser
 
-{{ added "unreleased" }}
+{{ added "0.31.0" }}
 
 Every page of this site can open a terminal running RSigma inside your browser tab. There is nothing to install: the docs ship a Linux kernel compiled to WebAssembly, a static RSigma build with every feature, and the files each page's examples use. Commands run on your machine, in the tab, and the virtual machines have no internet access.
 

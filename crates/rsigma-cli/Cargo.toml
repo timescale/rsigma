@@ -105,13 +105,13 @@ stix-draft = ["dep:rstix", "rstix/pattern"]
 dns-enrich = ["daemon", "rsigma-runtime/dns-enrich"]
 
 [dependencies]
-rsigma-parser = { path = "../rsigma-parser", version = "0.30.0", features = ["schema"] }
-rsigma-eval = { path = "../rsigma-eval", version = "0.30.0", features = ["parallel"] }
-rsigma-ir = { path = "../rsigma-ir", version = "0.30.0", features = ["fix"] }
-rsigma-convert = { path = "../rsigma-convert", version = "0.30.0", features = ["sigma-cli"] }
-rsigma-runtime = { path = "../rsigma-runtime", version = "0.30.0", optional = true }
-rsigma-mcp = { path = "../rsigma-mcp", version = "0.30.0", optional = true }
-rstix = { path = "../rstix", version = "0.30.0", optional = true }
+rsigma-parser = { path = "../rsigma-parser", version = "0.31.0", features = ["schema"] }
+rsigma-eval = { path = "../rsigma-eval", version = "0.31.0", features = ["parallel"] }
+rsigma-ir = { path = "../rsigma-ir", version = "0.31.0", features = ["fix"] }
+rsigma-convert = { path = "../rsigma-convert", version = "0.31.0", features = ["sigma-cli"] }
+rsigma-runtime = { path = "../rsigma-runtime", version = "0.31.0", optional = true }
+rsigma-mcp = { path = "../rsigma-mcp", version = "0.31.0", optional = true }
+rstix = { path = "../rstix", version = "0.31.0", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }

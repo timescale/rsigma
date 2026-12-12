@@ -55,7 +55,7 @@
     "product": {
       "name": "rsigma",
       "vendor_name": "rsigma",
-      "version": "0.30.0"
+      "version": "0.31.0"
     },
     "profiles": [
       "security_control",

@@ -22,11 +22,11 @@ default = ["daemon"]
 daemon = ["dep:rsigma"]
 
 [dependencies]
-rsigma-parser = { path = "../rsigma-parser", version = "0.30.0", features = ["fix"] }
-rsigma-eval = { path = "../rsigma-eval", version = "0.30.0", features = ["parallel"] }
-rsigma-ir = { path = "../rsigma-ir", version = "0.30.0", features = ["fix"] }
-rsigma-convert = { path = "../rsigma-convert", version = "0.30.0" }
-rsigma = { path = "../rsigma-cli", version = "0.30.0", optional = true }
+rsigma-parser = { path = "../rsigma-parser", version = "0.31.0", features = ["fix"] }
+rsigma-eval = { path = "../rsigma-eval", version = "0.31.0", features = ["parallel"] }
+rsigma-ir = { path = "../rsigma-ir", version = "0.31.0", features = ["fix"] }
+rsigma-convert = { path = "../rsigma-convert", version = "0.31.0" }
+rsigma = { path = "../rsigma-cli", version = "0.31.0", optional = true }
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 pythonize = { version = "0.30", features = ["serde_json"] }
 rayon = "1"

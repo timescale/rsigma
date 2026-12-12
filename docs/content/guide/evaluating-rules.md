@@ -316,7 +316,7 @@ echo $?
 |------|---------|
 | 0 | Success. Events were processed cleanly. With `--fail-on-detection`, no rule fired. Rules that fail to parse are logged as warnings and skipped, as long as at least one rule loads. |
 | 1 | Findings. With `--fail-on-detection`, at least one detection or correlation fired. |
-| 2 | The rules path itself could not be read (missing directory, permission denied), or a rule failed to compile. Every rule failed to parse, or, with `--strict-rules`, any rule did. {{ added "unreleased" }} Use `rule validate` for a strict gate that fails on per-rule parse or compile errors. |
+| 2 | The rules path itself could not be read (missing directory, permission denied), or a rule failed to compile. Every rule failed to parse, or, with `--strict-rules`, any rule did. {{ added "0.31.0" }} Use `rule validate` for a strict gate that fails on per-rule parse or compile errors. |
 | 3 | Configuration error. A pipeline file could not be loaded, a CLI argument was invalid, or a `--suppress` duration was malformed. |
 
 The [CI/CD guide](ci-cd.md) shows how to plug this into GitHub Actions, GitLab CI, and similar systems.

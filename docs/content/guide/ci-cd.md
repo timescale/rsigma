@@ -16,14 +16,14 @@ Every `rsigma` command uses the same four-code scheme. The split is the conventi
 |------|---------|--------------|
 | `0` | Success. The tool ran cleanly. With `--fail-on-detection`, no detection or correlation fired. | Default happy path. Also returned when `rule lint` produces findings below the `--fail-level` threshold. |
 | `1` | Findings. The tool ran cleanly but found something noteworthy. | `eval --fail-on-detection` with at least one match; `rule lint --fail-level <X>` with at least one finding at or above `X`; a failed `rule backtest` expectation; `rule coverage --fail-on-gaps`; `rule scorecard --fail-on`; `rule hygiene --fail-on`; `rule doc --fail-on-missing`. |
-| `2` | Rule error. The input rules could not be parsed, compiled, or converted. | `rule validate` with parse or compile errors; `backend convert` when conversion fails or every rule fails; `engine eval` and `rule lint` when the rules path itself cannot be read; `engine eval` when every rule fails to parse, or any rule does with `--strict-rules`. {{ added "unreleased" }} |
+| `2` | Rule error. The input rules could not be parsed, compiled, or converted. | `rule validate` with parse or compile errors; `backend convert` when conversion fails or every rule fails; `engine eval` and `rule lint` when the rules path itself cannot be read; `engine eval` when every rule fails to parse, or any rule does with `--strict-rules`. {{ added "0.31.0" }} |
 | `3` | Configuration error. A pipeline file could not be loaded, a CLI argument was invalid, or the tool was misconfigured. | Bad `-p` path, unknown `-t backend`, malformed `--suppress` duration, unreadable schema file. |
 
 The exact source of truth is the [`exit_code` module](https://github.com/timescale/rsigma/blob/main/crates/rsigma-cli/src/exit_code.rs).
 
 A few non-obvious behaviors worth pinning down:
 
-- `engine eval` exits `0` when a rule file contains a Sigma parse error (it logs a warning to stderr and continues with the rules that did load). When every rule fails to parse, it exits `2`. {{ added "unreleased" }} Pass `--strict-rules` {{ added "unreleased" }} or use `rule validate` if you want any parse error to fail the build.
+- `engine eval` exits `0` when a rule file contains a Sigma parse error (it logs a warning to stderr and continues with the rules that did load). When every rule fails to parse, it exits `2`. {{ added "0.31.0" }} Pass `--strict-rules` {{ added "0.31.0" }} or use `rule validate` if you want any parse error to fail the build.
 - `engine eval` exits `0` by default even when matches fire. Pass `--fail-on-detection` if you want detections to fail the build.
 - `rule lint` exits `0` for findings below `--fail-level`. The default threshold is `error`, so a clean lint with only info/warning findings still returns `0`.
 - `rule backtest` exits `1` on a failed expectation or, under `--unexpected fail`, on a rule firing with no covering expectation. A bad expectations file or a missing corpus path is exit `3`, and unreadable rules are exit `2`.
