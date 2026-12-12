@@ -16,8 +16,8 @@ daachorse-index = ["dep:daachorse"]
 maintenance-schedules = ["dep:croner", "dep:chrono-tz"]
 
 [dependencies]
-rsigma-parser = { path = "../rsigma-parser", version = "0.30.0", default-features = false }
-rsigma-ir = { path = "../rsigma-ir", version = "0.30.0", default-features = false }
+rsigma-parser = { path = "../rsigma-parser", version = "0.31.0", default-features = false }
+rsigma-ir = { path = "../rsigma-ir", version = "0.31.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 # `float_roundtrip`: parse JSON numbers correctly rounded, as PostgreSQL does.
 serde_json = { version = "1", features = ["float_roundtrip"] }
