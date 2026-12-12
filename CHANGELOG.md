@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### Evaluate directories and multiple files with `engine eval`
+### Evaluate directories and multiple files with `engine eval` (#926)
 
 Run `rsigma engine eval -r rules/ -e @logs/ -e @events.ndjson` to process paths in argument order. Eval walks each directory recursively, sorts files by relative path, and selects the input format and defaults per file. Detection-only runs reuse the compiled engine across compatible files. Correlations finalize separately for each file, so windows never span files.
 
