@@ -490,9 +490,9 @@ pyparsing==3.3.3 \
     --hash=sha256:928ae7e20211f3b6f3915a72f06a0cfd29ab9d24279dd6346b6b1a7146397d36 \
     --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
     # via pysigma
-pysigma==2.2.0 \
-    --hash=sha256:00af2fa3ba9d2a3de26b2cddf279cf6c0c5acbee72755773681168347d15672c \
-    --hash=sha256:a17d88da6589473cca1d88009833935d078d2307545c14ab92747ee14ac67d60
+pysigma==2.3.0 \
+    --hash=sha256:7e9e2617fb3e8519aaef46dd228e2fb7a30bfe9d05f354fdbdc8b8712c074ad2 \
+    --hash=sha256:b7235336408cbfb21300076c6fa2c67e189e81782e8aebe9ce23c2028f749879
     # via -r requirements.in
 pyyaml==6.0.4 \
     --hash=sha256:070c22b6f490d6cc30912be9fb9ab1af9c752769b39b53616f6510c3f038ee6a \
