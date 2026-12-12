@@ -10,7 +10,7 @@ Your choice is stored in your browser for 180 days. You can clear the `docmd-coo
 
 ## Browser sandbox
 
-{{ added "unreleased" }}
+{{ added "0.31.0" }}
 
 The [browser sandbox](getting-started/try-in-browser.md) runs entirely in your browser tab. Its kernel and programs download from this site, and the commands you run and the files you create never leave the browser. Its machines have no internet access. The kernel and the workspace files are kept in the `rsigma-sandbox` entry of your browser's Cache Storage so later visits start faster; the sandbox window's **Clear downloads** menu item removes them. The parts of the programs the machines run are kept in your browser's HTTP cache, like the site's other files. When you leave the tab or press **Stop**, the sandbox also saves its machines, including the files you created and the commands' state, in your browser's origin private file system for this site, so a later visit can resume them. That data stays in your browser and is never sent anywhere. **Reset** or the **Discard the saved session** menu item deletes it. Clearing this site's data in your browser removes both.
 
