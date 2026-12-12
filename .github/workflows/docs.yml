@@ -53,9 +53,52 @@ jobs:
           path: docs/sandbox/.bin
           key: sandbox-bins-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'docs/sandbox/build-assets.sh') }}
 
+      # The rsigma build keeps its dependencies between runs. main restores
+      # only an exact lockfile match and saves after pruning the workspace
+      # crates, so its entry never carries dependencies the lockfile dropped;
+      # pull requests fall back to the newest entry and never save.
+      - id: cargo-cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sandbox-cargo/target
+            ${{ runner.temp }}/sandbox-cargo/registry/index
+            ${{ runner.temp }}/sandbox-cargo/registry/cache
+          key: sandbox-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'docs/sandbox/build-assets.sh') }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && 'sandbox-cargo-' || '' }}
+
       - name: Build programs
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          SANDBOX_CARGO_TARGET: ${{ runner.temp }}/sandbox-cargo/target
+          SANDBOX_CARGO_REGISTRY: ${{ runner.temp }}/sandbox-cargo/registry
         run: bash docs/sandbox/build-assets.sh
+
+      - name: Prune the rsigma build for the cache
+        id: prune
+        if: steps.cache.outputs.cache-hit != 'true' && steps.cargo-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        working-directory: ${{ runner.temp }}/sandbox-cargo
+        run: |
+          rm -rf target/release/incremental target/release/examples target/release/rsigma target/release/rsigma.d
+          find target/release/deps target/release/build target/release/.fingerprint -maxdepth 1 \
+            \( -name '*rsigma*' -o -name '*rstix*' \) -exec rm -rf {} +
+          size="$(du -smc target registry/index registry/cache | tail -n 1 | cut -f 1)"
+          echo "Sandbox cargo cache: ${size} MB"
+          # zstd shrinks the target about threefold, so this keeps the entry under 1 GB.
+          if [ "$size" -gt 2560 ]; then
+            echo "::error::The sandbox cargo cache is ${size} MB; prune more before saving it."
+            exit 1
+          fi
+
+      - if: steps.prune.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sandbox-cargo/target
+            ${{ runner.temp }}/sandbox-cargo/registry/index
+            ${{ runner.temp }}/sandbox-cargo/registry/cache
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -86,8 +129,15 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
+
+      # Only main saves the npm cache, so pull requests do not spend the
+      # repository's cache quota.
+      - id: npm-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: docs-npm-${{ hashFiles('docs/package-lock.json', 'docs/sandbox/package-lock.json', 'docs/home-diagram/package-lock.json') }}
+          restore-keys: docs-npm-
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -99,6 +149,12 @@ jobs:
           npm ci
           npm ci --prefix sandbox
           npm ci --prefix home-diagram
+
+      - if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
       - name: Build site
         run: npm run docs:build
@@ -181,8 +237,13 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: docs/sandbox/package-lock.json
+
+      - if: steps.scope.outputs.pages != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: docs-npm-${{ hashFiles('docs/package-lock.json', 'docs/sandbox/package-lock.json', 'docs/home-diagram/package-lock.json') }}
+          restore-keys: docs-npm-
 
       - if: steps.scope.outputs.pages != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

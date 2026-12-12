@@ -6,8 +6,10 @@
 // exported variables carry over from one block to the next. A block passes
 // when it exits 0 (or the code its fence declares with `{sandbox-exit=N}`),
 // or when it is still running after the timeout, like a daemon or a tail
-// that the reader stops with Ctrl-C. The next block then starts fresh, as
-// in the new tab the window opens for it.
+// that the reader stops with Ctrl-C. A daemon block stops waiting as soon
+// as the daemon logs that its event source started, which it does after it
+// loads the rules and binds the API, so a later block can reach it. The
+// next block then starts fresh, as in the new tab the window opens for it.
 //
 // Usage: node test/blocks.mjs [--exact] [SITE_DIR] [PAGE_FILTER...]
 // A filter matches every page whose path contains it, or with --exact only
@@ -25,6 +27,22 @@ const filters = args.slice(1);
 const timeoutS = Number(process.env.SANDBOX_BLOCK_TIMEOUT ?? 10);
 // The same test as the window's Run button (src/app.ts).
 const STARTS_DAEMON = /(^|[\s;&|(])rsigma\s+engine\s+daemon\b(?![^\n]*--dry-run)/m;
+// Logged by every daemon input once it runs (server.rs): "Event source
+// started", "NATS source started", "Unix socket source started".
+const DAEMON_READY = "source started";
+// Only a block whose last command is a foreground daemon reading the held
+// input can stop at the ready line. Commands after it, a piped or redirected
+// input the daemon reads to the end, or a backgrounded daemon still leave an
+// exit code to check.
+const endsInDaemon = (script) => {
+  const last = script
+    .replace(/\\\n/g, " ")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"))
+    .at(-1);
+  return !!last && STARTS_DAEMON.test(last) && !/(^|[^<])<(?![<(])/.test(last) && !/\|[^|]*rsigma\s+engine\s+daemon/.test(last) && !/[^&]&\s*$/.test(last);
+};
 
 function* htmlFiles(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -98,6 +116,7 @@ const reap =
 
 const failures = [];
 let passed = 0;
+let ready = 0;
 let running = 0;
 const started = performance.now();
 for (const { page, scenario, blocks } of pages) {
@@ -129,20 +148,22 @@ for (const { page, scenario, blocks } of pages) {
     // terminal never ends it, so neither does an input held open here.
     const stdin = daemon ? `${base}.in` : "/dev/null";
     const hold = daemon ? `mkfifo ${stdin}; (sleep 2147483647 > ${stdin} &); ` : "";
+    const isReady = daemon && endsInDaemon(block.script) ? `grep -q '${DAEMON_READY}' ${base}.out` : "false";
     const r = await run(
       vm,
       `setsid sh -c '${hold}bash ${base}.sh < ${stdin} > ${base}.out 2>&1; echo $? > ${base}.rc' < /dev/null > /dev/null 2>&1 &\n` +
         `echo $! > ${base}.pid\n` +
-        `for n in $(seq ${timeoutS * 10}); do [ -e ${base}.rc ] && break; sleep 0.1; done\n` +
-        `if [ -e ${base}.rc ]; then echo "rc=$(cat ${base}.rc)"; else echo running; rm -f ${state}; fi\n` +
+        `for n in $(seq ${timeoutS * 10}); do [ -e ${base}.rc ] && break; ${isReady} && break; sleep 0.1; done\n` +
+        `if [ -e ${base}.rc ]; then echo "rc=$(cat ${base}.rc)"; elif ${isReady}; then echo ready; rm -f ${state}; else echo running; rm -f ${state}; fi\n` +
         `tail -c 3000 ${base}.out`,
       undefined,
       `/root/${scenario}`,
     );
     const [status, ...rest] = r.out.split("\n");
     const out = rest.join("\n");
-    if (status === "running") {
-      running += 1;
+    if (status === "ready" || status === "running") {
+      if (status === "ready") ready += 1;
+      else running += 1;
       if (daemon) daemons.push({ machine: block.machine, base });
     } else if (status === `rc=${block.expect}`) {
       passed += 1;
@@ -153,7 +174,7 @@ for (const { page, scenario, blocks } of pages) {
   for (const name of names) await run(machine(name), reap);
   process.stdout.write(".");
 }
-console.log(`\n${passed} passed, ${running} still running after ${timeoutS} s (counted as passing), ${failures.length} failed in ${((performance.now() - started) / 1000).toFixed(0)} s`);
+console.log(`\n${passed} passed, ${ready} daemons ready, ${running} still running after ${timeoutS} s (both counted as passing), ${failures.length} failed in ${((performance.now() - started) / 1000).toFixed(0)} s`);
 for (const f of failures) {
   console.log(`\n--- ${f.page} (exit ${f.code}${f.machine && f.machine !== "soc" ? `, on ${f.machine}` : ""})\n${f.script.trim()}\n${f.out.trim().split("\n").slice(-12).map((l) => `  | ${l}`).join("\n")}`);
 }
