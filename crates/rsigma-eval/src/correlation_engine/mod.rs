@@ -4868,6 +4868,16 @@ impl<L> CorrelationEngine<L> {
         self.correlations.len()
     }
 
+    /// Loaded correlations after pipeline transformations, in load order.
+    pub fn correlations(&self) -> &[CompiledCorrelation] {
+        &self.correlations
+    }
+
+    /// The timestamp lookup order, including overrides from loaded rules.
+    pub fn timestamp_fields_mut(&mut self) -> &mut Vec<String> {
+        &mut self.config.timestamp_fields
+    }
+
     /// Whether at least one correlation uses deferred absence semantics.
     pub fn has_absence_correlations(&self) -> bool {
         self.absence_compiled

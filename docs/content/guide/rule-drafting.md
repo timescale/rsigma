@@ -29,7 +29,13 @@ rsigma engine eval --rules draft.yml -e @more-telemetry.ndjson
 
 Before printing the YAML, the command verifies the draft through the real evaluation engine: every exemplar must match. Without a baseline, stderr ends with a line like `matches 3/3 exemplars`. With a baseline, it also reports the false-positive estimate, for example `matches 3/3 exemplars, 0/86400 baseline events (0.0%)`. If the draft cannot cover every exemplar, the command fails instead of emitting a weaker rule. The YAML itself is parsed back first and must read as exactly the planned rule, so a field name or value full of YAML syntax is quoted rather than allowed to change the rule. A field whose name cannot be a Sigma field (a line break, a control character, `|`, or over 256 bytes) is left out with a `skipped field` warning. {{ added "0.29.0" }}
 
-You can also draft from a Windows Event Log file (`-e @Security.evtx`) when the `evtx` feature is compiled in; the prebuilt binaries include it.
+With the `evtx` feature (included in prebuilt binaries), you can draft from Windows Event Log files:
+
+```bash
+rsigma rule draft -e @incident.evtx --baseline @normal.evtx --exclude-field Computer
+```
+
+The draft uses flat field names by default. `--evtx-shape nested` keeps the original `Event.*` paths, and `--evtx-shape both` exposes both sets of names. The choice applies to EVTX exemplars and the baseline. Use the same [record shape](input-formats.md#choose-a-record-shape) when you evaluate the draft. {{ added "unreleased" }}
 
 ### Without a baseline
 
@@ -104,7 +110,7 @@ Two guards constrain pattern inference: shared tokens shorter than 4 characters 
 
 ### Pin or drop fields
 
-Force a field into the selection with `--include-field`, or ban one with `--exclude-field` (both are repeatable). Use these when the scorer is right on average but wrong for your case: keep a rare but critical marker, or drop a noisy host-specific key such as `Event.System.Computer` when drafting from EVTX.
+Force a field into the selection with `--include-field`, or ban one with `--exclude-field` (both are repeatable). Use these when the scorer is right on average but wrong for your case: keep a rare but critical marker, or drop a noisy host-specific key such as `Computer` in flat EVTX (`Event.System.Computer` with `--evtx-shape nested`).
 
 ### Inspect the analysis
 

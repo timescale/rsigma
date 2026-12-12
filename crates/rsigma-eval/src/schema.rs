@@ -561,6 +561,16 @@ fn builtin_signatures() -> Vec<SchemaSignature> {
                 SchemaPredicate::AnyOf(vec!["Image".to_string(), "CommandLine".to_string()]),
             ],
         },
+        // Flat Windows metadata is less specific than either Sysmon marker
+        // or its process shape. Dual-layout records keep the nested match.
+        SchemaSignature {
+            name: "windows_eventlog".to_string(),
+            specificity: 75,
+            predicates: vec![
+                SchemaPredicate::FieldPresent("EventID".to_string()),
+                SchemaPredicate::AnyOf(vec!["Channel".to_string(), "Provider_Name".to_string()]),
+            ],
+        },
         // CEF: structured header fields produced by the CEF parser or carried
         // in JSON (deviceVendor / deviceProduct / signatureId).
         SchemaSignature {
@@ -2118,8 +2128,22 @@ mod tests {
 
     #[test]
     fn recognizes_flat_sysmon_by_field_shape() {
-        let v = json!({"EventID": 1, "ProcessGuid": "{abc}", "CommandLine": "cmd /c whoami"});
+        let v = json!({"EventID": 1, "Channel": "ForwardedEvents", "ProcessGuid": "{abc}", "CommandLine": "cmd /c whoami"});
         assert_eq!(classify(&v).as_deref(), Some("sysmon"));
+    }
+
+    #[test]
+    fn flat_windows_requires_metadata_and_yields_to_nested_windows() {
+        for v in [
+            json!({"EventID": 4624, "Channel": "Security"}),
+            json!({"EventID": 42, "Provider_Name": "Example"}),
+            json!({"Event": {"System": {"EventID": 1}}, "EventID": 1, "Provider_Name": "Microsoft-Windows-Sysmon"}),
+        ] {
+            assert_eq!(classify(&v).as_deref(), Some("windows_eventlog"));
+        }
+        for v in [json!({"EventID": 42}), json!({"Channel": "chat"})] {
+            assert_eq!(classify(&v).as_deref(), Some("generic_json"));
+        }
     }
 
     #[test]

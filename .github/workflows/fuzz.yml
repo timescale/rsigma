@@ -102,6 +102,8 @@ jobs:
             max_len: 4096
           - target: fuzz_input_formats
             max_len: 4096
+          - target: fuzz_evtx
+            max_len: 135168
           - target: fuzz_syslog_header_lookup
             max_len: 4096
           - target: fuzz_ir_document

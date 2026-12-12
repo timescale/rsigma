@@ -15,6 +15,7 @@ mod draft;
 mod draft_stix;
 mod eval;
 mod eval_stream;
+pub(crate) mod evtx;
 mod explain;
 mod fields;
 mod fmt;

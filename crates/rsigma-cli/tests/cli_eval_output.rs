@@ -218,7 +218,7 @@ level: medium
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("detections.ndjson");
 
-    let res = eval_to_file(rule.path(), evtx, &out, &[]);
+    let res = eval_to_file(rule.path(), evtx, &out, &["--evtx-shape", "nested"]);
     assert!(
         res.status.success(),
         "stderr={}",

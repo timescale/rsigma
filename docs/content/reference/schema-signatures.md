@@ -36,7 +36,7 @@ User signatures default to specificity 50. The built-ins are:
 | `azure_activitylogs` | 90 |
 | `azure_auditlogs` | 90 |
 | `azure_signinlogs` | 90 |
-| `windows_eventlog` | 90 |
+| `windows_eventlog` (nested) | 90 |
 | `m365_audit` | 88 |
 | `okta_system_log` | 88 |
 | `sysmon` (channel/provider) | 88 |
@@ -46,9 +46,14 @@ User signatures default to specificity 50. The built-ins are:
 | `aws_vpcflow` | 80 |
 | `sysmon` (flat shape) | 80 |
 | `osquery_result` | 75 |
+| `windows_eventlog` (flat) | 75 {{ added "unreleased" }} |
 | `docker_events` | 70 |
 | `azure` (product-only) | 65 |
 | `generic_json` | 0 |
+
+The nested `windows_eventlog` signature matches `Event.System.EventID` or `Event.System.Provider` (90). The flat signature requires `EventID` plus `Channel` or `Provider_Name` (75). `EventID` alone falls through to `generic_json` (0). These checks apply to JSON regardless of its source. {{ added "unreleased" }}
+
+On flat records, `sysmon` wins by channel or provider (88), or by `EventID` and `ProcessGuid` with either `Image` or `CommandLine` (80). With [`--evtx-shape both`](../guide/input-formats.md#choose-a-record-shape), the nested Windows signature outranks both Sysmon checks. Classification identifies the schema. [Logsource routing](../guide/logsource-routing.md) skips conflicting rules, while the [`sysmon` pipeline](builtin-pipelines.md#sysmon) adds category-specific `EventID` conditions.
 
 The `ecs_windows` and `ecs_linux` specializations recognize an ECS event that also carries a platform marker, so they win over plain `ecs` and can attach a platform-specific implied logsource. Each requires the other platform's markers to be absent, so the two never tie: an ECS event with markers for both platforms, or for neither (a macOS host, for example), stays plain `ecs` and implies no product. `host.os.kernel` is not a Linux marker, since Windows and macOS hosts report a kernel version too. They are aliases of `ecs` (see [schema aliases](../guide/schema-routing.md#schema-aliases)), so an existing `ecs` routing binding and a ruleset bound with `when: {schemas: [ecs]}` still match them. {{ added "0.29.0" }}
 

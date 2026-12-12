@@ -152,55 +152,72 @@ cargo install --locked rsigma --features cef
 
 ## EVTX (Windows Event Log, feature-gated)
 
-EVTX files are the binary Windows Event Log format. RSigma parses them directly without converting to XML first.
+RSigma reads binary Windows Event Log files directly and recognizes the `.evtx` extension case-insensitively. By default, rules see top-level Windows fields such as `EventID`, `Channel`, and `TargetUserName`. **If your rules, filters, or pipelines use `Event.System.*` or `Event.EventData.*`, pass `--evtx-shape nested` to keep the previous layout.** {{ added "unreleased" }}
 
 ```bash
 rsigma engine eval -r rules/ -e @security.evtx
+rsigma engine eval -r nested-rules/ -e @security.evtx --evtx-shape nested
+rsigma engine eval -r mixed-rules/ -e @security.evtx --evtx-shape both
 ```
 
 ```powershell
 rsigma engine eval -r rules/ -e @C:\Windows\System32\winevt\Logs\Security.evtx
 ```
 
-Detection happens automatically by file extension. Any `@file` argument ending in `.evtx` (case-insensitive) is routed through the EVTX reader. Records are yielded as JSON in the **nested shape** produced by the `evtx` crate (which mirrors the original Windows XML structure):
+### Choose a record shape
+
+`--evtx-shape` applies to `.evtx` files in [`engine eval`](../cli/engine/eval.md), [`rule backtest`](../cli/rule/backtest.md), [`rule draft`](../cli/rule/draft.md) (including the baseline), and [`rule tune`](../cli/rule/tune.md) (both corpora). For `engine eval`, the flag overrides [`eval.evtx_shape`](../reference/configuration.md). {{ added "unreleased" }}
+
+- `flat` (default) exposes fields such as `EventID` and `TargetUserName` at the top level.
+- `nested` preserves the original `Event` object. Rules read `Event.System.EventID` and `Event.EventData.TargetUserName` instead.
+- `both` adds the flat fields alongside the untouched `Event` object. Use it when one ruleset mixes both naming conventions. It uses more memory, and keyword searches scan duplicated values twice.
+
+With `flat`, a rule that still references `Event.*` after pipelines run triggers a warning on stderr. Check your field mappings as well as the original rule.
+
+### Flat field names
+
+For example, a Windows Security logon record with `--evtx-shape flat` includes these fields: {{ added "unreleased" }}
 
 ```json
 {
-  "Event": {
-    "System": {
-      "Provider": { "#attributes": { "Name": "Microsoft-Windows-Security-Auditing", "Guid": "..." } },
-      "EventID": 4624,
-      "Channel": "Security",
-      "Computer": "WIN-HOST-01",
-      "TimeCreated": { "#attributes": { "SystemTime": "2016-07-08T18:12:51.681640Z" } }
-    },
-    "EventData": {
-      "SubjectUserName": "SYSTEM",
-      "TargetUserName": "Administrator",
-      "LogonType": 3
-    }
-  }
+  "EventID": 4624,
+  "Channel": "Security",
+  "Computer": "WIN-HOST-01",
+  "Provider_Name": "Microsoft-Windows-Security-Auditing",
+  "TimeCreated": "2016-07-08T18:12:51.681640Z",
+  "TargetUserName": "Administrator",
+  "LogonType": 3
 }
 ```
 
-Sigma rules must reference fields by their full dotted path, not by the flat Sigma-Windows-convention names:
+`flat` and `both` promote the immediate children of `Event.EventData` and `Event.UserData` to the top level. Unnamed `Data` arrays stay under `Data`. Spaced `EventData` fields such as Defender's `New Value` also appear as `NewValue`. A provider wrapper such as `UserData.Operation_ClientFailure` stays intact, and its `Operation` field also appears at the top level. These extra names never replace a direct field from the same section.
 
-```yaml
-detection:
-    sel:
-        Event.System.EventID: 4624
-        Event.EventData.TargetUserName: 'Administrator'
-    condition: sel
-```
+The reader maps `Event.System` to these names:
 
-If you would rather write rules against the conventional flat names (`EventID`, `Channel`, `TargetUserName`, etc.), supply a pipeline that maps the nested paths to the flat ones with `field_name_mapping`. The builtin `sysmon` and `ecs_windows` pipelines do **not** do this flattening; they map the flat schema to either Sysmon's `EventID` routing or to Elastic Common Schema. They are useful once you have already-flat events (for example, when an agent ingests EVTX and emits ECS), not for raw `.evtx` files.
+| Source under `Event.System` | Top-level fields |
+|-----------------------------|------------------|
+| `EventID` (or its `#text` value) and its `Qualifiers` attribute | `EventID`, `Qualifiers` |
+| `Provider` attributes | `Provider_Name`, `Guid`, `EventSourceName` |
+| `TimeCreated.#attributes.SystemTime` | `TimeCreated` |
+| `Security` and `Correlation` attributes | `UserID`, `ActivityID` |
+| `Execution` attributes | `Execution_ProcessID`, `Execution_ThreadID` |
+| Other system fields, unchanged | `Channel`, `Computer`, `EventRecordID`, `Level`, `Task`, `Opcode`, `Keywords`, `Version` |
 
-For correlation on raw EVTX, the default timestamp field list looks for a flat `TimeCreated` key. Nested EVTX puts the value at `Event.System.TimeCreated.#attributes.SystemTime`, so prepend that path (or flatten first):
+Only `System` can supply `EventID`, `Channel`, `Provider_Name`, `Computer`, and `TimeCreated`. If a reserved field is missing from `System`, it stays absent. In `both`, `Event` always holds the original tree. For other name collisions, `EventData` wins over `UserData`, which wins over `System`.
+
+The reader supplies these fields without a pipeline. For Sysmon logs, [`-p sysmon`](../reference/builtin-pipelines.md#sysmon) adds `EventID` conditions to rules by category. Use `ecs_windows` only for events already in Elastic Common Schema.
+
+### Correlation timestamps
+
+For `flat` and `both`, correlation tries explicit timestamp fields first, then `TimeCreated`, then the remaining [timestamp defaults](#timestamp-extraction) such as `@timestamp`. If none parses, the configured timestamp fallback applies. {{ added "unreleased" }}
+
+For `nested` only, specify the full path to use the Windows event time:
 
 ```bash
-rsigma engine eval -r rules/ -e @security.evtx \
-    --timestamp-field 'Event.System.TimeCreated.#attributes.SystemTime'
+rsigma engine eval -r nested-rules/ -e @security.evtx --evtx-shape nested --timestamp-field 'Event.System.TimeCreated.#attributes.SystemTime'
 ```
+
+### Reading EVTX files
 
 Build with the `evtx` feature (not on by default for `cargo install`; included in release binaries and the Docker image via `--all-features`):
 
@@ -280,7 +297,7 @@ logfmt and CEF are not part of the auto-detect chain because they overlap too mu
 
 ## Timestamp extraction
 
-Correlation windows need a timestamp. RSigma tries a configurable list of fields in order, taking the first non-empty value that parses. The default list:
+Correlation windows need a timestamp. RSigma tries a configurable list of fields in order, taking the first non-empty value that parses. For [flat and combined EVTX records](#correlation-timestamps), `TimeCreated` moves to the front of the defaults. Otherwise the default list is:
 
 1. `@timestamp` (ECS, Elastic-style)
 2. `timestamp`

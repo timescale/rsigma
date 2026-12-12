@@ -181,7 +181,7 @@ pub use sources::{
 pub use io::{NatsConnectConfig, NatsSink, NatsSource, ReplayPolicy, nats_stream_name};
 
 #[cfg(feature = "evtx")]
-pub use input::evtx::{EvtxError, EvtxFileReader};
+pub use input::evtx::{EvtxError, EvtxFileReader, EvtxShape};
 
 #[cfg(feature = "otlp")]
 pub use io::otlp::{

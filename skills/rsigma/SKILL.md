@@ -68,6 +68,8 @@ The write-lint-evaluate-convert loop, with the MCP tool beside each CLI command,
 
 ## Match the event schema
 
+For binary Windows logs, `rsigma engine eval -r rules/ -e @Security.evtx` exposes flat fields by default (`evtx` feature). Use `--evtx-shape nested` for `Event.*` paths or `--evtx-shape both` for mixed rules. Match that shape in `rule draft`, `rule tune`, and `rule backtest`. For Sysmon logs, `-p sysmon` adds category-specific `EventID` conditions. Reserve `ecs_windows` for ECS input. See [EVTX input](https://rsigma.io/guide/input-formats/#choose-a-record-shape).
+
 Sigma rules use Sysmon-style field names. When events use another schema, a canonicalizing pipeline rewrites the rule's fields to match, and it runs only when passed with `-p` (or `pipelines` on MCP). Without it, the rules do not match those events.
 
 | Events | Pipeline |

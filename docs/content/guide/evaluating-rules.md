@@ -57,9 +57,12 @@ rsigma engine eval -r candidate-rules/ -e @fixture.ndjson
 ```bash
 rsigma engine eval -r rules/ -e @Security.evtx
 rsigma engine eval -r rules/ -p sysmon -e @Microsoft-Windows-Sysmon%4Operational.evtx
+rsigma engine eval -r nested-rules/ -e @Security.evtx --evtx-shape nested
 ```
 
-EVTX is detected by the `.evtx` extension (case-insensitive). The adapter walks the binary file, converts each record to JSON, and feeds it into the engine. Pair with the bundled `sysmon` pipeline when you need `EventID` routing into per-event-id selections. Available when the `evtx` feature is compiled in.
+With the `evtx` feature, the reader recognizes `.evtx` files by extension (case-insensitive). Rules see flat fields such as `EventID` and `TargetUserName` by default. If a rule still references `Event.*` after pipelines run, eval warns on stderr. Use `--evtx-shape nested` for existing dotted paths or `--evtx-shape both` for mixed rules. See [EVTX record shapes](input-formats.md#choose-a-record-shape). {{ added "unreleased" }}
+
+For Sysmon files, `-p sysmon` adds an `EventID` condition to supported rule categories, such as `EventID: 1` for `process_creation`. [Schema classification](../reference/schema-signatures.md#specificity) identifies the event's structure. [Logsource routing](logsource-routing.md) skips incompatible rules and uses Windows as the default product for EVTX. Neither step adds those `EventID` conditions.
 
 ### stdin
 
@@ -185,7 +188,7 @@ At the end of the input, eval fires every pending absence obligation, regardless
 | `--max-group-entries N` | Cap retained entries within a single group's window. Unset = 10,000, raised for an `event_count` or `value_count` condition with a larger threshold. {{ added "0.29.0" }} |
 | `--max-absence-entries N` | Hard cap on absence groups with a pending deadline. Default 100,000; a hit that would make a group pending at the cap is refused. {{ added "0.29.0" }} Must not be larger than `--max-state-entries`; left at its default, it follows a lower one. {{ added "0.29.0" }} |
 | `--max-future-skew DURATION` | How far an event timestamp may be ahead of the wall clock before the event is skipped for correlation. Default `5m`; a smaller lead is clamped to the wall clock. {{ added "0.29.0" }} |
-| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`). The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "0.29.0" }} |
+| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`). The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "0.29.0" }} For `flat` and `both` EVTX records, `TimeCreated` is the first default after explicit fields. {{ added "unreleased" }} |
 | `--absence-max-lag DURATION` | Default max lag for absence correlations: how long a due deadline may be held while a negated source lags. Default `0s`, which never holds one. `rsigma.absence_max_lag` on a rule overrides it. {{ added "0.30.0" }} |
 | `--absence-retract DURATION` | Default retraction horizon for absence correlations: how long after its deadline a fired alert can be retracted by a late negated hit. Unset disables retraction. `rsigma.absence_retract` on a rule overrides it. {{ added "0.30.0" }} |
 | `--reorder-window DURATION` | Hold correlation input until the tenant watermark, the newest event time minus this window, passes it, then apply it in timestamp order. Default `0s`, which applies it as it arrives. {{ added "0.30.0" }} |

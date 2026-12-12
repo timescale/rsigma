@@ -668,6 +668,7 @@ Evaluate JSON events against Sigma detection and correlation rules.
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Path to Sigma rule file or directory |
 | `--event` / `-e` | string | none | A single event as a JSON string, or `@path` to read from a file. Supports NDJSON files and `.evtx` (Windows Event Log) files (requires `evtx` feature). If omitted, reads NDJSON from stdin |
+| `--evtx-shape` | string | `flat` | Record layout for `.evtx` files: `flat`, `nested`, or `both`. Overrides `eval.evtx_shape` |
 | `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for parallel detection on regular NDJSON and EVTX files and for EVTX decoding. CLI only |
 | `--output` / `-o` | path | stdout | Write results to a file instead of stdout (created or truncated). NDJSON unless `--output-format` is set; the summary stays on stderr |
 | `--pretty` | flag | **false** | Pretty-print JSON output |
@@ -725,14 +726,16 @@ cat events.ndjson | rsigma engine eval -r rules/
 
 **EVTX (Windows Event Log) files** (requires `evtx` feature):
 
-Files with a `.evtx` extension are automatically detected and parsed as binary Windows Event Log files. Each record is converted to JSON and evaluated against the loaded rules.
+Files with a `.evtx` extension expose flat Windows fields such as `EventID`, `Computer`, and `TargetUserName` by default. For rules, filters, or pipelines that use `Event.System.*` or `Event.EventData.*`, add `--evtx-shape nested` to restore the previous layout. Use `--evtx-shape both` for mixed rules. With `flat` and `both`, correlation prefers `TimeCreated` over generic defaults unless you specify a timestamp field.
+
+Use the same [EVTX shape](https://rsigma.io/guide/input-formats/#choose-a-record-shape) for `rule backtest` corpora, `rule draft` exemplars and baselines, and `rule tune` false-positive and true-positive files. Only `engine eval` reads `eval.evtx_shape` from config.
 
 ```bash
 # Evaluate Sigma rules against a Windows Event Log file
 rsigma engine eval -r rules/ -e @security.evtx
 
-# With a pipeline and pretty output
-rsigma engine eval -r rules/ -p sysmon.yml -e @Microsoft-Windows-Sysmon.evtx --pretty
+# Add Sysmon EventID conditions by rule category
+rsigma engine eval -r rules/ -p sysmon -e @Microsoft-Windows-Sysmon.evtx --pretty
 ```
 
 **Event extraction (jq / JSONPath):**
@@ -991,6 +994,7 @@ Walks an event corpus (a file or a directory, recursively), evaluates every reco
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Sigma rule file or directory (or `backtest.rules` in a config file) |
 | `--corpus` | repeatable | required | Corpus file or directory; `.ndjson`/`.jsonl` as NDJSON, `.evtx` via the evtx feature, else `--input-format` |
+| `--evtx-shape` | string | `flat` | Record layout for all `.evtx` corpus files: `flat`, `nested`, or `both` |
 | `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for detection within each regular NDJSON or EVTX file and for EVTX decoding. CLI only |
 | `--expectations` | path | none | Expectations YAML (per-rule assertions); without it, backtest prints per-rule stats only |
 | `--unexpected` | string | `warn` | Policy for an uncovered fire: `fail`, `warn`, `ignore`. Overrides the expectations-file default |

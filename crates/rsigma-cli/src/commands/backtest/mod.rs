@@ -30,6 +30,7 @@ use super::eval_stream::{
     CorrelationProcessor, DetectionProcessor, EventProcessor, LineInput, configure_detection_pool,
     stream_events,
 };
+use super::evtx::{self, EvtxShape, NestedWarning, TimestampOrder};
 use crate::commands::reports::BacktestReport;
 use crate::config;
 use crate::exit_code;
@@ -64,6 +65,10 @@ pub(crate) struct BacktestArgs {
     /// Required unless supplied via `backtest.corpus` in the config file.
     #[arg(long = "corpus", value_name = "PATH")]
     pub corpus: Vec<PathBuf>,
+
+    #[cfg(feature = "evtx")]
+    #[command(flatten)]
+    pub evtx: evtx::EvtxArgs,
 
     /// Worker threads for file detection and EVTX decoding (at least 1).
     /// Defaults to RAYON_NUM_THREADS, then Rayon's default.
@@ -393,16 +398,30 @@ fn run(
     let detection_engine =
         (!has_correlations).then(|| build_detection_engine(&collection, pipelines));
 
+    #[cfg(feature = "evtx")]
+    let shape = Some(args.evtx.evtx_shape);
+    #[cfg(not(feature = "evtx"))]
+    let shape: Option<EvtxShape> = None;
+    // All files use the same rules and pipelines. Check once at load time,
+    // even when the first file in a mixed corpus is not EVTX.
+    let mut warning_shape =
+        shape.filter(|_| corpus_files.iter().any(|cf| cf.kind == CorpusKind::Evtx));
     for cf in &corpus_files {
         acc.note_file();
         let events = if has_correlations {
-            let mut engine = build_correlation_engine(&collection, pipelines);
+            let input_shape = shape.filter(|_| cf.kind == CorpusKind::Evtx);
+            let mut engine = build_correlation_engine(&collection, pipelines, input_shape);
+            NestedWarning::default().check(warning_shape.take(), || {
+                evtx::correlation_uses_nested(&engine)
+            });
             let mut processor = CorrelationProcessor {
                 engine: &mut engine,
             };
             stream_corpus_file(cf, &mut processor, event_filter, args, &mut acc, findings)
         } else {
             let engine = detection_engine.as_ref().expect("detection engine built");
+            NestedWarning::default()
+                .check(warning_shape.take(), || evtx::detection_uses_nested(engine));
             let mut processor = DetectionProcessor { engine };
             stream_corpus_file(cf, &mut processor, event_filter, args, &mut acc, findings)
         };
@@ -470,7 +489,14 @@ fn stream_corpus_file<P: EventProcessor>(
         CorpusKind::Evtx => {
             #[cfg(feature = "evtx")]
             {
-                stream_evtx_events(&cf.path, event_filter, None, processor, &mut on_result)
+                stream_evtx_events(
+                    &cf.path,
+                    args.evtx.evtx_shape,
+                    event_filter,
+                    None,
+                    processor,
+                    &mut on_result,
+                )
             }
             #[cfg(not(feature = "evtx"))]
             {
@@ -522,12 +548,15 @@ fn build_detection_engine(collection: &SigmaCollection, pipelines: &[Pipeline]) 
 fn build_correlation_engine(
     collection: &SigmaCollection,
     pipelines: &[Pipeline],
+    shape: Option<EvtxShape>,
 ) -> CorrelationEngine {
     // Backtest counts fires per rule, including rules a correlation references.
-    let mut engine = CorrelationEngine::new(CorrelationConfig {
+    let mut config = CorrelationConfig {
         emit_detections: true,
         ..CorrelationConfig::default()
-    });
+    };
+    let timestamps = TimestampOrder::prepare(shape, &mut config);
+    let mut engine = CorrelationEngine::new(config);
     for p in pipelines {
         engine.add_pipeline(p.clone());
     }
@@ -535,6 +564,7 @@ fn build_correlation_engine(
         eprintln!("Error compiling rules: {e}");
         process::exit(exit_code::RULE_ERROR);
     }
+    timestamps.apply(engine.timestamp_fields_mut());
     engine
 }
 

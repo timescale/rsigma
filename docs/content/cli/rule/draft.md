@@ -31,6 +31,7 @@ For a draft from events, two things stay yours: the metadata (title, description
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-e, --event <EVENT>` | stdin | Exemplars: a single event as a JSON string, or `@path` to an NDJSON file (or `.evtx` in builds with the `evtx` feature). If omitted, reads NDJSON from stdin. |
+| `--evtx-shape <flat\|nested\|both>` | `flat` | Set the [EVTX record shape](../../guide/input-formats.md#choose-a-record-shape) for both `--event` and `--baseline`. Use `nested` to draft with `Event.*` paths or `both` to expose both sets of field names. {{ added "unreleased" }} |
 | `--groups <@PATH>` | unset | Grouped, timed exemplars from one envelope NDJSON file or a directory containing one NDJSON file per group. {{ added "0.22.0" }} |
 | `--negative <@PATH>` | unset | Grouped examples that the drafted correlation must not match. Requires `--groups`. {{ added "0.22.0" }} |
 | `--group-by <FIELD>` | inferred | Correlation entity field. Repeatable for an explicit composite key. |
@@ -88,7 +89,8 @@ The stderr report shows each field's stability class, chosen modifier, and basel
 ### Draft straight from a Windows event log
 
 ```bash
-rsigma rule draft -e @security.evtx --exclude-field 'Event.System.Computer'
+rsigma rule draft -e @security.evtx --exclude-field Computer
+rsigma rule draft -e @security.evtx --evtx-shape nested --exclude-field Event.System.Computer
 ```
 
 Requires a build with the `evtx` feature (the prebuilt binaries include it).

@@ -41,10 +41,12 @@ Host and endpoint shapes:
 | `ecs_linux` | `ecs.version` present plus a Linux marker (`host.os.type: linux`, `os.type: linux`) and no Windows marker. Implies `product: linux`; routes as `ecs`. |
 | `ecs` | `ecs.version` present |
 | `ocsf` | `class_uid` and `metadata.version` present |
-| `windows_eventlog` | `Event.System.EventID` or `Event.System.Provider` present (rendered EVTX JSON) |
+| `windows_eventlog` | Nested: `Event.System.EventID` or `Event.System.Provider` (90). Flat: `EventID` plus either `Channel` or `Provider_Name` (75). {{ added "unreleased" }} |
 | `sysmon` | the Sysmon channel/provider, or flat `EventID` + `ProcessGuid` + `Image`/`CommandLine` |
 | `cef` | `deviceVendor`, `deviceProduct`, and `signatureId` present |
 | `generic_json` | any structured event matching no more-specific schema (specificity 0) |
+
+On flat JSON, the Sysmon channel/provider (88) or field pattern (80) outranks the flat Windows signature. On JSON with both layouts, the nested Windows signature (90) wins over Sysmon. `engine classify` reads decoded JSON, not binary EVTX. It does not apply [logsource pruning](../../guide/logsource-routing.md) or add the `EventID` conditions from [`-p sysmon`](../../reference/builtin-pipelines.md#sysmon). {{ added "unreleased" }}
 
 Cloud, SaaS, and container shapes (always-on): `aws_cloudtrail`, `aws_vpcflow`, `azure_activitylogs`, `azure_auditlogs`, `azure_signinlogs`, `azure` (product-only fallback), `gcp_audit`, `m365_audit`, `github_audit`, `okta_system_log`, `onelogin_events`, `k8s_audit`, `docker_events`, `osquery_result`. Marker fields and shipper recipes are in [Cloud Collection Recipes](../../guide/cloud-collection-recipes.md); specificities are in [Schema Signatures](../../reference/schema-signatures.md#specificity).
 
@@ -94,6 +96,13 @@ rsigma engine classify --check --schema-config schemas.yml
 When the config has a `routing:` section, classify also shows, per event, which pipeline-set it would route to, a dry-run of [schema routing](../../guide/schema-routing.md) without loading rules.
 
 ## Examples
+
+Compare flat Windows Security and Sysmon events. The first reports `windows_eventlog`, the second `sysmon`:
+
+```bash
+rsigma engine classify -e '{"EventID":4624,"Channel":"Security"}'
+rsigma engine classify -e '{"EventID":1,"Provider_Name":"Microsoft-Windows-Sysmon"}'
+```
 
 Classify a single event:
 

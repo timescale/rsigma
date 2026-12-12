@@ -7,6 +7,7 @@ use clap::Args;
 use rsigma_eval::{TuneConfig, TuneExpectationDiff, TuneReport, apply_pipelines, tune_rule};
 
 use super::draft::{EmitMode, read_events};
+use super::evtx::EvtxArgs;
 use crate::output::{OutputCtx, OutputFormat, render_json};
 
 /// Arguments for `rsigma rule tune`.
@@ -47,6 +48,9 @@ pub(crate) struct TuneArgs {
         conflicts_with = "from_dispositions"
     )]
     pub tp: Option<String>,
+
+    #[command(flatten)]
+    pub evtx: EvtxArgs,
 
     /// Versioned disposition-capture spool written by `engine daemon`.
     #[arg(
@@ -107,8 +111,8 @@ pub(crate) fn cmd_tune(args: TuneArgs, ctx: OutputCtx) {
         return;
     }
 
-    let false_positives = read_corpus(args.fp.as_deref(), "false-positive");
-    let true_positives = read_corpus(args.tp.as_deref(), "true-positive");
+    let false_positives = read_corpus(args.fp.as_deref(), "false-positive", args.evtx);
+    let true_positives = read_corpus(args.tp.as_deref(), "true-positive", args.evtx);
 
     let rules: Vec<PathBuf> = args.rules.iter().cloned().collect();
     let input = crate::ruleset::RuleInput {
@@ -131,6 +135,14 @@ pub(crate) fn cmd_tune(args: TuneArgs, ctx: OutputCtx) {
     {
         eprintln!("error applying pipeline to {:?}: {error}", rule.title);
         process::exit(crate::exit_code::RULE_ERROR);
+    }
+
+    #[cfg(feature = "evtx")]
+    if false_positives.evtx || true_positives.evtx {
+        super::evtx::NestedWarning::default().check(Some(args.evtx.evtx_shape), || {
+            rsigma_eval::compile_rule(&rule)
+                .is_ok_and(|rule| super::evtx::uses_nested_fields(&rule))
+        });
     }
 
     let mut report = tune_one(
@@ -330,8 +342,8 @@ fn render_disposition_reports(reports: &[(rsigma_parser::SigmaRule, TuneReport)]
     }
 }
 
-fn read_corpus(spec: Option<&str>, label: &str) -> super::draft::Corpus {
-    let corpus = match read_events(spec, label) {
+fn read_corpus(spec: Option<&str>, label: &str, evtx: EvtxArgs) -> super::draft::Corpus {
+    let corpus = match read_events(spec, label, evtx) {
         Ok(corpus) => corpus,
         Err(error) => {
             eprintln!("{error}");

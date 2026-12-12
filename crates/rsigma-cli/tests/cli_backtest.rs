@@ -597,6 +597,8 @@ level: medium
             rule.path().to_str().unwrap(),
             "--corpus",
             fixture.to_str().unwrap(),
+            "--evtx-shape",
+            "nested",
             "--expectations",
             exp.path().to_str().unwrap(),
             "--unexpected",
@@ -606,6 +608,7 @@ level: medium
         ])
         .assert()
         .success()
+        .stderr(predicate::str::contains("--evtx-shape").not())
         .stdout(predicate::str::contains("Windows Logon"));
 }
 

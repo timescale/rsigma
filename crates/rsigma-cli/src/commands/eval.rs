@@ -21,6 +21,7 @@ use super::eval_stream::{
     CorrelationProcessor, DetectionProcessor, LineInput, RoutingProcessor, RulesetsProcessor,
     configure_detection_pool, stream_events,
 };
+use super::evtx::{self, EvtxArgs, EvtxShape, NestedWarning, TimestampOrder};
 use crate::EventFilter;
 use crate::config;
 use crate::exit_code;
@@ -67,6 +68,9 @@ pub(crate) struct EvalArgs {
     /// If omitted, reads NDJSON from stdin.
     #[arg(short, long)]
     pub event: Option<String>,
+
+    #[command(flatten)]
+    pub evtx: EvtxArgs,
 
     /// Worker threads for file detection and EVTX decoding (at least 1).
     /// Defaults to RAYON_NUM_THREADS, then Rayon's default.
@@ -220,6 +224,10 @@ pub(crate) struct EvalArgs {
     /// Equivalent to the `rsigma.timestamp_field` custom attribute.
     #[arg(long = "timestamp-field")]
     pub timestamp_fields: Vec<String>,
+
+    /// If no timestamp parses, use the wall clock or skip correlation for that event.
+    #[arg(long, default_value = config::defaults::TIMESTAMP_FALLBACK, value_parser = ["wallclock", "skip"])]
+    pub timestamp_fallback: String,
 
     /// Input log format for event parsing.
     /// auto: try JSON → syslog → plain (default).
@@ -379,15 +387,27 @@ enum EventSource {
     NdjsonFile(PathBuf),
     /// EVTX binary file (e.g. `-e @security.evtx`).
     #[cfg(feature = "evtx")]
-    EvtxFile(PathBuf),
+    EvtxFile(PathBuf, EvtxShape),
     /// NDJSON from stdin (no `--event` flag).
     Stdin,
+}
+
+impl EventSource {
+    fn evtx_shape(&self) -> Option<EvtxShape> {
+        #[cfg(feature = "evtx")]
+        if let Self::EvtxFile(_, shape) = self {
+            return Some(*shape);
+        }
+        None
+    }
 }
 
 /// Resolve the `--event` argument into an `EventSource`.
 /// Detects `@path` prefix for file-based input. Files with a `.evtx`
 /// extension are routed to the EVTX adapter (requires the `evtx` feature).
-fn resolve_event_source(event_json: Option<String>) -> EventSource {
+fn resolve_event_source(event_json: Option<String>, evtx: EvtxArgs) -> EventSource {
+    #[cfg(not(feature = "evtx"))]
+    let _ = evtx;
     match event_json {
         Some(s) if s.starts_with('@') => {
             let path = PathBuf::from(&s[1..]);
@@ -400,7 +420,7 @@ fn resolve_event_source(event_json: Option<String>) -> EventSource {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("evtx"))
             {
-                return EventSource::EvtxFile(path);
+                return EventSource::EvtxFile(path, evtx.evtx_shape);
             }
             EventSource::NdjsonFile(path)
         }
@@ -484,6 +504,26 @@ fn overlay_eval_config(
             && let Some(v) = eval.input_format
         {
             args.input_format = v;
+        }
+        #[cfg(feature = "evtx")]
+        if !explicit("evtx_shape")
+            && let Some(v) = eval.evtx_shape
+        {
+            args.evtx.evtx_shape = v;
+        }
+        if !explicit("timestamp_fields")
+            && let Some(v) = eval.timestamp_fields
+        {
+            args.timestamp_fields = v;
+        }
+        if !explicit("timestamp_fallback")
+            && let Some(v) = eval.timestamp_fallback
+        {
+            if !matches!(v.as_str(), "wallclock" | "skip") {
+                eprintln!("error: eval.timestamp_fallback must be wallclock or skip");
+                process::exit(exit_code::CONFIG_ERROR);
+            }
+            args.timestamp_fallback = v;
         }
         if !explicit("syslog_tz")
             && let Some(v) = eval.syslog_tz
@@ -616,6 +656,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         ruleset_entries: _,
         config_pipelines: _,
         event: event_json,
+        evtx,
         detect_threads: _,
         pretty,
         output,
@@ -643,6 +684,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_group_entries,
         max_future_skew,
         timestamp_fields,
+        timestamp_fallback,
         input_format,
         syslog_tz,
         syslog_strip_bom,
@@ -709,20 +751,11 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
 
     let event_filter = crate::build_event_filter(jq, jsonpath);
 
-    let event_source = resolve_event_source(event_json);
+    let event_source = resolve_event_source(event_json, evtx);
 
     // EVTX-only format-derived default: a `.evtx` input implies `product:
     // windows` when no explicit or static product is configured.
-    let evtx_input = {
-        #[cfg(feature = "evtx")]
-        {
-            matches!(event_source, EventSource::EvtxFile(_))
-        }
-        #[cfg(not(feature = "evtx"))]
-        {
-            false
-        }
-    };
+    let evtx_input = event_source.evtx_shape().is_some();
     let logsource_extractor = match crate::logsource_opts::build_logsource_extractor(
         logsource_routing,
         logsource_field_map.as_deref(),
@@ -752,7 +785,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_group_entries,
         &max_future_skew,
         timestamp_fields,
-        "wallclock",
+        &timestamp_fallback,
         &absence_max_lag,
         absence_retract.as_deref(),
         &reorder_window,
@@ -844,6 +877,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             match_detail,
             engine_options.logsource_extractor.clone(),
             schema_partition_rules,
+            event_source.evtx_shape(),
         );
         engine_options.apply_to_router(&mut router);
         if let Some(windows) = &maintenance {
@@ -920,6 +954,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         ruleset_entries,
         config_pipelines,
         event: event_json,
+        evtx,
         detect_threads: _,
         pretty,
         output,
@@ -947,6 +982,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_group_entries,
         max_future_skew,
         timestamp_fields,
+        timestamp_fallback,
         input_format,
         syslog_tz,
         syslog_strip_bom,
@@ -1028,17 +1064,8 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         .parse::<MatchDetailLevel>()
         .unwrap_or(MatchDetailLevel::Off);
     let event_filter = crate::build_event_filter(jq, jsonpath);
-    let event_source = resolve_event_source(event_json);
-    let evtx_input = {
-        #[cfg(feature = "evtx")]
-        {
-            matches!(event_source, EventSource::EvtxFile(_))
-        }
-        #[cfg(not(feature = "evtx"))]
-        {
-            false
-        }
-    };
+    let event_source = resolve_event_source(event_json, evtx);
+    let evtx_input = event_source.evtx_shape().is_some();
     let logsource_extractor = match crate::logsource_opts::build_logsource_extractor(
         logsource_routing,
         logsource_field_map.as_deref(),
@@ -1062,7 +1089,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         max_group_entries,
         &max_future_skew,
         timestamp_fields,
-        "wallclock",
+        &timestamp_fallback,
         &absence_max_lag,
         absence_retract.as_deref(),
         &reorder_window,
@@ -1156,6 +1183,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             match_detail,
             engine_options.logsource_extractor.clone(),
             schema_partition_rules,
+            event_source.evtx_shape(),
         );
         engine_options.apply_to_router(&mut router);
         if let Some(windows) = &maintenance {
@@ -1171,6 +1199,10 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             field_set,
         });
     } else {
+        let shape = event_source.evtx_shape();
+        let mut warning = NestedWarning::default();
+        let mut corr_config = corr_config;
+        let timestamps = TimestampOrder::prepare(shape, &mut corr_config);
         for (name, when_schemas) in entries {
             let (name, spec) = crate::ruleset::load_named(&name, config.as_deref());
             let resolved = crate::ruleset::resolve_or_exit(&name, &spec, renderer.ctx());
@@ -1199,6 +1231,8 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                     eprintln!("Error compiling rules for ruleset '{name}': {e}");
                     process::exit(exit_code::RULE_ERROR);
                 }
+                timestamps.apply(engine.timestamp_fields_mut());
+                warning.check(shape, || evtx::correlation_uses_nested(&engine));
                 if let Some(windows) = &maintenance {
                     engine.set_maintenance_windows(
                         rsigma_eval::MaintenanceOrigin::Static,
@@ -1216,6 +1250,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                     eprintln!("Error compiling rules for ruleset '{name}': {e}");
                     process::exit(exit_code::RULE_ERROR);
                 }
+                warning.check(shape, || evtx::detection_uses_nested(&engine));
                 UnitEngine::Detection(Box::new(engine))
             };
 
@@ -1337,16 +1372,23 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             );
         }
         #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path) => {
+        EventSource::EvtxFile(path, shape) => {
             let observer = observe_ref.map(|c| c.observer.as_ref());
             let mut processor = RulesetsProcessor {
                 engines: &mut engines,
             };
-            events = stream_evtx_events(&path, &event_filter, observer, &mut processor, &mut |m| {
-                had_matches = true;
-                count_ruleset_match(&mut counts, &name_to_index, m);
-                renderer.emit(m);
-            });
+            events = stream_evtx_events(
+                &path,
+                shape,
+                &event_filter,
+                observer,
+                &mut processor,
+                &mut |m| {
+                    had_matches = true;
+                    count_ruleset_match(&mut counts, &name_to_index, m);
+                    renderer.emit(m);
+                },
+            );
         }
         EventSource::Stdin => {
             let stdin = io::stdin();
@@ -1463,11 +1505,12 @@ fn build_schema_router(
     collection: &SigmaCollection,
     schema_config: Option<&Path>,
     on_unknown_override: Option<&str>,
-    corr_config: CorrelationConfig,
+    mut corr_config: CorrelationConfig,
     include_event: bool,
     match_detail: MatchDetailLevel,
     logsource_extractor: Option<LogSourceExtractor>,
     partition_rules: bool,
+    shape: Option<EvtxShape>,
 ) -> SchemaRouter {
     let (signatures, routing) = match schema_config {
         Some(path) => match load_schema_config(path) {
@@ -1507,7 +1550,8 @@ fn build_schema_router(
         })
         .collect();
 
-    match SchemaRouter::build(
+    let timestamps = TimestampOrder::prepare(shape, &mut corr_config);
+    let mut router = match SchemaRouter::build(
         collection,
         classifier,
         plan,
@@ -1523,7 +1567,12 @@ fn build_schema_router(
             eprintln!("Error building schema router: {e}");
             process::exit(exit_code::RULE_ERROR);
         }
+    };
+    if let Some(fields) = router.timestamp_fields_mut() {
+        timestamps.apply(fields);
     }
+    NestedWarning::default().check(shape, || evtx::router_uses_nested(&router));
+    router
 }
 
 /// Routed evaluation: classify each event and dispatch to the per-schema
@@ -1613,17 +1662,24 @@ fn cmd_eval_routed(
             dropped = processor.dropped + processor.errored;
         }
         #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path) => {
+        EventSource::EvtxFile(path, shape) => {
             let observer = observe.map(|c| c.observer.as_ref());
             let mut processor = RoutingProcessor::new(router);
-            events = stream_evtx_events(&path, event_filter, observer, &mut processor, &mut |m| {
-                if m.is_correlation() {
-                    corr_count += 1;
-                } else {
-                    det_count += 1;
-                }
-                renderer.emit(m);
-            });
+            events = stream_evtx_events(
+                &path,
+                shape,
+                event_filter,
+                observer,
+                &mut processor,
+                &mut |m| {
+                    if m.is_correlation() {
+                        corr_count += 1;
+                    } else {
+                        det_count += 1;
+                    }
+                    renderer.emit(m);
+                },
+            );
             unknown = processor.unknown;
             dropped = processor.dropped + processor.errored;
         }
@@ -1806,7 +1862,7 @@ fn cmd_eval_with_correlations(
     renderer: &mut MatchRenderer,
     pipelines: &[Pipeline],
     event_filter: &EventFilter,
-    config: rsigma_eval::CorrelationConfig,
+    mut config: rsigma_eval::CorrelationConfig,
     options: &EngineOptions,
     input_format_str: &str,
     syslog_tz_str: &str,
@@ -1815,6 +1871,8 @@ fn cmd_eval_with_correlations(
     dump_correlation_state: bool,
     maintenance: Option<Vec<rsigma_eval::MaintenanceWindow>>,
 ) -> bool {
+    let shape = event_source.evtx_shape();
+    let timestamps = TimestampOrder::prepare(shape, &mut config);
     let mut engine = CorrelationEngine::new(config);
     options.apply_to_correlation(&mut engine);
     for p in pipelines {
@@ -1824,6 +1882,8 @@ fn cmd_eval_with_correlations(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
+    timestamps.apply(engine.timestamp_fields_mut());
+    NestedWarning::default().check(shape, || evtx::correlation_uses_nested(&engine));
     if let Some(windows) = maintenance {
         engine.set_maintenance_windows(rsigma_eval::MaintenanceOrigin::Static, windows);
     }
@@ -1917,7 +1977,7 @@ fn cmd_eval_with_correlations(
             det_count > 0 || corr_count > 0
         }
         #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path) => {
+        EventSource::EvtxFile(path, shape) => {
             let mut det_count = 0u64;
             let mut corr_count = 0u64;
             let rec_count = {
@@ -1925,14 +1985,21 @@ fn cmd_eval_with_correlations(
                 let mut processor = CorrelationProcessor {
                     engine: &mut engine,
                 };
-                stream_evtx_events(&path, event_filter, observer, &mut processor, &mut |m| {
-                    if m.is_detection() {
-                        det_count += 1;
-                    } else {
-                        corr_count += 1;
-                    }
-                    renderer.emit(m);
-                })
+                stream_evtx_events(
+                    &path,
+                    shape,
+                    event_filter,
+                    observer,
+                    &mut processor,
+                    &mut |m| {
+                        if m.is_detection() {
+                            det_count += 1;
+                        } else {
+                            corr_count += 1;
+                        }
+                        renderer.emit(m);
+                    },
+                )
             };
             if renderer.ctx().show_stats() {
                 eprintln!(
@@ -2037,6 +2104,9 @@ fn cmd_eval_detection_only(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
+    NestedWarning::default().check(event_source.evtx_shape(), || {
+        evtx::detection_uses_nested(&engine)
+    });
     options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
     if renderer.ctx().show_progress() {
@@ -2116,15 +2186,22 @@ fn cmd_eval_detection_only(
             match_count > 0
         }
         #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(path) => {
+        EventSource::EvtxFile(path, shape) => {
             let mut match_count = 0u64;
             let rec_count = {
                 let observer = observe.map(|c| c.observer.as_ref());
                 let mut processor = DetectionProcessor { engine: &engine };
-                stream_evtx_events(&path, event_filter, observer, &mut processor, &mut |m| {
-                    match_count += 1;
-                    renderer.emit(m);
-                })
+                stream_evtx_events(
+                    &path,
+                    shape,
+                    event_filter,
+                    observer,
+                    &mut processor,
+                    &mut |m| {
+                        match_count += 1;
+                        renderer.emit(m);
+                    },
+                )
             };
             if renderer.ctx().show_stats() {
                 eprintln!("Processed {rec_count} EVTX records, {match_count} matches.");
@@ -2301,7 +2378,7 @@ fn ensure_output_is_not_input(output: &Path, source: &EventSource) {
     let input = match source {
         EventSource::NdjsonFile(p) => p,
         #[cfg(feature = "evtx")]
-        EventSource::EvtxFile(p) => p,
+        EventSource::EvtxFile(p, _) => p,
         EventSource::SingleJson(_) | EventSource::Stdin => return,
     };
     if same_output_path(output, input) {
@@ -2645,6 +2722,33 @@ mod tests {
 
     fn partial(yaml: &str) -> config::RsigmaConfigPartial {
         yaml_serde::from_str(yaml).expect("valid partial")
+    }
+
+    #[cfg(feature = "evtx")]
+    #[test]
+    fn evtx_shape_and_timestamp_flags_override_config() {
+        let yaml = "eval:\n  evtx_shape: nested\n  timestamp_fields: [configured]\n  timestamp_fallback: skip\n";
+        let (mut args, matches) = parse(&["eval"]);
+        assert_eq!(args.evtx.evtx_shape, EvtxShape::Flat);
+        overlay_eval_config(&mut args, &matches, partial(yaml));
+        assert_eq!(args.evtx.evtx_shape, EvtxShape::Nested);
+        assert_eq!(args.timestamp_fields, ["configured"]);
+        assert_eq!(args.timestamp_fallback, "skip");
+        let (mut args, matches) = parse(&[
+            "eval",
+            "--evtx-shape",
+            "flat",
+            "--timestamp-field",
+            "@timestamp",
+            "--timestamp-field",
+            "other",
+            "--timestamp-fallback",
+            "wallclock",
+        ]);
+        overlay_eval_config(&mut args, &matches, partial(yaml));
+        assert_eq!(args.evtx.evtx_shape, EvtxShape::Flat);
+        assert_eq!(args.timestamp_fields, ["@timestamp", "other"]);
+        assert_eq!(args.timestamp_fallback, "wallclock");
     }
 
     #[test]
