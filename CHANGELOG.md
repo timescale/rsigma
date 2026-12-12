@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### The browser sandbox downloads half as much on its first start
+
+The sandbox now reads its programs (RSigma, bash, jq, curl, and NATS Server) from one erofs image that the machines fetch over HTTP ranges as they run them, instead of downloading every program in full before booting. A first **Start** on the docs site downloads about 20 MiB instead of about 39 MiB, and on a slow connection a machine is ready in less than half the time. Commands run as fast as before; the first command that uses a part of a program not run yet fetches that part once. The browser's HTTP cache keeps what was fetched, so a later **Start** downloads nothing. The sandbox also moves to unkernel 0.3.0-261208-e33fa0c, and its machines get compressed swap in memory (zram), so a command that needs more memory than a machine has is less likely to fail. A session saved before this update does not resume; the next **Start** boots fresh machines.
+
 ### Docs pull requests test only the sandbox examples they change (#919)
 
 The Docs workflow ran every runnable block of the site in the sandbox, about 18 minutes, on every pull request. A pull request now runs only the blocks of the pages it changes, and none when it changes no pages. Every block still runs on pushes to `main`, on manual runs, and on pull requests that change something every page depends on: the sandbox, the docs plugin, `docs/_data/`, the docmd config or packages, the Docs workflow, or the rsigma build. `test/blocks.mjs` gains `--exact`, which matches whole page paths instead of any page whose path contains the filter.
