@@ -60,10 +60,35 @@ jobs:
       - uses: $/.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: fibratus
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # setup-go saves its cache from every ref, so the Go caches are restored
+      # here and saved from main only.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: crates/rsigma-convert/tests/engines/fibratus/go.mod
-          cache-dependency-path: crates/rsigma-convert/tests/engines/fibratus/go.sum
+          cache: false
+      - id: go-paths
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-paths.outputs.mod }}
+            ${{ steps.go-paths.outputs.build }}
+          key: fibratus-go-${{ runner.os }}-${{ hashFiles('crates/rsigma-convert/tests/engines/fibratus/go.sum') }}
+          # main restores only an exact match, so the build cache it saves never
+          # carries stale entries from an older go.sum.
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('fibratus-go-{0}-', runner.os) || '' }}
       - name: Evaluate the cases with Fibratus
         run: cargo test -p rsigma-convert --locked --test engine_fibratus -- --ignored
+      - if: ${{ github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-paths.outputs.mod }}
+            ${{ steps.go-paths.outputs.build }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}

@@ -62,7 +62,7 @@ jobs:
         with:
           # The engine workflows all build `rsigma-convert` tests with default
           # features, so they share one cache entry instead of saving three.
-          shared-key: rsigma-convert-engines
+          shared-key: engines
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch SigmaHQ rules at pinned SHA
         run: |
