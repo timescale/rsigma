@@ -9,15 +9,19 @@
 // that the reader stops with Ctrl-C. The next block then starts fresh, as
 // in the new tab the window opens for it.
 //
-// Usage: node test/blocks.mjs [SITE_DIR] [PAGE_FILTER...]
+// Usage: node test/blocks.mjs [--exact] [SITE_DIR] [PAGE_FILTER...]
+// A filter matches every page whose path contains it, or with --exact only
+// the page whose path it is, such as `/` or `cli/`.
 // Needs .bin/ (build-assets.sh) and a built site (npm run docs:build).
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { bundleScenarios } from "../scripts/stage.mjs";
 import { lab } from "./vm.mjs";
 
-const site = process.argv[2] ?? new URL("../../site", import.meta.url).pathname;
-const filters = process.argv.slice(3);
+const args = process.argv.slice(2).filter((a) => a !== "--exact");
+const exact = args.length < process.argv.length - 2;
+const site = args[0] ?? new URL("../../site", import.meta.url).pathname;
+const filters = args.slice(1);
 const timeoutS = Number(process.env.SANDBOX_BLOCK_TIMEOUT ?? 10);
 // The same test as the window's Run button (src/app.ts).
 const STARTS_DAEMON = /(^|[\s;&|(])rsigma\s+engine\s+daemon\b(?![^\n]*--dry-run)/m;
@@ -39,7 +43,7 @@ const pages = [];
 let skipped = 0;
 for (const file of htmlFiles(site)) {
   const page = relative(site, file).replace(/(^|\/)index\.html$/, "$1") || "/";
-  if (filters.length && !filters.some((f) => page.includes(f))) continue;
+  if (filters.length && !filters.some((f) => (exact ? page === f : page.includes(f)))) continue;
   const html = readFileSync(file, "utf8");
   const scenario = html.match(/data-sandbox-scenario="([^"]+)"/)?.[1] ?? "basics";
   const blocks = [];

@@ -118,8 +118,12 @@ jobs:
           path: docs/site/
 
   # Boot the sandbox machines under Node: the smoke test (two machines, the
-  # daemon's HTTP and NATS intake, the cable-cut check) and every runnable
-  # code block of the built site in the workspace its page names.
+  # daemon's HTTP and NATS intake, the cable-cut check) and the runnable code
+  # blocks of the built site in the workspace each page names. Every block
+  # runs on pushes and manual runs, and on PRs that change what every page
+  # depends on (the sandbox, the docs plugin, data, or config, the workflow,
+  # or the rsigma build). Other PRs run only the pages they change, and skip
+  # the job's steps when they change none.
   sandbox-test:
     name: Test sandbox examples
     needs: build
@@ -133,31 +137,84 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The PR merge commit and its first parent, the base branch tip.
+          fetch-depth: 2
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - id: scope
+        name: Pick the pages to test
+        working-directory: .
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != pull_request ] || ! files="$(git diff --name-only --diff-filter=d HEAD^1 HEAD)"; then
+            echo "pages=all" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pages=""
+          while IFS= read -r file; do
+            case "$file" in
+              docs/sandbox/* | docs/docmd-plugin-rsigma/* | docs/_data/* | docs/docmd.config.js | docs/package.json | docs/package-lock.json | \
+              .github/workflows/docs.yml | crates/* | Cargo.toml | Cargo.lock | rust-toolchain.toml)
+                echo "Every page: $file changed"
+                echo "pages=all" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              # The page's path in the built site, as test/blocks.mjs names it.
+              docs/content/*.md)
+                page="${file#docs/content/}"
+                page="${page%.md}"
+                case "$page" in
+                  index) pages="$pages /" ;;
+                  */index) pages="$pages ${page%index}" ;;
+                  *) pages="$pages $page/" ;;
+                esac
+                ;;
+            esac
+          done <<EOF
+          $files
+          EOF
+          echo "Pages:${pages:- none}"
+          echo "pages=${pages# }" >> "$GITHUB_OUTPUT"
+
+      - if: steps.scope.outputs.pages != ''
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: docs/sandbox/package-lock.json
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: steps.scope.outputs.pages != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sandbox-bins
           path: docs/sandbox/.bin
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: steps.scope.outputs.pages != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docs-site
           path: docs/site
 
       - name: Install sandbox deps
+        if: steps.scope.outputs.pages != ''
         run: npm ci
 
       - name: Smoke test
+        if: steps.scope.outputs.pages != ''
         run: npm run smoke
 
       - name: Run the docs examples
-        run: node test/blocks.mjs ../site
+        if: steps.scope.outputs.pages != ''
+        env:
+          PAGES: ${{ steps.scope.outputs.pages }}
+        run: |
+          if [ "$PAGES" = all ]; then
+            node test/blocks.mjs ../site
+          else
+            # One filter per page, so the unquoted expansion is intended.
+            # shellcheck disable=SC2086
+            node test/blocks.mjs --exact ../site $PAGES
+          fi
 
   # Deploy the artifact uploaded by the build job. Only runs on main, and only
   # when the build job actually uploaded an artifact.

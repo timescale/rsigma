@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Docs pull requests test only the sandbox examples they change (#919)
+
+The Docs workflow ran every runnable block of the site in the sandbox, about 18 minutes, on every pull request. A pull request now runs only the blocks of the pages it changes, and none when it changes no pages. Every block still runs on pushes to `main`, on manual runs, and on pull requests that change something every page depends on: the sandbox, the docs plugin, `docs/_data/`, the docmd config or packages, the Docs workflow, or the rsigma build. `test/blocks.mjs` gains `--exact`, which matches whole page paths instead of any page whose path contains the filter.
+
 ### An interactive engine diagram on the docs homepage (#914)
 
 The docs homepage opens with an animated diagram of the detection engine. Events flow from the inputs (OTLP, HTTP, NATS, syslog, EVTX, and stdin) through format detection, rule evaluation, correlation windows, and alerting to the sinks, while rules, pipelines, and dynamic intel feed in from above. Selecting any box opens a card over the diagram, on the side away from that box, that shows what it does, a working config or command, and links to its docs. Four scenarios replay real runs: a single rule match, a brute-force correlation that fills its window and fires, a hot reload of a rule and a watchlist, and benign events that match nothing. Playback runs at 0.5×, 1×, or 2×. The diagram follows the light and dark theme, starts paused when the reader prefers reduced motion, and pauses with Space. It is built with React Flow and loads only on the homepage. On phones the header no longer scrolls sideways, because the focus mode button is hidden below 400px.
