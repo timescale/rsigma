@@ -4,6 +4,17 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### CI runs fewer, shorter jobs on every pull request (#923)
+
+A code PR ran about 42 CI jobs, 9 of them on macOS, where the organization's 5 concurrent macOS runners kept them queued for up to two hours. A dependency PR ran 92. The pull request workflows now build each thing once per job and drop to 2 macOS jobs per code PR.
+
+- `CI`: 17 jobs become 10. The `Docs audit` workflow moves into the `cli-smoke` job, which runs on every PR and checks the docs against its all-features build. The rstix lean-feature checks and the `rsigma-py` clippy runs move into `check`. rustfmt, clippy, and rustdoc share one `lint` job, and the Linux `test` leg gates and uploads the STIX and TAXII self-certification reports instead of two jobs that rebuilt rstix.
+- `Python`: the bindings and `pysigma-backend-rsigma` workflows, 21 jobs, become one workflow with one test job per OS. Each job builds the CLI and one abi3 wheel with the dev profile, instead of `maturin develop` with the release profile for each Python version, and runs every suite on Python 3.11 and 3.14.
+- `Python wheels`: 32 jobs become 17. Each wheel is smoke-tested in its build job on a runner of its own architecture, so the aarch64 Linux wheels build natively. PRs build the wheels without LTO, and each sdist smoke builds its own package without LTO. Release builds keep the release profiles.
+- `Engines`: the four engine workflows become one, whose `Changes` job runs `scripts/ci-engine-changes.sh` to start only the engine jobs a change needs.
+- `Docs`: a sandbox block that starts a daemon passes once the daemon reports its event source started, instead of waiting out the 10-second timeout, and the sandbox rsigma build keeps its dependencies in the Actions cache.
+- Caches: each build flavor shares one Rust cache across jobs instead of one per job, so the entries fit the repository's 10 GB quota. The Rust, uv, npm, and Go caches are saved from `main` only.
+
 ## [0.31.0] - 2026-12-12
 
 **TL;DR**

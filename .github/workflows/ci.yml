@@ -34,7 +34,7 @@ jobs:
     name: Changes
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: read # read repo
     outputs:
       code: ${{ steps.classify.outputs.code }}
     steps:
@@ -53,7 +53,7 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: read # read repo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,8 +64,15 @@ jobs:
       - name: Test the fuzz corpus restore
         run: python3 scripts/fuzz_corpus_restore_test.py
       - uses: $/.github/actions/setup-rust
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # One cache per build flavor across the workflows (check, wasm, lint,
+          # test, coverage, cli, python, engines, fibratus), so the entries
+          # fit the repository's 10 GB cache quota instead of evicting each
+          # other.
+          shared-key: check
           # Write the cache only from main; PRs restore it but never save. This
           # drops the slow per-PR cache upload (notably ~3 min on the Windows
           # runner) and keeps the shared cache from thrashing across branches.
@@ -83,6 +90,18 @@ jobs:
       # use neither.
       - run: cargo check -p rsigma-parser --no-default-features --all-targets --locked
       - run: cargo check -p rsigma-parser --no-default-features --features fix --all-targets --locked
+      # rstix default features include serde; these combos catch lean-build drift.
+      - run: cargo check -p rstix --no-default-features --locked
+      - run: cargo clippy -p rstix --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo check -p rstix --no-default-features --features pattern --locked
+      # The workspace clippy run in `lint` builds rsigma-py with every feature;
+      # these cover its default and daemon-free feature sets. Checking it as an
+      # extension module needs no Python interpreter or libpython.
+      - env:
+          PYO3_BUILD_EXTENSION_MODULE: "1"
+        run: |
+          cargo clippy -p rsigma-py --all-targets --locked -- -D warnings
+          cargo clippy -p rsigma-py --all-targets --no-default-features --locked -- -D warnings
 
   wasm:
     name: WASM build
@@ -100,6 +119,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Compile the embeddable crates for wasm without default features. This
       # catches any dependency (tokio, rayon, a C-building crate, ...) that
@@ -121,136 +141,46 @@ jobs:
           wasmtime run --invoke run_selftest \
             "${RUNNER_TEMP}/wasm-smoke-target/wasm32-unknown-unknown/release/rsigma_wasm_smoke.wasm"
 
-  fmt:
-    name: Format
+  # Formatting first: it needs no build, so a misformatted PR fails in
+  # seconds. clippy and rustdoc then share the dependency metadata in one
+  # target directory.
+  lint:
+    name: Lint
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: read # read repo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          components: rustfmt
+          components: rustfmt,clippy
       - run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       # yaml_serde's document iterator repeats a syntax error forever, so
       # counting its items hangs on malformed YAML. Count with
       # rsigma_parser::count_yaml_documents instead.
       - name: Refuse counting a YAML document iterator
         run: '! grep -rPzo --include="*.rs" "Deserializer::from_str\([^)]*\)\s*\.count\(\)" crates fuzz'
-      - uses: $/.github/actions/setup-rust
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Checking rsigma-py as an extension module needs no Python interpreter
       # or libpython.
       - env:
           PYO3_BUILD_EXTENSION_MODULE: "1"
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  rstix-lean-features:
-    name: rstix lean features
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-rust
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # rstix default features include serde; these combos catch lean-build drift.
-      - run: cargo check -p rstix --no-default-features --locked
-      - run: cargo clippy -p rstix --no-default-features --all-targets --locked -- -D warnings
-      - run: cargo check -p rstix --no-default-features --features pattern --locked
-
-  rstix-interop:
-    # Dedicated self-certification path: runs every interop TESTED row, regenerates
-    # §4.2 Tables 55/56 + traceability, then fails the job if the report is missing,
-    # stale, or incomplete. Workspace `test` also executes the suite under
-    # --all-features; this job is the gated artifact producer.
-    name: rstix STIX interop self-certification
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read # read repo for checkout
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Record interop run start
-        run: echo "INTEROP_RUN_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-      - name: STIX 2.1 interop self-certification suite
-        run: cargo test -p rstix --test interop --features validate,marking,graph --locked
-      - name: Gate on self-certification report
-        run: python3 scripts/interop-report-gate.py
-      - name: Upload self-certification report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: interop-report
-          path: target/interop-report/
-          if-no-files-found: error
-          retention-days: 14
-
-  rstix-taxii-interop:
-    # Dedicated TXC self-certification path: runs every Mandatory Table 51 row
-    # against a mock TAXII Server, regenerates the checklist package, then fails
-    # if the report is missing, stale, or incomplete.
-    name: rstix TAXII TXC interop self-certification
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read # read repo for checkout
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Record TAXII interop run start
-        run: echo "TAXII_INTEROP_RUN_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-      - name: TAXII 2.1 TXC interop self-certification suite
-        run: cargo test -p rstix --test taxii_interop --features taxii --locked
-      - name: Gate on TXC self-certification report
-        run: python3 scripts/taxii-interop-report-gate.py
-      - name: Upload TXC self-certification report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: taxii-interop-report
-          path: target/taxii-interop-report/
-          if-no-files-found: error
-          retention-days: 14
+      # Fail the build on broken intra-doc links and any other rustdoc
+      # warning. `--no-deps` keeps the work bounded to first-party
+      # crates so this job does not chase a transitive dep's doc
+      # comment.
+      - env:
+          RUSTDOCFLAGS: "-D warnings -D rustdoc::broken-intra-doc-links"
+          PYO3_BUILD_EXTENSION_MODULE: "1"
+        run: cargo doc --workspace --all-features --locked --no-deps
 
   test:
     name: Test (${{ matrix.os }})
@@ -262,7 +192,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     permissions:
-      contents: read
+      contents: read # read repo
     env:
       # Drop full debuginfo down to line tables: cuts codegen and, on
       # Windows, the expensive PDB generation/link step, while keeping panic
@@ -284,6 +214,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
@@ -296,7 +227,37 @@ jobs:
       # on the interop run: `-p rstix` resolves features for rstix alone and
       # recompiles about a hundred dependencies the nextest build already has.
       - run: cargo test --workspace --all-features --locked --exclude rsigma-py --doc
+      # The suites regenerate the STIX and TAXII self-certification reports;
+      # the gates fail if a report is missing, older than this run, or
+      # incomplete. One OS produces the published reports.
+      - if: runner.os == 'Linux'
+        name: Record interop run start
+        run: |
+          now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "INTEROP_RUN_START=$now" >> "$GITHUB_ENV"
+          echo "TAXII_INTEROP_RUN_START=$now" >> "$GITHUB_ENV"
       - run: cargo test --workspace --all-features --locked --exclude rsigma-py --test interop --test taxii_interop
+      - if: runner.os == 'Linux'
+        name: Gate on the self-certification reports
+        run: |
+          python3 scripts/interop-report-gate.py
+          python3 scripts/taxii-interop-report-gate.py
+      - if: runner.os == 'Linux'
+        name: Upload STIX self-certification report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: interop-report
+          path: target/interop-report/
+          if-no-files-found: error
+          retention-days: 14
+      - if: runner.os == 'Linux'
+        name: Upload TXC self-certification report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: taxii-interop-report
+          path: target/taxii-interop-report/
+          if-no-files-found: error
+          retention-days: 14
 
   coverage:
     name: Coverage
@@ -304,7 +265,7 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: read # read repo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -317,6 +278,7 @@ jobs:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Generate coverage
         run: |
@@ -355,69 +317,57 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  doc:
-    name: Doc
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Fail the build on broken intra-doc links and any other rustdoc
-      # warning. `--no-deps` keeps the work bounded to first-party
-      # crates so this job does not chase a transitive dep's doc
-      # comment.
-      - env:
-          RUSTDOCFLAGS: "-D warnings -D rustdoc::broken-intra-doc-links"
-          PYO3_BUILD_EXTENSION_MODULE: "1"
-        run: cargo doc --workspace --all-features --locked --no-deps
-
   # One debug build of the full CLI drives every end-to-end check against a
-  # real binary: the MCP server, the shared output renderer, and the SigmaHQ
-  # corpus. Keep it a debug build: the release profile (thin LTO, one codegen
-  # unit) takes minutes to compile, and these checks do not need it.
+  # real binary: the docs audit, the MCP server, the shared output renderer,
+  # and the SigmaHQ corpus. Keep it a debug build: the release profile (thin
+  # LTO, one codegen unit) takes minutes to compile, and these checks do not
+  # need it. The docs audit runs on every PR, docs-only ones included: most
+  # docs drift comes from a code change (a new flag, metric, route, or tool)
+  # that leaves the docs behind, and a docs change can document something the
+  # binary lacks.
   cli-smoke:
-    name: CLI smoke and Sigma corpus
+    name: CLI smoke, Sigma corpus, and docs audit
     needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: read # read repo
     # Pin the upstream corpus to a specific commit so a SigmaHQ rule
     # tweak cannot turn a green run red without a deliberate bump
     # here. Update by changing the SHA in this block (and `--branch`
     # is not used because GitHub does not advertise `master` as a
-    # refspec via `--depth 1`). pysigma-backend.yml pins the same SHA; bump
-    # both together.
+    # refspec via `--depth 1`). python.yml pins the same SHA; bump both
+    # together.
     env:
       SIGMA_CORPUS_SHA: "994da16651194500b607a3007186c29779e1f961"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check docs catalogues against the source tree
+        run: python3 scripts/docs-audit/check_sources.py
       - uses: $/.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: cli
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Every feature, so daemon-gated commands (`pipeline resolve`) and the
-      # opt-in `mcp` server are in the binary.
+      # Every feature, so daemon-gated commands (`pipeline resolve`), the
+      # opt-in `mcp` server, and each documented flag, config key, and MCP
+      # tool are in the binary.
       - name: Build rsigma with all features
         run: cargo build --locked -p rsigma --all-features
+      - name: Check docs against the binary
+        run: python3 scripts/docs-audit/check_binary.py --bin target/debug/rsigma
       # The MCP harness uses only the Python standard library.
-      - name: Smoke-test the MCP server (stdio + HTTP)
+      - if: needs.changes.outputs.code == 'true'
+        name: Smoke-test the MCP server (stdio + HTTP)
         run: |
           python3 scripts/mcp-smoke.py --bin target/debug/rsigma
           python3 scripts/mcp-smoke.py --http --bin target/debug/rsigma
-      - name: Smoke-test --output-format across CLI commands
+      - if: needs.changes.outputs.code == 'true'
+        name: Smoke-test --output-format across CLI commands
         run: ./scripts/output-format-smoke.sh --bin target/debug/rsigma
-      - name: Fetch SigmaHQ rules at pinned SHA
+      - if: needs.changes.outputs.code == 'true'
+        name: Fetch SigmaHQ rules at pinned SHA
         run: |
           mkdir -p /tmp/sigma
           cd /tmp/sigma
@@ -426,9 +376,11 @@ jobs:
           git fetch --depth 1 origin "${SIGMA_CORPUS_SHA}"
           git checkout -q FETCH_HEAD
           echo "Checked out SigmaHQ/sigma at ${SIGMA_CORPUS_SHA}"
-      - name: Validate and compile all Sigma rules
+      - if: needs.changes.outputs.code == 'true'
+        name: Validate and compile all Sigma rules
         run: ./target/debug/rsigma rule validate /tmp/sigma/rules/ --verbose
-      - name: Format the SigmaHQ corpus with rule fmt
+      - if: needs.changes.outputs.code == 'true'
+        name: Format the SigmaHQ corpus with rule fmt
         run: |
           rm -rf /tmp/sigma-fmt
           cp -R /tmp/sigma/rules /tmp/sigma-fmt
@@ -450,7 +402,8 @@ jobs:
           ./target/debug/rsigma rule fmt --write --quiet /tmp/sigma-fmt
           ./target/debug/rsigma rule fmt --check /tmp/sigma-fmt > /dev/null
           ./target/debug/rsigma rule validate /tmp/sigma-fmt --verbose
-      - name: Validate SigmaHQ corpus with dynamic pipelines
+      - if: needs.changes.outputs.code == 'true'
+        name: Validate SigmaHQ corpus with dynamic pipelines
         run: |
           ./target/debug/rsigma rule validate /tmp/sigma/rules/ \
             --pipeline tests/fixtures/dynamic-pipelines/pipelines/field_mapping.yml \
@@ -460,7 +413,8 @@ jobs:
             --pipeline tests/fixtures/dynamic-pipelines/pipelines/include_expansion.yml \
             --source tests/fixtures/dynamic-pipelines/source-files/ \
             --resolve-sources --verbose
-      - name: Golden file comparison for rsigma pipeline resolve
+      - if: needs.changes.outputs.code == 'true'
+        name: Golden file comparison for rsigma pipeline resolve
         run: |
           failed=0
           for pipeline in tests/fixtures/dynamic-pipelines/pipelines/*.yml; do
@@ -496,13 +450,8 @@ jobs:
       - changes
       - check
       - wasm
-      - fmt
-      - clippy
-      - rstix-lean-features
-      - rstix-interop
-      - rstix-taxii-interop
+      - lint
       - test
-      - doc
       - cli-smoke
     runs-on: ubuntu-latest
     permissions: {}

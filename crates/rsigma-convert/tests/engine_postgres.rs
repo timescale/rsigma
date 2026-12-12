@@ -244,7 +244,7 @@ async fn run_cases(client: &tokio_postgres::Client, prefix: &str, cases: &[Case]
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_executes_cases() {
     let (_container, client) = start_postgres().await;
     let failures = run_cases(&client, "case", &engines::load_cases()).await;
@@ -255,7 +255,7 @@ async fn postgres_executes_cases() {
 /// backslashes and quotes in string constants, which must match the same
 /// rows with `standard_conforming_strings` on and off.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_constants_read_the_same_under_both_string_settings() {
     let names = [r"quote\' OR 1=1 --", r"trailing\", "plain"];
     let rules = format!(
@@ -381,7 +381,7 @@ const TEMPORAL_ORDERED_HITS: &[(&str, &[(&str, i64)])] = &[
 /// `temporal_ordered` matches a group only when its rules hit in `rules`
 /// order, in every window mode, and agrees with eval on which groups fire.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_temporal_ordered_agrees_with_eval() {
     use rsigma_eval::{CorrelationConfig, CorrelationEngine, JsonEvent};
     use std::collections::BTreeSet;
@@ -770,7 +770,7 @@ async fn check_reserved(client: &tokio_postgres::Client, formats: &[&str]) {
 /// and a mixed-case timestamp column. The projected `user` column must hold
 /// the event's value, not the session user.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_runs_reserved_words_and_select_fields() {
     let (_container, client) = start_postgres().await;
     load_reserved(&client, false).await;
@@ -784,7 +784,7 @@ const TIMESCALEDB_TAG: &str =
 /// over hypertables: every continuous aggregate is created, refreshed, and
 /// read.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn timescaledb_runs_reserved_words_and_select_fields() {
     engines::require_docker();
     let container = Postgres::default()
@@ -865,7 +865,7 @@ const EXTREME_DETECTIONS: &[(&str, &[usize])] = &[
 /// without the overflow errors that would fail the whole query, on every
 /// supported PostgreSQL release.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn jsonb_extreme_numbers_do_not_error() {
     let backend = PostgresBackend::from_options(&HashMap::from([
         ("table".to_string(), "extreme".to_string()),
@@ -937,7 +937,7 @@ fn plan_rows(node: &serde_json::Value) -> f64 {
 /// substring operator pair by pair up to 1024 values of each side, matching
 /// a row with more without comparing them.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn fieldref_work_does_not_grow_with_value_pairs() {
     const VALUES: usize = 3000;
     const CAP: usize = 1024;
@@ -1085,7 +1085,7 @@ const OVER_CAP_CASES: &[(&str, &str, &str, &[usize])] = &[
 /// returned by its rule in every output format and storage mode, however
 /// the condition negates the reference or an array block quantifies it.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn over_cap_row_returned_under() {
     engines::require_docker();
     let container = Postgres::default()
@@ -1195,7 +1195,7 @@ async fn over_cap_row_returned_under() {
 /// Differential test against eval over the SigmaHQ rules whose conditions
 /// need grouping (see `engines::corpus`).
 #[tokio::test]
-#[ignore = "engine test: needs Docker and a SigmaHQ checkout in RSIGMA_SIGMA_CORPUS; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker and a SigmaHQ checkout in RSIGMA_SIGMA_CORPUS; run by the PostgreSQL engine job"]
 async fn postgres_agrees_with_eval_on_sigma_corpus() {
     let Some(corpus) = std::env::var_os("RSIGMA_SIGMA_CORPUS") else {
         assert!(

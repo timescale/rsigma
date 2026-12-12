@@ -13,7 +13,9 @@
 # need no cross toolchain on the host. LTO is off and codegen units are
 # raised because the workspace release profile exceeds Docker Desktop's
 # default memory when linking the CLI. Set RSIGMA_BIN to an already built
-# binary to skip the build.
+# binary to skip the build. The build keeps its target dir and cargo registry
+# in Docker volumes; set SANDBOX_CARGO_TARGET and SANDBOX_CARGO_REGISTRY to
+# host directories to keep them there instead, so CI can cache them.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -78,8 +80,8 @@ if [ -n "${RSIGMA_BIN:-}" ]; then
 else
   docker run --rm --platform linux/arm64 \
     -v "$repo:/src:ro" \
-    -v rsigma-sandbox-target:/build \
-    -v rsigma-sandbox-cargo:/usr/local/cargo/registry \
+    -v "${SANDBOX_CARGO_TARGET:-rsigma-sandbox-target}:/build" \
+    -v "${SANDBOX_CARGO_REGISTRY:-rsigma-sandbox-cargo}:/usr/local/cargo/registry" \
     -v "$out:/out" \
     -e CARGO_TARGET_DIR=/build -e RUSTUP_TOOLCHAIN="$toolchain" \
     -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -89,6 +91,7 @@ else
       cargo build --locked --release -p rsigma --bin rsigma --all-features
       cp /build/release/rsigma /out/rsigma
       chown $owner /out/rsigma
+      chown -R $owner /build /usr/local/cargo/registry
     "
 fi
 

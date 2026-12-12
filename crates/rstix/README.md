@@ -1086,7 +1086,7 @@ cargo test -p rstix --test interop_sentinel --locked
 cargo test -p rstix --test interop_sentinel --features validate,marking,graph --locked
 ```
 
-**CI:** the `rstix STIX interop self-certification` job in `.github/workflows/ci.yml` runs the full interop suite (every `TESTED` row), then `scripts/interop-report-gate.py` (report present, `generated_at` not older than `INTEROP_RUN_START`, Tables 55/56 cell content and traceability CSV rows match `gate-expectations.json`, every `TESTED` row passed, required features on), and uploads `target/interop-report/` as the `interop-report` artifact. The multi-OS `Test` matrix also executes the suite under `--all-features`; the dedicated job is the gated self-certification report producer.
+**CI:** the `Test` matrix in `.github/workflows/ci.yml` runs the full interop suite (every `TESTED` row) under `--all-features` on every OS. Its Linux leg then runs `scripts/interop-report-gate.py` (report present, `generated_at` not older than `INTEROP_RUN_START`, Tables 55/56 cell content and traceability CSV rows match `gate-expectations.json`, every `TESTED` row passed, required features on) and uploads `target/interop-report/` as the `interop-report` artifact. It does the same for the TAXII suite with `scripts/taxii-interop-report-gate.py` and the `taxii-interop-report` artifact.
 
 **Three-layer gate** (run order):
 

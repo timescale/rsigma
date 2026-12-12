@@ -178,7 +178,7 @@ fn run_harness(exe: &std::path::Path, request: &Value) -> Value {
 }
 
 #[test]
-#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine workflow"]
+#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine job"]
 fn fibratus_evaluates_cases() {
     let (exe, macros) = build_harness("cases");
     let doc = pipeline_doc();
@@ -252,7 +252,7 @@ fn fibratus_evaluates_cases() {
 }
 
 #[test]
-#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine workflow"]
+#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine job"]
 fn fibratus_pipeline_fields_exist() {
     let (exe, macros) = build_harness("fields");
     let fields: Vec<String> = pipeline_fields(&pipeline_doc()).into_iter().collect();
@@ -274,7 +274,7 @@ fn fibratus_pipeline_fields_exist() {
 }
 
 #[test]
-#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine workflow"]
+#[ignore = "engine test: needs Windows and Go; run by the Fibratus engine job"]
 fn fibratus_field_types_match_the_generated_table() {
     let (exe, macros) = build_harness("field-types");
     let response = run_harness(&exe, &json!({"cases": [], "fields": [], "macros": macros}));

@@ -212,7 +212,7 @@ async fn convert_and_query(
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn proxy_session_default_format() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -225,7 +225,7 @@ async fn proxy_session_default_format() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn mfa_deactivated_default_format() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -238,7 +238,7 @@ async fn mfa_deactivated_default_format() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn admin_role_default_format() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -251,7 +251,7 @@ async fn admin_role_default_format() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn idp_created_default_format() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -261,7 +261,7 @@ async fn idp_created_default_format() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn view_format_creates_queryable_view() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -286,7 +286,7 @@ async fn view_format_creates_queryable_view() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn all_four_rules_together() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -304,7 +304,7 @@ async fn all_four_rules_together() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn correlation_event_count_against_postgres() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -320,7 +320,7 @@ async fn correlation_event_count_against_postgres() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn correlation_generate_true_keeps_a_standalone_detection_query() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
@@ -493,7 +493,7 @@ async fn check_formats(client: &tokio_postgres::Client, backend: &PostgresBacken
 /// Each continuous aggregate is created with its helper functions and
 /// refreshed.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn every_format_runs_on_timescaledb() {
     engines::require_docker();
     let container = Postgres::default()
@@ -562,7 +562,7 @@ async fn every_format_runs_on_timescaledb() {
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn no_match_returns_zero_rows() {
     engines::require_docker();
     let (_container, client) = setup_db().await;
