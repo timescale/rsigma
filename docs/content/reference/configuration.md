@@ -305,6 +305,7 @@ eval:
   #     when: { schemas: [aws_cloudtrail] }
   pipelines: [sysmon]
   input_format: auto
+  evtx_shape: flat      # flat, nested, or both for .evtx files
   fail_on_detection: false
   strict_rules: false   # refuse to evaluate when any rule fails to parse (or --strict-rules)
   runtime_placeholders: warn  # allow | warn | reject rules that fill expand placeholders at match time (or --runtime-placeholders)
@@ -416,6 +417,9 @@ Run [`rsigma config init`](../cli/config/init.md) to scaffold a full, commented 
 | `daemon.tenancy.quotas.maintenance` | `engine daemon` | Most API maintenance windows one tenant may hold. At the quota, `POST /api/v1/maintenance` returns `429`. Requires `daemon.tenancy.enabled`. {{ added "0.30.0" }} |
 | `eval` | `engine eval` | Mirrors the eval flag surface. `--absence-max-lag`, `--absence-retract`, `--reorder-window`, `--max-reorder-events`, and `--maintenance` have no `eval` key and are set on the command line only. {{ added "0.30.0" }} |
 | `eval.ruleset`, `eval.rulesets` | `engine eval` | One named ruleset, or several evaluated side by side with optional `when` schema bindings. Set at most one of them, and neither with `eval.rules`. An empty `eval.rulesets` list counts as unset. {{ added "0.28.0" }} |
+| `eval.evtx_shape` | `engine eval` | [EVTX record shape](../guide/input-formats.md#choose-a-record-shape): `flat` (default), `nested` for the previous `Event.*` paths, or `both` for mixed rules. `--evtx-shape` takes precedence. This key does not apply to `rule backtest`, `rule draft`, or `rule tune`. {{ added "unreleased" }} |
+| `eval.timestamp_fields` | `engine eval` | List of timestamp fields to try before the defaults, in order. Repeated `--timestamp-field` flags replace this list. {{ added "unreleased" }} |
+| `eval.timestamp_fallback` | `engine eval` | If no timestamp parses, use the current time (`wallclock`, the default) or skip correlation for that event (`skip`). `--timestamp-fallback` takes precedence. {{ added "unreleased" }} |
 | `eval.output` | `engine eval` | Write results to this file instead of stdout (`-o, --output`). The CLI flag takes precedence. {{ added "0.25.0" }} |
 | `eval.schema` | `engine eval` | Schema routing for one-shot eval (`routing`, `config`, `on_unknown`). `observe`/`discover` have no effect here. |
 | `eval.logsource_routing` | `engine eval` | Conflict-based logsource pruning for one-shot eval (`enabled`, `field_map`, `event_logsource`). `strict` is accepted and ignored. |

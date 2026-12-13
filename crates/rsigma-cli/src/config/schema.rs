@@ -1400,6 +1400,15 @@ pub(crate) struct EvalPartial {
     pub pipelines: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_format: Option<String>,
+    /// EVTX record shape: `flat` (default), `nested`, or `both`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evtx_shape: Option<crate::commands::evtx::EvtxShape>,
+    /// Extra correlation timestamp fields, tried before format defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_fields: Option<Vec<String>>,
+    /// Behavior when no timestamp is found: `wallclock` or `skip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syslog_tz: Option<String>,
     /// Strip a leading UTF-8 BOM from RFC 5424 syslog messages (default true).
@@ -1453,6 +1462,9 @@ impl Merge for EvalPartial {
             rules: over.rules.or(self.rules),
             pipelines: over.pipelines.or(self.pipelines),
             input_format: over.input_format.or(self.input_format),
+            evtx_shape: over.evtx_shape.or(self.evtx_shape),
+            timestamp_fields: over.timestamp_fields.or(self.timestamp_fields),
+            timestamp_fallback: over.timestamp_fallback.or(self.timestamp_fallback),
             syslog_tz: over.syslog_tz.or(self.syslog_tz),
             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
             output: over.output.or(self.output),

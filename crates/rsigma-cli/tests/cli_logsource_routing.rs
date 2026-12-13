@@ -208,6 +208,8 @@ fn evtx_input_defaults_product_to_windows() {
             rule.path().to_str().unwrap(),
             "-e",
             &evtx_arg,
+            "--evtx-shape",
+            "nested",
             "--output-format",
             "ndjson",
         ])
@@ -227,6 +229,8 @@ fn evtx_input_defaults_product_to_windows() {
             "--logsource-routing",
             "-e",
             &evtx_arg,
+            "--evtx-shape",
+            "nested",
             "--output-format",
             "ndjson",
         ])

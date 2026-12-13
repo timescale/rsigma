@@ -392,6 +392,9 @@ eval:
   #       schemas: [aws_cloudtrail]
   # pipelines: [sysmon]
   input_format: auto
+  evtx_shape: flat
+  # timestamp_fields: ["@timestamp"]
+  timestamp_fallback: wallclock
   syslog_tz: "+00:00"
   # Strip a leading UTF-8 BOM from RFC 5424 syslog messages. Set false to keep it.
   syslog_strip_bom: true

@@ -16,7 +16,9 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
 use rsigma_eval::{CorrelationConfig, Engine, JsonEvent};
 use rsigma_parser::parse_sigma_yaml;
-use rsigma_runtime::{EvtxFileReader, InputFormat, LogProcessor, NoopMetrics, RuntimeEngine};
+use rsigma_runtime::{
+    EvtxFileReader, EvtxShape, InputFormat, LogProcessor, NoopMetrics, RuntimeEngine,
+};
 
 const EVTX_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/security.evtx");
 
@@ -134,26 +136,26 @@ fn bench_cef(c: &mut Criterion) {
 }
 
 fn bench_evtx(c: &mut Criterion) {
-    let mut group = c.benchmark_group("runtime_evtx");
-    group.sample_size(20);
-
     // Count records once so the throughput unit is records, not files.
     let n_records = EvtxFileReader::open(EVTX_FIXTURE)
         .expect("failed to open fixture")
         .records()
         .filter(|r| r.is_ok())
         .count() as u64;
-    group.throughput(criterion::Throughput::Elements(n_records));
 
-    group.bench_function("parse_security_evtx", |b| {
-        b.iter(|| {
-            let mut reader = EvtxFileReader::open(black_box(EVTX_FIXTURE)).unwrap();
-            let n = reader.records().filter(|r| r.is_ok()).count();
-            black_box(n);
+    for shape in [EvtxShape::Flat, EvtxShape::Nested, EvtxShape::Both] {
+        let mut group = c.benchmark_group(format!("runtime_evtx/{shape}"));
+        group.sample_size(20);
+        group.throughput(criterion::Throughput::Elements(n_records));
+        group.bench_function("parse_security_evtx", |b| {
+            b.iter(|| {
+                let mut reader =
+                    EvtxFileReader::open_with_shape(black_box(EVTX_FIXTURE), shape).unwrap();
+                black_box(reader.records().filter(|r| r.is_ok()).count())
+            });
         });
-    });
-
-    group.finish();
+        group.finish();
+    }
 }
 
 fn bench_offline_detection(c: &mut Criterion) {

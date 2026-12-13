@@ -59,7 +59,7 @@ Some fields do not survive Winlogbeat in a shape the pipeline maps. {{ added "0.
 
 ### Pair with the right input
 
-`ecs_windows` assumes the agent has already flattened the Windows events into ECS shape. It does NOT flatten raw `.evtx` records (those are nested under `Event.System.*` and `Event.EventData.*`). For raw `.evtx` files, use dotted-path rules or write a custom flattening pipeline. See [Input Formats: EVTX](../guide/input-formats.md#evtx-windows-event-log-feature-gated).
+Use `ecs_windows` for events already in ECS, such as Winlogbeat JSON. It rewrites rule fields like `EventID` to `event.code`. The [EVTX reader](../guide/input-formats.md#evtx-windows-event-log-feature-gated) exposes `EventID` directly by default, so omit `ecs_windows` when reading `.evtx` files. {{ added "unreleased" }}
 
 ## `ecs_linux`
 
@@ -155,12 +155,15 @@ After the routing conditions, a final `change_logsource` rewrites every Windows 
 
 That rewrite is also the routing decision itself, in a form a consumer can read: rather than re-deriving which channel a `process_creation` rule belongs to, read `logsource.service` off the transformed rule. Use `Engine::rules()` after loading, or [`transform_collection`](../guide/processing-pipelines.md#inspecting-the-rewritten-rule) when you need the rule without loading it. A custom pipeline that routes by `add_condition` alone leaves the logsource untouched, so mirror this closing transformation if anything downstream keys off `service`.
 
-### When it does NOT help
+### Sysmon EVTX files
 
-`sysmon` assumes events already have a flat `EventID` field. It does not flatten the nested EVTX shape. For raw `.evtx` input, either:
+For a Sysmon log, the default `flat` shape and `--evtx-shape both` expose the top-level `EventID` that the pipeline's conditions read. With `--evtx-shape nested`, use dotted-path rules or map the injected `EventID` to `Event.System.EventID` in a pipeline that runs after `sysmon`. {{ added "unreleased" }}
 
-- Reference fields by their dotted EVTX path (`Event.System.EventID: 1`) directly in the rule, or
-- Write a pipeline that `field_name_mapping`-renames `Event.System.EventID` to `EventID` before `sysmon` runs (higher `priority:`).
+```bash
+rsigma engine eval -r rules/ -p sysmon -e @Microsoft-Windows-Sysmon%4Operational.evtx
+```
+
+Use `-p sysmon` when the rules need Sysmon event IDs. [Schema classification](schema-signatures.md#specificity) recognizes event fields, and [logsource routing](../guide/logsource-routing.md) skips incompatible rules. Neither adds the pipeline's category-specific conditions.
 
 ## Chaining builtins with file pipelines
 
@@ -271,6 +274,6 @@ Limitations: only the listed `metadata.event_type` values; `principal` vs `targe
 ## See also
 
 - [Processing Pipelines](../guide/processing-pipelines.md) for the full pipeline grammar, transformation types, and dynamic pipelines.
-- [Input Formats: EVTX](../guide/input-formats.md#evtx-windows-event-log-feature-gated) for why these builtins do not match raw EVTX directly.
+- [Input Formats: EVTX](../guide/input-formats.md#evtx-windows-event-log-feature-gated) for flat and nested field names.
 - [`backend convert`](../cli/backend/convert.md) for using builtin pipelines during rule conversion.
 - The OCSF pipelines (`pipelines/ocsf_postgres.yml`, `pipelines/ocsf_postgres_multi_table.yml`) live in [`crates/rsigma-convert/pipelines/`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-convert/pipelines) and are good copy-paste starting points for non-Windows schemas.

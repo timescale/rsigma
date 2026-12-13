@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Breaking: EVTX records use flat fields by default (#925)
+
+`engine eval`, `rule backtest`, `rule draft`, and `rule tune` now read `EventID` and `TargetUserName` at the top level of `.evtx` records. **Add `--evtx-shape nested` to restore the previous layout** for rules, filters, and pipelines that use `Event.System.*` or `Event.EventData.*`. For mixed rules, use `--evtx-shape both`. `engine eval` also accepts `eval.evtx_shape` in config. Flat and combined records use `TimeCreated` ahead of generic correlation timestamps unless explicitly overridden.
+
+In `rsigma-runtime`, `EvtxFileReader::open` now defaults to `EvtxShape::Flat`. Use `EvtxFileReader::open_with_shape(path, EvtxShape::Nested)` to preserve the previous record layout.
+
 ### Parallel file evaluation in `engine eval` and `rule backtest` (#924)
 
 Both commands evaluate regular NDJSON and EVTX files in bounded batches. Detection and EVTX decoding run in parallel while correlation and output follow input order. `engine eval` still processes stdin one event at a time, including redirected files. The CLI-only `--detect-threads` flag sets the worker count, followed by `RAYON_NUM_THREADS` and then Rayon's default.

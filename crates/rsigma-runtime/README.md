@@ -157,7 +157,7 @@ let expanded_pipeline = TemplateExpander::expand_with_sources(&pipeline, &resolv
 |------|-------------|
 | `logfmt` | Enable logfmt input adapter |
 | `cef` | Enable CEF (ArcSight) input adapter |
-| `evtx` | Enable EVTX (Windows Event Log) input adapter. Provides `EvtxFileReader` for reading `.evtx` files and iterating records as `serde_json::Value` |
+| `evtx` | Read Windows Event Log files as `serde_json::Value` records. `EvtxFileReader::open(path)` now uses `EvtxShape::Flat` by default. Use `EvtxFileReader::open_with_shape(path, EvtxShape::Nested)` for the previous `Event` tree or `EvtxShape::Both` to keep it alongside the [flat fields](https://rsigma.io/guide/input-formats/#flat-field-names). |
 | `nats` | Enable NATS JetStream source and sink, NATS dynamic sources, and NATS control subject |
 | `uds` | Enable the Unix domain socket event source and sink (`unix://` input/output). Unix targets only |
 | `otlp` | Enable OTLP log ingestion types and `LogRecord`-to-JSON conversion |

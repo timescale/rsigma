@@ -1,0 +1,92 @@
+{
+  "nested": {
+    "Event": {
+      "System": {
+        "Provider": { "#attributes": { "Name": "Example", "Guid": "{12345678-1234-1234-1234-123456789abc}", "EventSourceName": "ExampleSource" } },
+        "EventID": { "#attributes": { "Qualifiers": 0 }, "#text": 42 },
+        "Version": 1,
+        "Level": 4,
+        "Task": 7,
+        "Opcode": 2,
+        "Keywords": "0x8000000000000000",
+        "TimeCreated": { "#attributes": { "SystemTime": "2026-04-15T16:30:00.123456Z" } },
+        "EventRecordID": 9876,
+        "Correlation": { "#attributes": { "ActivityID": "{11111111-2222-3333-4444-555555555555}" } },
+        "Execution": { "#attributes": { "ProcessID": 301, "ThreadID": 302 } },
+        "Channel": "Application",
+        "Computer": "host.example",
+        "Security": { "#attributes": { "UserID": "S-1-5-18" } }
+      },
+      "EventData": { "Data": ["first", "second"], "Name": "service" },
+      "UserData": { "Details": { "State": "running" } }
+    }
+  },
+  "flat": {
+    "ActivityID": "{11111111-2222-3333-4444-555555555555}",
+    "Channel": "Application",
+    "Computer": "host.example",
+    "Data": ["first", "second"],
+    "Details": { "State": "running" },
+    "EventID": 42,
+    "EventRecordID": 9876,
+    "EventSourceName": "ExampleSource",
+    "Execution_ProcessID": 301,
+    "Execution_ThreadID": 302,
+    "Guid": "{12345678-1234-1234-1234-123456789abc}",
+    "Keywords": "0x8000000000000000",
+    "Level": 4,
+    "Name": "service",
+    "Opcode": 2,
+    "Provider_Name": "Example",
+    "Qualifiers": 0,
+    "State": "running",
+    "Task": 7,
+    "TimeCreated": "2026-04-15T16:30:00.123456Z",
+    "UserID": "S-1-5-18",
+    "Version": 1
+  },
+  "both": {
+    "ActivityID": "{11111111-2222-3333-4444-555555555555}",
+    "Channel": "Application",
+    "Computer": "host.example",
+    "Data": ["first", "second"],
+    "Details": { "State": "running" },
+    "Event": {
+      "System": {
+        "Provider": { "#attributes": { "Name": "Example", "Guid": "{12345678-1234-1234-1234-123456789abc}", "EventSourceName": "ExampleSource" } },
+        "EventID": { "#attributes": { "Qualifiers": 0 }, "#text": 42 },
+        "Version": 1,
+        "Level": 4,
+        "Task": 7,
+        "Opcode": 2,
+        "Keywords": "0x8000000000000000",
+        "TimeCreated": { "#attributes": { "SystemTime": "2026-04-15T16:30:00.123456Z" } },
+        "EventRecordID": 9876,
+        "Correlation": { "#attributes": { "ActivityID": "{11111111-2222-3333-4444-555555555555}" } },
+        "Execution": { "#attributes": { "ProcessID": 301, "ThreadID": 302 } },
+        "Channel": "Application",
+        "Computer": "host.example",
+        "Security": { "#attributes": { "UserID": "S-1-5-18" } }
+      },
+      "EventData": { "Data": ["first", "second"], "Name": "service" },
+      "UserData": { "Details": { "State": "running" } }
+    },
+    "EventID": 42,
+    "EventRecordID": 9876,
+    "EventSourceName": "ExampleSource",
+    "Execution_ProcessID": 301,
+    "Execution_ThreadID": 302,
+    "Guid": "{12345678-1234-1234-1234-123456789abc}",
+    "Keywords": "0x8000000000000000",
+    "Level": 4,
+    "Name": "service",
+    "Opcode": 2,
+    "Provider_Name": "Example",
+    "Qualifiers": 0,
+    "State": "running",
+    "Task": 7,
+    "TimeCreated": "2026-04-15T16:30:00.123456Z",
+    "UserID": "S-1-5-18",
+    "Version": 1
+  }
+}

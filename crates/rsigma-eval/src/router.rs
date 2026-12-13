@@ -715,6 +715,41 @@ impl<L> SchemaRouter<L> {
         self.correlation.is_some()
     }
 
+    /// Check post-pipeline rules, including partition fallbacks, without
+    /// populating the lazy fallback caches.
+    pub fn any_detection_rule(&self, matches: impl Fn(&crate::CompiledRule) -> bool) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.rules().iter().any(&matches))
+            || self
+                .fallbacks
+                .iter()
+                .flatten()
+                .any(|fallback| match fallback.engine.get() {
+                    Some(engine) => engine.rules().iter().any(&matches),
+                    None => fallback.build_engine().rules().iter().any(&matches),
+                })
+    }
+
+    /// Check the shared correlations with each pipeline set's logical-to-event field mapping.
+    pub fn any_correlation_binding(
+        &self,
+        matches: impl Fn(&[crate::CompiledCorrelation], &HashMap<String, Vec<String>>) -> bool,
+    ) -> bool {
+        self.correlation.as_ref().is_some_and(|engine| {
+            self.field_maps
+                .iter()
+                .any(|map| matches(engine.correlations(), map))
+        })
+    }
+
+    /// Timestamp lookup order in the shared correlation store, if present.
+    pub fn timestamp_fields_mut(&mut self) -> Option<&mut Vec<String>> {
+        self.correlation
+            .as_mut()
+            .map(CorrelationEngine::timestamp_fields_mut)
+    }
+
     /// The rules that fill `expand` placeholders from event fields at match
     /// time in any per-schema engine, merged across pipeline sets. A rule
     /// whose placeholders one set resolves and another does not is listed

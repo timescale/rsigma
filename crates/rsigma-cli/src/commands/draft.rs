@@ -26,6 +26,7 @@ use rsigma_eval::rule_draft::correlation::{
 use rsigma_eval::{DraftConfig, DraftReport, JsonEvent, draft_rule};
 use serde::Serialize;
 
+use super::evtx::EvtxArgs;
 use crate::output::{DelimitedWriter, OutputCtx, OutputFormat, Tabular, render_json};
 
 /// What `rule draft` prints.
@@ -66,6 +67,9 @@ pub(crate) struct DraftArgs {
     /// NDJSON from stdin.
     #[arg(short, long)]
     pub event: Option<String>,
+
+    #[command(flatten)]
+    pub evtx: EvtxArgs,
 
     /// Grouped, timed exemplars from an envelope NDJSON file or directory.
     #[arg(long, value_name = "@PATH")]
@@ -180,7 +184,7 @@ pub(crate) fn cmd_draft(args: DraftArgs, ctx: OutputCtx) {
         eprintln!("--negative and --group-by require --groups");
         process::exit(crate::exit_code::CONFIG_ERROR);
     }
-    let exemplars = match read_events(args.event.as_deref(), "exemplar") {
+    let exemplars = match read_events(args.event.as_deref(), "exemplar", args.evtx) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
@@ -193,7 +197,7 @@ pub(crate) fn cmd_draft(args: DraftArgs, ctx: OutputCtx) {
                 eprintln!("--baseline expects @path to an NDJSON file");
                 process::exit(crate::exit_code::CONFIG_ERROR);
             }
-            match read_events(Some(spec.as_str()), "baseline") {
+            match read_events(Some(spec.as_str()), "baseline", args.evtx) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("{e}");
@@ -316,7 +320,8 @@ fn cmd_correlation_draft(args: DraftArgs, ctx: OutputCtx) {
         None => Vec::new(),
     };
     let baseline = match args.baseline.as_deref() {
-        Some(spec) if spec.starts_with('@') => match read_events(Some(spec), "baseline") {
+        Some(spec) if spec.starts_with('@') => match read_events(Some(spec), "baseline", args.evtx)
+        {
             Ok(corpus) => {
                 if corpus.parse_errors > 0 {
                     eprintln!(
@@ -552,9 +557,17 @@ fn optional_string(
 pub(super) struct Corpus {
     pub(super) events: Vec<serde_json::Value>,
     pub(super) parse_errors: usize,
+    #[cfg(feature = "evtx")]
+    pub(super) evtx: bool,
 }
 
-pub(super) fn read_events(event_arg: Option<&str>, label: &str) -> Result<Corpus, String> {
+pub(super) fn read_events(
+    event_arg: Option<&str>,
+    label: &str,
+    evtx: EvtxArgs,
+) -> Result<Corpus, String> {
+    #[cfg(not(feature = "evtx"))]
+    let _ = evtx;
     let mut events = Vec::new();
     let mut parse_errors = 0usize;
 
@@ -580,7 +593,7 @@ pub(super) fn read_events(event_arg: Option<&str>, label: &str) -> Result<Corpus
             {
                 #[cfg(feature = "evtx")]
                 {
-                    read_evtx(&path, &mut events, &mut parse_errors)?;
+                    return read_evtx(&path, evtx.evtx_shape.into());
                 }
                 #[cfg(not(feature = "evtx"))]
                 {
@@ -616,27 +629,29 @@ pub(super) fn read_events(event_arg: Option<&str>, label: &str) -> Result<Corpus
     Ok(Corpus {
         events,
         parse_errors,
+        #[cfg(feature = "evtx")]
+        evtx: false,
     })
 }
 
 #[cfg(feature = "evtx")]
-fn read_evtx(
-    path: &std::path::Path,
-    events: &mut Vec<serde_json::Value>,
-    parse_errors: &mut usize,
-) -> Result<(), String> {
-    let mut reader = rsigma_runtime::EvtxFileReader::open(path)
+fn read_evtx(path: &Path, shape: rsigma_runtime::EvtxShape) -> Result<Corpus, String> {
+    let mut reader = rsigma_runtime::EvtxFileReader::open_with_shape(path, shape)
         .map_err(|e| format!("Error opening EVTX file '{}': {e}", path.display()))?;
+    let mut corpus = Corpus {
+        evtx: true,
+        ..Corpus::default()
+    };
     for record in reader.records() {
         match record {
-            Ok(v) => events.push(v),
+            Ok(v) => corpus.events.push(v),
             Err(e) => {
-                *parse_errors += 1;
+                corpus.parse_errors += 1;
                 eprintln!("Error reading EVTX record: {e}");
             }
         }
     }
-    Ok(())
+    Ok(corpus)
 }
 
 // ---------------------------------------------------------------------------
@@ -827,9 +842,14 @@ mod tests {
 
     #[test]
     fn read_events_inline_and_missing_file() {
-        let corpus = read_events(Some(r#"{"a": 1}"#), "exemplar").unwrap();
+        let corpus = read_events(Some(r#"{"a": 1}"#), "exemplar", EvtxArgs::default()).unwrap();
         assert_eq!(corpus.events.len(), 1);
-        let err = read_events(Some("@/nonexistent/x.ndjson"), "exemplar").unwrap_err();
+        let err = read_events(
+            Some("@/nonexistent/x.ndjson"),
+            "exemplar",
+            EvtxArgs::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("not found"));
     }
 }

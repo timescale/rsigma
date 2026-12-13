@@ -443,15 +443,17 @@ pub(crate) fn stream_events<P: EventProcessor>(
 #[cfg(feature = "evtx")]
 pub(crate) fn stream_evtx_events<P: EventProcessor>(
     path: &std::path::Path,
+    shape: super::evtx::EvtxShape,
     event_filter: &EventFilter,
     observe: Option<&FieldObserver>,
     processor: &mut P,
     on_result: &mut dyn FnMut(&EvaluationResult),
 ) -> u64 {
-    let mut reader = rsigma_runtime::EvtxFileReader::open(path).unwrap_or_else(|e| {
-        eprintln!("Error opening EVTX file '{}': {e}", path.display());
-        std::process::exit(crate::exit_code::RULE_ERROR);
-    });
+    let mut reader = rsigma_runtime::EvtxFileReader::open_with_shape(path, shape.into())
+        .unwrap_or_else(|e| {
+            eprintln!("Error opening EVTX file '{}': {e}", path.display());
+            std::process::exit(crate::exit_code::RULE_ERROR);
+        });
 
     let batch = path.is_file();
     let mut stream = EventStream::new(processor, on_result, observe);

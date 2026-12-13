@@ -2,30 +2,53 @@
 
 use rsigma_eval::{Engine, JsonEvent};
 use rsigma_parser::parse_sigma_yaml;
-use rsigma_runtime::EvtxFileReader;
+use rsigma_runtime::{EvtxFileReader, EvtxShape};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/security.evtx");
 
 #[test]
-fn reads_records_from_fixture() {
-    let mut reader = EvtxFileReader::open(FIXTURE).expect("failed to open fixture");
-    let records: Vec<_> = reader.records().collect();
+fn default_is_flat_and_nested_preserves_decoder_output() {
+    let first = |mut reader: EvtxFileReader| reader.records().next().unwrap().unwrap();
+    let nested = first(EvtxFileReader::open_with_shape(FIXTURE, EvtxShape::Nested).unwrap());
+    let original = evtx::EvtxParser::from_path(FIXTURE)
+        .unwrap()
+        .records_json_value()
+        .next()
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(nested, original);
 
-    assert!(
-        !records.is_empty(),
-        "expected at least one record from fixture"
+    let flat = first(EvtxFileReader::open(FIXTURE).unwrap());
+    assert_eq!(
+        flat,
+        first(EvtxFileReader::open_with_shape(FIXTURE, EvtxShape::Flat).unwrap())
+    );
+    assert!(flat.get("Event").is_none());
+    assert_eq!(flat["Channel"], "Security");
+    let system = &nested["Event"]["System"];
+    assert_eq!(flat["EventID"], system["EventID"]);
+    assert_eq!(
+        flat["Provider_Name"],
+        system["Provider"]["#attributes"]["Name"]
+    );
+    assert!(flat["TimeCreated"].is_string());
+    assert_eq!(
+        flat["TimeCreated"],
+        system["TimeCreated"]["#attributes"]["SystemTime"]
     );
 
-    let first = records[0].as_ref().expect("first record should parse");
-    assert!(
-        first.get("Event").is_some(),
-        "expected top-level 'Event' key in EVTX JSON record"
+    let mut both = first(EvtxFileReader::open_with_shape(FIXTURE, EvtxShape::Both).unwrap());
+    assert_eq!(
+        both.as_object_mut().unwrap().remove("Event").unwrap(),
+        nested["Event"]
     );
+    assert_eq!(both, flat);
 }
 
-#[test]
-fn eval_sigma_rule_against_evtx() {
-    let rule_yaml = r#"
+fn logon_engine(field: &str) -> Engine {
+    let rule_yaml = format!(
+        r#"
 title: Test Logon Event
 id: test-evtx-logon-001
 logsource:
@@ -33,32 +56,35 @@ logsource:
     service: security
 detection:
     selection:
-        Event.System.EventID: 4624
+        {field}: 4624
     condition: selection
 level: medium
-"#;
+"#
+    );
 
-    let collection = parse_sigma_yaml(rule_yaml).unwrap();
+    let collection = parse_sigma_yaml(&rule_yaml).unwrap();
     let mut engine = Engine::new();
     engine.add_collection(&collection).unwrap();
+    engine
+}
 
-    let mut reader = EvtxFileReader::open(FIXTURE).expect("failed to open fixture");
-    let mut match_count = 0usize;
-    let mut record_count = 0usize;
-
-    for record in reader.records() {
-        record_count += 1;
-        let value = match record {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let event = JsonEvent::borrow(&value);
-        match_count += engine.evaluate(&event).len();
-    }
-
-    assert!(record_count > 0, "expected records from fixture");
-    assert!(
-        match_count > 0,
-        "expected at least one EventID 4624 match in security.evtx ({record_count} records scanned)"
-    );
+#[test]
+fn eval_sigma_rule_against_evtx() {
+    let flat = logon_engine("EventID");
+    let nested = logon_engine("Event.System.EventID");
+    let matches = |shape| {
+        let mut reader = EvtxFileReader::open_with_shape(FIXTURE, shape).unwrap();
+        let mut counts = [0usize; 2];
+        for value in reader.records().flatten() {
+            let event = JsonEvent::borrow(&value);
+            counts[0] += flat.evaluate(&event).len();
+            counts[1] += nested.evaluate(&event).len();
+        }
+        counts
+    };
+    let [n, dotted] = matches(EvtxShape::Flat);
+    assert!(n > 0, "expected EventID 4624 matches in security.evtx");
+    assert_eq!(dotted, 0);
+    assert_eq!(matches(EvtxShape::Nested), [0, n]);
+    assert_eq!(matches(EvtxShape::Both), [n, n]);
 }

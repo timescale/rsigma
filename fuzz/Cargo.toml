@@ -13,7 +13,7 @@ rsigma-parser = { path = "../crates/rsigma-parser" }
 rsigma-eval = { path = "../crates/rsigma-eval", features = ["maintenance-schedules"] }
 rsigma-convert = { path = "../crates/rsigma-convert" }
 rsigma-ir = { path = "../crates/rsigma-ir", features = ["fix"] }
-rsigma-runtime = { path = "../crates/rsigma-runtime", features = ["logfmt", "cef", "otlp", "mmdb-enrich", "dns-enrich", "stix-source"] }
+rsigma-runtime = { path = "../crates/rsigma-runtime", features = ["logfmt", "cef", "evtx", "otlp", "mmdb-enrich", "dns-enrich", "stix-source"] }
 prost = "0.14"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "with-serde"] }
 serde = "1"
@@ -104,6 +104,11 @@ doc = false
 [[bin]]
 name = "fuzz_input_formats"
 path = "fuzz_targets/fuzz_input_formats.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_evtx"
+path = "fuzz_targets/fuzz_evtx.rs"
 doc = false
 
 [[bin]]
