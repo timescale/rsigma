@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### The EVTX layout and rule drafting examples run in the docs sandbox
+### The EVTX layout and rule drafting examples run in the docs sandbox (#927)
 
 The sandbox now has the `nested-rules/` and `mixed-rules/` rulesets and the `incident.evtx` and `normal.evtx` logs that the EVTX layout and rule drafting examples read. Their **Run** buttons used to fail with a missing file.
 
