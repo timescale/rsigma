@@ -214,6 +214,9 @@ rsigma engine eval -r rules/ -e '{"CommandLine": "cmd /c whoami"}'
 # Stream NDJSON from stdin (read when -e is omitted)
 cat events.ndjson | rsigma engine eval -r rules/
 
+# Scan a directory recursively, then a file. Correlation windows reset between files.
+rsigma engine eval -r rules/ -e @logs/ -e @events.ndjson -o matches.ndjson
+
 # Interactive triage in a terminal: width-aligned table view
 rsigma engine eval -r rules/ -e @events.ndjson --output-format table
 

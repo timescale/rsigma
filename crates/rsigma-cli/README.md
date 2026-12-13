@@ -298,7 +298,7 @@ Run rsigma as a long-running daemon that continuously reads NDJSON from stdin, e
 Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and supports hot-reload: adding, modifying, or removing `.yml`/`.yaml` files in the rules directory or any pipeline file passed via `-p` triggers an automatic reload (rules and pipelines are re-read together). SIGHUP and the `/api/v1/reload` endpoint also trigger reloads. The daemon is designed for production deployment behind a log collector (e.g. `hel run | rsigma engine daemon ...`) or an event bus.
 
 > [!TIP]
-> Correlation rules also work in `engine eval` mode within a single run (via stdin or `@file`), but `engine daemon` mode is recommended for continuous stateful tracking with hot-reload and state persistence.
+> `engine eval` correlates events within one file or stdin stream. Use `engine daemon` for continuous correlation with hot-reload and state persistence.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -659,18 +659,18 @@ Optional server-side `--level` (minimum severity) and `--rule` (case-insensitive
 
 ### `engine eval`: Evaluate events against rules
 
-Evaluate JSON events against Sigma detection and correlation rules.
+Evaluate events from files, directories, stdin, or an inline JSON argument against Sigma detection and correlation rules.
 
 > [!TIP]
-> Eval mode builds correlation state in memory for the duration of a single run, so correlation rules fire when multiple events are processed together (via stdin or `@file`). State is not persisted between runs. For continuous correlation over time, use `daemon` mode.
+> Each file is independent. Eval finalizes correlations at the end of each file and starts the next with empty windows. To correlate across files, send one ordered NDJSON stream to stdin.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Path to Sigma rule file or directory |
-| `--event` / `-e` | string | none | A single event as a JSON string, or `@path` to read from a file. Supports NDJSON files and `.evtx` (Windows Event Log) files (requires `evtx` feature). If omitted, reads NDJSON from stdin |
+| `--event`/`-e` | string | stdin | One inline JSON event or repeated `-e @path` arguments for files and directories. Inline JSON cannot be repeated or mixed with paths |
 | `--evtx-shape` | string | `flat` | Record layout for `.evtx` files: `flat`, `nested`, or `both`. Overrides `eval.evtx_shape` |
 | `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for parallel detection on regular NDJSON and EVTX files and for EVTX decoding. CLI only |
-| `--output` / `-o` | path | stdout | Write results to a file instead of stdout (created or truncated). NDJSON unless `--output-format` is set; the summary stays on stderr |
+| `--output`/`-o` | path | stdout | Create or truncate the results file after checking all inputs. NDJSON unless `--output-format` is set; the summary stays on stderr |
 | `--pretty` | flag | **false** | Pretty-print JSON output |
 | `--pipeline` / `-p` | repeatable | `[]` | Processing pipeline YAML file(s), applied in priority order |
 | `--jq` | string | none | jq filter to extract event payload (conflicts with `--jsonpath`) |
@@ -693,7 +693,7 @@ Evaluate JSON events against Sigma detection and correlation rules.
 | `--cross-rule-ac` | flag | `false` | Enable cross-rule Aho-Corasick pre-filter (requires `--features daachorse-index`; see `crates/rsigma-eval/README.md`) |
 | `--logsource-routing` | flag | `false` | Enable conflict-based logsource pruning: skip rules whose `product`/`service`/`category` conflicts with the event's logsource (fail-open; see `docs/guide/logsource-routing.md`) |
 | `--logsource-field-map` | string | unset | Event field names per dimension, as `product=...,service=...,category=...` (default `product`/`service`/`category`) |
-| `--event-logsource` | string | unset | Static event logsource when the field is absent, as `product=windows,...` (an `-e @file.evtx` input implies `product: windows`) |
+| `--event-logsource` | string | unset | Static event logsource when the field is absent, as `product=windows,...`. With logsource routing enabled, only EVTX files default to Windows when no product is set |
 | `--observe-fields` | flag | `false` | Record the field keys of every evaluated event and emit a coverage report at end-of-run (gap signal + broken-coverage signal). Same JSON shape as the daemon's `GET /api/v1/fields` endpoint |
 | `--observe-fields-max-keys` | integer | **10000** | Hard ceiling on distinct field names tracked. Overflow is counted via `overflow_dropped` in the report. No effect without `--observe-fields` |
 | `--observe-fields-report` | path | none | Path to write the report. Defaults to stderr when omitted so detections on stdout stay machine-consumable. No effect without `--observe-fields` |
@@ -716,13 +716,13 @@ cat events.ndjson | rsigma engine eval -r path/to/rules/
 rsigma engine eval -r rules/ -p sysmon.yml -p custom.yml -e '...'
 ```
 
-The `@file` syntax is equivalent to piping the file via stdin but avoids the pipe:
+**Directories and multiple files:**
 
 ```bash
-# These are equivalent:
-rsigma engine eval -r rules/ -e @events.ndjson
-cat events.ndjson | rsigma engine eval -r rules/
+rsigma engine eval -r rules/ -e @logs/ -e @events.jsonl -o matches.ndjson
 ```
+
+Eval reads paths in argument order and walks each directory recursively, sorting files by relative path. It reads `.ndjson` and `.jsonl` as JSON lines, applies `--evtx-shape` to every `.evtx` file, and uses `--input-format` for other files. Keep `-o` outside all input directories, even for a new output file. Eval rejects symlinks and hard links to any input file.
 
 **EVTX (Windows Event Log) files** (requires `evtx` feature):
 
@@ -1218,7 +1218,7 @@ rsigma rule migrate-sources -p pipeline.yml -o sources.yml --dry-run         # p
 
 ## File Discovery
 
-All subcommands that accept a directory path scan recursively for `.yml` and `.yaml` files only.
+Rule directories are scanned recursively for `.yml` and `.yaml` files. Event directories use the input formats below.
 
 - **Rule loading:** Files are parsed individually; parse errors are accumulated (not fatal). Rules, correlations, and filters from all files are merged into a single collection.
 - **Lint config discovery:** Walks ancestor directories from the target path upward, looking for `.rsigma-lint.yml` or `.rsigma-lint.yaml`, no higher than the working directory for a relative path or `$HOME` and the current filesystem for an absolute one. A config above the checkout being linted is skipped when another account could have written it. The `--config` flag overrides auto-discovery.
@@ -1228,8 +1228,9 @@ All subcommands that accept a directory path scan recursively for `.yml` and `.y
 | Mode | Input format | Behavior |
 |------|-------------|----------|
 | `rsigma engine eval -e '...'` | Inline JSON string | Parses the string as a single JSON object and evaluates it |
-| `rsigma engine eval -e @path` | NDJSON file | Reads one event per line and evaluates regular files in bounded parallel batches. Correlation and output follow input order |
+| `rsigma engine eval -e @events.ndjson` | NDJSON or JSONL file | Reads one event per line and evaluates regular files in bounded parallel batches. Correlation and output follow input order |
 | `rsigma engine eval -e @path.evtx` | EVTX binary file | Decodes chunks in parallel and evaluates bounded batches in file order (requires `evtx` feature) |
+| `rsigma engine eval -e @logs/ -e @events.jsonl` | Directories and files | Reads paths in argument order and sorts each directory by relative path. Correlation state resets between files |
 | `rsigma engine eval` (no `--event`) | NDJSON from stdin | Evaluates each event immediately, even when stdin is redirected from a file. Skips blank lines and exits after EOF |
 | `rsigma engine daemon` | NDJSON from stdin | Continuous stdin reader; stays alive after EOF. Exposes HTTP APIs for management |
 | `rsigma engine daemon --input http` | NDJSON via HTTP POST | Events sent to `POST /api/v1/events`. Stays alive, exposes all APIs |

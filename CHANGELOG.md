@@ -4,6 +4,12 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### Evaluate directories and multiple files with `engine eval` (#926)
+
+Run `rsigma engine eval -r rules/ -e @logs/ -e @events.ndjson` to process paths in argument order. Eval walks each directory recursively, sorts files by relative path, and selects the input format and defaults per file. Detection-only runs reuse the compiled engine across compatible files. Correlations finalize separately for each file, so windows never span files.
+
+Eval checks all input paths before creating or truncating `--output`. It rejects destinations inside any input directory and aliases of input files, including symlinks and hard links.
+
 ### Breaking: EVTX records use flat fields by default (#925)
 
 `engine eval`, `rule backtest`, `rule draft`, and `rule tune` now read `EventID` and `TargetUserName` at the top level of `.evtx` records. **Add `--evtx-shape nested` to restore the previous layout** for rules, filters, and pipelines that use `Event.System.*` or `Event.EventData.*`. For mixed rules, use `--evtx-shape both`. `engine eval` also accepts `eval.evtx_shape` in config. Flat and combined records use `TimeCreated` ahead of generic correlation timestamps unless explicitly overridden.

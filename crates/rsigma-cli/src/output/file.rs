@@ -1,10 +1,7 @@
 //! Buffered CLI output files and path identity for those files.
 //!
-//! A findings or `--output` path is compared after the path is made absolute
-//! and `.` / `..` are removed, then after the existing prefix is canonicalized.
-//! That treats `./x` and `x` as one file, and treats a path inside a corpus
-//! directory as that directory's contents, including a file that does not
-//! exist yet.
+//! Compare existing files by identity and resolve the existing prefix of
+//! future outputs so a new file under a corpus directory still counts.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -139,8 +136,18 @@ impl OutputFile {
     }
 }
 
-/// `true` when both paths name the same file, after `.` / `..` and symlinks.
+/// `true` when both paths name the same file, including hard links.
 pub(crate) fn same_output_path(a: &Path, b: &Path) -> bool {
+    // A handle-based comparison would block on a FIFO or steal its writer.
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return a.dev() == b.dev() && a.ino() == b.ino();
+    }
+    #[cfg(not(unix))]
+    if a.is_file() && b.is_file() && same_file::is_same_file(a, b).unwrap_or(false) {
+        return true;
+    }
     resolve_output_path(a) == resolve_output_path(b)
 }
 
@@ -152,43 +159,42 @@ pub(crate) fn output_path_is_inside(file: &Path, dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let file = resolve_output_path(file);
     let dir = resolve_output_path(dir);
-    file.starts_with(&dir) && file != dir
+    let target = resolve_output_path(file);
+    (target.starts_with(&dir) && target != dir)
+        || file
+            .parent()
+            .is_some_and(|parent| resolve_output_path(parent).starts_with(&dir))
 }
 
 fn resolve_output_path(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let lexical = lexical_normalize(&abs);
-    if let Ok(canon) = std::fs::canonicalize(&lexical) {
-        return canon;
-    }
+    let mut cursor = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut tail = Vec::new();
-    let mut cursor = lexical.as_path();
-    while !cursor.as_os_str().is_empty() && !cursor.exists() {
+    let mut links = 0;
+    loop {
+        // Resolve links before collapsing `..`: link/.. can be a different
+        // directory from the one containing the link.
+        if let Ok(mut base) = std::fs::canonicalize(&cursor) {
+            base.extend(tail.into_iter().rev());
+            return base;
+        }
+        // File::create follows a dangling link and creates its target.
+        if links < 40
+            && let Ok(target) = std::fs::read_link(&cursor)
+        {
+            links += 1;
+            cursor.pop();
+            cursor.push(target);
+            continue;
+        }
         let Some(name) = cursor.file_name() else {
             break;
         };
         tail.push(name.to_os_string());
-        match cursor.parent() {
-            Some(parent) if parent != cursor => cursor = parent,
-            _ => break,
-        }
+        cursor.pop();
     }
-    let Ok(base) = std::fs::canonicalize(cursor) else {
-        return lexical;
-    };
-    let mut out = base;
-    for name in tail.iter().rev() {
-        out.push(name);
-    }
-    out
+    cursor.extend(tail.into_iter().rev());
+    lexical_normalize(&cursor)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -220,6 +226,32 @@ mod tests {
         assert!(same_output_path(&file, &dotted));
         let body = std::fs::read_to_string(&file).unwrap();
         assert_eq!(body, "keep\n");
+    }
+
+    #[test]
+    fn hard_links_name_the_same_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in");
+        let output = dir.path().join("out");
+        std::fs::write(&input, "keep").unwrap();
+        std::fs::hard_link(&input, &output).unwrap();
+        assert!(same_output_path(&input, &output));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_outputs_follow_links_before_normalizing_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = dir.path().join("corpus");
+        let nested = corpus.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink("link/../new", &dangling).unwrap();
+        assert!(output_path_is_inside(&link.join("../new"), &corpus));
+        assert!(output_path_is_inside(&dangling, &corpus));
+        assert!(same_output_path(&dangling, &corpus.join("new")));
     }
 
     #[test]

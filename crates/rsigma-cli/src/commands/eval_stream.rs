@@ -23,6 +23,8 @@ use rsigma_eval::{
 };
 use serde_json::Value;
 
+use super::corpus::{CorpusFile, CorpusKind};
+use super::evtx::EvtxArgs;
 use crate::EventFilter;
 
 /// Set the shared pool size before rule loading or EVTX decoding can start
@@ -231,21 +233,34 @@ fn payload_bytes(value: &Value, depth: usize) -> usize {
     bytes
 }
 
+/// File index within the caller's group and one-based input record. All
+/// payloads expanded from one record share its origin, even across flushes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Origin {
+    file: usize,
+    record: u64,
+}
+
 struct EventStream<'a, P> {
+    files: &'a [CorpusFile],
+    file: usize,
     processor: &'a mut P,
     on_result: &'a mut dyn FnMut(&EvaluationResult),
     observe: Option<&'a FieldObserver>,
-    pending: Vec<JsonEvent<'static>>,
+    pending: Vec<(JsonEvent<'static>, Origin)>,
     bytes: usize,
 }
 
 impl<'a, P: EventProcessor> EventStream<'a, P> {
     fn new(
+        files: &'a [CorpusFile],
         processor: &'a mut P,
         on_result: &'a mut dyn FnMut(&EvaluationResult),
         observe: Option<&'a FieldObserver>,
     ) -> Self {
         Self {
+            files,
+            file: 0,
             processor,
             on_result,
             observe,
@@ -254,21 +269,28 @@ impl<'a, P: EventProcessor> EventStream<'a, P> {
         }
     }
 
-    fn json(&mut self, value: Value, filter: &EventFilter, batch: bool) {
+    fn diagnostic(&mut self, record: u64, message: impl std::fmt::Display) {
+        self.flush();
+        // Stateful eval groups contain just one file even for a directory.
+        // Keep the diagnostic itself on its own line, as for stdin.
+        if let Some(file) = self.files.get(self.file) {
+            eprintln!("{}:{record}:", file.path.display());
+        }
+        eprintln!("{message}");
+    }
+
+    fn json(&mut self, value: Value, filter: &EventFilter, batch: bool, record: u64) {
         if matches!(filter, EventFilter::None) {
-            self.payload(value, batch);
+            self.payload(value, batch, record);
             return;
         }
         crate::visit_event_filter(value, filter, |result| match result {
-            Ok(payload) => self.payload(payload, batch),
-            Err(message) => {
-                self.flush();
-                eprintln!("{message}");
-            }
+            Ok(payload) => self.payload(payload, batch, record),
+            Err(message) => self.diagnostic(record, message),
         });
     }
 
-    fn payload(&mut self, payload: Value, batch: bool) {
+    fn payload(&mut self, payload: Value, batch: bool, record: u64) {
         if !batch {
             self.immediate(&JsonEvent::borrow(&payload));
             return;
@@ -285,7 +307,11 @@ impl<'a, P: EventProcessor> EventStream<'a, P> {
         if let Some(observer) = self.observe {
             observer.observe(&event);
         }
-        self.pending.push(event);
+        let origin = Origin {
+            file: self.file,
+            record,
+        };
+        self.pending.push((event, origin));
         self.bytes += bytes;
         if self.pending.len() == MAX_BATCH_EVENTS {
             self.flush();
@@ -305,8 +331,15 @@ impl<'a, P: EventProcessor> EventStream<'a, P> {
         if self.pending.is_empty() {
             return;
         }
-        let events: Vec<_> = self.pending.iter().collect();
+        let events: Vec<_> = self.pending.iter().map(|(event, _)| event).collect();
         let results = self.processor.process_batch(&events);
+        if let Some((_, origin)) = self.pending.get(results.len()) {
+            panic!(
+                "missing batch result for file {} record {}",
+                origin.file, origin.record
+            );
+        }
+        assert_eq!(results.len(), self.pending.len(), "extra batch results");
         self.pending.clear();
         self.bytes = 0;
         for matches in results {
@@ -320,6 +353,69 @@ impl<'a, P: EventProcessor> EventStream<'a, P> {
         self.flush();
         self.processor.finish(self.on_result);
     }
+}
+
+/// Evaluate one group with compatible engine settings in the supplied order.
+/// The caller gives stateful processors just one file per group. Only the
+/// group boundary drains the last partial batch and finalizes the processor.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_files<P: EventProcessor>(
+    files: &[CorpusFile],
+    evtx: EvtxArgs,
+    event_filter: &EventFilter,
+    input_format_str: &str,
+    syslog_tz_str: &str,
+    syslog_strip_bom: bool,
+    observe: Option<&FieldObserver>,
+    processor: &mut P,
+    on_result: &mut dyn FnMut(&EvaluationResult),
+) -> u64 {
+    #[cfg(not(feature = "evtx"))]
+    let _ = evtx;
+    let mut stream = EventStream::new(files, processor, on_result, observe);
+    let mut count = 0;
+    for (index, file) in files.iter().enumerate() {
+        stream.file = index;
+        // Opening a pipe can block before the first record arrives.
+        if !stream.pending.is_empty() && !file.path.is_file() {
+            stream.flush();
+        }
+        count += match file.kind {
+            #[cfg(feature = "evtx")]
+            CorpusKind::Evtx => read_evtx(&file.path, evtx.evtx_shape, event_filter, &mut stream),
+            #[cfg(not(feature = "evtx"))]
+            CorpusKind::Evtx => {
+                stream.flush();
+                eprintln!(
+                    "Cannot read EVTX file '{}' (built without the evtx feature)",
+                    file.path.display()
+                );
+                std::process::exit(crate::exit_code::RULE_ERROR);
+            }
+            CorpusKind::Ndjson | CorpusKind::Other => {
+                let format = if file.kind == CorpusKind::Ndjson {
+                    "json"
+                } else {
+                    input_format_str
+                };
+                let input = File::open(&file.path).unwrap_or_else(|e| {
+                    stream.flush();
+                    eprintln!("Error opening event file '{}': {e}", file.path.display());
+                    std::process::exit(crate::exit_code::RULE_ERROR);
+                });
+                read_lines(
+                    LineInput::file(input),
+                    event_filter,
+                    format,
+                    syslog_tz_str,
+                    syslog_strip_bom,
+                    &mut stream,
+                )
+            }
+        };
+    }
+    stream.finish();
+    count
 }
 
 /// Longest line the stream loop evaluates, not counting the terminator. The
@@ -345,16 +441,36 @@ pub(crate) fn stream_events<P: EventProcessor>(
     processor: &mut P,
     on_result: &mut dyn FnMut(&EvaluationResult),
 ) -> u64 {
+    let mut stream = EventStream::new(&[], processor, on_result, observe);
+    let count = read_lines(
+        input,
+        event_filter,
+        input_format_str,
+        syslog_tz_str,
+        syslog_strip_bom,
+        &mut stream,
+    );
+    stream.finish();
+    count
+}
+
+fn read_lines<P: EventProcessor>(
+    input: LineInput<impl BufRead>,
+    event_filter: &EventFilter,
+    input_format_str: &str,
+    syslog_tz_str: &str,
+    syslog_strip_bom: bool,
+    stream: &mut EventStream<'_, P>,
+) -> u64 {
     let mut line_num = 0u64;
     let mut reader = input.reader;
     let batch_json = input.batch_json && matches!(input_format_str, "auto" | "json");
-    let mut stream = EventStream::new(processor, on_result, observe);
 
     #[cfg(feature = "daemon")]
     let format =
         crate::commands::parse_input_format(input_format_str, syslog_tz_str, syslog_strip_bom)
             .unwrap_or_else(|message| {
-                eprintln!("{message}");
+                stream.diagnostic(0, message);
                 std::process::exit(crate::exit_code::CONFIG_ERROR);
             });
     #[cfg(not(feature = "daemon"))]
@@ -371,22 +487,15 @@ pub(crate) fn stream_events<P: EventProcessor>(
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
-                stream.flush();
-                eprintln!("Error reading input after line {line_num}: {e}");
+                stream.diagnostic(
+                    line_num,
+                    format_args!("Error reading input after line {line_num}: {e}"),
+                );
                 break;
             }
         };
         line_num += 1;
         let terminated = buf.last() == Some(&b'\n');
-        if !terminated && read as u64 == limit {
-            stream.flush();
-            eprintln!("Skipping line {line_num}: longer than {MAX_LINE_BYTES} bytes");
-            if let Err(e) = reader.skip_until(b'\n') {
-                eprintln!("Error reading input after line {line_num}: {e}");
-                break;
-            }
-            continue;
-        }
         if terminated {
             buf.pop();
             if buf.last() == Some(&b'\r') {
@@ -394,14 +503,28 @@ pub(crate) fn stream_events<P: EventProcessor>(
             }
         }
         if buf.len() > MAX_LINE_BYTES {
-            stream.flush();
-            eprintln!("Skipping line {line_num}: longer than {MAX_LINE_BYTES} bytes");
+            stream.diagnostic(
+                line_num,
+                format_args!("Skipping line {line_num}: longer than {MAX_LINE_BYTES} bytes"),
+            );
+            if !terminated
+                && read as u64 == limit
+                && let Err(e) = reader.skip_until(b'\n')
+            {
+                stream.diagnostic(
+                    line_num,
+                    format_args!("Error reading input after line {line_num}: {e}"),
+                );
+                break;
+            }
             continue;
         }
         let line = String::from_utf8_lossy(&buf);
         if let Cow::Owned(_) = line {
-            stream.flush();
-            eprintln!("Line {line_num} is not valid UTF-8; invalid bytes were replaced");
+            stream.diagnostic(
+                line_num,
+                format_args!("Line {line_num} is not valid UTF-8; invalid bytes were replaced"),
+            );
         }
 
         let trimmed = line.trim();
@@ -416,22 +539,21 @@ pub(crate) fn stream_events<P: EventProcessor>(
             Some(rsigma_runtime::EventInputDecoded::Json(event)) => {
                 // Auto-detected syslog with a JSON body also decodes as Json.
                 let batch = batch_json && !trimmed.starts_with('<');
-                stream.json(event.into_value(), event_filter, batch);
+                stream.json(event.into_value(), event_filter, batch, line_num);
             }
             Some(decoded) => stream.immediate(&decoded),
+            None if !stream.files.is_empty() => {
+                stream.diagnostic(line_num, format_args!("Invalid {input_format_str} input"));
+            }
             None => {}
         }
         #[cfg(not(feature = "daemon"))]
         match rsigma_eval::event::parse_json(&line) {
-            Ok(value) => stream.json(value, event_filter, batch_json),
-            Err(e) => {
-                stream.flush();
-                eprintln!("Invalid JSON: {e}");
-            }
+            Ok(value) => stream.json(value, event_filter, batch_json, line_num),
+            Err(e) => stream.diagnostic(line_num, format_args!("Invalid JSON: {e}")),
         }
     }
 
-    stream.finish();
     line_num
 }
 
@@ -449,29 +571,123 @@ pub(crate) fn stream_evtx_events<P: EventProcessor>(
     processor: &mut P,
     on_result: &mut dyn FnMut(&EvaluationResult),
 ) -> u64 {
+    let mut stream = EventStream::new(&[], processor, on_result, observe);
+    let count = read_evtx(path, shape, event_filter, &mut stream);
+    stream.finish();
+    count
+}
+
+#[cfg(feature = "evtx")]
+fn read_evtx<P: EventProcessor>(
+    path: &std::path::Path,
+    shape: super::evtx::EvtxShape,
+    event_filter: &EventFilter,
+    stream: &mut EventStream<'_, P>,
+) -> u64 {
     let mut reader = rsigma_runtime::EvtxFileReader::open_with_shape(path, shape.into())
         .unwrap_or_else(|e| {
+            stream.flush();
             eprintln!("Error opening EVTX file '{}': {e}", path.display());
             std::process::exit(crate::exit_code::RULE_ERROR);
         });
 
     let batch = path.is_file();
-    let mut stream = EventStream::new(processor, on_result, observe);
     let mut rec_count = 0u64;
     for record in reader.records() {
         rec_count += 1;
         let value = match record {
             Ok(v) => v,
             Err(e) => {
-                stream.flush();
-                eprintln!("Error reading EVTX record {rec_count}: {e}");
+                stream.diagnostic(
+                    rec_count,
+                    format_args!("Error reading EVTX record {rec_count}: {e}"),
+                );
                 continue;
             }
         };
 
-        stream.json(value, event_filter, batch);
+        stream.json(value, event_filter, batch, rec_count);
     }
 
-    stream.finish();
     rec_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorder {
+        batches: Vec<Vec<String>>,
+        finishes: usize,
+    }
+
+    impl EventProcessor for Recorder {
+        fn process<E: Event>(&mut self, _: &E, _: &mut dyn FnMut(&EvaluationResult)) {
+            panic!("expected batched JSON");
+        }
+
+        fn process_batch<E: Event + Sync>(&mut self, events: &[&E]) -> Vec<ProcessResult> {
+            assert_eq!(self.finishes, 0);
+            self.batches
+                .push(events.iter().map(|e| e.event_id().unwrap()).collect());
+            vec![Vec::new(); events.len()]
+        }
+
+        fn finish(&mut self, _: &mut dyn FnMut(&EvaluationResult)) {
+            self.finishes += 1;
+        }
+    }
+
+    #[test]
+    fn partial_batch_crosses_files_and_finishes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("z.jsonl", "\n{\"id\":\"first\"}"),
+            ("empty.ndjson", ""),
+            ("a.ndjson", "{\"id\":\"second\"}\n{\"id\":\"third\"}\n"),
+        ]
+        .map(|(name, contents)| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            CorpusFile::single(&path)
+        });
+        let mut recorder = Recorder::default();
+        let count = stream_files(
+            &files,
+            EvtxArgs::default(),
+            &EventFilter::None,
+            "plain",
+            "+00:00",
+            false,
+            None,
+            &mut recorder,
+            &mut |_| {},
+        );
+        assert_eq!(count, 4);
+        assert_eq!(recorder.batches, [["first", "second", "third"]]);
+        assert_eq!(recorder.finishes, 1);
+    }
+
+    #[test]
+    fn filter_expansion_keeps_file_and_physical_record_ordinals() {
+        let filter = crate::build_event_filter(None, Some("$[*]".into()));
+        let mut recorder = Recorder::default();
+        let mut on_result = |_: &EvaluationResult| {};
+        let mut stream = EventStream::new(&[], &mut recorder, &mut on_result, None);
+        let input = serde_json::json!([{"id":"a"}, {"id":"b"}]);
+        stream.json(input, &filter, true, 3);
+        stream.file = 1;
+        stream.json(serde_json::json!([{"id":"c"}]), &filter, true, 1);
+        let origins: Vec<_> = stream.pending.iter().map(|(_, origin)| *origin).collect();
+        assert_eq!(
+            origins,
+            [
+                Origin { file: 0, record: 3 },
+                Origin { file: 0, record: 3 },
+                Origin { file: 1, record: 1 },
+            ]
+        );
+        stream.finish();
+    }
 }

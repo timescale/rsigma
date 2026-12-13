@@ -6,7 +6,7 @@ description: "Choose an event input format for RSigma: JSON, syslog, plain text,
 
 RSigma can read events in seven formats, with auto-detection as the default. This page covers when to choose each format, the parser specifics, the timestamps extracted, and the format-specific flags.
 
-Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`/`cef`) work in both `engine eval` and `engine daemon` via `--input-format`. For EVTX, pass a file to `engine eval` (`-e @file.evtx`) or `rule backtest` (`--corpus file.evtx`). OTLP is daemon-only (`POST /v1/logs` or gRPC). Without `--input-format`, auto-detect tries JSON, then syslog (when the line starts with `<`), then plain text on every line.
+Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`/`cef`) work in both `engine eval` and `engine daemon` via `--input-format`. For EVTX, pass a file to `engine eval` (`-e @file.evtx`) or `rule backtest` (`--corpus file.evtx`). OTLP is daemon-only (`POST /v1/logs` or gRPC). When [auto-detect](#auto-detect) applies, it tries JSON, then syslog (when the line starts with `<`), then plain text on every line.
 
 ## Format summary
 
@@ -22,6 +22,20 @@ Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`
 | Auto-detect | `auto` (default) | always on | When you do not know what you will get |
 
 Default `cargo install` builds include JSON, syslog, and plain text (`daemon` only among optional features). logfmt, CEF, EVTX, and OTLP are feature-gated. Prebuilt release archives and the GHCR Docker image are built with `--all-features`, so those formats are available out of the box there.
+
+## File inputs
+
+{{ added "unreleased" }}
+
+You can mix formats in a directory or repeat `-e @path`, for example `rsigma engine eval -r rules/ -e @logs/ -e @events.jsonl`. Eval chooses a reader for each file using the same case-insensitive extension rules as `rule backtest`:
+
+- `.evtx` uses the Windows Event Log reader and the selected [EVTX shape](#choose-a-record-shape) for every file, including files in subdirectories.
+- `.ndjson` and `.jsonl` always use JSON, one object per line.
+- Other files use `--input-format` (default `auto`).
+
+With [logsource routing](logsource-routing.md) enabled, only EVTX files default to `product: windows`. An event's product or an explicit `--event-logsource` product takes precedence. Only `flat` and `both` EVTX records promote `TimeCreated` ahead of the other [timestamp defaults](#timestamp-extraction). Explicit `--timestamp-field` values come first for every file. NDJSON keeps its usual defaults regardless of file order.
+
+Each file has independent correlation windows. See [Directories and multiple files](evaluating-rules.md#directories-and-multiple-files) for traversal order and how to correlate across files.
 
 ## JSON/NDJSON
 
@@ -227,7 +241,7 @@ cargo install --locked rsigma --features evtx
 
 The EVTX reader decodes chunks in parallel and yields records in file order without loading the whole file. `engine eval` and `rule backtest` evaluate detections in bounded batches on regular files. See [Offline file evaluation](performance-tuning.md#offline-file-evaluation) to set the worker count. {{ added "unreleased" }}
 
-Use `engine eval -e @file.evtx` or `rule backtest --corpus file.evtx`. There is no `--input-format evtx` for stdin. `engine eval` prints its summary to stderr when the file ends.
+Use `engine eval -e @file.evtx` or `rule backtest --corpus file.evtx`. There is no `--input-format evtx` for stdin. `engine eval` prints its summary to stderr.
 
 ## OTLP (daemon only, feature-gated)
 

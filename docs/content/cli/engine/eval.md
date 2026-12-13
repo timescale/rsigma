@@ -1,12 +1,12 @@
 ---
-description: "Reference for rsigma engine eval: evaluate Sigma detection and correlation rules against events from a file, stdin, or an inline argument in one shot."
+description: "Reference for rsigma engine eval: evaluate Sigma detection and correlation rules against files, directories, stdin, or a single inline JSON event."
 ---
 
 # `rsigma engine eval`
 
 {{ added "0.12.0" }}
 
-One-shot evaluation of Sigma rules against events from a file, stdin, or an inline argument.
+Evaluate Sigma rules against files, directories, stdin, or a single inline JSON event.
 
 ## Synopsis
 
@@ -18,7 +18,7 @@ rsigma engine eval [OPTIONS] [--rules <RULES> | --ruleset <NAME> [--ruleset <NAM
 
 Loads rules from a file or directory, optionally applies one or more processing pipelines, reads events from `--event` (or stdin), and writes matched `EvaluationResult` JSON to stdout. Exits when the event source is exhausted.
 
-Each run starts with empty correlation state. To carry correlation windows between runs, use [daemon batch runs](daemon.md#batch-runs).
+Each file starts with empty correlation state, including when you use `--schema-routing` or `--ruleset`. Eval finalizes correlations once at the end of each file. It never merges files into a single timeline. {{ added "unreleased" }} To carry correlation windows between runs, use [daemon batch runs](daemon.md#batch-runs).
 
 For regular NDJSON and EVTX files passed with `-e @path`, the engine evaluates detections in bounded parallel batches. Correlation and output follow input order. When reading stdin, the engine processes each event as it arrives, even when you redirect a file with `< events.ndjson`. {{ added "unreleased" }}
 
@@ -48,13 +48,15 @@ For a narrative tutorial see [Evaluating Rules](../../guide/evaluating-rules.md)
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-e, --event <EVENT>` | stdin | Single event as a JSON string, or `@path` to read NDJSON or `.evtx`. Without this flag, reads NDJSON from stdin. |
+| `-e, --event <EVENT>` | stdin | Pass one inline JSON event or repeat `-e @path` for files and directories. You cannot repeat inline JSON or mix it with paths. {{ added "unreleased" }} |
 | `--evtx-shape <flat\|nested\|both>` | `flat` | Choose the [EVTX record shape](../../guide/input-formats.md#choose-a-record-shape) before event extraction. Overrides `eval.evtx_shape`. {{ added "unreleased" }} |
 | `--jq <JQ>` | unset | `jq` filter to extract the event payload from each input object. Example: `--jq '.event'`, `--jq '.records[]'`. Mutually exclusive with `--jsonpath`. The `env` builtin is not available. {{ added "0.27.0" }} Neither are `halt` and `halt_error`, which would end the process. {{ added "0.29.0" }} |
 | `--jsonpath <JSONPATH>` | unset | JSONPath ([RFC 9535](https://www.rfc-editor.org/rfc/rfc9535)) query to extract the event payload. Example: `--jsonpath '$.event'`, `--jsonpath '$.records[*]'`. |
 | `--input-format <FORMAT>` | `auto` | Input log format: `auto`, `json`, `syslog`, `plain`. With the `logfmt` and `cef` features: also `logfmt`, `cef`. |
 | `--syslog-tz <OFFSET>` | `+00:00` | Timezone offset for RFC 3164 syslog parsing. Format: `+HH:MM` or `-HH:MM`. |
 | `--syslog-strip-bom <BOOL>` | `true` | Strip a leading UTF-8 BOM (`U+FEFF`) from RFC 5424 syslog messages. RFC 5424 treats the BOM as an encoding marker, not content. Pass `--syslog-strip-bom false` to keep it byte-for-byte. |
+
+Eval processes `@path` arguments in command-line order. It walks each directory recursively and sorts files by relative path within that directory. The [file extension](../../guide/input-formats.md#file-inputs) selects the reader for each file. {{ added "unreleased" }}
 
 ### Pipeline
 
@@ -87,9 +89,11 @@ warning: rule 'Known DCs' (6b1b0a52-0000-4000-8000-000000000001) ran out of its 
 
 The global `--output-format`, `--color`, `--quiet`, and `--no-stats` flags apply here too; see [Output Formats](../../reference/output.md). The flags below are eval-specific.
 
+Eval checks all input paths and discovered files before creating or truncating `--output` or `eval.output`. The destination must be outside every input directory, even for a new file, and cannot refer to any input file, including through a symlink or hard link. These checks do not cover shell redirection (`>`), which opens the file before eval starts. {{ added "unreleased" }}
+
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-o, --output <PATH>` | stdout | Write detection and correlation results to a file instead of stdout. The file is created or truncated at start and flushed on exit, including when `--fail-on-detection` exits with code 1. Results use `--output-format` when set and NDJSON otherwise; `--pretty` still applies. The summary and diagnostics stay on stderr. Config key: `eval.output`. {{ added "0.25.0" }} |
+| `-o, --output <PATH>` | stdout | Write detection and correlation results to a file instead of stdout. Eval flushes the file on exit, including when `--fail-on-detection` exits with code 1. Results use `--output-format` when set and NDJSON otherwise; `--pretty` still applies. The summary and diagnostics stay on stderr. Config key: `eval.output`. {{ added "0.25.0" }} |
 | `--finding-format <FORMAT>` | `native` | `native` or `ocsf`. `ocsf` emits one class-2004 Detection Finding per match and composes with `json` or `ndjson`. `table`, `csv`, and `tsv` are a config error. Config key: `eval.finding_format`. {{ added "0.28.0" }} |
 | `--ocsf-version <VERSION>` | `1.1.0` | `1.1.0` or `1.3.0`. Requires `--finding-format ocsf`. Config key: `eval.ocsf_version`. {{ added "0.28.0" }} |
 | `--pretty` | off | Pretty-print JSON output. Kept for backwards compatibility; equivalent to `--output-format json` with pretty-printing on. |
@@ -125,7 +129,7 @@ At end of input, eval releases the events the reorder buffer still holds and fir
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--detect-threads <N>` | `RAYON_NUM_THREADS`, then Rayon's default | Number of workers for detection within a file and for EVTX decoding. Must be at least 1. CLI only. See [Offline file evaluation](../../guide/performance-tuning.md#offline-file-evaluation). {{ added "unreleased" }} |
+| `--detect-threads <N>` | `RAYON_NUM_THREADS`, then Rayon's default | Number of workers for file-based detection and EVTX decoding. Must be at least 1. CLI only. See [Offline file evaluation](../../guide/performance-tuning.md#offline-file-evaluation). {{ added "unreleased" }} |
 | `--bloom-prefilter` | off | Enable per-field bloom filter over positive substring needles. Useful for IOC-heavy rule sets against mostly-non-matching telemetry. See [Performance Tuning](../../guide/performance-tuning.md#bloom-pre-filter-for-substring-heavy-rule-sets). |
 | `--bloom-max-bytes <BYTES>` | `1048576` | Memory budget for the bloom index (1 MiB default). No effect without `--bloom-prefilter`. |
 | `--cross-rule-ac` | off | Enable the cross-rule Aho-Corasick pre-filter. Available when compiled with the `daachorse-index` Cargo feature. See [Performance Tuning](../../guide/performance-tuning.md#cross-rule-aho-corasick-pre-filter). |
@@ -174,7 +178,7 @@ Skip rules whose `product`/`service`/`category` conflicts with the event's decla
 |------|---------|-------------|
 | `--logsource-routing` | off | Enable conflict-based logsource pruning. |
 | `--logsource-field-map <MAP>` | `product=product,service=service,category=category` | Event field names each dimension is read from, as `product=...,service=...,category=...`. |
-| `--event-logsource <LOGSOURCE>` | unset | Static event logsource applied when the field is absent, as `product=windows,...`. An `-e @file.evtx` input implies `product: windows` when unset. |
+| `--event-logsource <LOGSOURCE>` | unset | Static event logsource applied when the field is absent, as `product=windows,...`. With logsource routing enabled, only EVTX files default to `product: windows` when no event or static product is set. |
 
 These flags may also be supplied via the `eval.logsource_routing` block in a [config file](../../reference/configuration.md) (`enabled`, `field_map`, `event_logsource`); a flag always wins over the file.
 
@@ -228,6 +232,14 @@ rsigma engine eval -r rules/ -e '{"CommandLine":"cmd /c whoami"}'
 
 ```bash
 rsigma engine eval -r rules/ --pretty -e @events.ndjson
+```
+
+### Directory and additional file
+
+{{ added "unreleased" }}
+
+```bash
+rsigma engine eval -r rules/ -e @samples/ -e @events.ndjson -o matches.ndjson
 ```
 
 ### Table view for interactive triage
@@ -290,7 +302,7 @@ rsigma engine eval -r rules/ --suppress 5m --action reset \
 |------|---------|
 | `0` | Events processed cleanly. With `--fail-on-detection`, no rule fired. Rules that fail to parse are logged as warnings and skipped, as long as at least one rule loads. |
 | `1` | With `--fail-on-detection`, at least one detection or correlation fired. |
-| `2` | The rules path or `--event @path` file could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "0.29.0" }} Every rule failed to parse, or, with `--strict-rules`, any rule did. {{ added "0.31.0" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
+| `2` | The rules path or an `--event @path` input could not be read, or a rule failed to compile, including a rule with runtime placeholders under `--runtime-placeholders reject`. {{ added "0.29.0" }} Every rule failed to parse, or, with `--strict-rules`, any rule did. {{ added "0.31.0" }} Use [`rule validate`](../rule/validate.md) for a strict per-rule gate that fails on parse or compile errors. |
 | `3` | Configuration error: missing `--rules`/`--ruleset`/`eval.rules`/`eval.ruleset`/`eval.rulesets`, an unknown or broken ruleset, a duplicate name, an unknown `when` schema, an invalid schema-routing combination, bad `-p`, malformed `--suppress`, invalid `--jq` filter, bad logsource options, etc. A malformed `--absence-max-lag`, `--absence-retract`, or `--reorder-window` duration, or a `--maintenance` file that fails to load. {{ added "0.30.0" }} |
 
 ## See also
