@@ -20,6 +20,8 @@ Loads rules from a file or directory, optionally applies one or more processing 
 
 Each run starts with empty correlation state. To carry correlation windows between runs, use [daemon batch runs](daemon.md#batch-runs).
 
+For regular NDJSON and EVTX files passed with `-e @path`, the engine evaluates detections in bounded parallel batches. Correlation and output follow input order. When reading stdin, the engine processes each event as it arrives, even when you redirect a file with `< events.ndjson`. {{ added "unreleased" }}
+
 NDJSON from stdin or `@path` is read one event per line, as the daemon reads stdin: a line over 1 MiB is skipped with a note on stderr, a line that is not valid UTF-8 is evaluated with the invalid bytes replaced by `U+FFFD`, and a read error ends the input after the lines before it. Skipped lines still count in the `Processed N events` summary. {{ added "0.29.0" }}
 
 This is the right tool for ad-hoc threat hunting, forensic replay over `.evtx` and NDJSON files, and any "run rules against this data, then exit" workflow. For a long-running daemon with hot-reload and metrics, use [`engine daemon`](daemon.md). For per-rule assertions over a corpus (a CI fixture harness with expected-vs-actual fire counts and a JUnit report), use [`rule backtest`](../rule/backtest.md).
@@ -121,6 +123,7 @@ At end of input, eval releases the events the reorder buffer still holds and fir
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--detect-threads <N>` | `RAYON_NUM_THREADS`, then Rayon's default | Number of workers for detection within a file and for EVTX decoding. Must be at least 1. CLI only. See [Offline file evaluation](../../guide/performance-tuning.md#offline-file-evaluation). {{ added "unreleased" }} |
 | `--bloom-prefilter` | off | Enable per-field bloom filter over positive substring needles. Useful for IOC-heavy rule sets against mostly-non-matching telemetry. See [Performance Tuning](../../guide/performance-tuning.md#bloom-pre-filter-for-substring-heavy-rule-sets). |
 | `--bloom-max-bytes <BYTES>` | `1048576` | Memory budget for the bloom index (1 MiB default). No effect without `--bloom-prefilter`. |
 | `--cross-rule-ac` | off | Enable the cross-rule Aho-Corasick pre-filter. Available when compiled with the `daachorse-index` Cargo feature. See [Performance Tuning](../../guide/performance-tuning.md#cross-rule-aho-corasick-pre-filter). |
@@ -292,7 +295,7 @@ rsigma engine eval -r rules/ --suppress 5m --action reset \
 - [Evaluating Rules](../../guide/evaluating-rules.md) for the narrative version with event-extraction patterns and correlation walkthroughs.
 - [Input Formats](../../guide/input-formats.md) for JSON, syslog, logfmt, CEF, EVTX, OTLP, plain text, and auto-detect.
 - [Processing Pipelines](../../guide/processing-pipelines.md) for `-p` semantics and the builtin pipelines (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`).
-- [Performance Tuning](../../guide/performance-tuning.md) for `--bloom-prefilter` and `--cross-rule-ac`.
+- [Performance Tuning](../../guide/performance-tuning.md) for `--detect-threads`, `--bloom-prefilter`, and `--cross-rule-ac`.
 - [CI/CD](../../guide/ci-cd.md) for `--fail-on-detection` patterns.
 - [Schema Routing](../../guide/schema-routing.md) and [Logsource-Aware Evaluation](../../guide/logsource-routing.md) for the routing flags above.
 - [`rule backtest`](../rule/backtest.md) for per-rule corpus assertions and CI reports.

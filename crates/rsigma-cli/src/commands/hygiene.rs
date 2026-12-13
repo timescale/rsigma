@@ -1007,7 +1007,7 @@ mod corpus {
 
     use crate::EventFilter;
     use crate::commands::eval_stream::{
-        CorrelationProcessor, DetectionProcessor, EventProcessor, stream_events,
+        CorrelationProcessor, DetectionProcessor, EventProcessor, LineInput, stream_events,
     };
     use crate::config;
 
@@ -1092,7 +1092,7 @@ mod corpus {
             }
         };
         stream_events(
-            BufReader::new(file),
+            LineInput::stream(BufReader::new(file)),
             &EventFilter::None,
             format,
             config::defaults::SYSLOG_TZ,

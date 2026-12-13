@@ -668,6 +668,7 @@ Evaluate JSON events against Sigma detection and correlation rules.
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Path to Sigma rule file or directory |
 | `--event` / `-e` | string | none | A single event as a JSON string, or `@path` to read from a file. Supports NDJSON files and `.evtx` (Windows Event Log) files (requires `evtx` feature). If omitted, reads NDJSON from stdin |
+| `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for parallel detection on regular NDJSON and EVTX files and for EVTX decoding. CLI only |
 | `--output` / `-o` | path | stdout | Write results to a file instead of stdout (created or truncated). NDJSON unless `--output-format` is set; the summary stays on stderr |
 | `--pretty` | flag | **false** | Pretty-print JSON output |
 | `--pipeline` / `-p` | repeatable | `[]` | Processing pipeline YAML file(s), applied in priority order |
@@ -990,6 +991,7 @@ Walks an event corpus (a file or a directory, recursively), evaluates every reco
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Sigma rule file or directory (or `backtest.rules` in a config file) |
 | `--corpus` | repeatable | required | Corpus file or directory; `.ndjson`/`.jsonl` as NDJSON, `.evtx` via the evtx feature, else `--input-format` |
+| `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for detection within each regular NDJSON or EVTX file and for EVTX decoding. CLI only |
 | `--expectations` | path | none | Expectations YAML (per-rule assertions); without it, backtest prints per-rule stats only |
 | `--unexpected` | string | `warn` | Policy for an uncovered fire: `fail`, `warn`, `ignore`. Overrides the expectations-file default |
 | `--pipeline` / `-p` | repeatable | `[]` | Processing pipeline(s) to apply |
@@ -1222,9 +1224,9 @@ All subcommands that accept a directory path scan recursively for `.yml` and `.y
 | Mode | Input format | Behavior |
 |------|-------------|----------|
 | `rsigma engine eval -e '...'` | Inline JSON string | Parses the string as a single JSON object and evaluates it |
-| `rsigma engine eval -e @path` | NDJSON file | Reads the file line-by-line as NDJSON (same behavior as stdin) |
-| `rsigma engine eval -e @path.evtx` | EVTX binary file | Parses the binary Windows Event Log file and evaluates each record (requires `evtx` feature) |
-| `rsigma engine eval` (no `--event`) | NDJSON from stdin | Each non-blank line is parsed as JSON. Blank lines are skipped. Exits after EOF |
+| `rsigma engine eval -e @path` | NDJSON file | Reads one event per line and evaluates regular files in bounded parallel batches. Correlation and output follow input order |
+| `rsigma engine eval -e @path.evtx` | EVTX binary file | Decodes chunks in parallel and evaluates bounded batches in file order (requires `evtx` feature) |
+| `rsigma engine eval` (no `--event`) | NDJSON from stdin | Evaluates each event immediately, even when stdin is redirected from a file. Skips blank lines and exits after EOF |
 | `rsigma engine daemon` | NDJSON from stdin | Continuous stdin reader; stays alive after EOF. Exposes HTTP APIs for management |
 | `rsigma engine daemon --input http` | NDJSON via HTTP POST | Events sent to `POST /api/v1/events`. Stays alive, exposes all APIs |
 | `rsigma engine daemon --input nats://...` | NATS JetStream | Subscribes to a JetStream subject. At-least-once delivery with deferred ack |

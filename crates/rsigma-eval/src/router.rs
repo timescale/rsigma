@@ -102,10 +102,11 @@ fn collect_field_map(pipelines: &[Pipeline]) -> HashMap<String, Vec<String>> {
 /// Outcome of the stateless phase for one event in [`SchemaRouter::process_batch`].
 enum Routed1 {
     /// Dropped or errored (`on_unknown`): no results.
-    Skip,
+    Skip(RouteOutcome),
     /// Evaluate detections against the shared correlation store under set `set`.
     Eval {
         set: usize,
+        unknown: bool,
         detections: Vec<IdentifiedEvaluation>,
         /// The event logsource the router resolved, when an extractor is
         /// configured, for advancing per-source clocks.
@@ -374,11 +375,13 @@ impl<L> RouteCtx<'_, L> {
 fn detect_one<E: Event, L: ExtractLogSource<E>>(ctx: &RouteCtx<'_, L>, event: &E) -> Routed1 {
     let classified = ctx.classify(event);
     match ctx.plan.decide(classified.schema.as_deref()) {
-        RouteDecision::Drop | RouteDecision::Error => Routed1::Skip,
-        RouteDecision::Evaluate { set, .. } => {
+        RouteDecision::Drop => Routed1::Skip(RouteOutcome::Dropped),
+        RouteDecision::Error => Routed1::Skip(RouteOutcome::Errored),
+        RouteDecision::Evaluate { set, unknown } => {
             let (detections, logsource) = ctx.evaluate(set, &classified, event);
             Routed1::Eval {
                 set,
+                unknown,
                 detections,
                 logsource,
             }
@@ -1135,7 +1138,7 @@ impl<L> SchemaRouter<L> {
         phase1
             .into_iter()
             .map(|routed| match routed {
-                Routed1::Skip => Vec::new(),
+                Routed1::Skip(_) => Vec::new(),
                 Routed1::Eval { detections, .. } => detections
                     .into_iter()
                     .map(|identified| identified.result)
@@ -1171,6 +1174,33 @@ impl<L> SchemaRouter<L> {
     where
         L: ExtractLogSource<E> + Sync,
     {
+        if self.correlation.is_none() && (tenants.is_empty() || tenants.len() == events.len()) {
+            return self.detect_batch(events);
+        }
+        self.reduce_batch(events, tenants, |results, _| results)
+    }
+
+    /// Like [`Self::process_batch`], retaining the routing decision even for
+    /// events that produced no results. Outcomes follow the input order.
+    pub fn process_batch_with_outcomes<E: Event + Sync>(
+        &mut self,
+        events: &[&E],
+    ) -> Vec<(ProcessResult, RouteOutcome)>
+    where
+        L: ExtractLogSource<E> + Sync,
+    {
+        self.reduce_batch(events, &[], |results, outcome| (results, outcome))
+    }
+
+    fn reduce_batch<E: Event + Sync, T>(
+        &mut self,
+        events: &[&E],
+        tenants: &[Option<TenantId>],
+        mut emit: impl FnMut(ProcessResult, RouteOutcome) -> T,
+    ) -> Vec<T>
+    where
+        L: ExtractLogSource<E> + Sync,
+    {
         if !tenants.is_empty() && tenants.len() != events.len() {
             debug_assert!(
                 false,
@@ -1183,10 +1213,10 @@ impl<L> SchemaRouter<L> {
                 tenants.len(),
                 events.len()
             );
-            return vec![ProcessResult::new(); events.len()];
-        }
-        if self.correlation.is_none() {
-            return self.detect_batch(events);
+            return events
+                .iter()
+                .map(|_| emit(Vec::new(), RouteOutcome::Errored))
+                .collect();
         }
 
         // Stateless phase: classify + route + detect. Borrows only `&self`
@@ -1198,25 +1228,38 @@ impl<L> SchemaRouter<L> {
         // event order. Disjoint field borrows let the field maps and the
         // correlation store be held at once.
         let field_maps = &self.field_maps;
-        let correlation = self.correlation.as_mut().expect("checked above");
+        let correlation = &mut self.correlation;
         phase1
             .into_iter()
             .zip(events)
             .enumerate()
             .map(|(index, (routed, event))| match routed {
-                Routed1::Skip => Vec::new(),
+                Routed1::Skip(outcome) => emit(Vec::new(), outcome),
                 Routed1::Eval {
                     set,
+                    unknown,
                     detections,
                     logsource,
                 } => {
-                    let mapped = MappedEvent::new(*event, &field_maps[set]);
-                    correlation.correlate_identified_detections_for_tenant(
-                        &mapped,
-                        detections,
-                        tenant_at(tenants, index),
-                        logsource.as_ref(),
-                        Some(&field_maps[set]),
+                    let results = if let Some(store) = correlation.as_mut() {
+                        let mapped = MappedEvent::new(*event, &field_maps[set]);
+                        store.correlate_identified_detections_for_tenant(
+                            &mapped,
+                            detections,
+                            tenant_at(tenants, index),
+                            logsource.as_ref(),
+                            Some(&field_maps[set]),
+                        )
+                    } else {
+                        detections.into_iter().map(|d| d.result).collect()
+                    };
+                    emit(
+                        results,
+                        if unknown {
+                            RouteOutcome::EvaluatedUnknown
+                        } else {
+                            RouteOutcome::Evaluated
+                        },
                     )
                 }
             })

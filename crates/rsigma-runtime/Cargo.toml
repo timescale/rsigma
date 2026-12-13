@@ -15,7 +15,7 @@ nats = ["async-nats", "tokio-stream", "time", "futures"]
 otlp = ["opentelemetry-proto", "prost", "tonic", "flate2"]
 logfmt = []
 cef = []
-evtx = ["dep:evtx"]
+evtx = ["dep:evtx", "evtx/multithreading"]
 # Unix domain socket event source and sink (unix:// input/output). Pulls in
 # tokio's net feature; the code is additionally #[cfg(unix)]-gated.
 uds = ["tokio/net"]

@@ -18,9 +18,11 @@ This page covers the four event input modes, envelopes and non-JSON formats, cor
 | Inline JSON | `--event '{"...": "..."}'` | Parse the argument as a single JSON object and evaluate it. |
 | NDJSON file | `--event @path/to/events.ndjson` | Read the file line by line, one event per line. Blank lines are skipped. |
 | EVTX file | `--event @path/to/log.evtx` | Parse the Windows Event Log binary file and evaluate each record. Requires the `evtx` feature. |
-| stdin NDJSON | omit `--event`, or `--event @-` | Same streaming semantics as the NDJSON file mode, but from stdin. Exits after EOF. |
+| stdin NDJSON | omit `--event` | Evaluate each event as it arrives. Exit after EOF. |
 
 Every mode produces the same `EvaluationResult` JSON on stdout, one object per match (a single event can fire many rules). Stderr carries status lines.
+
+For parallel detection, pass a regular NDJSON or EVTX file with `-e @path`. The engine evaluates bounded batches and keeps correlation and output in input order. Use `--detect-threads` to [set the worker count](performance-tuning.md#offline-file-evaluation). Redirecting a file to stdin still processes one event at a time. {{ added "unreleased" }}
 
 ### Inline events
 
@@ -61,7 +63,7 @@ EVTX is detected by the `.evtx` extension (case-insensitive). The adapter walks 
 
 ### stdin
 
-Omit `--event` (or pass `--event @-`) to read NDJSON from stdin. That is the default for unix pipelines: collectors and `tail` feed events until EOF, then eval exits.
+Omit `--event` to read NDJSON from stdin. Collectors and `tail` can feed events until EOF, then eval exits.
 
 ```bash
 cat events.ndjson | rsigma engine eval -r rules/

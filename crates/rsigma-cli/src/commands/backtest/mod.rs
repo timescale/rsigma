@@ -14,7 +14,7 @@ pub(crate) mod expectations;
 mod report;
 
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -26,7 +26,10 @@ use rsigma_parser::SigmaCollection;
 
 #[cfg(feature = "evtx")]
 use super::eval_stream::stream_evtx_events;
-use super::eval_stream::{CorrelationProcessor, DetectionProcessor, EventProcessor, stream_events};
+use super::eval_stream::{
+    CorrelationProcessor, DetectionProcessor, EventProcessor, LineInput, configure_detection_pool,
+    stream_events,
+};
 use crate::commands::reports::BacktestReport;
 use crate::config;
 use crate::exit_code;
@@ -61,6 +64,11 @@ pub(crate) struct BacktestArgs {
     /// Required unless supplied via `backtest.corpus` in the config file.
     #[arg(long = "corpus", value_name = "PATH")]
     pub corpus: Vec<PathBuf>,
+
+    /// Worker threads for file detection and EVTX decoding (at least 1).
+    /// Defaults to RAYON_NUM_THREADS, then Rayon's default.
+    #[arg(long, value_name = "N")]
+    pub detect_threads: Option<std::num::NonZeroUsize>,
 
     /// Expectations YAML (per-rule fire-count assertions). Without it, backtest
     /// still runs and reports per-rule statistics; it just has nothing to diff.
@@ -247,6 +255,7 @@ fn overlay_backtest_config(
 /// Run the backtest. Returns the process exit code (0 pass, 1 findings,
 /// 2 rule error, 3 config error). Rule and config errors exit directly.
 pub(crate) fn cmd_backtest(args: BacktestArgs, ctx: OutputCtx) -> i32 {
+    configure_detection_pool(args.detect_threads);
     let finding_ocsf = args.finding_format.as_deref() == Some("ocsf");
     ctx.ensure_finding_ocsf_available("rule backtest", finding_ocsf);
     if args.ocsf_version.is_some() && !finding_ocsf {
@@ -485,7 +494,7 @@ fn stream_corpus_file<P: EventProcessor>(
                 }
             };
             stream_events(
-                BufReader::new(file),
+                LineInput::file(file),
                 event_filter,
                 format,
                 &args.syslog_tz,

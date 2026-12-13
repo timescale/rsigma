@@ -108,6 +108,8 @@ pub mod logsource;
 pub mod lower_document;
 pub mod matcher;
 mod parallel;
+#[cfg(feature = "parallel")]
+pub use parallel::init_detection_pool;
 pub mod pipeline;
 pub mod result;
 pub mod router;
