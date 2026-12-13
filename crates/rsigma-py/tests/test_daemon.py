@@ -314,49 +314,55 @@ with rsigma.Daemon(["--rules", {rule_file(tmp_path)!r}]):
     assert child.returncode == -1, "the host's SIGHUP disposition applies"
 
 
-def _longest_gil_wait(call):
-    """Run `call` while another thread ticks, and return how long the call
-    took and the longest stretch in it during which the other thread could
-    not run."""
-    ticks = []
-    running = threading.Event()
-    running.set()
+def _assert_releases_gil(call):
+    """Give a waiting thread one chance to run inside the native call."""
+    go = threading.Event()
+    ran = threading.Event()
 
-    def tick():
-        while running.is_set():
-            ticks.append(time.perf_counter())
+    def observe():
+        go.wait()
+        ran.set()
 
-    ticker = threading.Thread(target=tick)
-    ticker.start()
-    time.sleep(0.05)
-    began = time.perf_counter()
-    call()
-    ended = time.perf_counter()
-    running.clear()
-    ticker.join()
-    inside = [began, *(t for t in ticks if began < t < ended), ended]
-    longest = max(later - earlier for earlier, later in zip(inside, inside[1:]))
-    return ended - began, longest
+    observer = threading.Thread(target=observe)
+    observer.start()
+    interval = sys.getswitchinterval()
+    try:
+        # Prevent a periodic Python thread switch between waking the observer
+        # and checking it. The binding must explicitly release the GIL.
+        sys.setswitchinterval(60)
+        go.set()
+        call()
+        assert ran.is_set(), f"{call.__name__} held the GIL"
+    finally:
+        sys.setswitchinterval(interval)
+        go.set()
+        observer.join()
 
 
 def test_daemon_start_and_stop_release_the_gil(tmp_path):
+    rule_count = 2000
     rules = tmp_path / "rules.yml"
     rules.write_text(
         "---\n".join(
             RULE.replace("id: whoami", f"id: whoami-{n}").replace(
                 "Whoami", f"Whoami {n}"
             )
-            for n in range(2000)
+            for n in range(rule_count)
         )
     )
-    daemon = rsigma.Daemon(["--rules", str(rules)])
-    duration, longest = _longest_gil_wait(daemon.start)
-    assert duration > 0.02, "rule loading is long enough to observe"
-    assert longest < duration / 2, "start() held the GIL"
-    for _ in range(2000):
-        daemon.push({"CommandLine": "hostname"})
-    duration, longest = _longest_gil_wait(lambda: daemon.stop(timeout=60))
-    assert longest < max(duration / 2, 0.02), "stop() held the GIL"
+    # One matching event produces a result per rule. A single-slot queue keeps
+    # the sink blocked until stop drains it, even on a fast runner.
+    daemon = rsigma.Daemon(["--rules", str(rules)], output_queue=1)
+    try:
+        _assert_releases_gil(daemon.start)
+        daemon.push(EVENT)
+        first = daemon.results(timeout=10)
+        assert 0 < len(first) < rule_count
+        _assert_releases_gil(daemon.stop)
+        assert len(first) + len(daemon.results()) == rule_count
+    finally:
+        if daemon.running:
+            daemon.stop()
 
 
 def test_daemon_config_file(tmp_path):
