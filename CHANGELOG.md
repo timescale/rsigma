@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### The EVTX layout and rule drafting examples run in the docs sandbox
+
+The sandbox now has the `nested-rules/` and `mixed-rules/` rulesets and the `incident.evtx` and `normal.evtx` logs that the EVTX layout and rule drafting examples read. Their **Run** buttons used to fail with a missing file.
+
 ### Evaluate directories and multiple files with `engine eval` (#926)
 
 Run `rsigma engine eval -r rules/ -e @logs/ -e @events.ndjson` to process paths in argument order. Eval walks each directory recursively, sorts files by relative path, and selects the input format and defaults per file. Detection-only runs reuse the compiled engine across compatible files. Correlations finalize separately for each file, so windows never span files.

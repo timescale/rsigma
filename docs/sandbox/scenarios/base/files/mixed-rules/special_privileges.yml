@@ -1,0 +1,14 @@
+title: Special Privileges Assigned to a Logon
+id: 9e3a6d52-1c7b-4f08-b2d4-6a5e8f0c1b73
+status: test
+description: Special privileges assigned to a new logon, written against the flat EVTX layout.
+author: RSigma docs
+date: 2026-12-13
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4672
+    condition: selection
+level: informational
