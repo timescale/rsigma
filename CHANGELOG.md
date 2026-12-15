@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### `--skip-unsupported` skips rules on the pySigma native targets
+### `--skip-unsupported` skips rules on the pySigma native targets (#928)
 
 `sigma convert --skip-unsupported` with `rsigma_postgres`, `rsigma_lynxdb`, or `rsigma_fibratus` aborted the whole conversion when rsigma rejected one rule, for example a keyword detection, a field reference, an unresolved placeholder, or a field Fibratus does not know. With `collect_errors`, the targets now record each rejected rule as a `SigmaConversionError` in `errors` and convert the remaining rules, with the bindings and with the binary. Without it, the first rejected rule still fails the conversion.
 
