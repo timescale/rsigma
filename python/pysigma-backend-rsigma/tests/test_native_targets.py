@@ -140,6 +140,106 @@ def test_exit_code_two_without_a_rule_is_a_backend_error(tmp_path):
     assert not isinstance(error.value, SigmaConversionError)
 
 
+THREE_RULES = (
+    TWO_RULES
+    + """---
+title: Third
+logsource: {product: windows}
+detection:
+    selection: {e: f}
+    condition: selection
+"""
+)
+
+
+def _rejecting(tmp_path, titles):
+    """Fake binary that converts the IR document but rejects the rules with the given titles."""
+    return _fake(
+        tmp_path,
+        f"""import json, sys
+if "--version" in sys.argv:
+    print("rsigma {VERSION}")
+    sys.exit(0)
+with open(sys.argv[3]) as handle:
+    document = json.load(handle)
+titles = [rule["metadata"]["title"] for rule in document["rules"]]
+rejected = [title for title in titles if title in {sorted(titles)!r}]
+if rejected:
+    for title in rejected:
+        print(f"Error: rule '{{title}}' failed: backend does not support it", file=sys.stderr)
+    sys.exit(2)
+print(json.dumps({{"queries": [{{"rule_title": title, "query": title}} for title in titles]}}))
+""",
+    )
+
+
+def test_collect_errors_skips_rejected_rules(tmp_path):
+    binary = _rejecting(tmp_path, ["Second", "Third"])
+    backend = RSigmaPostgresBackend(prefer_cli=True, rsigma_bin=binary, collect_errors=True)
+    queries = backend.convert(SigmaCollection.from_yaml(THREE_RULES))
+    assert queries == ["First"]
+    assert [(rule.title, type(error)) for rule, error in backend.errors] == [
+        ("Second", SigmaConversionError),
+        ("Third", SigmaConversionError),
+    ]
+    assert "backend does not support it" in str(backend.errors[0][1])
+
+
+def test_collect_errors_all_rules_rejected(tmp_path):
+    binary = _rejecting(tmp_path, ["First", "Second"])
+    backend = RSigmaPostgresBackend(prefer_cli=True, rsigma_bin=binary, collect_errors=True)
+    assert backend.convert(SigmaCollection.from_yaml(TWO_RULES)) == []
+    assert [rule.title for rule, _ in backend.errors] == ["First", "Second"]
+
+
+def test_without_collect_errors_rejected_rule_fails_conversion(tmp_path):
+    binary = _rejecting(tmp_path, ["Second"])
+    backend = RSigmaPostgresBackend(prefer_cli=True, rsigma_bin=binary)
+    with pytest.raises(SigmaConversionError, match="backend does not support it") as error:
+        backend.convert(SigmaCollection.from_yaml(THREE_RULES))
+    assert error.value.rule.title == "Second"
+
+
+def test_collect_errors_unknown_rule_is_a_backend_error(tmp_path):
+    binary = _failing(tmp_path, "Error: rule 'Unknown' failed: backend does not support it")
+    backend = RSigmaPostgresBackend(prefer_cli=True, rsigma_bin=binary, collect_errors=True)
+    with pytest.raises(SigmaBackendError, match="Unknown"):
+        backend.convert(SigmaCollection.from_yaml(TWO_RULES))
+
+
+KEYWORD_RULES = """title: Keywords
+logsource: {product: windows}
+detection:
+    keywords:
+        '|re': 'ev.l'
+    condition: keywords
+---
+title: Field
+logsource: {product: windows}
+detection:
+    selection: {Image: evil.exe}
+    condition: selection
+"""
+
+
+@pytest.mark.engine
+@pytest.mark.parametrize("backend, name", TARGETS)
+def test_bindings_collect_errors_skips_unsupported_rules(backend, name):
+    instance = backend(collect_errors=True)
+    queries = instance.convert(SigmaCollection.from_yaml(KEYWORD_RULES))
+    assert len(queries) == 1
+    assert "evil.exe" in queries[0]
+    assert [rule.title for rule, _ in instance.errors] == ["Keywords"]
+    assert isinstance(instance.errors[0][1], SigmaConversionError)
+
+
+@pytest.mark.engine
+def test_bindings_without_collect_errors_unsupported_rule_fails_conversion():
+    with pytest.raises(SigmaConversionError) as error:
+        RSigmaPostgresBackend().convert(SigmaCollection.from_yaml(KEYWORD_RULES))
+    assert error.value.rule.title == "Keywords"
+
+
 def _recording(tmp_path):
     log = tmp_path / "calls.log"
     binary = _fake(

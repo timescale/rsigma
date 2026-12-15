@@ -20,12 +20,18 @@ from sigma.exceptions import (
     SigmaConversionError,
     SigmaError,
 )
+from sigma.rule import SigmaRule
 
 from ._document import merge_documents
 from .rsigma import RSigmaBackend
 
 _PACKAGE = "pysigma-backend-rsigma"
 _RULE_ERROR = re.compile(r"rule '(?P<title>.+?)'(?: failed)?: ")
+_RULE_ERROR_LINE = re.compile(r"^(?:Error: )?rule '(?P<title>.+?)'(?: failed)?: ", re.MULTILINE)
+
+
+class _RuleConversionFailure(Exception):
+    """rsigma rejected rules of the document; the message names them one per line."""
 
 
 class _NativeBackend(RSigmaBackend):
@@ -53,6 +59,52 @@ class _NativeBackend(RSigmaBackend):
             for key, value in self.backend_options.items()
             if key not in ("prefer_cli", "rsigma_bin")
         }
+        while True:
+            try:
+                return _queries(self._convert_document(document, fmt, options))
+            except _RuleConversionFailure as failure:
+                message = str(failure)
+                if not self.collect_errors:
+                    raise _conversion_error(rule_collection, message) from failure
+                document = self._skip_failed_rules(rule_collection, document, message)
+                if not document["rules"] and not document["correlations"]:
+                    return []
+
+    def _skip_failed_rules(
+        self, rule_collection: SigmaCollection, document: dict[str, Any], message: str
+    ) -> dict[str, Any]:
+        """Record the rules rsigma rejected as errors and remove them from the document.
+
+        Used with ``collect_errors`` (``sigma convert --skip-unsupported``), so that one
+        rule that the target can't express doesn't fail the conversion of all others."""
+        failures: dict[str, str] = {}
+        for line in message.splitlines():
+            match = _RULE_ERROR_LINE.match(line)
+            if match is not None:
+                failures.setdefault(match["title"], line[match.end() :])
+        entries = [*document["rules"], *document["correlations"]]
+        titles = {_title(entry) for entry in entries} & failures.keys()
+        if not titles:
+            raise _conversion_error(rule_collection, message)
+        for rule in rule_collection.rules:
+            if rule.title in titles:
+                self.errors.append(
+                    (
+                        cast(SigmaRule, rule),
+                        SigmaConversionError(rule, rule.source, failures[rule.title]),
+                    )
+                )
+        return {
+            **document,
+            "rules": [rule for rule in document["rules"] if _title(rule) not in titles],
+            "correlations": [
+                correlation
+                for correlation in document["correlations"]
+                if _title(correlation) not in titles
+            ],
+        }
+
+    def _convert_document(self, document: dict[str, Any], fmt: str, options: dict[str, str]) -> Any:
         if not _flag("prefer_cli", self.backend_options.get("prefer_cli", False)):
             try:
                 import rsigma
@@ -60,17 +112,15 @@ class _NativeBackend(RSigmaBackend):
                 pass
             else:
                 try:
-                    result = rsigma.convert_ir(
+                    return rsigma.convert_ir(
                         json.dumps(document), self.target, output_format=fmt, options=options
                     )
                 except rsigma.ConvertError as error:
-                    raise _conversion_error(rule_collection, str(error)) from error
-                return _queries(result)
-        return _queries(self._convert_cli(rule_collection, document, fmt, options))
+                    raise _RuleConversionFailure(str(error)) from error
+        return self._convert_cli(document, fmt, options)
 
     def _convert_cli(
         self,
-        rule_collection: SigmaCollection,
         document: dict[str, Any],
         fmt: str,
         options: dict[str, str],
@@ -117,7 +167,7 @@ class _NativeBackend(RSigmaBackend):
         finally:
             Path(path).unlink(missing_ok=True)
         if result.returncode == 2:
-            raise _conversion_error(rule_collection, result.stderr.strip())
+            raise _RuleConversionFailure(result.stderr.strip())
         if result.returncode != 0:
             raise SigmaBackendError(result.stderr.strip())
         return cast(dict[str, Any], json.loads(result.stdout))
@@ -148,6 +198,11 @@ def _conversion_error(rule_collection: SigmaCollection, message: str) -> SigmaEr
         if len(rules) == 1:
             return SigmaConversionError(rules[0], rules[0].source, message)
     return SigmaBackendError(message)
+
+
+def _title(entry: dict[str, Any]) -> str | None:
+    metadata = entry.get("metadata")
+    return metadata.get("title") if isinstance(metadata, dict) else None
 
 
 def _queries(result: Any) -> list[str]:
