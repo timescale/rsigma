@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `--skip-unsupported` skips rules on the pySigma native targets
+
+`sigma convert --skip-unsupported` with `rsigma_postgres`, `rsigma_lynxdb`, or `rsigma_fibratus` aborted the whole conversion when rsigma rejected one rule, for example a keyword detection, a field reference, an unresolved placeholder, or a field Fibratus does not know. With `collect_errors`, the targets now record each rejected rule as a `SigmaConversionError` in `errors` and convert the remaining rules, with the bindings and with the binary. Without it, the first rejected rule still fails the conversion.
+
 ### Evaluate directories and multiple files with `engine eval` (#926)
 
 Run `rsigma engine eval -r rules/ -e @logs/ -e @events.ndjson` to process paths in argument order. Eval walks each directory recursively, sorts files by relative path, and selects the input format and defaults per file. Detection-only runs reuse the compiled engine across compatible files. Correlations finalize separately for each file, so windows never span files.
