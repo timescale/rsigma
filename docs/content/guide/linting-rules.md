@@ -6,6 +6,8 @@ description: "Lint Sigma rules with rsigma rule lint: severity levels, suppressi
 
 `rsigma rule lint` runs {{ rsigma.lint.rules }} built-in lint rules derived from the Sigma v2.1.0 specification against your rule files. The linter reads each YAML rule, runs it through a pipeline of checks, and reports findings with severity, location, and an optional auto-fix. Use the linter both locally (before commit) and in CI (as a gate on PRs).
 
+For multi-document collections, lint applies `action: global`, `action: repeat`, and `action: reset` the same way as `rule validate` before those checks, so a rule that inherits `logsource` or selections from a global template is checked as one complete document. {{ added "unreleased" }}
+
 This page covers the four severity levels, the suppression system, auto-fix behavior, JSON schema validation, and CI integration patterns. The full per-rule catalog lives in [Lint Rules reference](../reference/lint-rules.md).
 
 ## Quick start
@@ -196,7 +198,7 @@ rsigma rule lint rules/ --schema default
 rsigma rule lint rules/ --schema ./my-schema.json
 ```
 
-Schema validation skips documents with `action: global`, `action: reset`, or `action: repeat` (those are fragments, not standalone rules). Findings surface as the `schema_violation` lint rule, which respects the same suppression mechanisms as everything else.
+Schema validation skips pure `action: global`, `action: reset`, and `action: repeat` fragments as standalones, then validates each following document **after** the same collection merge as lint and validate, so inherited fields such as `logsource` are present for the schema. {{ added "unreleased" }} Findings surface as the `schema_violation` lint rule, which respects the same suppression mechanisms as everything else.
 
 ## Auto-fix in editors via the LSP
 

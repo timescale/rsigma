@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `rule lint` merges `action: global` before checks
+
+`rsigma rule lint` checked each YAML document on its own, so a rule that took `logsource` or detection selections from an `action: global` document failed lint while `rule validate` accepted the file. Lint and `rule lint --schema` now apply the same collection merge as the parser before those checks. `action: reset` and `action: repeat` follow the same rules as validate.
+
 ### The EVTX layout and rule drafting examples run in the docs sandbox (#927)
 
 The sandbox now has the `nested-rules/` and `mixed-rules/` rulesets and the `incident.evtx` and `normal.evtx` logs that the EVTX layout and rule drafting examples read. Their **Run** buttons used to fail with a missing file.

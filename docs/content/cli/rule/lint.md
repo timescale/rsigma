@@ -22,6 +22,12 @@ Reads one rule file or every `*.yml`/`*.yaml` in a directory, runs each rule thr
 
 For the narrative version with the full lint-rule catalog and CI patterns see [Linting Rules](../../guide/linting-rules.md).
 
+### Collections
+
+{{ added "unreleased" }}
+
+Multi-document YAML files apply `action: global`, `action: repeat`, and `action: reset` the same way as [`rule validate`](../validate.md) before checks run. A following document inherits fields from the active global template, so a rule that only declares a condition still has its inherited `logsource` and selections linted as one complete document. Pure action fragments are not treated as standalone rules (exemplar checks still run on them). See [Action chains](../../guide/formatting-rules.md#action-chains) for how those actions compose.
+
 ## Flags
 
 ### Input
@@ -81,7 +87,7 @@ Inline `# rsigma-disable` and `# rsigma-disable-next-line` comments also work; s
 
 | Flag | Description |
 |------|-------------|
-| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. The download follows the `default` [egress policy](../../reference/security.md#cli-downloads) and the environment's proxy settings; a build without the `daemon` (or `ocsf`) feature fetches the fixed SigmaHQ URL directly and follows no redirects. {{ added "0.29.0" }} Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. |
+| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. The download follows the `default` [egress policy](../../reference/security.md#cli-downloads) and the environment's proxy settings; a build without the `daemon` (or `ocsf`) feature fetches the fixed SigmaHQ URL directly and follows no redirects. {{ added "0.29.0" }} Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. Multi-document collections are validated after the same `action: global` merge as lint. {{ added "unreleased" }} |
 
 ## Examples
 
