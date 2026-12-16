@@ -163,6 +163,22 @@ detection:
 level: invalid_level
 "#;
 
+/// Reporter fixture: logsource and selection live on `action: global`.
+const LINT_GLOBAL_INHERITANCE: &str = r#"
+action: global
+logsource:
+    product: linux
+detection:
+    sel:
+        field: value
+---
+title: Variant
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    condition: sel
+level: low
+"#;
+
 #[test]
 fn lint_valid_rule_passes() {
     let rule = temp_file(".yml", LINT_VALID_RULE);
@@ -291,7 +307,21 @@ fn lint_multi_doc_yaml() {
         .assert()
         .failure()
         .stdout(predicate::str::contains("invalid_level"))
-        .stdout(predicate::str::contains("1 failed"));
+        .stdout(predicate::str::contains("1 failed"))
+        .stdout(predicate::str::contains("missing_logsource").not());
+}
+
+#[test]
+fn lint_inherits_action_global_fields() {
+    let rule = temp_file(".yml", LINT_GLOBAL_INHERITANCE);
+    rsigma()
+        .args(["rule", "lint", rule.path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0 failed"))
+        .stdout(predicate::str::contains("missing_logsource").not())
+        .stdout(predicate::str::contains("condition_references_unknown").not())
+        .stdout(predicate::str::contains("empty_detection").not());
 }
 
 #[test]
@@ -351,6 +381,35 @@ detection:
         .assert()
         .failure()
         .stdout(predicate::str::contains("schema:"));
+}
+
+#[test]
+fn lint_schema_sees_inherited_global_fields() {
+    let schema_json = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "type": "object",
+        "required": ["title", "logsource", "detection"],
+        "properties": {
+            "title": { "type": "string" },
+            "logsource": { "type": "object" },
+            "detection": { "type": "object" }
+        }
+    }"#;
+    let schema_file = temp_file(".json", schema_json);
+    let rule = temp_file(".yml", LINT_GLOBAL_INHERITANCE);
+
+    rsigma()
+        .args([
+            "rule",
+            "lint",
+            rule.path().to_str().unwrap(),
+            "--schema",
+            schema_file.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("schema:").not())
+        .stdout(predicate::str::contains("0 failed"));
 }
 
 #[test]
