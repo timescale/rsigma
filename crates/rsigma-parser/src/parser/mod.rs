@@ -90,7 +90,7 @@ fn process_collection_document(
                 return Ok(None);
             }
             "repeat" => {
-                let Some(ref prev) = previous else {
+                let Some(prev) = previous else {
                     return Ok(Some(CollectionDocumentOutcome::SoftError {
                         kind: DiagnosticKind::CollectionAction,
                         message: "'action: repeat' without a previous document".into(),
@@ -101,7 +101,7 @@ fn process_collection_document(
                     m.remove(Value::String("action".to_string()));
                 }
                 let merged_repeat = deep_merge(prev.clone(), repeat_val)?;
-                if let Some(ref global_val) = global {
+                if let Some(global_val) = global {
                     deep_merge(global_val.clone(), merged_repeat)?
                 } else {
                     merged_repeat
@@ -114,7 +114,7 @@ fn process_collection_document(
                 }));
             }
         }
-    } else if let Some(ref global_val) = global {
+    } else if let Some(global_val) = global {
         deep_merge(global_val.clone(), value)?
     } else {
         value
