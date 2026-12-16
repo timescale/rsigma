@@ -1,0 +1,15 @@
+title: Successful Logon (Nested EVTX Fields)
+id: 4b7c2e19-8d3f-4a61-9e05-3c1f7a2b8d40
+status: test
+description: A successful Windows logon, written against the nested EVTX layout.
+author: RSigma docs
+date: 2026-12-13
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        Event.System.EventID: 4624
+        Event.EventData.LogonType: 3
+    condition: selection
+level: informational

@@ -1,5 +1,7 @@
 ln -s security.evtx Security.evtx
 ln -s security.evtx 'Microsoft-Windows-Sysmon%4Operational.evtx'
+ln -s security.evtx incident.evtx
+ln -s security.evtx normal.evtx
 ln -s pipelines/ecs.yml ecs.yml
 ln -s sources.d/infra.yml infra-sources.yml
 ln -s sources.d/threat-intel.yml threat-intel-sources.yml
