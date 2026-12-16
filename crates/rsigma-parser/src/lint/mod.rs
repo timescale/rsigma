@@ -690,12 +690,15 @@ impl RuleIndex {
     }
 
     /// Index every referenceable document in one multi-document YAML text.
+    ///
+    /// Collection actions are applied first so inherited `id` / `name` values
+    /// from `action: global` are visible to cross-reference checks.
     fn add_text(&mut self, text: &str) {
-        for doc in yaml_serde::Deserializer::from_str(text) {
-            let Ok(value) = Value::deserialize(doc) else {
-                break;
-            };
-            self.add_value(&value);
+        let Ok(docs) = crate::merge_collection_documents(text) else {
+            return;
+        };
+        for value in &docs {
+            self.add_value(value);
         }
     }
 
@@ -1013,9 +1016,10 @@ fn lint_yaml_str_indexed(
     external_index: Option<&RuleIndex>,
 ) -> Vec<LintWarning> {
     let mut all_warnings = Vec::new();
-    let mut docs: Vec<Value> = Vec::new();
-    let mut windash_flagged: Vec<bool> = Vec::new();
 
+    // Pass 1: raw documents — YAML syntax errors, non-mappings, and exemplar
+    // checks on `action: global` / `repeat` / `reset` fragments. Full rule
+    // checks run on the merged documents below.
     for doc in yaml_serde::Deserializer::from_str(text) {
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
@@ -1038,42 +1042,43 @@ fn lint_yaml_str_indexed(
             }
         };
 
-        let mut flagged = false;
-        for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-            flagged |= w.rule == LintRule::WindashExpansionTooLarge;
-            w.span = resolve_path_to_span(text, &w.path);
-            all_warnings.push(w);
+        match value.as_mapping() {
+            None => {
+                for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
+                    w.span = resolve_path_to_span(text, &w.path);
+                    all_warnings.push(w);
+                }
+            }
+            Some(m) if is_action_fragment(m) => {
+                for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
+                    w.span = resolve_path_to_span(text, &w.path);
+                    all_warnings.push(w);
+                }
+            }
+            Some(_) => {}
         }
-        windash_flagged.push(flagged);
-        docs.push(value);
     }
 
-    // `action: global` and `action: repeat` build documents the per-document
-    // pass never sees, so ask the parser about the merged documents too.
-    if text.contains("windash")
-        && let Ok(collection) = crate::parse_sigma_yaml(text)
-    {
-        for diagnostic in collection.errors() {
-            let Some(index) = diagnostic.document else {
-                continue;
-            };
-            if windash_flagged.get(index).copied().unwrap_or(true)
-                || diagnostic.kind
-                    != crate::DiagnosticKind::Document(crate::SigmaParserErrorKind::WindashBudget)
-            {
-                continue;
-            }
-            windash_flagged[index] = true;
-            all_warnings.push(err(
-                LintRule::WindashExpansionTooLarge,
-                diagnostic.message.clone(),
-                "/",
-            ));
+    // Pass 2: documents after the same collection merge as `parse_sigma_yaml`
+    // (global / repeat / reset). Windash budget checks run inside
+    // `lint_yaml_value_ext` on these merged values.
+    let docs = match crate::merge_collection_documents(text) {
+        Ok(docs) => docs,
+        Err(e) => {
+            all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
+            return all_warnings;
+        }
+    };
+
+    for value in &docs {
+        for mut w in lint_yaml_value_ext(value, extra_ns, ads) {
+            w.span = resolve_path_to_span(text, &w.path);
+            all_warnings.push(w);
         }
     }
 
     // Cross-document checks resolve references against the directory-global index
-    // when given, otherwise a file-local index built from this text's documents.
+    // when given, otherwise a file-local index built from the merged documents.
     let local_index;
     let index = match external_index {
         Some(idx) => idx,

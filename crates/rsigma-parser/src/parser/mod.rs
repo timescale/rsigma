@@ -41,6 +41,123 @@ use crate::walk::{WalkOptions, walk_files};
 // Public API
 // =============================================================================
 
+/// Outcome of one YAML document after `action: global` / `reset` / `repeat`.
+enum CollectionDocumentOutcome {
+    /// Merged rule, filter, or correlation document ready to parse or lint.
+    Emit(Value),
+    /// Soft collection-action or shape problem; the document is skipped.
+    SoftError {
+        kind: DiagnosticKind,
+        message: String,
+    },
+}
+
+/// Apply collection actions to one YAML value.
+///
+/// Updates `global` and, when emitting, `previous`. Returns `Err` only for
+/// [`SigmaParserError::MergeTooDeep`]. Soft problems (unknown action, non-mapping,
+/// `repeat` without a previous document) return [`CollectionDocumentOutcome::SoftError`].
+fn process_collection_document(
+    value: Value,
+    global: &mut Option<Value>,
+    previous: &mut Option<Value>,
+) -> Result<Option<CollectionDocumentOutcome>> {
+    let Some(mapping) = value.as_mapping() else {
+        return Ok(Some(CollectionDocumentOutcome::SoftError {
+            kind: DiagnosticKind::NotAMapping,
+            message: "Document is not a YAML mapping".into(),
+        }));
+    };
+
+    let to_parse = if let Some(action_val) = mapping.get(Value::String("action".to_string())) {
+        let Some(action) = action_val.as_str() else {
+            return Ok(Some(CollectionDocumentOutcome::SoftError {
+                kind: DiagnosticKind::CollectionAction,
+                message: format!("collection 'action' must be a string, got: {action_val:?}"),
+            }));
+        };
+        match action {
+            "global" => {
+                let mut global_map = value.clone();
+                if let Some(m) = global_map.as_mapping_mut() {
+                    m.remove(Value::String("action".to_string()));
+                }
+                *global = Some(global_map);
+                return Ok(None);
+            }
+            "reset" => {
+                *global = None;
+                return Ok(None);
+            }
+            "repeat" => {
+                let Some(ref prev) = previous else {
+                    return Ok(Some(CollectionDocumentOutcome::SoftError {
+                        kind: DiagnosticKind::CollectionAction,
+                        message: "'action: repeat' without a previous document".into(),
+                    }));
+                };
+                let mut repeat_val = value.clone();
+                if let Some(m) = repeat_val.as_mapping_mut() {
+                    m.remove(Value::String("action".to_string()));
+                }
+                let merged_repeat = deep_merge(prev.clone(), repeat_val)?;
+                if let Some(ref global_val) = global {
+                    deep_merge(global_val.clone(), merged_repeat)?
+                } else {
+                    merged_repeat
+                }
+            }
+            other => {
+                return Ok(Some(CollectionDocumentOutcome::SoftError {
+                    kind: DiagnosticKind::CollectionAction,
+                    message: format!("Unknown collection action: {other}"),
+                }));
+            }
+        }
+    } else if let Some(ref global_val) = global {
+        deep_merge(global_val.clone(), value)?
+    } else {
+        value
+    };
+
+    *previous = Some(to_parse.clone());
+    Ok(Some(CollectionDocumentOutcome::Emit(to_parse)))
+}
+
+/// Apply `action: global` / `reset` / `repeat` the same way as [`parse_sigma_yaml`].
+///
+/// Returns the documents that would be parsed as rules, filters, or correlations,
+/// each already merged with any active global template. Soft collection-action
+/// problems (unknown action, `repeat` without a previous document, non-mapping
+/// documents) are skipped the same way the parser skips them; call
+/// [`parse_sigma_yaml`] when those diagnostics are needed. A YAML syntax error
+/// stops the walk and returns the documents merged so far.
+///
+/// Returns [`SigmaParserError::MergeTooDeep`] when a merge exceeds the nesting
+/// limit.
+///
+/// Reference: pySigma collection.py SigmaCollection.from_yaml
+pub fn merge_collection_documents(yaml: &str) -> Result<Vec<Value>> {
+    let mut documents = Vec::new();
+    let mut global: Option<Value> = None;
+    let mut previous: Option<Value> = None;
+
+    for doc in yaml_serde::Deserializer::from_str(yaml) {
+        let value: Value = match Value::deserialize(doc) {
+            Ok(v) => v,
+            // Same as parse: a syntax error leaves the stream undefined.
+            Err(_) => break,
+        };
+
+        match process_collection_document(value, &mut global, &mut previous)? {
+            Some(CollectionDocumentOutcome::Emit(merged)) => documents.push(merged),
+            Some(CollectionDocumentOutcome::SoftError { .. }) | None => {}
+        }
+    }
+
+    Ok(documents)
+}
+
 /// Parse a YAML string containing one or more Sigma documents.
 ///
 /// Handles multi-document YAML (separated by `---`) and collection actions
@@ -79,87 +196,17 @@ pub fn parse_sigma_yaml(yaml: &str) -> Result<SigmaCollection> {
             }
         };
 
-        let Some(mapping) = value.as_mapping() else {
-            report(
-                &mut collection,
-                CollectionDiagnostic::error(
-                    DiagnosticKind::NotAMapping,
-                    "Document is not a YAML mapping",
-                ),
-            );
-            continue;
-        };
-
-        // Check for collection action
-        let to_parse = if let Some(action_val) = mapping.get(Value::String("action".to_string())) {
-            let Some(action) = action_val.as_str() else {
+        let to_parse = match process_collection_document(value, &mut global, &mut previous)? {
+            Some(CollectionDocumentOutcome::Emit(merged)) => merged,
+            Some(CollectionDocumentOutcome::SoftError { kind, message }) => {
                 report(
                     &mut collection,
-                    CollectionDiagnostic::error(
-                        DiagnosticKind::CollectionAction,
-                        format!("collection 'action' must be a string, got: {action_val:?}"),
-                    ),
+                    CollectionDiagnostic::error(kind, message),
                 );
                 continue;
-            };
-            match action {
-                "global" => {
-                    let mut global_map = value.clone();
-                    if let Some(m) = global_map.as_mapping_mut() {
-                        m.remove(Value::String("action".to_string()));
-                    }
-                    global = Some(global_map);
-                    continue;
-                }
-                "reset" => {
-                    global = None;
-                    continue;
-                }
-                "repeat" => {
-                    // Merge current document onto the previous document
-                    let Some(ref prev) = previous else {
-                        report(
-                            &mut collection,
-                            CollectionDiagnostic::error(
-                                DiagnosticKind::CollectionAction,
-                                "'action: repeat' without a previous document",
-                            ),
-                        );
-                        continue;
-                    };
-                    let mut repeat_val = value.clone();
-                    if let Some(m) = repeat_val.as_mapping_mut() {
-                        m.remove(Value::String("action".to_string()));
-                    }
-                    let merged_repeat = deep_merge(prev.clone(), repeat_val)?;
-
-                    // Apply global template if present
-                    if let Some(ref global_val) = global {
-                        deep_merge(global_val.clone(), merged_repeat)?
-                    } else {
-                        merged_repeat
-                    }
-                }
-                other => {
-                    report(
-                        &mut collection,
-                        CollectionDiagnostic::error(
-                            DiagnosticKind::CollectionAction,
-                            format!("Unknown collection action: {other}"),
-                        ),
-                    );
-                    continue;
-                }
             }
-        } else if let Some(ref global_val) = global {
-            // Merge with global template if present
-            deep_merge(global_val.clone(), value)?
-        } else {
-            value
+            None => continue,
         };
-
-        // Track previous document for `action: repeat`
-        previous = Some(to_parse.clone());
 
         // Determine document type and parse
         let mut doc_warnings = Vec::new();
