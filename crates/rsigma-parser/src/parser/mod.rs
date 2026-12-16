@@ -199,10 +199,7 @@ pub fn parse_sigma_yaml(yaml: &str) -> Result<SigmaCollection> {
         let to_parse = match process_collection_document(value, &mut global, &mut previous)? {
             Some(CollectionDocumentOutcome::Emit(merged)) => merged,
             Some(CollectionDocumentOutcome::SoftError { kind, message }) => {
-                report(
-                    &mut collection,
-                    CollectionDiagnostic::error(kind, message),
-                );
+                report(&mut collection, CollectionDiagnostic::error(kind, message));
                 continue;
             }
             None => continue,

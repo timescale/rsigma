@@ -732,10 +732,7 @@ level: medium
             m.get(yaml_serde::Value::String("logsource".into()))
                 .is_some()
         );
-        assert!(
-            m.get(yaml_serde::Value::String("action".into()))
-                .is_none()
-        );
+        assert!(m.get(yaml_serde::Value::String("action".into())).is_none());
     }
 }
 

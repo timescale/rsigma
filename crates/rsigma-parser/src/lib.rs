@@ -124,8 +124,8 @@ pub use lint::{
 };
 pub use parser::{
     is_reserved_attribute_name, merge_collection_documents, parse_field_spec,
-    parse_rules_directory_with, parse_sigma_directory, parse_sigma_directory_with, parse_sigma_file,
-    parse_sigma_yaml,
+    parse_rules_directory_with, parse_sigma_directory, parse_sigma_directory_with,
+    parse_sigma_file, parse_sigma_yaml,
 };
 pub use reader::{LintSourceFn, RuleFileReader};
 pub use selector::detection_name_matches;
