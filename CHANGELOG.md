@@ -4,7 +4,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
-### `rule lint` merges `action: global` before checks
+### `rule lint` merges `action: global` before checks (#930)
 
 `rsigma rule lint` checked each YAML document on its own, so a rule that took `logsource` or detection selections from an `action: global` document failed lint while `rule validate` accepted the file. Lint and `rule lint --schema` now apply the same collection merge as the parser before those checks. `action: reset` and `action: repeat` follow the same rules as validate.
 
