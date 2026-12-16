@@ -2032,6 +2032,180 @@ action: reset
         assert!(w.is_empty());
     }
 
+    /// A rule that inherits `logsource` and a named selection from
+    /// `action: global` must lint clean after merge (same as validate).
+    #[test]
+    fn lint_merges_action_global_logsource_and_selection() {
+        let text = r#"
+action: global
+logsource:
+    product: linux
+detection:
+    sel:
+        field: value
+---
+title: Variant
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    condition: sel
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_no_rule(&warnings, LintRule::MissingLogsource),
+            "unexpected missing_logsource: {warnings:?}"
+        );
+        assert!(
+            has_no_rule(&warnings, LintRule::ConditionReferencesUnknown),
+            "unexpected condition_references_unknown: {warnings:?}"
+        );
+        assert!(
+            has_no_rule(&warnings, LintRule::EmptyDetection),
+            "unexpected empty_detection: {warnings:?}"
+        );
+        let errors: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn lint_merges_action_global_logsource_only() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+title: Rule A
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: high
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_no_rule(&warnings, LintRule::MissingLogsource),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_merges_action_repeat_with_global() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+title: First
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_no_rule(&warnings, LintRule::MissingLogsource),
+            "{warnings:?}"
+        );
+        let errors: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn lint_action_reset_clears_global_inheritance() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+action: reset
+---
+title: After Reset
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_rule(&warnings, LintRule::MissingLogsource),
+            "expected missing_logsource after reset: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_surfaces_merge_too_deep() {
+        fn nest(depth: usize) -> String {
+            let mut s = String::from("leaf: x\n");
+            for i in (0..depth).rev() {
+                s = format!("k{i}:\n{}", indent(&s, 2));
+            }
+            s
+        }
+        fn indent(text: &str, n: usize) -> String {
+            let pad = " ".repeat(n);
+            text.lines()
+                .map(|line| format!("{pad}{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let text = format!(
+            "action: global\ntitle: Deep\n{}\n---\ntitle: Child\nid: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f\n{}\ndetection:\n    sel:\n        a: b\n    condition: sel\nlevel: low\n",
+            nest(70),
+            nest(70)
+        );
+        let warnings = lint_yaml_str(&text);
+        assert!(
+            has_rule(&warnings, LintRule::YamlParseError),
+            "expected MergeTooDeep surfaced as yaml_parse_error: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.message.contains("maximum depth")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_windash_budget_after_global_merge() {
+        // Over-budget windash lives only on the global template; the following
+        // document supplies title/condition. Lint must see the merge.
+        let text = r#"
+action: global
+logsource:
+    product: windows
+detection:
+    sel:
+        CommandLine|windash|base64offset|contains:
+            - '-a -b -c -d -e'
+            - '-a -b'
+---
+title: Encoded
+detection:
+    condition: sel
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_rule(&warnings, LintRule::WindashExpansionTooLarge),
+            "expected windash budget error after merge: {warnings:?}"
+        );
+    }
+
     #[test]
     fn resolve_path_to_span_root() {
         let text = "title: Test\nstatus: test\n";

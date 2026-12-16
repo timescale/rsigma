@@ -700,6 +700,46 @@ level: medium
 }
 
 #[test]
+fn merge_collection_documents_matches_parse_global() {
+    let yaml = r#"
+action: global
+title: Global Rule
+logsource:
+    product: windows
+---
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: high
+---
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+level: medium
+"#;
+    let docs = merge_collection_documents(yaml).unwrap();
+    assert_eq!(docs.len(), 2);
+    for doc in &docs {
+        let m = doc.as_mapping().unwrap();
+        assert_eq!(
+            m.get(yaml_serde::Value::String("title".into()))
+                .and_then(|v| v.as_str()),
+            Some("Global Rule")
+        );
+        assert!(
+            m.get(yaml_serde::Value::String("logsource".into()))
+                .is_some()
+        );
+        assert!(
+            m.get(yaml_serde::Value::String("action".into()))
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn test_unknown_modifier_error() {
     let result = parse_field_spec("field|foobar");
     assert!(result.is_err());
