@@ -340,14 +340,15 @@ mod keys {
 /// Apply every safe fix from `warnings` to `source`, returning the rewritten
 /// source plus applied/failed counts.
 ///
-/// Each fix lands on the first YAML document of `source` it changes, in
-/// document order, so identical findings in several documents of one file are
-/// fixed once each. A fix counts as `applied` only when all of its patches
-/// land, the document then reads back as exactly the requested edit, and the
-/// edit adds no Sigma parse error; otherwise the document is left as it was
-/// and the fix counts as `failed`. Unsafe fixes and warnings without a fix are
-/// ignored. An unparseable document fails every safe fix and returns the
-/// source unchanged.
+/// Each fix lands on the last YAML document of `source` it changes, searching
+/// in reverse document order. That prefers an `action: repeat` override (or a
+/// later plain document) over an earlier template that also has the same path,
+/// so a patch for a merged finding does not rewrite the wrong document. A fix
+/// counts as `applied` only when all of its patches land, the document then
+/// reads back as exactly the requested edit, and the edit adds no Sigma parse
+/// error; otherwise the document is left as it was and the fix counts as
+/// `failed`. Unsafe fixes and warnings without a fix are ignored. An
+/// unparseable document fails every safe fix and returns the source unchanged.
 pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceFixOutcome {
     let mut documents = split_documents(source);
     let mut applied = 0usize;
@@ -358,7 +359,7 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
         .filter_map(|w| w.fix.as_ref())
         .filter(|f| f.disposition == FixDisposition::Safe);
     for fix in safe_fixes {
-        let landed = documents.iter_mut().any(|document| {
+        let landed = documents.iter_mut().rev().any(|document| {
             match apply_fix_to_document(document, &fix.patches) {
                 Some(fixed) => {
                     *document = fixed;
@@ -864,6 +865,47 @@ mod tests {
         let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
         assert!(first.contains("status: test") && !first.contains("Status"));
         assert!(second.contains("status: test") && !second.contains("Status"));
+    }
+
+    #[test]
+    fn repeat_override_fix_lands_on_the_repeat_document() {
+        // Doc 1 is valid; doc 2 repeats it with a typo'd status. The merged
+        // finding's fix must rewrite the repeat document, not the first rule.
+        let source = "\
+title: First
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+status: expreimental
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
+        assert!(
+            first.contains("status: test"),
+            "first document must stay valid: {first}"
+        );
+        assert!(
+            !first.contains("expreimental") && !first.contains("experimental"),
+            "fix must not rewrite the first document: {first}"
+        );
+        assert!(
+            second.contains("status: experimental"),
+            "repeat document should be fixed: {second}"
+        );
+        assert!(
+            !second.contains("expreimental"),
+            "typo should be gone from the repeat document: {second}"
+        );
     }
 
     #[test]
