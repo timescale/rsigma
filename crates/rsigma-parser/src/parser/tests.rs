@@ -723,6 +723,7 @@ level: medium
     assert!(merged.soft_errors.is_empty());
     assert_eq!(merged.documents.len(), 2);
     assert_eq!(merged.source_indices, vec![1, 2]);
+    assert_eq!(merged.fallback_indices, vec![Some(0), Some(0)]);
     for doc in &merged.documents {
         let m = doc.as_mapping().unwrap();
         assert_eq!(

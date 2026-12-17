@@ -1068,7 +1068,7 @@ fn lint_yaml_str_indexed(
         };
         if lint_raw {
             for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-                w.span = resolve_path_for_document(text, &w.path, stream_index, &ranges);
+                w.span = resolve_path_for_document(text, &w.path, stream_index, &ranges, &[]);
                 all_warnings.push(w);
             }
         } else {
@@ -1080,28 +1080,35 @@ fn lint_yaml_str_indexed(
     // (global / repeat / reset) and surface soft collection-action errors.
     // Otherwise reuse the non-fragment documents from pass 1 so a plain file
     // is not YAML-parsed twice.
-    let (docs, source_indices): (Vec<Value>, Vec<usize>) = if needs_merge {
-        match crate::merge_collection_documents(text) {
-            Ok(merged) => {
-                for message in merged.soft_errors {
-                    all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+    let (docs, source_indices, fallback_indices): (Vec<Value>, Vec<usize>, Vec<Option<usize>>) =
+        if needs_merge {
+            match crate::merge_collection_documents(text) {
+                Ok(merged) => {
+                    for message in merged.soft_errors {
+                        all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+                    }
+                    (
+                        merged.documents,
+                        merged.source_indices,
+                        merged.fallback_indices,
+                    )
                 }
-                (merged.documents, merged.source_indices)
+                Err(e) => {
+                    all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
+                    // Collection merge was required; collapse inherited duplicates.
+                    return dedupe_lint_warnings(all_warnings);
+                }
             }
-            Err(e) => {
-                all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
-                // Collection merge was required; collapse inherited duplicates.
-                return dedupe_lint_warnings(all_warnings);
-            }
-        }
-    } else {
-        let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
-        (values, indices)
-    };
+        } else {
+            let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
+            let fallbacks = vec![None; indices.len()];
+            (values, indices, fallbacks)
+        };
 
-    for (value, &src_idx) in docs.iter().zip(&source_indices) {
+    for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
+        let chain = inheritance_chain(i, &source_indices, &fallback_indices);
         for mut w in lint_yaml_value_ext(value, extra_ns, ads) {
-            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges);
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
             all_warnings.push(w);
         }
     }
@@ -1120,11 +1127,12 @@ fn lint_yaml_str_indexed(
             &local_index
         }
     };
-    for (value, &src_idx) in docs.iter().zip(&source_indices) {
+    for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
+        let chain = inheritance_chain(i, &source_indices, &fallback_indices);
         let mut doc_xref = Vec::new();
         lint_cross_references(std::slice::from_ref(value), index, &mut doc_xref);
         for mut w in doc_xref {
-            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges);
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
             all_warnings.push(w);
         }
     }
@@ -1161,20 +1169,50 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
     resolve_path_to_span_range(text, path, 0, line_count)
 }
 
-/// Resolve `path` inside one document first, then earlier documents in reverse
-/// order so an inherited `action: global` field still finds a span.
+/// Stream indices to try after `prefer` when a path is inherited (active global
+/// or previous emit for `action: repeat`), walking each emit's fallback.
+fn inheritance_chain(
+    emit_index: usize,
+    source_indices: &[usize],
+    fallback_indices: &[Option<usize>],
+) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut current = fallback_indices.get(emit_index).copied().flatten();
+    let mut guard = 0usize;
+    while let Some(idx) = current {
+        if chain.contains(&idx) {
+            break;
+        }
+        chain.push(idx);
+        current = source_indices
+            .iter()
+            .position(|&s| s == idx)
+            .and_then(|j| fallback_indices.get(j).copied().flatten());
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    chain
+}
+
+/// Resolve `path` inside the prefer document first, then along the collection
+/// inheritance chain (active global / previous emit), not every earlier sibling.
 fn resolve_path_for_document(
     text: &str,
     path: &str,
     prefer_index: usize,
     ranges: &[(usize, usize)],
+    inheritance: &[usize],
 ) -> Option<Span> {
     if ranges.is_empty() {
         return resolve_path_to_span(text, path);
     }
     let prefer = prefer_index.min(ranges.len().saturating_sub(1));
-    for idx in (0..=prefer).rev() {
-        let (start, end) = ranges[idx];
+    for &idx in std::iter::once(prefer).chain(inheritance.iter().copied()) {
+        let Some(&(start, end)) = ranges.get(idx) else {
+            continue;
+        };
         if let Some(span) = resolve_path_to_span_range(text, path, start, end) {
             return Some(span);
         }
@@ -2430,6 +2468,66 @@ status: expreimental
         assert!(
             span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
             "override should point at the child document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn inherited_status_span_skips_sibling_override() {
+        // Global has the typo; A overrides with a valid status; B inherits the
+        // global value. B's finding must not land on A's status line.
+        let text = "\
+action: global
+status: expreimental
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+status: stable
+---
+title: Rule B
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        assert_eq!(span.start_line, 1, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
+            "inherited status must point at the global, not sibling A: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn inherited_nested_path_uses_global_not_child_ancestor() {
+        let text = "\
+action: global
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Child
+logsource:
+    category: process_creation
+";
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        let span = resolve_path_for_document(text, "/logsource/product", 1, &ranges, &[0])
+            .expect("expected product span on global");
+        assert_eq!(span.start_line, 2, "{span:?}");
+        assert!(
+            span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
+            "product must resolve on the global document: {span:?} {ranges:?}"
         );
     }
 

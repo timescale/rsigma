@@ -138,6 +138,11 @@ pub struct CollectionMerge {
     /// [`documents`](Self::documents) (the document that was emitted after
     /// merge, not the `action: global` template alone).
     pub source_indices: Vec<usize>,
+    /// For each emitted document, the YAML stream index to search next when a
+    /// lint path is missing on that document (active `action: global`, or the
+    /// previous emit for `action: repeat`). `None` when the emit did not
+    /// inherit from an earlier template.
+    pub fallback_indices: Vec<Option<usize>>,
     /// Messages for skipped collection-action problems (unknown `action`,
     /// non-string `action`, `repeat` without a previous document). Non-mapping
     /// documents are not listed here; lint reports those on the raw pass.
@@ -158,9 +163,12 @@ pub struct CollectionMerge {
 pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
     let mut documents = Vec::new();
     let mut source_indices = Vec::new();
+    let mut fallback_indices = Vec::new();
     let mut soft_errors = Vec::new();
     let mut global: Option<Value> = None;
     let mut previous: Option<Value> = None;
+    let mut global_source_index: Option<usize> = None;
+    let mut previous_source_index: Option<usize> = None;
 
     for (index, doc) in yaml_serde::Deserializer::from_str(yaml).enumerate() {
         let value: Value = match Value::deserialize(doc) {
@@ -169,23 +177,41 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
             Err(_) => break,
         };
 
+        let action = value
+            .as_mapping()
+            .and_then(|m| m.get(Value::String("action".into())))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
         match process_collection_document(value, &mut global, &mut previous)? {
             Some(CollectionDocumentOutcome::Emit(merged)) => {
+                let fallback = match action.as_deref() {
+                    Some("repeat") => previous_source_index,
+                    _ if global_source_index.is_some() => global_source_index,
+                    _ => None,
+                };
                 documents.push(merged);
                 source_indices.push(index);
+                fallback_indices.push(fallback);
+                previous_source_index = Some(index);
             }
             Some(CollectionDocumentOutcome::SoftError {
                 kind: DiagnosticKind::CollectionAction,
                 message,
             }) => soft_errors.push(message),
             Some(CollectionDocumentOutcome::SoftError { .. }) => {}
-            None => {}
+            None => match action.as_deref() {
+                Some("global") => global_source_index = Some(index),
+                Some("reset") => global_source_index = None,
+                _ => {}
+            },
         }
     }
 
     Ok(CollectionMerge {
         documents,
         source_indices,
+        fallback_indices,
         soft_errors,
     })
 }
