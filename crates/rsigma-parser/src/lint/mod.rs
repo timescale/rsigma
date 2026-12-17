@@ -1280,8 +1280,10 @@ fn resolve_path_to_span_range(
             line_num += 1;
         }
 
-        if !found && last_matched_line.is_none() {
-            break;
+        // Missing a leaf under an ancestor must be a miss so inheritance
+        // fallback can look at an earlier document for the full path.
+        if !found {
+            return None;
         }
     }
 
@@ -2460,6 +2462,20 @@ status: expreimental
         let text = "title: Test\nstatus: test\n";
         let span = resolve_path_to_span(text, "/nonexistent");
         assert!(span.is_none());
+    }
+
+    #[test]
+    fn resolve_path_to_span_partial_nested_path_is_a_miss() {
+        // Child has logsource.category but not product; ancestor match must
+        // not count as success for /logsource/product.
+        let text = "title: Test\nlogsource:\n    category: test\n";
+        assert!(resolve_path_to_span(text, "/logsource/product").is_none());
+        assert_eq!(
+            resolve_path_to_span(text, "/logsource/category")
+                .unwrap()
+                .start_line,
+            2
+        );
     }
 
     #[test]
