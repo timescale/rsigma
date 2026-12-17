@@ -166,11 +166,11 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
 
         match process_collection_document(value, &mut global, &mut previous)? {
             Some(CollectionDocumentOutcome::Emit(merged)) => documents.push(merged),
-            Some(CollectionDocumentOutcome::SoftError { kind, message }) => {
-                if kind == DiagnosticKind::CollectionAction {
-                    soft_errors.push(message);
-                }
-            }
+            Some(CollectionDocumentOutcome::SoftError {
+                kind: DiagnosticKind::CollectionAction,
+                message,
+            }) => soft_errors.push(message),
+            Some(CollectionDocumentOutcome::SoftError { .. }) => {}
             None => {}
         }
     }
