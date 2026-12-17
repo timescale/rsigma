@@ -134,6 +134,10 @@ fn process_collection_document(
 pub struct CollectionMerge {
     /// Documents that would be parsed as rules, filters, or correlations.
     pub documents: Vec<Value>,
+    /// YAML stream index of the input document that produced each entry of
+    /// [`documents`](Self::documents) (the document that was emitted after
+    /// merge, not the `action: global` template alone).
+    pub source_indices: Vec<usize>,
     /// Messages for skipped collection-action problems (unknown `action`,
     /// non-string `action`, `repeat` without a previous document). Non-mapping
     /// documents are not listed here; lint reports those on the raw pass.
@@ -153,11 +157,12 @@ pub struct CollectionMerge {
 /// Reference: pySigma collection.py SigmaCollection.from_yaml
 pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
     let mut documents = Vec::new();
+    let mut source_indices = Vec::new();
     let mut soft_errors = Vec::new();
     let mut global: Option<Value> = None;
     let mut previous: Option<Value> = None;
 
-    for doc in yaml_serde::Deserializer::from_str(yaml) {
+    for (index, doc) in yaml_serde::Deserializer::from_str(yaml).enumerate() {
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
             // Same as parse: a syntax error leaves the stream undefined.
@@ -165,7 +170,10 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
         };
 
         match process_collection_document(value, &mut global, &mut previous)? {
-            Some(CollectionDocumentOutcome::Emit(merged)) => documents.push(merged),
+            Some(CollectionDocumentOutcome::Emit(merged)) => {
+                documents.push(merged);
+                source_indices.push(index);
+            }
             Some(CollectionDocumentOutcome::SoftError {
                 kind: DiagnosticKind::CollectionAction,
                 message,
@@ -177,6 +185,7 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
 
     Ok(CollectionMerge {
         documents,
+        source_indices,
         soft_errors,
     })
 }
