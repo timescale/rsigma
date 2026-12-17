@@ -4,6 +4,10 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ## [Unreleased]
 
+### `sigma convert --skip-unsupported` skips the rules a native pySigma target rejects
+
+The `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` pySigma targets convert the whole IR document in one call, so a single rule the rsigma backend rejected aborted the conversion with one error listing every failed rule, even with `--skip-unsupported`. With pySigma's `collect_errors` (which `--skip-unsupported` sets), each rejected rule is now recorded in `backend.errors` and left out, and the remaining rules are converted. Unsupported features are reported as `SigmaFeatureNotSupportedByBackendError`, other failures as `SigmaConversionError`. Without `collect_errors` the conversion still raises.
+
 ### The EVTX layout and rule drafting examples run in the docs sandbox (#927)
 
 The sandbox now has the `nested-rules/` and `mixed-rules/` rulesets and the `incident.evtx` and `normal.evtx` logs that the EVTX layout and rule drafting examples read. Their **Run** buttons used to fail with a missing file.

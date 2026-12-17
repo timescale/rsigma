@@ -19,13 +19,20 @@ from sigma.exceptions import (
     SigmaConfigurationError,
     SigmaConversionError,
     SigmaError,
+    SigmaFeatureNotSupportedByBackendError,
 )
+from sigma.rule import SigmaRule
 
 from ._document import merge_documents
 from .rsigma import RSigmaBackend
 
 _PACKAGE = "pysigma-backend-rsigma"
 _RULE_ERROR = re.compile(r"rule '(?P<title>.+?)'(?: failed)?: ")
+_UNSUPPORTED = re.compile(r"backend does not support |unsupported ")
+
+
+class _RuleErrors(Exception):
+    """The engine rejected rules of the document; the message has one line per rule."""
 
 
 class _NativeBackend(RSigmaBackend):
@@ -53,6 +60,18 @@ class _NativeBackend(RSigmaBackend):
             for key, value in self.backend_options.items()
             if key not in ("prefer_cli", "rsigma_bin")
         }
+        while True:
+            try:
+                return _queries(self._convert_document(document, fmt, options))
+            except _RuleErrors as error:
+                remaining = self._skip_failed(document, str(error), fmt, options)
+                if remaining is None:
+                    raise _conversion_error(rule_collection, str(error)) from error.__cause__
+                if not remaining["rules"] and not remaining["correlations"]:
+                    return []
+                document = remaining
+
+    def _convert_document(self, document: dict[str, Any], fmt: str, options: dict[str, str]) -> Any:
         if not _flag("prefer_cli", self.backend_options.get("prefer_cli", False)):
             try:
                 import rsigma
@@ -60,17 +79,73 @@ class _NativeBackend(RSigmaBackend):
                 pass
             else:
                 try:
-                    result = rsigma.convert_ir(
+                    return rsigma.convert_ir(
                         json.dumps(document), self.target, output_format=fmt, options=options
                     )
                 except rsigma.ConvertError as error:
-                    raise _conversion_error(rule_collection, str(error)) from error
-                return _queries(result)
-        return _queries(self._convert_cli(rule_collection, document, fmt, options))
+                    raise _RuleErrors(str(error)) from error
+        return self._convert_cli(document, fmt, options)
+
+    def _skip_failed(
+        self, document: dict[str, Any], message: str, fmt: str, options: dict[str, str]
+    ) -> dict[str, Any] | None:
+        """Record the rules the engine rejected and return the document without them.
+
+        The engine converts the whole document and reports every failing rule in one
+        error, one ``rule '<title>': <error>`` line each. Under ``collect_errors`` each
+        failure goes to ``errors`` like a rule pySigma fails to convert, and the rest is
+        converted again. Returns ``None`` when the error cannot be attributed to rules.
+        """
+        if not self.collect_errors:
+            return None
+        entries: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for section in ("rules", "correlations"):
+            for entry in document[section]:
+                title = entry.get("metadata", {}).get("title")
+                if isinstance(title, str):
+                    entries.setdefault(title, []).append((section, entry))
+        failures = _rule_failures(message, entries)
+        owners = {id(ir): rule for rule, ir in self._converted.values() if ir is not None}
+        failed: list[tuple[dict[str, Any], str]] = []
+        for title, messages in failures.items():
+            candidates = entries[title]
+            if len(messages) < len(candidates):
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if candidate[0] == "correlations"
+                    or self._fails_alone(document, candidate[1], fmt, options)
+                ]
+            for index, (_, entry) in enumerate(candidates):
+                failed.append((entry, messages[min(index, len(messages) - 1)]))
+        if not failed or any(self._identity(entry) not in owners for entry, _ in failed):
+            return None
+        for entry, text in failed:
+            rule = owners[self._identity(entry)]
+            error: SigmaError
+            if _UNSUPPORTED.match(text):
+                error = SigmaFeatureNotSupportedByBackendError(text, source=rule.source)
+            else:
+                error = SigmaConversionError(rule, rule.source, text)
+            self._failed[id(rule)] = (rule, error)
+            self.errors.append((cast(SigmaRule, rule), error))
+        skipped = {id(entry) for entry, _ in failed}
+        remaining = dict(document)
+        for section in ("rules", "correlations"):
+            remaining[section] = [entry for entry in document[section] if id(entry) not in skipped]
+        return remaining
+
+    def _fails_alone(
+        self, document: dict[str, Any], entry: dict[str, Any], fmt: str, options: dict[str, str]
+    ) -> bool:
+        try:
+            self._convert_document({**document, "rules": [entry], "correlations": []}, fmt, options)
+        except _RuleErrors:
+            return True
+        return False
 
     def _convert_cli(
         self,
-        rule_collection: SigmaCollection,
         document: dict[str, Any],
         fmt: str,
         options: dict[str, str],
@@ -117,7 +192,7 @@ class _NativeBackend(RSigmaBackend):
         finally:
             Path(path).unlink(missing_ok=True)
         if result.returncode == 2:
-            raise _conversion_error(rule_collection, result.stderr.strip())
+            raise _RuleErrors(result.stderr.strip())
         if result.returncode != 0:
             raise SigmaBackendError(result.stderr.strip())
         return cast(dict[str, Any], json.loads(result.stdout))
@@ -148,6 +223,33 @@ def _conversion_error(rule_collection: SigmaCollection, message: str) -> SigmaEr
         if len(rules) == 1:
             return SigmaConversionError(rules[0], rules[0].source, message)
     return SigmaBackendError(message)
+
+
+def _rule_failures(
+    message: str, entries: dict[str, list[tuple[str, dict[str, Any]]]]
+) -> dict[str, list[str]]:
+    """Split an engine error into the errors of each rule title.
+
+    Each failure is a ``rule '<title>': <error>`` line, or ``Error: rule '<title>'
+    failed: <error>`` from the binary. Returns an empty dict when a line names no
+    rule of the document.
+    """
+    failures: dict[str, list[str]] = {}
+    for line in message.splitlines():
+        if not line.strip() or line.startswith("Warning: "):
+            continue
+        text = line.removeprefix("Error: ")
+        matches = [
+            title
+            for title in entries
+            if text.startswith((f"rule '{title}': ", f"rule '{title}' failed: "))
+        ]
+        if not matches:
+            return {}
+        title = max(matches, key=len)
+        rest = text[len(f"rule '{title}'") :]
+        failures.setdefault(title, []).append(rest.removeprefix(" failed").removeprefix(": "))
+    return failures
 
 
 def _queries(result: Any) -> list[str]:
