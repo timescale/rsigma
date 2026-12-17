@@ -1027,14 +1027,15 @@ fn lint_yaml_str_indexed(
     external_index: Option<&RuleIndex>,
 ) -> Vec<LintWarning> {
     let mut all_warnings = Vec::new();
-    let mut raw_docs: Vec<Value> = Vec::new();
+    let mut raw_docs: Vec<(usize, Value)> = Vec::new();
     let mut needs_merge = false;
+    let ranges = crate::yaml_docs::document_line_ranges(text);
 
     // Pass 1: raw documents — YAML syntax errors, non-mappings, and exemplar
     // checks on `action: global` / `repeat` / `reset` fragments. Full rule
     // checks run on the merged documents below (or on these raw docs when the
     // file has no `action` key).
-    for doc in yaml_serde::Deserializer::from_str(text) {
+    for (stream_index, doc) in yaml_serde::Deserializer::from_str(text).enumerate() {
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
             Err(e) => {
@@ -1067,11 +1068,11 @@ fn lint_yaml_str_indexed(
         };
         if lint_raw {
             for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-                w.span = resolve_path_to_span(text, &w.path);
+                w.span = resolve_path_for_document(text, &w.path, stream_index, &ranges);
                 all_warnings.push(w);
             }
         } else {
-            raw_docs.push(value);
+            raw_docs.push((stream_index, value));
         }
     }
 
@@ -1079,13 +1080,13 @@ fn lint_yaml_str_indexed(
     // (global / repeat / reset) and surface soft collection-action errors.
     // Otherwise reuse the non-fragment documents from pass 1 so a plain file
     // is not YAML-parsed twice.
-    let docs = if needs_merge {
+    let (docs, source_indices): (Vec<Value>, Vec<usize>) = if needs_merge {
         match crate::merge_collection_documents(text) {
             Ok(merged) => {
                 for message in merged.soft_errors {
                     all_warnings.push(err(LintRule::YamlParseError, message, "/"));
                 }
-                merged.documents
+                (merged.documents, merged.source_indices)
             }
             Err(e) => {
                 all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
@@ -1094,12 +1095,13 @@ fn lint_yaml_str_indexed(
             }
         }
     } else {
-        raw_docs
+        let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
+        (values, indices)
     };
 
-    for value in &docs {
+    for (value, &src_idx) in docs.iter().zip(&source_indices) {
         for mut w in lint_yaml_value_ext(value, extra_ns, ads) {
-            w.span = resolve_path_to_span(text, &w.path);
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges);
             all_warnings.push(w);
         }
     }
@@ -1118,11 +1120,13 @@ fn lint_yaml_str_indexed(
             &local_index
         }
     };
-    let mut xref = Vec::new();
-    lint_cross_references(&docs, index, &mut xref);
-    for mut w in xref {
-        w.span = resolve_path_to_span(text, &w.path);
-        all_warnings.push(w);
+    for (value, &src_idx) in docs.iter().zip(&source_indices) {
+        let mut doc_xref = Vec::new();
+        lint_cross_references(std::slice::from_ref(value), index, &mut doc_xref);
+        for mut w in doc_xref {
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges);
+            all_warnings.push(w);
+        }
     }
 
     // Only after collection merge: identical findings from inherited global
@@ -1153,8 +1157,43 @@ pub fn lint_yaml_str(text: &str) -> Vec<LintWarning> {
 }
 
 fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
+    let line_count = text.lines().count();
+    resolve_path_to_span_range(text, path, 0, line_count)
+}
+
+/// Resolve `path` inside one document first, then earlier documents in reverse
+/// order so an inherited `action: global` field still finds a span.
+fn resolve_path_for_document(
+    text: &str,
+    path: &str,
+    prefer_index: usize,
+    ranges: &[(usize, usize)],
+) -> Option<Span> {
+    if ranges.is_empty() {
+        return resolve_path_to_span(text, path);
+    }
+    let prefer = prefer_index.min(ranges.len().saturating_sub(1));
+    for idx in (0..=prefer).rev() {
+        let (start, end) = ranges[idx];
+        if let Some(span) = resolve_path_to_span_range(text, path, start, end) {
+            return Some(span);
+        }
+    }
+    None
+}
+
+fn resolve_path_to_span_range(
+    text: &str,
+    path: &str,
+    range_start: usize,
+    range_end: usize,
+) -> Option<Span> {
+    let lines: Vec<&str> = text.lines().collect();
+    let range_end = range_end.min(lines.len());
+    let range_start = range_start.min(range_end);
+
     if path == "/" || path.is_empty() {
-        for (i, line) in text.lines().enumerate() {
+        for (i, line) in lines.iter().enumerate().take(range_end).skip(range_start) {
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed != "---" {
                 return Some(Span {
@@ -1174,9 +1213,8 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
         return None;
     }
 
-    let lines: Vec<&str> = text.lines().collect();
     let mut current_indent: i32 = -1;
-    let mut search_start = 0usize;
+    let mut search_start = range_start;
     let mut last_matched_line: Option<usize> = None;
 
     for segment in &segments {
@@ -1184,7 +1222,7 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
         let mut found = false;
 
         let mut line_num = search_start;
-        while line_num < lines.len() {
+        while line_num < range_end {
             let line = lines[line_num];
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1205,7 +1243,7 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
             if let Some(idx) = array_index {
                 if trimmed.starts_with("- ") && indent > current_indent {
                     let mut count = 0usize;
-                    for (offset, sl) in lines[search_start..].iter().enumerate() {
+                    for (offset, sl) in lines[search_start..range_end].iter().enumerate() {
                         let scan = search_start + offset;
                         let st = sl.trim();
                         if st.is_empty() || st.starts_with('#') {
