@@ -26,7 +26,7 @@ For the narrative version with the full lint-rule catalog and CI patterns see [L
 
 {{ added "unreleased" }}
 
-Multi-document YAML files apply `action: global`, `action: repeat`, and `action: reset` the same way as [`rule validate`](validate.md) before checks run. A following document inherits fields from the active global template, so a rule that only declares a condition still has its inherited `logsource` and selections linted as one complete document. Pure action fragments are not treated as standalone rules (exemplar checks still run on them). See [Action chains](../../guide/formatting-rules.md#action-chains) for how those actions compose.
+Multi-document YAML files apply `action: global`, `action: repeat`, and `action: reset` the same way as [`rule validate`](validate.md) before checks run. A following document inherits fields from the active global template, so a rule that only declares a condition still has its inherited `logsource` and selections linted as one complete document. Pure action fragments are not treated as standalone rules (exemplar checks still run on them). Finding line spans prefer the document that produced the finding; a field that exists only on an earlier global template may still point at that template. {{ added "unreleased" }} See [Action chains](../../guide/formatting-rules.md#action-chains) for how those actions compose.
 
 ## Flags
 

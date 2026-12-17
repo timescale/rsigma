@@ -6,7 +6,7 @@ All notable changes to RSigma are documented in this file. Each entry correspond
 
 ### `rule lint` merges `action: global` before checks (#930)
 
-`rsigma rule lint` checked each YAML document on its own, so a rule that took `logsource` or detection selections from an `action: global` document failed lint while `rule validate` accepted the file. Lint and `rule lint --schema` now apply the same collection merge as the parser before those checks. `action: reset` and `action: repeat` follow the same rules as validate.
+`rsigma rule lint` checked each YAML document on its own, so a rule that took `logsource` or detection selections from an `action: global` document failed lint while `rule validate` accepted the file. Lint and `rule lint --schema` now apply the same collection merge as the parser before those checks. `action: reset` and `action: repeat` follow the same rules as validate. Finding line spans resolve inside the document that produced the finding, with a fallback to earlier documents for inherited template fields, so a second document's issue no longer reports the first document's line for the same path.
 
 ### The EVTX layout and rule drafting examples run in the docs sandbox (#927)
 
