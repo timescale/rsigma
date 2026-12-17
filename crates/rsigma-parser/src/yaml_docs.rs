@@ -8,11 +8,15 @@ const MAX_DOCUMENTS: usize = 1024;
 /// Split a YAML stream into its documents' exact text, so the pieces
 /// concatenate back to `source`. A document starts at a `---` marker line,
 /// unless nothing but comments, blank lines, and directives came before it in
-/// the current piece, and after a `...` end marker line.
+/// the current piece (a stream opener), when a previous `---` already opened
+/// an empty document in this piece (consecutive markers), or after a `...`
+/// end marker line.
 pub(crate) fn split_yaml_documents(source: &str) -> Vec<String> {
     let mut documents: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut has_content = false;
+    // Current piece already includes a `---` that opened this document.
+    let mut has_doc_marker = false;
     let mut ended = false;
     for line in source.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
@@ -21,15 +25,19 @@ pub(crate) fn split_yaml_documents(source: &str) -> Vec<String> {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
         };
         let blank = bare.trim().is_empty() || bare.starts_with('#');
-        if (is_marker("---") && has_content) || (ended && !blank && !bare.starts_with('%')) {
+        let start_doc = is_marker("---") && (has_content || has_doc_marker);
+        if start_doc || (ended && !blank && !bare.starts_with('%')) {
             documents.push(std::mem::take(&mut current));
             has_content = false;
+            has_doc_marker = false;
             ended = false;
         }
         current.push_str(line);
         if is_marker("...") {
             ended = true;
-        } else if !blank && !bare.starts_with('%') && !is_marker("---") {
+        } else if is_marker("---") {
+            has_doc_marker = true;
+        } else if !blank && !bare.starts_with('%') {
             has_content = true;
         }
     }
@@ -142,6 +150,27 @@ mod tests {
         assert_eq!(split_yaml_documents("a: 1\n---\nb: 2\n").len(), 2);
         assert_eq!(split_yaml_documents("---\na: 1\n").len(), 1);
         assert_eq!(split_yaml_documents("a: 1\n...\nb: 2\n").len(), 2);
+    }
+
+    #[test]
+    fn split_keeps_consecutive_empty_documents() {
+        let consecutive = "---\n---\ntitle: B\n";
+        let pieces = split_yaml_documents(consecutive);
+        assert_eq!(pieces.concat(), consecutive);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        assert_eq!(pieces[0], "---\n");
+        assert!(pieces[1].contains("title: B"), "{pieces:?}");
+
+        let empty_middle = "a: 1\n---\n---\nb: 2\n";
+        let pieces = split_yaml_documents(empty_middle);
+        assert_eq!(pieces.concat(), empty_middle);
+        assert_eq!(pieces.len(), 3, "{pieces:?}");
+        assert_eq!(
+            document_line_ranges(consecutive).len(),
+            2,
+            "ranges must track empty stream documents"
+        );
+        assert_eq!(document_line_ranges(empty_middle).len(), 3);
     }
 
     #[test]
