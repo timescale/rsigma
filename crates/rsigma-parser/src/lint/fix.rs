@@ -343,14 +343,15 @@ mod keys {
 /// Each fix prefers the YAML document whose line range contains the finding's
 /// span (the document that owns the reported field). If that document cannot
 /// take the patch, documents are tried in reverse order so an `action: repeat`
-/// override still wins over an earlier template. Findings without a span do
-/// not use that reverse fallback: path existence alone can rewrite an
-/// unrelated later document. A fix counts as `applied` only when all of its
-/// patches land, the document then reads back as exactly the requested edit,
-/// and the edit adds no Sigma parse error; otherwise the document is left as
-/// it was and the fix counts as `failed`. Unsafe fixes and warnings without a
-/// fix are ignored. An unparseable document fails every safe fix and returns
-/// the source unchanged.
+/// override still wins over an earlier template. Findings without a span are
+/// applied only when the file has a single YAML document (the patch target is
+/// unambiguous); in a multi-document file they fail instead of reverse-searching,
+/// because path existence alone can rewrite an unrelated later document. A fix
+/// counts as `applied` only when all of its patches land, the document then
+/// reads back as exactly the requested edit, and the edit adds no Sigma parse
+/// error; otherwise the document is left as it was and the fix counts as
+/// `failed`. Unsafe fixes and warnings without a fix are ignored. An
+/// unparseable document fails every safe fix and returns the source unchanged.
 pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceFixOutcome {
     let ranges = crate::yaml_docs::document_line_ranges(source);
     let mut documents = split_documents(source);
@@ -365,16 +366,19 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
             continue;
         }
 
-        let Some(span) = warning.span else {
-            failed += 1;
-            continue;
-        };
-        let primary = {
+        let primary = warning.span.and_then(|span| {
             let line = span.start_line as usize;
             ranges
                 .iter()
                 .position(|&(start, end)| line >= start && line < end)
-        };
+        });
+
+        // No span in a multi-doc file: do not reverse-search (ambiguous).
+        // No span in a single-doc file: that document is the only target.
+        if warning.span.is_none() && documents.len() != 1 {
+            failed += 1;
+            continue;
+        }
 
         let mut landed = false;
         if let Some(idx) = primary

@@ -103,7 +103,7 @@ The fixable rules:
 | `filter_has_status` | Remove the inapplicable `status` field. |
 | `ads_unknown_section` | Rename an unrecognized `rsigma.ads.*` key to the closest known ADS section. |
 
-Fixes preserve formatting and comments via `yamlpath`/`yamlpatch`. In a multi-document file, each fix prefers the document that owns the finding's span so an earlier typo does not rewrite a later valid field with the same path; a finding without a span is not applied by searching other documents. {{ added "unreleased" }} Always commit your rule files first, then run `--fix`, then diff the result.
+Fixes preserve formatting and comments via `yamlpath`/`yamlpatch`. In a multi-document file, each fix prefers the document that owns the finding's span so an earlier typo does not rewrite a later valid field with the same path; a finding without a span is applied only when the file has a single document. {{ added "unreleased" }} Always commit your rule files first, then run `--fix`, then diff the result.
 
 ## Suppression: three tiers
 
