@@ -587,19 +587,12 @@ fn validate_file_against_schema(
 
     // Same collection merge as parse/lint: skip pure action fragments and
     // validate each following rule after `action: global` / `repeat` / `reset`.
-    // Soft collection-action errors are already reported by the lint pass
-    // (with suppressions); do not re-emit them here as yaml_parse_error.
+    // Soft collection-action errors and merge failures (e.g. MergeTooDeep) are
+    // already reported by the lint pass (with suppressions); do not re-emit
+    // them here as yaml_parse_error.
     let documents = match rsigma_parser::merge_collection_documents(&content) {
         Ok(merged) => merged.documents,
-        Err(e) => {
-            warnings.push(lint::LintWarning {
-                rule: lint::LintRule::YamlParseError,
-                severity: lint::Severity::Error,
-                message: e.to_string(),
-                path: "/".to_string(),
-                span: None,
-                fix: None,
-            });
+        Err(_) => {
             return FileLintResult {
                 path: path.to_path_buf(),
                 warnings,
