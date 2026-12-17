@@ -10,8 +10,8 @@
     "docs:validate": "docmd validate"
   },
   "devDependencies": {
-    "@docmd/core": "0.10.2",
-    "@docmd/plugin-git": "0.10.2",
+    "@docmd/core": "0.10.3",
+    "@docmd/plugin-git": "0.10.3",
     "docmd-plugin-rsigma": "file:docmd-plugin-rsigma"
   }
 }
