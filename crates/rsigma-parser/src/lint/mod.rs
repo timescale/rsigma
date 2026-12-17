@@ -1042,20 +1042,15 @@ fn lint_yaml_str_indexed(
             }
         };
 
-        match value.as_mapping() {
-            None => {
-                for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-                    w.span = resolve_path_to_span(text, &w.path);
-                    all_warnings.push(w);
-                }
+        let lint_raw = match value.as_mapping() {
+            None => true,
+            Some(m) => is_action_fragment(m),
+        };
+        if lint_raw {
+            for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
+                w.span = resolve_path_to_span(text, &w.path);
+                all_warnings.push(w);
             }
-            Some(m) if is_action_fragment(m) => {
-                for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-                    w.span = resolve_path_to_span(text, &w.path);
-                    all_warnings.push(w);
-                }
-            }
-            Some(_) => {}
         }
     }
 
