@@ -340,34 +340,62 @@ mod keys {
 /// Apply every safe fix from `warnings` to `source`, returning the rewritten
 /// source plus applied/failed counts.
 ///
-/// Each fix lands on the last YAML document of `source` it changes, searching
-/// in reverse document order. That prefers an `action: repeat` override (or a
-/// later plain document) over an earlier template that also has the same path,
-/// so a patch for a merged finding does not rewrite the wrong document. A fix
-/// counts as `applied` only when all of its patches land, the document then
-/// reads back as exactly the requested edit, and the edit adds no Sigma parse
-/// error; otherwise the document is left as it was and the fix counts as
-/// `failed`. Unsafe fixes and warnings without a fix are ignored. An
-/// unparseable document fails every safe fix and returns the source unchanged.
+/// Each fix prefers the YAML document whose line range contains the finding's
+/// span (the document that owns the reported field). If that document cannot
+/// take the patch, or the finding has no span, documents are tried in reverse
+/// order so an `action: repeat` override still wins over an earlier template
+/// when spans are unavailable. A fix counts as `applied` only when all of its
+/// patches land, the document then reads back as exactly the requested edit,
+/// and the edit adds no Sigma parse error; otherwise the document is left as
+/// it was and the fix counts as `failed`. Unsafe fixes and warnings without a
+/// fix are ignored. An unparseable document fails every safe fix and returns
+/// the source unchanged.
 pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceFixOutcome {
+    let ranges = crate::yaml_docs::document_line_ranges(source);
     let mut documents = split_documents(source);
     let mut applied = 0usize;
     let mut failed = 0usize;
 
-    let safe_fixes = warnings
-        .iter()
-        .filter_map(|w| w.fix.as_ref())
-        .filter(|f| f.disposition == FixDisposition::Safe);
-    for fix in safe_fixes {
-        let landed = documents.iter_mut().rev().any(|document| {
-            match apply_fix_to_document(document, &fix.patches) {
-                Some(fixed) => {
-                    *document = fixed;
-                    true
-                }
-                None => false,
-            }
+    for warning in warnings {
+        let Some(fix) = warning.fix.as_ref() else {
+            continue;
+        };
+        if fix.disposition != FixDisposition::Safe {
+            continue;
+        }
+
+        let primary = warning.span.and_then(|span| {
+            let line = span.start_line as usize;
+            ranges
+                .iter()
+                .position(|&(start, end)| line >= start && line < end)
         });
+
+        let mut landed = false;
+        if let Some(idx) = primary
+            && let Some(fixed) = apply_fix_to_document(&documents[idx], &fix.patches)
+        {
+            documents[idx] = fixed;
+            landed = true;
+        }
+        if !landed {
+            landed = documents
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .any(|(i, document)| {
+                    if Some(i) == primary {
+                        return false;
+                    }
+                    match apply_fix_to_document(document, &fix.patches) {
+                        Some(fixed) => {
+                            *document = fixed;
+                            true
+                        }
+                        None => false,
+                    }
+                });
+        }
         if landed {
             applied += 1;
         } else {
@@ -912,6 +940,52 @@ status: expreimental
         assert_eq!(outcome.applied, 2);
         assert!(!outcome.fixed_source.contains("Status"));
         assert_eq!(outcome.fixed_source.matches("status: test").count(), 2);
+    }
+
+    #[test]
+    fn earlier_typo_fix_does_not_rewrite_later_valid_status() {
+        // Doc 1 has the typo; doc 2 is already valid. The fix for doc 1 must
+        // not land on doc 2's status: stable via reverse search.
+        let source = "\
+title: First
+status: expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Second
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
+        assert!(
+            first.contains("status: experimental"),
+            "first document should be fixed: {first}"
+        );
+        assert!(
+            !first.contains("expreimental"),
+            "typo should be gone from the first document: {first}"
+        );
+        assert!(
+            second.contains("status: stable"),
+            "second document must stay stable: {second}"
+        );
+        assert!(
+            !second.contains("experimental"),
+            "fix must not rewrite the later valid status: {second}"
+        );
     }
 
     #[test]
