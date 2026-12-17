@@ -13,7 +13,7 @@ This library is part of [rsigma].
 | Function | Description |
 |----------|-------------|
 | `parse_sigma_yaml(yaml: &str)` | Parse a multi-document YAML string into a `SigmaCollection` |
-| `merge_collection_documents(yaml: &str)` | Apply `action: global` / `repeat` / `reset` and return a `CollectionMerge` (merged documents, their source document indices, and soft collection-action error messages; used by lint and schema validation) |
+| `merge_collection_documents(yaml: &str)` | Apply `action: global` / `repeat` / `reset` and return a `CollectionMerge` (merged documents, their source document indices, inheritance fallback indices, and soft collection-action error messages; used by lint and schema validation) |
 | `parse_sigma_file(path: &Path)` | Parse a single YAML file |
 | `parse_sigma_directory(dir: &Path)` | Recursively parse all `.yml`/`.yaml` files in a directory |
 | `parse_sigma_directory_with(dir: &Path, options: &WalkOptions)` | The same with explicit walk options, such as following external links |
