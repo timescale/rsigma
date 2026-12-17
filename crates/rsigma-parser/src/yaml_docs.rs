@@ -24,7 +24,9 @@ pub(crate) fn split_yaml_documents(source: &str) -> Vec<String> {
             bare.strip_prefix(marker)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
         };
-        let blank = bare.trim().is_empty() || bare.starts_with('#');
+        // YAML comments may be indented; trim before recognizing `#`.
+        let trimmed = bare.trim();
+        let blank = trimmed.is_empty() || trimmed.starts_with('#');
         let start_doc = is_marker("---") && (has_content || has_doc_marker);
         if start_doc || (ended && !blank && !bare.starts_with('%')) {
             documents.push(std::mem::take(&mut current));
@@ -150,6 +152,20 @@ mod tests {
         assert_eq!(split_yaml_documents("a: 1\n---\nb: 2\n").len(), 2);
         assert_eq!(split_yaml_documents("---\na: 1\n").len(), 1);
         assert_eq!(split_yaml_documents("a: 1\n...\nb: 2\n").len(), 2);
+    }
+
+    #[test]
+    fn split_ignores_indented_comment_before_marker() {
+        let source = "  # header\n---\ntitle: A\n";
+        let pieces = split_yaml_documents(source);
+        assert_eq!(pieces.concat(), source);
+        assert_eq!(
+            pieces.len(),
+            1,
+            "indented comment must not open a phantom document: {pieces:?}"
+        );
+        assert!(pieces[0].contains("title: A"), "{pieces:?}");
+        assert_eq!(document_line_ranges(source).len(), 1);
     }
 
     #[test]
