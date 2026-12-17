@@ -354,12 +354,10 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
     let mut applied = 0usize;
     let mut failed = 0usize;
 
-    let mut seen_patches = std::collections::HashSet::new();
     let safe_fixes = warnings
         .iter()
         .filter_map(|w| w.fix.as_ref())
-        .filter(|f| f.disposition == FixDisposition::Safe)
-        .filter(|f| seen_patches.insert(f.patches.clone()));
+        .filter(|f| f.disposition == FixDisposition::Safe);
     for fix in safe_fixes {
         let landed = documents.iter_mut().rev().any(|document| {
             match apply_fix_to_document(document, &fix.patches) {

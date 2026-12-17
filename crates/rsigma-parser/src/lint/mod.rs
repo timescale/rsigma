@@ -1089,6 +1089,7 @@ fn lint_yaml_str_indexed(
             }
             Err(e) => {
                 all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
+                // Collection merge was required; collapse inherited duplicates.
                 return dedupe_lint_warnings(all_warnings);
             }
         }
@@ -1124,7 +1125,14 @@ fn lint_yaml_str_indexed(
         all_warnings.push(w);
     }
 
-    dedupe_lint_warnings(all_warnings)
+    // Only after collection merge: identical findings from inherited global
+    // fields would otherwise repeat once per following rule. Plain multi-doc
+    // files without `action` keep one finding per document so each can be fixed.
+    if needs_merge {
+        dedupe_lint_warnings(all_warnings)
+    } else {
+        all_warnings
+    }
 }
 
 /// Drop duplicate findings that share rule, path, and message.
