@@ -384,6 +384,82 @@ detection:
 }
 
 #[test]
+fn lint_schema_does_not_duplicate_soft_collection_errors() {
+    let schema_json = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" }
+        }
+    }"#;
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("rule.yml"),
+        "action: glboal\ntitle: R\nlevel: low\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("schema.json"), schema_json).unwrap();
+
+    let without_schema = lint_json(&["rule.yml"], dir.path());
+    let soft_without: Vec<_> = without_schema["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Unknown collection action"))
+        })
+        .collect();
+    assert_eq!(soft_without.len(), 1, "{without_schema}");
+
+    let with_schema = lint_json(&["rule.yml", "--schema", "schema.json"], dir.path());
+    let soft_with: Vec<_> = with_schema["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Unknown collection action"))
+        })
+        .collect();
+    assert_eq!(
+        soft_with.len(),
+        1,
+        "schema must not re-emit soft collection errors: {with_schema}"
+    );
+
+    let disabled = lint_json(
+        &[
+            "rule.yml",
+            "--schema",
+            "schema.json",
+            "--disable",
+            "yaml_parse_error",
+        ],
+        dir.path(),
+    );
+    let soft_disabled: Vec<_> = disabled["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Unknown collection action"))
+        })
+        .collect();
+    assert!(
+        soft_disabled.is_empty(),
+        "--disable must still suppress soft errors when --schema is set: {disabled}"
+    );
+}
+
+#[test]
 fn lint_schema_sees_inherited_global_fields() {
     let schema_json = r#"{
         "$schema": "https://json-schema.org/draft/2020-12/schema#",
