@@ -1016,10 +1016,13 @@ fn lint_yaml_str_indexed(
     external_index: Option<&RuleIndex>,
 ) -> Vec<LintWarning> {
     let mut all_warnings = Vec::new();
+    let mut raw_docs: Vec<Value> = Vec::new();
+    let mut needs_merge = false;
 
     // Pass 1: raw documents — YAML syntax errors, non-mappings, and exemplar
     // checks on `action: global` / `repeat` / `reset` fragments. Full rule
-    // checks run on the merged documents below.
+    // checks run on the merged documents below (or on these raw docs when the
+    // file has no `action` key).
     for doc in yaml_serde::Deserializer::from_str(text) {
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
@@ -1044,32 +1047,42 @@ fn lint_yaml_str_indexed(
 
         let lint_raw = match value.as_mapping() {
             None => true,
-            Some(m) => is_action_fragment(m),
+            Some(m) => {
+                if m.contains_key(key("action")) {
+                    needs_merge = true;
+                }
+                is_action_fragment(m)
+            }
         };
         if lint_raw {
             for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
                 w.span = resolve_path_to_span(text, &w.path);
                 all_warnings.push(w);
             }
+        } else {
+            raw_docs.push(value);
         }
     }
 
-    // Pass 2: documents after the same collection merge as `parse_sigma_yaml`
-    // (global / repeat / reset). Windash budget checks run inside
-    // `lint_yaml_value_ext` on these merged values. Soft collection-action
-    // problems (unknown action, etc.) surface as findings so lint does not
-    // look clean when validate fails.
-    let docs = match crate::merge_collection_documents(text) {
-        Ok(merged) => {
-            for message in merged.soft_errors {
-                all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+    // Pass 2: when any document has an `action` key, merge like parse_sigma_yaml
+    // (global / repeat / reset) and surface soft collection-action errors.
+    // Otherwise reuse the non-fragment documents from pass 1 so a plain file
+    // is not YAML-parsed twice.
+    let docs = if needs_merge {
+        match crate::merge_collection_documents(text) {
+            Ok(merged) => {
+                for message in merged.soft_errors {
+                    all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+                }
+                merged.documents
             }
-            merged.documents
+            Err(e) => {
+                all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
+                return dedupe_lint_warnings(all_warnings);
+            }
         }
-        Err(e) => {
-            all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
-            return all_warnings;
-        }
+    } else {
+        raw_docs
     };
 
     for value in &docs {
