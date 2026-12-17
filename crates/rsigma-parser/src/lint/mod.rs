@@ -1216,7 +1216,7 @@ fn resolve_path_for_document(
         return resolve_path_to_span(text, path);
     }
     let prefer = prefer_index.min(ranges.len().saturating_sub(1));
-    for &idx in std::iter::once(prefer).chain(inheritance.iter().copied()) {
+    for idx in std::iter::once(prefer).chain(inheritance.iter().copied()) {
         let Some(&(start, end)) = ranges.get(idx) else {
             continue;
         };
