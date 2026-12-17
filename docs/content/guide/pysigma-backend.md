@@ -165,6 +165,8 @@ A target builds the same IR document as `RSigmaBackend`, so pipelines, state, fi
 - With the `engine` extra, in process through `rsigma.convert_ir`.
 - Otherwise, by running `rsigma backend convert` on a temporary document. The binary is the `rsigma_bin` backend option, then the `RSIGMA_BIN` environment variable, then `rsigma` on `PATH` (which the `cli` extra provides). Its `--version` must equal the package version exactly; a mismatch raises `SigmaConfigurationError` naming both versions, and no binary at all raises one naming both extras. A rule the binary cannot convert raises `SigmaConversionError` with its message.
 
+With `collect_errors=True`, which `sigma convert --skip-unsupported` sets, a rule the rsigma backend rejects on either path is recorded in `errors` and left out, and the other rules are converted: an unsupported feature as `SigmaFeatureNotSupportedByBackendError`, any other failure as `SigmaConversionError`. sigma-cli lists them under `Ignored errors`. {{ added "unreleased" }}
+
 ```bash
 pip install "pysigma-backend-rsigma[cli]"
 sigma convert -t rsigma_postgres --without-pipeline rules/ -O rsigma_bin=/usr/local/bin/rsigma
