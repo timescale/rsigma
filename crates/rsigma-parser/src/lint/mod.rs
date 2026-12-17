@@ -1326,7 +1326,13 @@ fn resolve_path_to_span_range(
                 }
             } else {
                 let key_pattern = format!("{segment}:");
-                if trimmed.starts_with(&key_pattern) || trimmed == *segment {
+                let double_quoted = format!("\"{segment}\":");
+                let single_quoted = format!("'{segment}':");
+                if trimmed.starts_with(&key_pattern)
+                    || trimmed.starts_with(&double_quoted)
+                    || trimmed.starts_with(&single_quoted)
+                    || trimmed == *segment
+                {
                     last_matched_line = Some(line_num);
                     search_start = line_num + 1;
                     current_indent = indent;
@@ -2701,6 +2707,16 @@ logsource:
                 .start_line,
             2
         );
+    }
+
+    #[test]
+    fn resolve_path_to_span_quoted_key() {
+        let text = "title: Test\n\"status\": test\n";
+        let span = resolve_path_to_span(text, "/status").expect("quoted status key");
+        assert_eq!(span.start_line, 1);
+        let text = "title: Test\n'status': test\n";
+        let span = resolve_path_to_span(text, "/status").expect("single-quoted status key");
+        assert_eq!(span.start_line, 1);
     }
 
     #[test]

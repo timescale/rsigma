@@ -342,9 +342,10 @@ mod keys {
 ///
 /// Each fix prefers the YAML document whose line range contains the finding's
 /// span (the document that owns the reported field). If that document cannot
-/// take the patch, or the finding has no span, documents are tried in reverse
-/// order so an `action: repeat` override still wins over an earlier template
-/// when spans are unavailable. A fix counts as `applied` only when all of its
+/// take the patch, documents are tried in reverse order so an `action: repeat`
+/// override still wins over an earlier template. Findings without a span do
+/// not use that reverse fallback: path existence alone can rewrite an
+/// unrelated later document. A fix counts as `applied` only when all of its
 /// patches land, the document then reads back as exactly the requested edit,
 /// and the edit adds no Sigma parse error; otherwise the document is left as
 /// it was and the fix counts as `failed`. Unsafe fixes and warnings without a
@@ -364,12 +365,16 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
             continue;
         }
 
-        let primary = warning.span.and_then(|span| {
+        let Some(span) = warning.span else {
+            failed += 1;
+            continue;
+        };
+        let primary = {
             let line = span.start_line as usize;
             ranges
                 .iter()
                 .position(|&(start, end)| line >= start && line < end)
-        });
+        };
 
         let mut landed = false;
         if let Some(idx) = primary
@@ -936,6 +941,96 @@ status: expreimental
         assert_eq!(outcome.applied, 2);
         assert!(!outcome.fixed_source.contains("Status"));
         assert_eq!(outcome.fixed_source.matches("status: test").count(), 2);
+    }
+
+    #[test]
+    fn quoted_status_typo_fix_does_not_rewrite_later_valid_status() {
+        let source = "\
+title: First
+\"status\": expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Second
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
+        assert!(
+            first.contains("experimental"),
+            "quoted-key typo should be fixed: {first}"
+        );
+        assert!(
+            !first.contains("expreimental"),
+            "typo should be gone from the first document: {first}"
+        );
+        assert!(
+            second.contains("status: stable"),
+            "second document must stay stable: {second}"
+        );
+        assert!(
+            !second.contains("experimental"),
+            "fix must not rewrite the later valid status: {second}"
+        );
+    }
+
+    #[test]
+    fn spanless_fix_does_not_rewrite_later_valid_status() {
+        use super::super::{Fix, FixDisposition, FixPatch, LintRule, LintWarning, Severity};
+
+        let source = "\
+title: First
+status: expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Second
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+";
+        let warning = LintWarning {
+            rule: LintRule::InvalidStatus,
+            severity: Severity::Error,
+            message: "invalid status".into(),
+            path: "/status".into(),
+            span: None,
+            fix: Some(Fix {
+                title: "set status".into(),
+                disposition: FixDisposition::Safe,
+                patches: vec![FixPatch::ReplaceValue {
+                    path: "/status".into(),
+                    new_value: "experimental".into(),
+                }],
+            }),
+        };
+        let outcome = apply_fixes_to_source(source, &[&warning]);
+        assert_eq!(outcome.applied, 0, "{outcome:?}");
+        assert_eq!(outcome.failed, 1, "{outcome:?}");
+        assert_eq!(outcome.fixed_source, source);
     }
 
     #[test]
