@@ -1152,15 +1152,17 @@ fn lint_yaml_str_indexed(
 /// Merged collection documents inherit the same global fields, so one bad
 /// template value would otherwise be reported once per following rule. Including
 /// the span keeps independently overridden copies (different source lines) as
-/// separate findings.
+/// separate findings. Findings with no span are never collapsed: `None` cannot
+/// prove they share an inherited source.
 fn dedupe_lint_warnings(warnings: Vec<LintWarning>) -> Vec<LintWarning> {
     let mut seen = std::collections::HashSet::new();
     warnings
         .into_iter()
         .filter(|w| {
-            let span_key = w
-                .span
-                .map(|s| (s.start_line, s.start_col, s.end_line, s.end_col));
+            let Some(span) = w.span else {
+                return true;
+            };
+            let span_key = (span.start_line, span.start_col, span.end_line, span.end_col);
             seen.insert((w.rule, w.path.clone(), w.message.clone(), span_key))
         })
         .collect()
@@ -2274,6 +2276,42 @@ title: Rule B
             status_errs.len(),
             1,
             "inherited invalid_status should appear once: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_keeps_spanless_findings_after_reset() {
+        // After reset, two independent rules missing logsource share rule/path/
+        // message but must not collapse when spans are unresolved.
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+action: reset
+---
+title: Rule A
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule B
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        let missing: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.rule == LintRule::MissingLogsource)
+            .collect();
+        assert!(
+            missing.len() >= 2,
+            "independent post-reset missing_logsource must both remain: {warnings:?}"
         );
     }
 
