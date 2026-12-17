@@ -694,11 +694,22 @@ impl RuleIndex {
     /// Collection actions are applied first so inherited `id` / `name` values
     /// from `action: global` are visible to cross-reference checks.
     fn add_text(&mut self, text: &str) {
-        let Ok(merged) = crate::merge_collection_documents(text) else {
-            return;
-        };
-        for value in &merged.documents {
-            self.add_value(value);
+        match crate::merge_collection_documents(text) {
+            Ok(merged) => {
+                for value in &merged.documents {
+                    self.add_value(value);
+                }
+            }
+            Err(_) => {
+                // MergeTooDeep (or similar): still index raw documents so
+                // sibling files do not get false unknown_rule_reference hits.
+                for doc in yaml_serde::Deserializer::from_str(text) {
+                    let Ok(value) = Value::deserialize(doc) else {
+                        break;
+                    };
+                    self.add_value(&value);
+                }
+            }
         }
     }
 
