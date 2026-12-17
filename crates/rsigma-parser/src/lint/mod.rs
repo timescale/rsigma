@@ -1080,7 +1080,7 @@ fn lint_yaml_str_indexed(
     // (global / repeat / reset) and surface soft collection-action errors.
     // Otherwise reuse the non-fragment documents from pass 1 so a plain file
     // is not YAML-parsed twice.
-    let (docs, source_indices, fallback_indices): (Vec<Value>, Vec<usize>, Vec<Option<usize>>) =
+    let (docs, source_indices, fallback_indices): (Vec<Value>, Vec<usize>, Vec<Vec<usize>>) =
         if needs_merge {
             match crate::merge_collection_documents(text) {
                 Ok(merged) => {
@@ -1101,7 +1101,7 @@ fn lint_yaml_str_indexed(
             }
         } else {
             let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
-            let fallbacks = vec![None; indices.len()];
+            let fallbacks = vec![Vec::new(); indices.len()];
             (values, indices, fallbacks)
         };
 
@@ -1176,25 +1176,36 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
     resolve_path_to_span_range(text, path, 0, line_count)
 }
 
-/// Stream indices to try after `prefer` when a path is inherited (active global
-/// or previous emit for `action: repeat`), walking each emit's fallback.
+/// Stream indices to try after `prefer` when a path is inherited (previous emit
+/// for `action: repeat`, then active global), walking each listed fallback and
+/// that emit's own fallbacks.
 fn inheritance_chain(
     emit_index: usize,
     source_indices: &[usize],
-    fallback_indices: &[Option<usize>],
+    fallback_indices: &[Vec<usize>],
 ) -> Vec<usize> {
     let mut chain = Vec::new();
-    let mut current = fallback_indices.get(emit_index).copied().flatten();
+    let mut queue: std::collections::VecDeque<usize> = fallback_indices
+        .get(emit_index)
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
     let mut guard = 0usize;
-    while let Some(idx) = current {
+    while let Some(idx) = queue.pop_front() {
         if chain.contains(&idx) {
-            break;
+            continue;
         }
         chain.push(idx);
-        current = source_indices
-            .iter()
-            .position(|&s| s == idx)
-            .and_then(|j| fallback_indices.get(j).copied().flatten());
+        if let Some(j) = source_indices.iter().position(|&s| s == idx)
+            && let Some(next) = fallback_indices.get(j)
+        {
+            for &n in next {
+                if !chain.contains(&n) {
+                    queue.push_back(n);
+                }
+            }
+        }
         guard += 1;
         if guard > 64 {
             break;
@@ -2544,6 +2555,42 @@ title: Rule B
         assert!(
             span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
             "inherited status must point at the global, not sibling A: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_after_mid_stream_global_status_span_points_at_global() {
+        // Previous emit has no status; a later global introduces a typo; repeat
+        // inherits it. Fallback must include the active global, not only previous.
+        let text = "\
+title: First
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: global
+status: expreimental
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding
+            .span
+            .expect("expected span on the mid-stream global");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "repeat-inherited status must point at the global document: {span:?} {ranges:?}"
         );
     }
 

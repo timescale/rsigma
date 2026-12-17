@@ -723,7 +723,7 @@ level: medium
     assert!(merged.soft_errors.is_empty());
     assert_eq!(merged.documents.len(), 2);
     assert_eq!(merged.source_indices, vec![1, 2]);
-    assert_eq!(merged.fallback_indices, vec![Some(0), Some(0)]);
+    assert_eq!(merged.fallback_indices, vec![vec![0], vec![0]]);
     for doc in &merged.documents {
         let m = doc.as_mapping().unwrap();
         assert_eq!(
@@ -737,6 +737,31 @@ level: medium
         );
         assert!(m.get(yaml_serde::Value::String("action".into())).is_none());
     }
+}
+
+#[test]
+fn merge_collection_repeat_fallback_includes_mid_stream_global() {
+    let yaml = r#"
+title: First
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: global
+status: experimental
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+"#;
+    let merged = merge_collection_documents(yaml).unwrap();
+    assert_eq!(merged.source_indices, vec![0, 2]);
+    // Repeat at stream index 2: previous emit 0, then mid-stream global 1.
+    assert_eq!(merged.fallback_indices, vec![vec![], vec![0, 1]]);
 }
 
 #[test]

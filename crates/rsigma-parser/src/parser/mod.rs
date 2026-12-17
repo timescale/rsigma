@@ -138,11 +138,12 @@ pub struct CollectionMerge {
     /// [`documents`](Self::documents) (the document that was emitted after
     /// merge, not the `action: global` template alone).
     pub source_indices: Vec<usize>,
-    /// For each emitted document, the YAML stream index to search next when a
-    /// lint path is missing on that document (active `action: global`, or the
-    /// previous emit for `action: repeat`). `None` when the emit did not
-    /// inherit from an earlier template.
-    pub fallback_indices: Vec<Option<usize>>,
+    /// For each emitted document, ordered YAML stream indices to search after
+    /// the emit itself when a lint path is missing there. For a normal emit
+    /// under an active global this is that global's index; for `action: repeat`
+    /// it is the previous emit (if any) then the active global (if any and
+    /// distinct). Empty when the emit did not inherit from an earlier template.
+    pub fallback_indices: Vec<Vec<usize>>,
     /// Messages for skipped collection-action problems (unknown `action`,
     /// non-string `action`, `repeat` without a previous document). Non-mapping
     /// documents are not listed here; lint reports those on the raw pass.
@@ -185,11 +186,17 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
 
         match process_collection_document(value, &mut global, &mut previous)? {
             Some(CollectionDocumentOutcome::Emit(merged)) => {
-                let fallback = match action.as_deref() {
-                    Some("repeat") => previous_source_index,
-                    _ if global_source_index.is_some() => global_source_index,
-                    _ => None,
-                };
+                let mut fallback = Vec::new();
+                if action.as_deref() == Some("repeat")
+                    && let Some(prev) = previous_source_index
+                {
+                    fallback.push(prev);
+                }
+                if let Some(global_idx) = global_source_index
+                    && !fallback.contains(&global_idx)
+                {
+                    fallback.push(global_idx);
+                }
                 documents.push(merged);
                 source_indices.push(index);
                 fallback_indices.push(fallback);
