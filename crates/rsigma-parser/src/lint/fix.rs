@@ -476,36 +476,8 @@ enum Edit<'a> {
     Remove,
 }
 
-/// Split a YAML stream into its documents' exact text, so the pieces
-/// concatenate back to `source`. A document starts at a `---` marker line,
-/// unless nothing but comments, blank lines, and directives came before it in
-/// the current piece, and after a `...` end marker line.
 fn split_documents(source: &str) -> Vec<String> {
-    let mut documents: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut has_content = false;
-    let mut ended = false;
-    for line in source.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\n', '\r']);
-        let is_marker = |marker: &str| {
-            bare.strip_prefix(marker)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
-        };
-        let blank = bare.trim().is_empty() || bare.starts_with('#');
-        if (is_marker("---") && has_content) || (ended && !blank && !bare.starts_with('%')) {
-            documents.push(std::mem::take(&mut current));
-            has_content = false;
-            ended = false;
-        }
-        current.push_str(line);
-        if is_marker("...") {
-            ended = true;
-        } else if !blank && !bare.starts_with('%') && !is_marker("---") {
-            has_content = true;
-        }
-    }
-    documents.push(current);
-    documents
+    crate::yaml_docs::split_yaml_documents(source)
 }
 
 #[cfg(test)]
@@ -940,23 +912,6 @@ status: expreimental
         assert_eq!(outcome.applied, 2);
         assert!(!outcome.fixed_source.contains("Status"));
         assert_eq!(outcome.fixed_source.matches("status: test").count(), 2);
-    }
-
-    #[test]
-    fn documents_split_back_into_the_same_text() {
-        for source in [
-            "",
-            "a: 1\n",
-            "# c\n---\na: 1\n---\nb: 2\n",
-            "%YAML 1.2\n---\na: 1\n...\n---\nb: 2\n",
-            "a: 1\n...\nb: 2\n",
-            "a: |\n    --- not a marker\nb: 2\r\n---\r\nc: 3",
-        ] {
-            assert_eq!(split_documents(source).concat(), source);
-        }
-        assert_eq!(split_documents("a: 1\n---\nb: 2\n").len(), 2);
-        assert_eq!(split_documents("---\na: 1\n").len(), 1);
-        assert_eq!(split_documents("a: 1\n...\nb: 2\n").len(), 2);
     }
 
     #[test]

@@ -1,9 +1,64 @@
-//! Counting the documents in a YAML stream.
+//! Counting and splitting documents in a YAML stream.
 
 use serde::Deserialize;
 
 /// Most documents [`count_yaml_documents`] reads before it gives up.
 const MAX_DOCUMENTS: usize = 1024;
+
+/// Split a YAML stream into its documents' exact text, so the pieces
+/// concatenate back to `source`. A document starts at a `---` marker line,
+/// unless nothing but comments, blank lines, and directives came before it in
+/// the current piece, and after a `...` end marker line.
+pub(crate) fn split_yaml_documents(source: &str) -> Vec<String> {
+    let mut documents: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut has_content = false;
+    let mut ended = false;
+    for line in source.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        let is_marker = |marker: &str| {
+            bare.strip_prefix(marker)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        };
+        let blank = bare.trim().is_empty() || bare.starts_with('#');
+        if (is_marker("---") && has_content) || (ended && !blank && !bare.starts_with('%')) {
+            documents.push(std::mem::take(&mut current));
+            has_content = false;
+            ended = false;
+        }
+        current.push_str(line);
+        if is_marker("...") {
+            ended = true;
+        } else if !blank && !bare.starts_with('%') && !is_marker("---") {
+            has_content = true;
+        }
+    }
+    documents.push(current);
+    documents
+}
+
+/// Absolute line ranges `[start, end)` for each document in `source`.
+///
+/// Line numbers are 0-based. Empty input yields one empty range `(0, 0)`.
+pub(crate) fn document_line_ranges(source: &str) -> Vec<(usize, usize)> {
+    let documents = split_yaml_documents(source);
+    let mut ranges = Vec::with_capacity(documents.len());
+    let mut line = 0usize;
+    for doc in &documents {
+        let start = line;
+        let end = if doc.is_empty() {
+            start
+        } else if doc.ends_with('\n') {
+            start + doc.matches('\n').count()
+        } else {
+            // Unterminated last line still occupies one line index.
+            start + doc.matches('\n').count() + 1
+        };
+        ranges.push((start, end));
+        line = end;
+    }
+    ranges
+}
 
 /// Count YAML documents, stopping at the first one that fails to parse.
 ///
@@ -70,5 +125,34 @@ mod tests {
             count_yaml_documents(&over),
             Err("more than 1024 YAML documents".to_string())
         );
+    }
+
+    #[test]
+    fn split_concatenates_to_the_source() {
+        for source in [
+            "",
+            "a: 1\n",
+            "# c\n---\na: 1\n---\nb: 2\n",
+            "%YAML 1.2\n---\na: 1\n...\n---\nb: 2\n",
+            "a: 1\n...\nb: 2\n",
+            "a: |\n    --- not a marker\nb: 2\r\n---\r\nc: 3",
+        ] {
+            assert_eq!(split_yaml_documents(source).concat(), source);
+        }
+        assert_eq!(split_yaml_documents("a: 1\n---\nb: 2\n").len(), 2);
+        assert_eq!(split_yaml_documents("---\na: 1\n").len(), 1);
+        assert_eq!(split_yaml_documents("a: 1\n...\nb: 2\n").len(), 2);
+    }
+
+    #[test]
+    fn line_ranges_cover_each_document() {
+        assert_eq!(document_line_ranges(""), vec![(0, 0)]);
+        assert_eq!(document_line_ranges("a: 1\n"), vec![(0, 1)]);
+        assert_eq!(
+            document_line_ranges("a: 1\n---\nb: 2\n"),
+            vec![(0, 1), (1, 3)]
+        );
+        let ranges = document_line_ranges("title: A\nlevel: high\n---\ntitle: B\nlevel: low\n");
+        assert_eq!(ranges, vec![(0, 2), (2, 5)]);
     }
 }
