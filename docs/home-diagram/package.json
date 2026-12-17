@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build --mode loader && vite build --mode app"
   },
   "dependencies": {
-    "@xyflow/react": "13.0.3",
+    "@xyflow/react": "13.1.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
@@ -17,6 +17,6 @@
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "typescript": "7.0.2",
-    "vite": "8.4.1"
+    "vite": "8.4.2"
   }
 }
