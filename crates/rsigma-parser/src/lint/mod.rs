@@ -1147,15 +1147,20 @@ fn lint_yaml_str_indexed(
     }
 }
 
-/// Drop duplicate findings that share rule, path, and message.
+/// Drop duplicate findings that share rule, path, message, and resolved span.
 ///
 /// Merged collection documents inherit the same global fields, so one bad
-/// template value would otherwise be reported once per following rule.
+/// template value would otherwise be reported once per following rule. Including
+/// the span keeps independently overridden copies (different source lines) as
+/// separate findings.
 fn dedupe_lint_warnings(warnings: Vec<LintWarning>) -> Vec<LintWarning> {
     let mut seen = std::collections::HashSet::new();
     warnings
         .into_iter()
-        .filter(|w| seen.insert((w.rule, w.path.clone(), w.message.clone())))
+        .filter(|w| {
+            let span_key = w.span.map(|s| (s.start_line, s.start_col, s.end_line, s.end_col));
+            seen.insert((w.rule, w.path.clone(), w.message.clone(), span_key))
+        })
         .collect()
 }
 
@@ -2257,6 +2262,41 @@ title: Rule B
             1,
             "inherited invalid_status should appear once: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn lint_keeps_independent_status_overrides_after_merge() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+status: expreimental
+---
+title: Rule B
+status: expreimental
+"#;
+        let warnings = lint_yaml_str(text);
+        let status_errs: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.rule == LintRule::InvalidStatus)
+            .collect();
+        assert_eq!(
+            status_errs.len(),
+            2,
+            "independent overrides must not collapse: {warnings:?}"
+        );
+        let lines: Vec<_> = status_errs
+            .iter()
+            .map(|w| w.span.expect("span").start_line)
+            .collect();
+        assert_ne!(lines[0], lines[1], "{status_errs:?}");
     }
 
     #[test]
