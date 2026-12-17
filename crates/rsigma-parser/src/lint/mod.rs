@@ -2335,6 +2335,103 @@ level: low
     }
 
     #[test]
+    fn multi_doc_invalid_level_span_points_at_second_document() {
+        let text = "\
+title: Rule 1
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+level: medium
+---
+title: Rule 2
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+level: invalid_level
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidLevel)
+            .expect("expected InvalidLevel");
+        let span = finding.span.expect("expected span");
+        // Second document's `level:` line (0-based), not Rule 1's `level: medium`.
+        assert_eq!(span.start_line, 16, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "span {span:?} should lie in second document {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn inherited_invalid_status_span_points_at_global() {
+        let text = "\
+action: global
+status: expreimental
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+---
+title: Rule B
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        assert_eq!(span.start_line, 1, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
+            "inherited status should point at the global document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn child_status_override_span_points_at_child() {
+        let text = "\
+action: global
+status: test
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Child
+status: expreimental
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        assert_eq!(span.start_line, 11, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "override should point at the child document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
     fn resolve_path_to_span_root() {
         let text = "title: Test\nstatus: test\n";
         let span = resolve_path_to_span(text, "/");
