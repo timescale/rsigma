@@ -127,7 +127,7 @@ tower-http = { version = "0.7", features = ["timeout"], optional = true }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 # Validates the OCSF goldens against the committed class-2004 schema fixture.
-jsonschema = "0.64"
+jsonschema = "0.65"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 time = "0.3"
