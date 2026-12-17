@@ -336,7 +336,7 @@ pub(crate) fn pointer_segment(key: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A single patch operation within a [`Fix`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum FixPatch {
     ReplaceValue { path: String, new_value: String },
     ReplaceBool { path: String, new_value: bool },
@@ -1105,7 +1105,19 @@ fn lint_yaml_str_indexed(
         all_warnings.push(w);
     }
 
-    all_warnings
+    dedupe_lint_warnings(all_warnings)
+}
+
+/// Drop duplicate findings that share rule, path, and message.
+///
+/// Merged collection documents inherit the same global fields, so one bad
+/// template value would otherwise be reported once per following rule.
+fn dedupe_lint_warnings(warnings: Vec<LintWarning>) -> Vec<LintWarning> {
+    let mut seen = std::collections::HashSet::new();
+    warnings
+        .into_iter()
+        .filter(|w| seen.insert((w.rule, w.path.clone(), w.message.clone())))
+        .collect()
 }
 
 /// Lint a raw YAML string, returning warnings with resolved source spans.
@@ -2110,6 +2122,35 @@ level: high
         assert!(
             has_no_rule(&warnings, LintRule::MissingLogsource),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_dedupes_inherited_invalid_status() {
+        let text = r#"
+action: global
+status: expreimental
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+---
+title: Rule B
+"#;
+        let warnings = lint_yaml_str(text);
+        let status_errs: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.rule == LintRule::InvalidStatus)
+            .collect();
+        assert_eq!(
+            status_errs.len(),
+            1,
+            "inherited invalid_status should appear once: {warnings:?}"
         );
     }
 

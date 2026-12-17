@@ -354,10 +354,12 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
     let mut applied = 0usize;
     let mut failed = 0usize;
 
+    let mut seen_patches = std::collections::HashSet::new();
     let safe_fixes = warnings
         .iter()
         .filter_map(|w| w.fix.as_ref())
-        .filter(|f| f.disposition == FixDisposition::Safe);
+        .filter(|f| f.disposition == FixDisposition::Safe)
+        .filter(|f| seen_patches.insert(f.patches.clone()));
     for fix in safe_fixes {
         let landed = documents.iter_mut().rev().any(|document| {
             match apply_fix_to_document(document, &fix.patches) {
@@ -865,6 +867,30 @@ mod tests {
         let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
         assert!(first.contains("status: test") && !first.contains("Status"));
         assert!(second.contains("status: test") && !second.contains("Status"));
+    }
+
+    #[test]
+    fn identical_inherited_fixes_apply_once() {
+        let source = "\
+action: global
+status: expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Rule A
+---
+title: Rule B
+";
+        let outcome = fix_all(source);
+        assert_eq!(outcome.failed, 0, "{outcome:?}");
+        assert_eq!(outcome.applied, 1, "{outcome:?}");
+        assert!(outcome.fixed_source.contains("status: experimental"));
+        assert!(!outcome.fixed_source.contains("expreimental"));
     }
 
     #[test]
