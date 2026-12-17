@@ -719,9 +719,10 @@ detection:
     condition: selection
 level: medium
 "#;
-    let docs = merge_collection_documents(yaml).unwrap();
-    assert_eq!(docs.len(), 2);
-    for doc in &docs {
+    let merged = merge_collection_documents(yaml).unwrap();
+    assert!(merged.soft_errors.is_empty());
+    assert_eq!(merged.documents.len(), 2);
+    for doc in &merged.documents {
         let m = doc.as_mapping().unwrap();
         assert_eq!(
             m.get(yaml_serde::Value::String("title".into()))

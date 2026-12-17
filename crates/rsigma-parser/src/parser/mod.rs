@@ -124,21 +124,36 @@ fn process_collection_document(
     Ok(Some(CollectionDocumentOutcome::Emit(to_parse)))
 }
 
+/// Result of applying collection actions to a YAML stream.
+///
+/// Soft collection-action problems are skipped the same way as parse diagnostics
+/// (the document is not emitted), and their messages are collected in
+/// [`soft_errors`](Self::soft_errors) so callers such as lint can surface them
+/// without a second parse.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionMerge {
+    /// Documents that would be parsed as rules, filters, or correlations.
+    pub documents: Vec<Value>,
+    /// Messages for skipped collection-action problems (unknown `action`,
+    /// non-string `action`, `repeat` without a previous document). Non-mapping
+    /// documents are not listed here; lint reports those on the raw pass.
+    pub soft_errors: Vec<String>,
+}
+
 /// Apply `action: global` / `reset` / `repeat` the same way as [`parse_sigma_yaml`].
 ///
 /// Returns the documents that would be parsed as rules, filters, or correlations,
-/// each already merged with any active global template. Soft collection-action
-/// problems (unknown action, `repeat` without a previous document, non-mapping
-/// documents) are skipped the same way the parser skips them; call
-/// [`parse_sigma_yaml`] when those diagnostics are needed. A YAML syntax error
-/// stops the walk and returns the documents merged so far.
+/// each already merged with any active global template, plus soft collection-action
+/// error messages for documents that were skipped. A YAML syntax error stops the
+/// walk and returns the documents merged so far.
 ///
 /// Returns [`SigmaParserError::MergeTooDeep`] when a merge exceeds the nesting
 /// limit.
 ///
 /// Reference: pySigma collection.py SigmaCollection.from_yaml
-pub fn merge_collection_documents(yaml: &str) -> Result<Vec<Value>> {
+pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
     let mut documents = Vec::new();
+    let mut soft_errors = Vec::new();
     let mut global: Option<Value> = None;
     let mut previous: Option<Value> = None;
 
@@ -151,11 +166,19 @@ pub fn merge_collection_documents(yaml: &str) -> Result<Vec<Value>> {
 
         match process_collection_document(value, &mut global, &mut previous)? {
             Some(CollectionDocumentOutcome::Emit(merged)) => documents.push(merged),
-            Some(CollectionDocumentOutcome::SoftError { .. }) | None => {}
+            Some(CollectionDocumentOutcome::SoftError { kind, message }) => {
+                if kind == DiagnosticKind::CollectionAction {
+                    soft_errors.push(message);
+                }
+            }
+            None => {}
         }
     }
 
-    Ok(documents)
+    Ok(CollectionMerge {
+        documents,
+        soft_errors,
+    })
 }
 
 /// Parse a YAML string containing one or more Sigma documents.

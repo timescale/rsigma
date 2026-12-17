@@ -694,10 +694,10 @@ impl RuleIndex {
     /// Collection actions are applied first so inherited `id` / `name` values
     /// from `action: global` are visible to cross-reference checks.
     fn add_text(&mut self, text: &str) {
-        let Ok(docs) = crate::merge_collection_documents(text) else {
+        let Ok(merged) = crate::merge_collection_documents(text) else {
             return;
         };
-        for value in &docs {
+        for value in &merged.documents {
             self.add_value(value);
         }
     }
@@ -1061,9 +1061,16 @@ fn lint_yaml_str_indexed(
 
     // Pass 2: documents after the same collection merge as `parse_sigma_yaml`
     // (global / repeat / reset). Windash budget checks run inside
-    // `lint_yaml_value_ext` on these merged values.
+    // `lint_yaml_value_ext` on these merged values. Soft collection-action
+    // problems (unknown action, etc.) surface as findings so lint does not
+    // look clean when validate fails.
     let docs = match crate::merge_collection_documents(text) {
-        Ok(docs) => docs,
+        Ok(merged) => {
+            for message in merged.soft_errors {
+                all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+            }
+            merged.documents
+        }
         Err(e) => {
             all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
             return all_warnings;
@@ -2034,6 +2041,21 @@ action: reset
 
     /// A rule that inherits `logsource` and a named selection from
     /// `action: global` must lint clean after merge (same as validate).
+    #[test]
+    fn lint_reports_unknown_collection_action() {
+        let warnings = lint_yaml_str("action: glboal\ntitle: R\nlevel: low\n");
+        assert!(
+            has_rule(&warnings, LintRule::YamlParseError),
+            "expected soft collection-action error: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.message.contains("Unknown collection action")),
+            "{warnings:?}"
+        );
+    }
+
     #[test]
     fn lint_merges_action_global_logsource_and_selection() {
         let text = r#"

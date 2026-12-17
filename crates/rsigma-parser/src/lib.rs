@@ -123,7 +123,7 @@ pub use lint::{
     lint_yaml_str_with_config, lint_yaml_value, parse_inline_suppressions,
 };
 pub use parser::{
-    is_reserved_attribute_name, merge_collection_documents, parse_field_spec,
+    CollectionMerge, is_reserved_attribute_name, merge_collection_documents, parse_field_spec,
     parse_rules_directory_with, parse_sigma_directory, parse_sigma_directory_with,
     parse_sigma_file, parse_sigma_yaml,
 };
