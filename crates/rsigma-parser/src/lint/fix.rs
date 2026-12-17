@@ -379,22 +379,18 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
             landed = true;
         }
         if !landed {
-            landed = documents
-                .iter_mut()
-                .enumerate()
-                .rev()
-                .any(|(i, document)| {
-                    if Some(i) == primary {
-                        return false;
+            landed = documents.iter_mut().enumerate().rev().any(|(i, document)| {
+                if Some(i) == primary {
+                    return false;
+                }
+                match apply_fix_to_document(document, &fix.patches) {
+                    Some(fixed) => {
+                        *document = fixed;
+                        true
                     }
-                    match apply_fix_to_document(document, &fix.patches) {
-                        Some(fixed) => {
-                            *document = fixed;
-                            true
-                        }
-                        None => false,
-                    }
-                });
+                    None => false,
+                }
+            });
         }
         if landed {
             applied += 1;

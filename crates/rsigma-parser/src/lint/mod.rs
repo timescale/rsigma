@@ -1158,7 +1158,9 @@ fn dedupe_lint_warnings(warnings: Vec<LintWarning>) -> Vec<LintWarning> {
     warnings
         .into_iter()
         .filter(|w| {
-            let span_key = w.span.map(|s| (s.start_line, s.start_col, s.end_line, s.end_col));
+            let span_key = w
+                .span
+                .map(|s| (s.start_line, s.start_col, s.end_line, s.end_col));
             seen.insert((w.rule, w.path.clone(), w.message.clone(), span_key))
         })
         .collect()
