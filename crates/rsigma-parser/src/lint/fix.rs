@@ -1048,6 +1048,52 @@ filter:
     }
 
     #[test]
+    fn repeat_fix_does_not_rewrite_newer_stable_global_for_older_typo() {
+        let source = "\
+title: First
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+action: global
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: global
+status: stable
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let parts: Vec<_> = outcome.fixed_source.split("---\n").collect();
+        assert!(
+            parts[1].contains("status: experimental") && !parts[1].contains("expreimental"),
+            "early typo global should be fixed: {}",
+            parts[1]
+        );
+        assert!(
+            parts[3].contains("status: stable"),
+            "later stable global must not be rewritten: {}",
+            parts[3]
+        );
+        assert!(
+            !parts[3].contains("experimental"),
+            "later stable global must not be rewritten: {}",
+            parts[3]
+        );
+    }
+
+    #[test]
     fn repeat_fix_does_not_rewrite_valid_global_when_override_has_typo() {
         let source = "\
 action: global

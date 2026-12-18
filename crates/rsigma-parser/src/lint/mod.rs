@@ -1185,9 +1185,13 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
     resolve_path_to_span_range(text, path, 0, line_count)
 }
 
-/// Stream indices to try after `prefer` when a path is inherited: walk previous
-/// emit ancestry first, then append the active global at emit time (so an
-/// override on a prior rule beats a still-valid global template).
+/// Stream indices to try after `prefer` when a path is inherited.
+///
+/// For each previous emit: walk that emit's previous-emit ancestry, then the
+/// emit itself, then that emit's active global (and any non-emit fallback
+/// entries such as a direct global ref). Finally append the current emit's
+/// active global. That matches merge precedence when an older global's value
+/// still overlays a newer global via `previous`.
 fn inheritance_chain(
     emit_index: usize,
     source_indices: &[usize],
@@ -1195,36 +1199,72 @@ fn inheritance_chain(
     global_at_emit: &[Option<usize>],
 ) -> Vec<usize> {
     let mut chain = Vec::new();
-    let mut queue: std::collections::VecDeque<usize> = fallback_indices
-        .get(emit_index)
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect();
     let mut guard = 0usize;
-    while let Some(idx) = queue.pop_front() {
-        if chain.contains(&idx) {
-            continue;
-        }
-        chain.push(idx);
-        if let Some(j) = source_indices.iter().position(|&s| s == idx)
-            && let Some(next) = fallback_indices.get(j)
-        {
-            for &n in next {
-                if !chain.contains(&n) {
-                    queue.push_back(n);
-                }
-            }
-        }
-        guard += 1;
-        if guard > 64 {
-            break;
+
+    fn push_unique(chain: &mut Vec<usize>, idx: usize) {
+        if !chain.contains(&idx) {
+            chain.push(idx);
         }
     }
-    if let Some(global_idx) = global_at_emit.get(emit_index).copied().flatten()
-        && !chain.contains(&global_idx)
-    {
-        chain.push(global_idx);
+
+    fn visit_stream_index(
+        idx: usize,
+        source_indices: &[usize],
+        fallback_indices: &[Vec<usize>],
+        global_at_emit: &[Option<usize>],
+        chain: &mut Vec<usize>,
+        guard: &mut usize,
+    ) {
+        if *guard > 64 || chain.contains(&idx) {
+            return;
+        }
+        *guard += 1;
+        if let Some(j) = source_indices.iter().position(|&s| s == idx) {
+            // Previous emits first (not direct global template refs).
+            if let Some(fb) = fallback_indices.get(j) {
+                for &prev in fb {
+                    if source_indices.iter().any(|&s| s == prev) {
+                        visit_stream_index(
+                            prev,
+                            source_indices,
+                            fallback_indices,
+                            global_at_emit,
+                            chain,
+                            guard,
+                        );
+                    }
+                }
+            }
+            push_unique(chain, idx);
+            if let Some(g) = global_at_emit.get(j).copied().flatten() {
+                push_unique(chain, g);
+            }
+            if let Some(fb) = fallback_indices.get(j) {
+                for &prev in fb {
+                    if !source_indices.iter().any(|&s| s == prev) {
+                        push_unique(chain, prev);
+                    }
+                }
+            }
+        } else {
+            push_unique(chain, idx);
+        }
+    }
+
+    if let Some(fb) = fallback_indices.get(emit_index) {
+        for &prev in fb {
+            visit_stream_index(
+                prev,
+                source_indices,
+                fallback_indices,
+                global_at_emit,
+                &mut chain,
+                &mut guard,
+            );
+        }
+    }
+    if let Some(global_idx) = global_at_emit.get(emit_index).copied().flatten() {
+        push_unique(&mut chain, global_idx);
     }
     chain
 }
@@ -2648,6 +2688,48 @@ id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
         assert!(
             span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
             "repeat-inherited status must point at the global document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_span_walks_ancestor_global_before_newer_global() {
+        // First has no status; an early global introduces a typo; a later global
+        // is stable. The final repeat still merges the typo via previous, so the
+        // span must hit the early global, not the stable one.
+        let text = "\
+title: First
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: global
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: global
+status: stable
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus from retained typo");
+        let span = finding.span.expect("expected span");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "must point at the early typo global, not the later stable one: {span:?} {ranges:?}"
         );
     }
 
