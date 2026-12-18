@@ -897,6 +897,64 @@ title: Rule B
     }
 
     #[test]
+    fn repeat_fix_does_not_rewrite_valid_global_when_override_has_typo() {
+        let source = "\
+action: global
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Override
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        assert!(
+            outcome
+                .fixed_source
+                .contains("action: global\nstatus: stable\n")
+                || outcome
+                    .fixed_source
+                    .lines()
+                    .any(|l| l.trim() == "status: stable"),
+            "global status must stay stable: {}",
+            outcome.fixed_source
+        );
+        // The first document block is the global template.
+        let global = outcome
+            .fixed_source
+            .split("---\n")
+            .next()
+            .expect("global document");
+        assert!(
+            global.contains("status: stable"),
+            "global must not become experimental: {global}"
+        );
+        assert!(
+            !global.contains("experimental"),
+            "global must not become experimental: {global}"
+        );
+        assert!(
+            outcome.fixed_source.contains("status: experimental"),
+            "override typo should be fixed: {}",
+            outcome.fixed_source
+        );
+    }
+
+    #[test]
     fn repeat_override_fix_lands_on_the_repeat_document() {
         // Doc 1 is valid; doc 2 repeats it with a typo'd status. The merged
         // finding's fix must rewrite the repeat document, not the first rule.

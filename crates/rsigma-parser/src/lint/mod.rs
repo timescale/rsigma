@@ -1080,33 +1080,39 @@ fn lint_yaml_str_indexed(
     // (global / repeat / reset) and surface soft collection-action errors.
     // Otherwise reuse the non-fragment documents from pass 1 so a plain file
     // is not YAML-parsed twice.
-    let (docs, source_indices, fallback_indices): (Vec<Value>, Vec<usize>, Vec<Vec<usize>>) =
-        if needs_merge {
-            match crate::merge_collection_documents(text) {
-                Ok(merged) => {
-                    for message in merged.soft_errors {
-                        all_warnings.push(err(LintRule::YamlParseError, message, "/"));
-                    }
-                    (
-                        merged.documents,
-                        merged.source_indices,
-                        merged.fallback_indices,
-                    )
+    let (docs, source_indices, fallback_indices, global_at_emit): (
+        Vec<Value>,
+        Vec<usize>,
+        Vec<Vec<usize>>,
+        Vec<Option<usize>>,
+    ) = if needs_merge {
+        match crate::merge_collection_documents(text) {
+            Ok(merged) => {
+                for message in merged.soft_errors {
+                    all_warnings.push(err(LintRule::YamlParseError, message, "/"));
                 }
-                Err(e) => {
-                    all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
-                    // Collection merge was required; collapse inherited duplicates.
-                    return dedupe_lint_warnings(all_warnings);
-                }
+                (
+                    merged.documents,
+                    merged.source_indices,
+                    merged.fallback_indices,
+                    merged.global_at_emit,
+                )
             }
-        } else {
-            let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
-            let fallbacks = vec![Vec::new(); indices.len()];
-            (values, indices, fallbacks)
-        };
+            Err(e) => {
+                all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
+                // Collection merge was required; collapse inherited duplicates.
+                return dedupe_lint_warnings(all_warnings);
+            }
+        }
+    } else {
+        let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
+        let fallbacks = vec![Vec::new(); indices.len()];
+        let globals = vec![None; indices.len()];
+        (values, indices, fallbacks, globals)
+    };
 
     for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
-        let chain = inheritance_chain(i, &source_indices, &fallback_indices);
+        let chain = inheritance_chain(i, &source_indices, &fallback_indices, &global_at_emit);
         for mut w in lint_yaml_value_ext(value, extra_ns, ads) {
             w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
             all_warnings.push(w);
@@ -1128,7 +1134,7 @@ fn lint_yaml_str_indexed(
         }
     };
     for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
-        let chain = inheritance_chain(i, &source_indices, &fallback_indices);
+        let chain = inheritance_chain(i, &source_indices, &fallback_indices, &global_at_emit);
         let mut doc_xref = Vec::new();
         lint_cross_references(std::slice::from_ref(value), index, &mut doc_xref);
         for mut w in doc_xref {
@@ -1178,13 +1184,14 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
     resolve_path_to_span_range(text, path, 0, line_count)
 }
 
-/// Stream indices to try after `prefer` when a path is inherited (previous emit
-/// for `action: repeat`, then active global), walking each listed fallback and
-/// that emit's own fallbacks.
+/// Stream indices to try after `prefer` when a path is inherited: walk previous
+/// emit ancestry first, then append the active global at emit time (so an
+/// override on a prior rule beats a still-valid global template).
 fn inheritance_chain(
     emit_index: usize,
     source_indices: &[usize],
     fallback_indices: &[Vec<usize>],
+    global_at_emit: &[Option<usize>],
 ) -> Vec<usize> {
     let mut chain = Vec::new();
     let mut queue: std::collections::VecDeque<usize> = fallback_indices
@@ -1212,6 +1219,11 @@ fn inheritance_chain(
         if guard > 64 {
             break;
         }
+    }
+    if let Some(global_idx) = global_at_emit.get(emit_index).copied().flatten()
+        && !chain.contains(&global_idx)
+    {
+        chain.push(global_idx);
     }
     chain
 }
@@ -2635,6 +2647,45 @@ id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
         assert!(
             span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
             "repeat-inherited status must point at the global document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_status_span_prefers_override_before_valid_global() {
+        // Global is valid; a child overrides with a typo; later repeats omit
+        // status. Ancestry must hit the override before the stable global.
+        let text = "\
+action: global
+status: stable
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Override
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "repeat must attribute the typo to the override, not the global: {span:?} {ranges:?}"
         );
     }
 

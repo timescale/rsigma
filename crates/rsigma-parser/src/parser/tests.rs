@@ -724,6 +724,7 @@ level: medium
     assert_eq!(merged.documents.len(), 2);
     assert_eq!(merged.source_indices, vec![1, 2]);
     assert_eq!(merged.fallback_indices, vec![vec![0], vec![0]]);
+    assert_eq!(merged.global_at_emit, vec![None, None]);
     for doc in &merged.documents {
         let m = doc.as_mapping().unwrap();
         assert_eq!(
@@ -760,8 +761,9 @@ id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
 "#;
     let merged = merge_collection_documents(yaml).unwrap();
     assert_eq!(merged.source_indices, vec![0, 2]);
-    // Repeat at stream index 2: previous emit 0, then mid-stream global 1.
-    assert_eq!(merged.fallback_indices, vec![vec![], vec![0, 1]]);
+    // Repeat walks previous emit first; active global is trailing.
+    assert_eq!(merged.fallback_indices, vec![vec![], vec![0]]);
+    assert_eq!(merged.global_at_emit, vec![None, Some(1)]);
 }
 
 #[test]

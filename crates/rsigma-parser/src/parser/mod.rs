@@ -138,12 +138,18 @@ pub struct CollectionMerge {
     /// [`documents`](Self::documents) (the document that was emitted after
     /// merge, not the `action: global` template alone).
     pub source_indices: Vec<usize>,
-    /// For each emitted document, ordered YAML stream indices to search after
-    /// the emit itself when a lint path is missing there. For a normal emit
-    /// under an active global this is that global's index; for `action: repeat`
-    /// it is the previous emit (if any) then the active global (if any and
-    /// distinct). Empty when the emit did not inherit from an earlier template.
+    /// For each emitted document, ordered YAML stream indices to walk after the
+    /// emit itself when a lint path is missing there (previous-emit ancestry for
+    /// `action: repeat`, or the active global for a normal emit). Empty when the
+    /// emit did not inherit from an earlier template. The active global for a
+    /// repeat is recorded separately in [`global_at_emit`](Self::global_at_emit)
+    /// so ancestry is searched before that global.
     pub fallback_indices: Vec<Vec<usize>>,
+    /// Active `action: global` stream index when each document was emitted, if
+    /// any. For `action: repeat`, lint appends this after walking
+    /// [`fallback_indices`](Self::fallback_indices) so a prior override is
+    /// preferred over a still-active global.
+    pub global_at_emit: Vec<Option<usize>>,
     /// Messages for skipped collection-action problems (unknown `action`,
     /// non-string `action`, `repeat` without a previous document). Non-mapping
     /// documents are not listed here; lint reports those on the raw pass.
@@ -165,6 +171,7 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
     let mut documents = Vec::new();
     let mut source_indices = Vec::new();
     let mut fallback_indices = Vec::new();
+    let mut global_at_emit = Vec::new();
     let mut soft_errors = Vec::new();
     let mut global: Option<Value> = None;
     let mut previous: Option<Value> = None;
@@ -187,19 +194,23 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
         match process_collection_document(value, &mut global, &mut previous)? {
             Some(CollectionDocumentOutcome::Emit(merged)) => {
                 let mut fallback = Vec::new();
-                if action.as_deref() == Some("repeat")
-                    && let Some(prev) = previous_source_index
-                {
-                    fallback.push(prev);
-                }
-                if let Some(global_idx) = global_source_index
-                    && !fallback.contains(&global_idx)
-                {
+                let trailing_global;
+                if action.as_deref() == Some("repeat") {
+                    if let Some(prev) = previous_source_index {
+                        fallback.push(prev);
+                    }
+                    // Active global is searched after previous ancestry.
+                    trailing_global = global_source_index;
+                } else if let Some(global_idx) = global_source_index {
                     fallback.push(global_idx);
+                    trailing_global = None;
+                } else {
+                    trailing_global = None;
                 }
                 documents.push(merged);
                 source_indices.push(index);
                 fallback_indices.push(fallback);
+                global_at_emit.push(trailing_global);
                 previous_source_index = Some(index);
             }
             Some(CollectionDocumentOutcome::SoftError {
@@ -219,6 +230,7 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
         documents,
         source_indices,
         fallback_indices,
+        global_at_emit,
         soft_errors,
     })
 }
