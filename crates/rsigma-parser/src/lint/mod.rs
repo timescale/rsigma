@@ -1080,23 +1080,22 @@ fn lint_yaml_str_indexed(
     // (global / repeat / reset) and surface soft collection-action errors.
     // Otherwise reuse the non-fragment documents from pass 1 so a plain file
     // is not YAML-parsed twice.
-    let (docs, source_indices, fallback_indices, global_at_emit): (
-        Vec<Value>,
-        Vec<usize>,
-        Vec<Vec<usize>>,
-        Vec<Option<usize>>,
-    ) = if needs_merge {
+    // Keep docs + stream indices + inheritance metadata together without a
+    // clippy::type_complexity tuple annotation on the let binding.
+    let docs;
+    let source_indices;
+    let fallback_indices;
+    let global_at_emit;
+    if needs_merge {
         match crate::merge_collection_documents(text) {
             Ok(merged) => {
                 for message in merged.soft_errors {
                     all_warnings.push(err(LintRule::YamlParseError, message, "/"));
                 }
-                (
-                    merged.documents,
-                    merged.source_indices,
-                    merged.fallback_indices,
-                    merged.global_at_emit,
-                )
+                docs = merged.documents;
+                source_indices = merged.source_indices;
+                fallback_indices = merged.fallback_indices;
+                global_at_emit = merged.global_at_emit;
             }
             Err(e) => {
                 all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
@@ -1106,10 +1105,12 @@ fn lint_yaml_str_indexed(
         }
     } else {
         let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
-        let fallbacks = vec![Vec::new(); indices.len()];
-        let globals = vec![None; indices.len()];
-        (values, indices, fallbacks, globals)
-    };
+        let n = indices.len();
+        docs = values;
+        source_indices = indices;
+        fallback_indices = vec![Vec::new(); n];
+        global_at_emit = vec![None; n];
+    }
 
     for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
         let chain = inheritance_chain(i, &source_indices, &fallback_indices, &global_at_emit);
