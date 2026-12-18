@@ -346,12 +346,15 @@ mod keys {
 /// override still wins over an earlier template. Findings without a span are
 /// applied only when the file has a single YAML document (the patch target is
 /// unambiguous); in a multi-document file they fail instead of reverse-searching,
-/// because path existence alone can rewrite an unrelated later document. A fix
-/// counts as `applied` only when all of its patches land, the document then
-/// reads back as exactly the requested edit, and the edit adds no Sigma parse
-/// error; otherwise the document is left as it was and the fix counts as
-/// `failed`. Unsafe fixes and warnings without a fix are ignored. An
-/// unparseable document fails every safe fix and returns the source unchanged.
+/// because path existence alone can rewrite an unrelated later document.
+/// `Remove` patches are never applied to `action: global` / `reset` template
+/// documents: removing a shared inherited field would break following rules
+/// while per-fragment parse checks still pass. A fix counts as `applied` only
+/// when all of its patches land, the document then reads back as exactly the
+/// requested edit, and the edit adds no Sigma parse error; otherwise the
+/// document is left as it was and the fix counts as `failed`. Unsafe fixes and
+/// warnings without a fix are ignored. An unparseable document fails every
+/// safe fix and returns the source unchanged.
 pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceFixOutcome {
     let ranges = crate::yaml_docs::document_line_ranges(source);
     let mut documents = split_documents(source);
@@ -380,8 +383,14 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
             continue;
         }
 
+        let has_remove = fix
+            .patches
+            .iter()
+            .any(|p| matches!(p, FixPatch::Remove { .. }));
+
         let mut landed = false;
         if let Some(idx) = primary
+            && !(has_remove && is_collection_template(&documents[idx]))
             && let Some(fixed) = apply_fix_to_document(&documents[idx], &fix.patches)
         {
             documents[idx] = fixed;
@@ -390,6 +399,9 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
         if !landed {
             landed = documents.iter_mut().enumerate().rev().any(|(i, document)| {
                 if Some(i) == primary {
+                    return false;
+                }
+                if has_remove && is_collection_template(document) {
                     return false;
                 }
                 match apply_fix_to_document(document, &fix.patches) {
@@ -440,6 +452,19 @@ fn apply_fix_to_document(text: &str, patches: &[FixPatch]) -> Option<String> {
 
 fn sigma_errors(text: &str) -> usize {
     crate::parse_sigma_yaml(text).map_or(usize::MAX, |collection| collection.error_count())
+}
+
+/// `action: global` / `reset` templates must not accept `Remove` patches: the
+/// key is shared with following rules, and per-fragment parse checks miss that.
+fn is_collection_template(text: &str) -> bool {
+    let Ok(value) = yaml_serde::from_str::<yaml_serde::Value>(text) else {
+        return false;
+    };
+    value
+        .as_mapping()
+        .and_then(|m| m.get(yaml_serde::Value::String("action".into())))
+        .and_then(|v| v.as_str())
+        .is_some_and(|action| action == "global" || action == "reset")
 }
 
 /// Apply one patch to a parsed value, the way the source edit should change it.
@@ -894,6 +919,80 @@ title: Rule B
         assert_eq!(outcome.applied, 1, "{outcome:?}");
         assert!(outcome.fixed_source.contains("status: experimental"));
         assert!(!outcome.fixed_source.contains("expreimental"));
+    }
+
+    #[test]
+    fn remove_fix_does_not_strip_shared_global_level() {
+        let source = "\
+action: global
+level: high
+logsource:
+    category: test
+---
+title: Detection
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    sel:
+        a: b
+    condition: sel
+---
+title: Filter
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+filter:
+    rules:
+        - 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+    selection:
+        User: admin
+    condition: selection
+";
+        let warnings = lint_yaml_str(source);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.rule == super::super::LintRule::FilterHasLevel),
+            "expected filter_has_level: {warnings:?}"
+        );
+        let outcome = fix_all(source);
+        let global = outcome
+            .fixed_source
+            .split("---\n")
+            .next()
+            .expect("global document");
+        assert!(
+            global.contains("level: high"),
+            "shared global level must remain: {global}"
+        );
+        let after = lint_yaml_str(&outcome.fixed_source);
+        assert!(
+            after
+                .iter()
+                .all(|w| w.rule != super::super::LintRule::MissingLevel),
+            "detection must not lose inherited level: {after:?}"
+        );
+    }
+
+    #[test]
+    fn remove_fix_still_strips_level_owned_by_the_filter() {
+        let source = "\
+title: Filter
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+logsource:
+    category: test
+level: high
+filter:
+    rules:
+        - 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+    selection:
+        User: admin
+    condition: selection
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        assert!(
+            !outcome.fixed_source.contains("level:"),
+            "owned level should be removed: {}",
+            outcome.fixed_source
+        );
     }
 
     #[test]
