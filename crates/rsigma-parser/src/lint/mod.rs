@@ -1223,7 +1223,7 @@ fn inheritance_chain(
             // Previous emits first (not direct global template refs).
             if let Some(fb) = fallback_indices.get(j) {
                 for &prev in fb {
-                    if source_indices.iter().any(|&s| s == prev) {
+                    if source_indices.contains(&prev) {
                         visit_stream_index(
                             prev,
                             source_indices,
@@ -1241,7 +1241,7 @@ fn inheritance_chain(
             }
             if let Some(fb) = fallback_indices.get(j) {
                 for &prev in fb {
-                    if !source_indices.iter().any(|&s| s == prev) {
+                    if !source_indices.contains(&prev) {
                         push_unique(chain, prev);
                     }
                 }
