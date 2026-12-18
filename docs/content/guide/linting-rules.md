@@ -6,7 +6,7 @@ description: "Lint Sigma rules with rsigma rule lint: severity levels, suppressi
 
 `rsigma rule lint` runs {{ rsigma.lint.rules }} built-in lint rules derived from the Sigma v2.1.0 specification against your rule files. The linter reads each YAML rule, runs it through a pipeline of checks, and reports findings with severity, location, and an optional auto-fix. Use the linter both locally (before commit) and in CI (as a gate on PRs).
 
-For multi-document collections, lint applies `action: global`, `action: repeat`, and `action: reset` the same way as `rule validate` before those checks, so a rule that inherits `logsource` or selections from a global template is checked as one complete document. Finding line spans prefer that rule's own document and, when the field is missing there, follow the collection inheritance chain (for `action: repeat`, previous-document ancestry first, then the active global) rather than an unrelated earlier sibling. {{ added "unreleased" }}
+For multi-document collections, lint applies `action: global`, `action: repeat`, and `action: reset` the same way as `rule validate` before those checks, so a rule that inherits `logsource` or selections from a global template is checked as one complete document. Finding line spans prefer that rule's own document and, when the field is missing there, follow the collection inheritance chain (for `action: repeat`, each previous emit and that emit's active global, then the current emit's global) rather than an unrelated earlier sibling. {{ added "unreleased" }}
 
 This page covers the four severity levels, the suppression system, auto-fix behavior, JSON schema validation, and CI integration patterns. The full per-rule catalog lives in [Lint Rules reference](../reference/lint-rules.md).
 
@@ -103,7 +103,7 @@ The fixable rules:
 | `filter_has_status` | Remove the inapplicable `status` field. |
 | `ads_unknown_section` | Rename an unrecognized `rsigma.ads.*` key to the closest known ADS section. |
 
-Fixes preserve formatting and comments via `yamlpath`/`yamlpatch`. In a multi-document file, each fix prefers the document that owns the finding's span so an earlier typo does not rewrite a later valid field with the same path; a finding without a span is applied only when the file has a single document. `Remove` fixes are not applied to `action: global` / `reset` templates that other rules still inherit from. {{ added "unreleased" }} Always commit your rule files first, then run `--fix`, then diff the result.
+Fixes preserve formatting and comments via `yamlpath`/`yamlpatch`. In a multi-document file, each fix prefers the document that owns the finding's span so an earlier typo does not rewrite a later valid field with the same path; a finding without a span is applied only when the file has a single document. `Remove` fixes that target an `action: global` / `reset` template fail without searching other documents, so sibling overrides of the same path are left alone. {{ added "unreleased" }} Always commit your rule files first, then run `--fix`, then diff the result.
 
 ## Suppression: three tiers
 
