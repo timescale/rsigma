@@ -585,23 +585,22 @@ fn validate_file_against_schema(
         return validate_document_against_schema(path, &content, validator);
     }
 
-    for doc in yaml_serde::Deserializer::from_str(&content) {
-        // The lint pass reports the syntax error; the document iterator
-        // repeats it forever, so stop here.
-        let Ok(yaml_value) = yaml_serde::Value::deserialize(doc) else {
-            break;
-        };
-
-        // Skip action fragments
-        if let Some(m) = yaml_value.as_mapping()
-            && let Some(action) = m
-                .get(yaml_serde::Value::String("action".into()))
-                .and_then(|v| v.as_str())
-            && matches!(action, "global" | "reset" | "repeat")
-        {
-            continue;
+    // Same collection merge as parse/lint: skip pure action fragments and
+    // validate each following rule after `action: global` / `repeat` / `reset`.
+    // Soft collection-action errors and merge failures (e.g. MergeTooDeep) are
+    // already reported by the lint pass (with suppressions); do not re-emit
+    // them here as yaml_parse_error.
+    let documents = match rsigma_parser::merge_collection_documents(&content) {
+        Ok(merged) => merged.documents,
+        Err(_) => {
+            return FileLintResult {
+                path: path.to_path_buf(),
+                warnings,
+            };
         }
+    };
 
+    for yaml_value in documents {
         // Convert YAML to JSON for schema validation
         let json_str = match serde_json::to_string(&yaml_value) {
             Ok(s) => s,

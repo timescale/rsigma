@@ -163,6 +163,22 @@ detection:
 level: invalid_level
 "#;
 
+/// Reporter fixture: logsource and selection live on `action: global`.
+const LINT_GLOBAL_INHERITANCE: &str = r#"
+action: global
+logsource:
+    product: linux
+detection:
+    sel:
+        field: value
+---
+title: Variant
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    condition: sel
+level: low
+"#;
+
 #[test]
 fn lint_valid_rule_passes() {
     let rule = temp_file(".yml", LINT_VALID_RULE);
@@ -291,7 +307,21 @@ fn lint_multi_doc_yaml() {
         .assert()
         .failure()
         .stdout(predicate::str::contains("invalid_level"))
-        .stdout(predicate::str::contains("1 failed"));
+        .stdout(predicate::str::contains("1 failed"))
+        .stdout(predicate::str::contains("missing_logsource").not());
+}
+
+#[test]
+fn lint_inherits_action_global_fields() {
+    let rule = temp_file(".yml", LINT_GLOBAL_INHERITANCE);
+    rsigma()
+        .args(["rule", "lint", rule.path().to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("0 failed"))
+        .stdout(predicate::str::contains("missing_logsource").not())
+        .stdout(predicate::str::contains("condition_references_unknown").not())
+        .stdout(predicate::str::contains("empty_detection").not());
 }
 
 #[test]
@@ -351,6 +381,202 @@ detection:
         .assert()
         .failure()
         .stdout(predicate::str::contains("schema:"));
+}
+
+#[test]
+fn lint_schema_does_not_reemit_merge_too_deep() {
+    fn nest(depth: usize) -> String {
+        let mut s = String::from("leaf: x\n");
+        for i in (0..depth).rev() {
+            s = format!("k{i}:\n{}", indent(&s, 2));
+        }
+        s
+    }
+    fn indent(text: &str, n: usize) -> String {
+        let pad = " ".repeat(n);
+        text.lines()
+            .map(|line| format!("{pad}{line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let schema_json = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" }
+        }
+    }"#;
+    let yaml = format!(
+        "action: global\ntitle: Deep\n{}\n---\ntitle: Child\nid: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f\n{}\ndetection:\n    sel:\n        a: b\n    condition: sel\nlevel: low\n",
+        nest(70),
+        nest(70)
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), yaml).unwrap();
+    std::fs::write(dir.path().join("schema.json"), schema_json).unwrap();
+
+    let without_schema = lint_json(&["rule.yml"], dir.path());
+    let merge_errs: Vec<_> = without_schema["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("maximum depth"))
+        })
+        .collect();
+    assert_eq!(merge_errs.len(), 1, "{without_schema}");
+
+    let with_schema = lint_json(&["rule.yml", "--schema", "schema.json"], dir.path());
+    let merge_with: Vec<_> = with_schema["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("maximum depth"))
+        })
+        .collect();
+    assert_eq!(
+        merge_with.len(),
+        1,
+        "schema must not re-emit MergeTooDeep: {with_schema}"
+    );
+
+    let disabled = lint_json(
+        &[
+            "rule.yml",
+            "--schema",
+            "schema.json",
+            "--disable",
+            "yaml_parse_error",
+        ],
+        dir.path(),
+    );
+    let merge_disabled: Vec<_> = disabled["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("maximum depth"))
+        })
+        .collect();
+    assert!(
+        merge_disabled.is_empty(),
+        "--disable must still suppress MergeTooDeep when --schema is set: {disabled}"
+    );
+}
+
+#[test]
+fn lint_schema_does_not_duplicate_soft_collection_errors() {
+    let schema_json = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" }
+        }
+    }"#;
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("rule.yml"),
+        "action: glboal\ntitle: R\nlevel: low\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("schema.json"), schema_json).unwrap();
+
+    let without_schema = lint_json(&["rule.yml"], dir.path());
+    let soft_without: Vec<_> = without_schema["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Unknown collection action"))
+        })
+        .collect();
+    assert_eq!(soft_without.len(), 1, "{without_schema}");
+
+    let with_schema = lint_json(&["rule.yml", "--schema", "schema.json"], dir.path());
+    let soft_with: Vec<_> = with_schema["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Unknown collection action"))
+        })
+        .collect();
+    assert_eq!(
+        soft_with.len(),
+        1,
+        "schema must not re-emit soft collection errors: {with_schema}"
+    );
+
+    let disabled = lint_json(
+        &[
+            "rule.yml",
+            "--schema",
+            "schema.json",
+            "--disable",
+            "yaml_parse_error",
+        ],
+        dir.path(),
+    );
+    let soft_disabled: Vec<_> = disabled["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| {
+            w["rule"] == "yaml_parse_error"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Unknown collection action"))
+        })
+        .collect();
+    assert!(
+        soft_disabled.is_empty(),
+        "--disable must still suppress soft errors when --schema is set: {disabled}"
+    );
+}
+
+#[test]
+fn lint_schema_sees_inherited_global_fields() {
+    let schema_json = r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema#",
+        "type": "object",
+        "required": ["title", "logsource", "detection"],
+        "properties": {
+            "title": { "type": "string" },
+            "logsource": { "type": "object" },
+            "detection": { "type": "object" }
+        }
+    }"#;
+    let schema_file = temp_file(".json", schema_json);
+    let rule = temp_file(".yml", LINT_GLOBAL_INHERITANCE);
+
+    rsigma()
+        .args([
+            "rule",
+            "lint",
+            rule.path().to_str().unwrap(),
+            "--schema",
+            schema_file.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("schema:").not())
+        .stdout(predicate::str::contains("0 failed"));
 }
 
 #[test]

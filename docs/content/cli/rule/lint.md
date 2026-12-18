@@ -22,6 +22,12 @@ Reads one rule file or every `*.yml`/`*.yaml` in a directory, runs each rule thr
 
 For the narrative version with the full lint-rule catalog and CI patterns see [Linting Rules](../../guide/linting-rules.md).
 
+### Collections
+
+{{ added "unreleased" }}
+
+Multi-document YAML files apply `action: global`, `action: repeat`, and `action: reset` the same way as [`rule validate`](validate.md) before checks run. A following document inherits fields from the active global template, so a rule that only declares a condition still has its inherited `logsource` and selections linted as one complete document. Pure action fragments are not treated as standalone rules (exemplar checks still run on them). Finding line spans prefer the document that produced the finding; when a field is missing there, the span follows the collection inheritance chain (for `action: repeat`, each previous emit and that emit's active global, then the current emit's global), not an unrelated earlier sibling. {{ added "unreleased" }} See [Action chains](../../guide/formatting-rules.md#action-chains) for how those actions compose.
+
 ## Flags
 
 ### Input
@@ -75,13 +81,13 @@ Inline `# rsigma-disable` and `# rsigma-disable-next-line` comments also work; s
 
 | Flag | Description |
 |------|-------------|
-| `--fix` | Apply safe auto-fixes in place. Uses `yamlpath`/`yamlpatch` to preserve formatting and comments. Files that resolve outside the linted path, such as a symlinked rule or a file under a symlinked directory, are reported and left unchanged. {{ added "0.29.0" }} Each fix lands on the YAML document of the file it was found in, renamed keys are quoted when YAML needs it, and a fix is kept only when the document then reads back as exactly that edit with no new parse error; any other fix is counted as failed and leaves the file as it was. {{ added "0.29.0" }} Keys are found by the text YAML reads, whatever their style: plain, single-quoted with `''`, double-quoted with escapes, or an explicit `? ` key (including a block scalar), so a rename edits exactly that key and never another one with the same text between its quotes. {{ added "0.29.0" }} |
+| `--fix` | Apply safe auto-fixes in place. Uses `yamlpath`/`yamlpatch` to preserve formatting and comments. Files that resolve outside the linted path, such as a symlinked rule or a file under a symlinked directory, are reported and left unchanged. {{ added "0.29.0" }} Each fix prefers the YAML document whose lines contain the finding's span, then falls back to later documents if that patch cannot land; a finding without a span is applied only in a single-document file, so a missing location cannot rewrite an unrelated later field. `Remove` fixes that target an `action: global` / `reset` template fail without searching other documents, so a shared inherited field is not deleted from the template and a sibling override of the same path is not removed either. {{ added "unreleased" }} Renamed keys are quoted when YAML needs it, and a fix is kept only when the document then reads back as exactly that edit with no new parse error; any other fix is counted as failed and leaves the file as it was. {{ added "0.29.0" }} Keys are found by the text YAML reads, whatever their style: plain, single-quoted with `''`, double-quoted with escapes, or an explicit `? ` key (including a block scalar), so a rename edits exactly that key and never another one with the same text between its quotes. {{ added "0.29.0" }} |
 
 ### JSON schema validation
 
 | Flag | Description |
 |------|-------------|
-| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. The download follows the `default` [egress policy](../../reference/security.md#cli-downloads) and the environment's proxy settings; a build without the `daemon` (or `ocsf`) feature fetches the fixed SigmaHQ URL directly and follows no redirects. {{ added "0.29.0" }} Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. |
+| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. The download follows the `default` [egress policy](../../reference/security.md#cli-downloads) and the environment's proxy settings; a build without the `daemon` (or `ocsf`) feature fetches the fixed SigmaHQ URL directly and follows no redirects. {{ added "0.29.0" }} Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. Multi-document collections are validated after the same `action: global` merge as lint. Soft collection-action errors and merge failures (unknown `action`, `MergeTooDeep`, and similar) stay on the normal lint pass as `yaml_parse_error` and are not re-emitted by `--schema`. {{ added "unreleased" }} |
 
 ## Examples
 

@@ -336,7 +336,7 @@ pub(crate) fn pointer_segment(key: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A single patch operation within a [`Fix`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum FixPatch {
     ReplaceValue { path: String, new_value: String },
     ReplaceBool { path: String, new_value: bool },
@@ -690,12 +690,26 @@ impl RuleIndex {
     }
 
     /// Index every referenceable document in one multi-document YAML text.
+    ///
+    /// Collection actions are applied first so inherited `id` / `name` values
+    /// from `action: global` are visible to cross-reference checks.
     fn add_text(&mut self, text: &str) {
-        for doc in yaml_serde::Deserializer::from_str(text) {
-            let Ok(value) = Value::deserialize(doc) else {
-                break;
-            };
-            self.add_value(&value);
+        match crate::merge_collection_documents(text) {
+            Ok(merged) => {
+                for value in &merged.documents {
+                    self.add_value(value);
+                }
+            }
+            Err(_) => {
+                // MergeTooDeep (or similar): still index raw documents so
+                // sibling files do not get false unknown_rule_reference hits.
+                for doc in yaml_serde::Deserializer::from_str(text) {
+                    let Ok(value) = Value::deserialize(doc) else {
+                        break;
+                    };
+                    self.add_value(&value);
+                }
+            }
         }
     }
 
@@ -1013,10 +1027,15 @@ fn lint_yaml_str_indexed(
     external_index: Option<&RuleIndex>,
 ) -> Vec<LintWarning> {
     let mut all_warnings = Vec::new();
-    let mut docs: Vec<Value> = Vec::new();
-    let mut windash_flagged: Vec<bool> = Vec::new();
+    let mut raw_docs: Vec<(usize, Value)> = Vec::new();
+    let mut needs_merge = false;
+    let ranges = crate::yaml_docs::document_line_ranges(text);
 
-    for doc in yaml_serde::Deserializer::from_str(text) {
+    // Pass 1: raw documents — YAML syntax errors, non-mappings, and exemplar
+    // checks on `action: global` / `repeat` / `reset` fragments. Full rule
+    // checks run on the merged documents below (or on these raw docs when the
+    // file has no `action` key).
+    for (stream_index, doc) in yaml_serde::Deserializer::from_str(text).enumerate() {
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
             Err(e) => {
@@ -1038,42 +1057,71 @@ fn lint_yaml_str_indexed(
             }
         };
 
-        let mut flagged = false;
-        for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-            flagged |= w.rule == LintRule::WindashExpansionTooLarge;
-            w.span = resolve_path_to_span(text, &w.path);
-            all_warnings.push(w);
+        let lint_raw = match value.as_mapping() {
+            None => true,
+            Some(m) => {
+                if m.contains_key(key("action")) {
+                    needs_merge = true;
+                }
+                is_action_fragment(m)
+            }
+        };
+        if lint_raw {
+            for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
+                w.span = resolve_path_for_document(text, &w.path, stream_index, &ranges, &[]);
+                all_warnings.push(w);
+            }
+        } else {
+            raw_docs.push((stream_index, value));
         }
-        windash_flagged.push(flagged);
-        docs.push(value);
     }
 
-    // `action: global` and `action: repeat` build documents the per-document
-    // pass never sees, so ask the parser about the merged documents too.
-    if text.contains("windash")
-        && let Ok(collection) = crate::parse_sigma_yaml(text)
-    {
-        for diagnostic in collection.errors() {
-            let Some(index) = diagnostic.document else {
-                continue;
-            };
-            if windash_flagged.get(index).copied().unwrap_or(true)
-                || diagnostic.kind
-                    != crate::DiagnosticKind::Document(crate::SigmaParserErrorKind::WindashBudget)
-            {
-                continue;
+    // Pass 2: when any document has an `action` key, merge like parse_sigma_yaml
+    // (global / repeat / reset) and surface soft collection-action errors.
+    // Otherwise reuse the non-fragment documents from pass 1 so a plain file
+    // is not YAML-parsed twice.
+    // Keep docs + stream indices + inheritance metadata together without a
+    // clippy::type_complexity tuple annotation on the let binding.
+    let docs;
+    let source_indices;
+    let fallback_indices;
+    let global_at_emit;
+    if needs_merge {
+        match crate::merge_collection_documents(text) {
+            Ok(merged) => {
+                for message in merged.soft_errors {
+                    all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+                }
+                docs = merged.documents;
+                source_indices = merged.source_indices;
+                fallback_indices = merged.fallback_indices;
+                global_at_emit = merged.global_at_emit;
             }
-            windash_flagged[index] = true;
-            all_warnings.push(err(
-                LintRule::WindashExpansionTooLarge,
-                diagnostic.message.clone(),
-                "/",
-            ));
+            Err(e) => {
+                all_warnings.push(err(LintRule::YamlParseError, e.to_string(), "/"));
+                // Collection merge was required; collapse inherited duplicates.
+                return dedupe_lint_warnings(all_warnings);
+            }
+        }
+    } else {
+        let (indices, values): (Vec<usize>, Vec<Value>) = raw_docs.into_iter().unzip();
+        let n = indices.len();
+        docs = values;
+        source_indices = indices;
+        fallback_indices = vec![Vec::new(); n];
+        global_at_emit = vec![None; n];
+    }
+
+    for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
+        let chain = inheritance_chain(i, &source_indices, &fallback_indices, &global_at_emit);
+        for mut w in lint_yaml_value_ext(value, extra_ns, ads) {
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
+            all_warnings.push(w);
         }
     }
 
     // Cross-document checks resolve references against the directory-global index
-    // when given, otherwise a file-local index built from this text's documents.
+    // when given, otherwise a file-local index built from the merged documents.
     let local_index;
     let index = match external_index {
         Some(idx) => idx,
@@ -1086,14 +1134,45 @@ fn lint_yaml_str_indexed(
             &local_index
         }
     };
-    let mut xref = Vec::new();
-    lint_cross_references(&docs, index, &mut xref);
-    for mut w in xref {
-        w.span = resolve_path_to_span(text, &w.path);
-        all_warnings.push(w);
+    for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
+        let chain = inheritance_chain(i, &source_indices, &fallback_indices, &global_at_emit);
+        let mut doc_xref = Vec::new();
+        lint_cross_references(std::slice::from_ref(value), index, &mut doc_xref);
+        for mut w in doc_xref {
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
+            all_warnings.push(w);
+        }
     }
 
-    all_warnings
+    // Only after collection merge: identical findings from inherited global
+    // fields would otherwise repeat once per following rule. Plain multi-doc
+    // files without `action` keep one finding per document so each can be fixed.
+    if needs_merge {
+        dedupe_lint_warnings(all_warnings)
+    } else {
+        all_warnings
+    }
+}
+
+/// Drop duplicate findings that share rule, path, message, and resolved span.
+///
+/// Merged collection documents inherit the same global fields, so one bad
+/// template value would otherwise be reported once per following rule. Including
+/// the span keeps independently overridden copies (different source lines) as
+/// separate findings. Findings with no span are never collapsed: `None` cannot
+/// prove they share an inherited source.
+fn dedupe_lint_warnings(warnings: Vec<LintWarning>) -> Vec<LintWarning> {
+    let mut seen = std::collections::HashSet::new();
+    warnings
+        .into_iter()
+        .filter(|w| {
+            let Some(span) = w.span else {
+                return true;
+            };
+            let span_key = (span.start_line, span.start_col, span.end_line, span.end_col);
+            seen.insert((w.rule, w.path.clone(), w.message.clone(), span_key))
+        })
+        .collect()
 }
 
 /// Lint a raw YAML string, returning warnings with resolved source spans.
@@ -1102,8 +1181,130 @@ pub fn lint_yaml_str(text: &str) -> Vec<LintWarning> {
 }
 
 fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
+    let line_count = text.lines().count();
+    resolve_path_to_span_range(text, path, 0, line_count)
+}
+
+/// Stream indices to try after `prefer` when a path is inherited.
+///
+/// For each previous emit: walk that emit's previous-emit ancestry, then the
+/// emit itself, then that emit's active global (and any non-emit fallback
+/// entries such as a direct global ref). Finally append the current emit's
+/// active global. That matches merge precedence when an older global's value
+/// still overlays a newer global via `previous`.
+fn inheritance_chain(
+    emit_index: usize,
+    source_indices: &[usize],
+    fallback_indices: &[Vec<usize>],
+    global_at_emit: &[Option<usize>],
+) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut guard = 0usize;
+
+    fn push_unique(chain: &mut Vec<usize>, idx: usize) {
+        if !chain.contains(&idx) {
+            chain.push(idx);
+        }
+    }
+
+    fn visit_stream_index(
+        idx: usize,
+        source_indices: &[usize],
+        fallback_indices: &[Vec<usize>],
+        global_at_emit: &[Option<usize>],
+        chain: &mut Vec<usize>,
+        guard: &mut usize,
+    ) {
+        if *guard > 64 || chain.contains(&idx) {
+            return;
+        }
+        *guard += 1;
+        if let Some(j) = source_indices.iter().position(|&s| s == idx) {
+            // Previous emits first (not direct global template refs).
+            if let Some(fb) = fallback_indices.get(j) {
+                for &prev in fb {
+                    if source_indices.contains(&prev) {
+                        visit_stream_index(
+                            prev,
+                            source_indices,
+                            fallback_indices,
+                            global_at_emit,
+                            chain,
+                            guard,
+                        );
+                    }
+                }
+            }
+            push_unique(chain, idx);
+            if let Some(g) = global_at_emit.get(j).copied().flatten() {
+                push_unique(chain, g);
+            }
+            if let Some(fb) = fallback_indices.get(j) {
+                for &prev in fb {
+                    if !source_indices.contains(&prev) {
+                        push_unique(chain, prev);
+                    }
+                }
+            }
+        } else {
+            push_unique(chain, idx);
+        }
+    }
+
+    if let Some(fb) = fallback_indices.get(emit_index) {
+        for &prev in fb {
+            visit_stream_index(
+                prev,
+                source_indices,
+                fallback_indices,
+                global_at_emit,
+                &mut chain,
+                &mut guard,
+            );
+        }
+    }
+    if let Some(global_idx) = global_at_emit.get(emit_index).copied().flatten() {
+        push_unique(&mut chain, global_idx);
+    }
+    chain
+}
+
+/// Resolve `path` inside the prefer document first, then along the collection
+/// inheritance chain (active global / previous emit), not every earlier sibling.
+fn resolve_path_for_document(
+    text: &str,
+    path: &str,
+    prefer_index: usize,
+    ranges: &[(usize, usize)],
+    inheritance: &[usize],
+) -> Option<Span> {
+    if ranges.is_empty() {
+        return resolve_path_to_span(text, path);
+    }
+    let prefer = prefer_index.min(ranges.len().saturating_sub(1));
+    for idx in std::iter::once(prefer).chain(inheritance.iter().copied()) {
+        let Some(&(start, end)) = ranges.get(idx) else {
+            continue;
+        };
+        if let Some(span) = resolve_path_to_span_range(text, path, start, end) {
+            return Some(span);
+        }
+    }
+    None
+}
+
+fn resolve_path_to_span_range(
+    text: &str,
+    path: &str,
+    range_start: usize,
+    range_end: usize,
+) -> Option<Span> {
+    let lines: Vec<&str> = text.lines().collect();
+    let range_end = range_end.min(lines.len());
+    let range_start = range_start.min(range_end);
+
     if path == "/" || path.is_empty() {
-        for (i, line) in text.lines().enumerate() {
+        for (i, line) in lines.iter().enumerate().take(range_end).skip(range_start) {
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed != "---" {
                 return Some(Span {
@@ -1123,9 +1324,8 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
         return None;
     }
 
-    let lines: Vec<&str> = text.lines().collect();
     let mut current_indent: i32 = -1;
-    let mut search_start = 0usize;
+    let mut search_start = range_start;
     let mut last_matched_line: Option<usize> = None;
 
     for segment in &segments {
@@ -1133,7 +1333,7 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
         let mut found = false;
 
         let mut line_num = search_start;
-        while line_num < lines.len() {
+        while line_num < range_end {
             let line = lines[line_num];
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1154,7 +1354,7 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
             if let Some(idx) = array_index {
                 if trimmed.starts_with("- ") && indent > current_indent {
                     let mut count = 0usize;
-                    for (offset, sl) in lines[search_start..].iter().enumerate() {
+                    for (offset, sl) in lines[search_start..range_end].iter().enumerate() {
                         let scan = search_start + offset;
                         let st = sl.trim();
                         if st.is_empty() || st.starts_with('#') {
@@ -1179,7 +1379,13 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
                 }
             } else {
                 let key_pattern = format!("{segment}:");
-                if trimmed.starts_with(&key_pattern) || trimmed == *segment {
+                let double_quoted = format!("\"{segment}\":");
+                let single_quoted = format!("'{segment}':");
+                if trimmed.starts_with(&key_pattern)
+                    || trimmed.starts_with(&double_quoted)
+                    || trimmed.starts_with(&single_quoted)
+                    || trimmed == *segment
+                {
                     last_matched_line = Some(line_num);
                     search_start = line_num + 1;
                     current_indent = indent;
@@ -1191,8 +1397,10 @@ fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
             line_num += 1;
         }
 
-        if !found && last_matched_line.is_none() {
-            break;
+        // Missing a leaf under an ancestor must be a miss so inheritance
+        // fallback can look at an earlier document for the full path.
+        if !found {
+            return None;
         }
     }
 
@@ -2027,6 +2235,569 @@ action: reset
         assert!(w.is_empty());
     }
 
+    /// A rule that inherits `logsource` and a named selection from
+    /// `action: global` must lint clean after merge (same as validate).
+    #[test]
+    fn lint_reports_unknown_collection_action() {
+        let warnings = lint_yaml_str("action: glboal\ntitle: R\nlevel: low\n");
+        assert!(
+            has_rule(&warnings, LintRule::YamlParseError),
+            "expected soft collection-action error: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.message.contains("Unknown collection action")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_merges_action_global_logsource_and_selection() {
+        let text = r#"
+action: global
+logsource:
+    product: linux
+detection:
+    sel:
+        field: value
+---
+title: Variant
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    condition: sel
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_no_rule(&warnings, LintRule::MissingLogsource),
+            "unexpected missing_logsource: {warnings:?}"
+        );
+        assert!(
+            has_no_rule(&warnings, LintRule::ConditionReferencesUnknown),
+            "unexpected condition_references_unknown: {warnings:?}"
+        );
+        assert!(
+            has_no_rule(&warnings, LintRule::EmptyDetection),
+            "unexpected empty_detection: {warnings:?}"
+        );
+        let errors: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn lint_merges_action_global_logsource_only() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+title: Rule A
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: high
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_no_rule(&warnings, LintRule::MissingLogsource),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_dedupes_inherited_invalid_status() {
+        let text = r#"
+action: global
+status: expreimental
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+---
+title: Rule B
+"#;
+        let warnings = lint_yaml_str(text);
+        let status_errs: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.rule == LintRule::InvalidStatus)
+            .collect();
+        assert_eq!(
+            status_errs.len(),
+            1,
+            "inherited invalid_status should appear once: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_keeps_spanless_findings_after_reset() {
+        // After reset, two independent rules missing logsource share rule/path/
+        // message but must not collapse when spans are unresolved.
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+action: reset
+---
+title: Rule A
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule B
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        let missing: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.rule == LintRule::MissingLogsource)
+            .collect();
+        assert!(
+            missing.len() >= 2,
+            "independent post-reset missing_logsource must both remain: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_keeps_independent_status_overrides_after_merge() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+status: expreimental
+---
+title: Rule B
+status: expreimental
+"#;
+        let warnings = lint_yaml_str(text);
+        let status_errs: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.rule == LintRule::InvalidStatus)
+            .collect();
+        assert_eq!(
+            status_errs.len(),
+            2,
+            "independent overrides must not collapse: {warnings:?}"
+        );
+        let lines: Vec<_> = status_errs
+            .iter()
+            .map(|w| w.span.expect("span").start_line)
+            .collect();
+        assert_ne!(lines[0], lines[1], "{status_errs:?}");
+    }
+
+    #[test]
+    fn lint_merges_action_repeat_with_global() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+title: First
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_no_rule(&warnings, LintRule::MissingLogsource),
+            "{warnings:?}"
+        );
+        let errors: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn lint_action_reset_clears_global_inheritance() {
+        let text = r#"
+action: global
+logsource:
+    product: windows
+---
+action: reset
+---
+title: After Reset
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_rule(&warnings, LintRule::MissingLogsource),
+            "expected missing_logsource after reset: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_surfaces_merge_too_deep() {
+        fn nest(depth: usize) -> String {
+            let mut s = String::from("leaf: x\n");
+            for i in (0..depth).rev() {
+                s = format!("k{i}:\n{}", indent(&s, 2));
+            }
+            s
+        }
+        fn indent(text: &str, n: usize) -> String {
+            let pad = " ".repeat(n);
+            text.lines()
+                .map(|line| format!("{pad}{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let text = format!(
+            "action: global\ntitle: Deep\n{}\n---\ntitle: Child\nid: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f\n{}\ndetection:\n    sel:\n        a: b\n    condition: sel\nlevel: low\n",
+            nest(70),
+            nest(70)
+        );
+        let warnings = lint_yaml_str(&text);
+        assert!(
+            has_rule(&warnings, LintRule::YamlParseError),
+            "expected MergeTooDeep surfaced as yaml_parse_error: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.message.contains("maximum depth")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_windash_budget_after_global_merge() {
+        // Over-budget windash lives only on the global template; the following
+        // document supplies title/condition. Lint must see the merge.
+        let text = r#"
+action: global
+logsource:
+    product: windows
+detection:
+    sel:
+        CommandLine|windash|base64offset|contains:
+            - '-a -b -c -d -e'
+            - '-a -b'
+---
+title: Encoded
+detection:
+    condition: sel
+level: low
+"#;
+        let warnings = lint_yaml_str(text);
+        assert!(
+            has_rule(&warnings, LintRule::WindashExpansionTooLarge),
+            "expected windash budget error after merge: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn multi_doc_invalid_level_span_points_at_second_document() {
+        let text = "\
+title: Rule 1
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+level: medium
+---
+title: Rule 2
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+level: invalid_level
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidLevel)
+            .expect("expected InvalidLevel");
+        let span = finding.span.expect("expected span");
+        // Second document's `level:` line (0-based), not Rule 1's `level: medium`.
+        assert_eq!(span.start_line, 16, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "span {span:?} should lie in second document {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn inherited_invalid_status_span_points_at_global() {
+        let text = "\
+action: global
+status: expreimental
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+---
+title: Rule B
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        assert_eq!(span.start_line, 1, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
+            "inherited status should point at the global document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn child_status_override_span_points_at_child() {
+        let text = "\
+action: global
+status: test
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Child
+status: expreimental
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        assert_eq!(span.start_line, 11, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "override should point at the child document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn inherited_status_span_skips_sibling_override() {
+        // Global has the typo; A overrides with a valid status; B inherits the
+        // global value. B's finding must not land on A's status line.
+        let text = "\
+action: global
+status: expreimental
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Rule A
+status: stable
+---
+title: Rule B
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        assert_eq!(span.start_line, 1, "{finding:?}");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
+            "inherited status must point at the global, not sibling A: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_after_mid_stream_global_status_span_points_at_global() {
+        // Previous emit has no status; a later global introduces a typo; repeat
+        // inherits it. Fallback must include the active global, not only previous.
+        let text = "\
+title: First
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: global
+status: expreimental
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding
+            .span
+            .expect("expected span on the mid-stream global");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "repeat-inherited status must point at the global document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_span_walks_ancestor_global_before_newer_global() {
+        // First has no status; an early global introduces a typo; a later global
+        // is stable. The final repeat still merges the typo via previous, so the
+        // span must hit the early global, not the stable one.
+        let text = "\
+title: First
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: global
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: global
+status: stable
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus from retained typo");
+        let span = finding.span.expect("expected span");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "must point at the early typo global, not the later stable one: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn repeat_status_span_prefers_override_before_valid_global() {
+        // Global is valid; a child overrides with a typo; later repeats omit
+        // status. Ancestry must hit the override before the stable global.
+        let text = "\
+action: global
+status: stable
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Override
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidStatus)
+            .expect("expected InvalidStatus");
+        let span = finding.span.expect("expected span");
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        assert!(
+            span.start_line as usize >= ranges[1].0 && (span.start_line as usize) < ranges[1].1,
+            "repeat must attribute the typo to the override, not the global: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn inherited_nested_path_uses_global_not_child_ancestor() {
+        let text = "\
+action: global
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+title: Child
+logsource:
+    category: process_creation
+";
+        let ranges = crate::yaml_docs::document_line_ranges(text);
+        let span = resolve_path_for_document(text, "/logsource/product", 1, &ranges, &[0])
+            .expect("expected product span on global");
+        assert_eq!(span.start_line, 2, "{span:?}");
+        assert!(
+            span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
+            "product must resolve on the global document: {span:?} {ranges:?}"
+        );
+    }
+
     #[test]
     fn resolve_path_to_span_root() {
         let text = "title: Test\nstatus: test\n";
@@ -2056,6 +2827,30 @@ action: reset
         let text = "title: Test\nstatus: test\n";
         let span = resolve_path_to_span(text, "/nonexistent");
         assert!(span.is_none());
+    }
+
+    #[test]
+    fn resolve_path_to_span_partial_nested_path_is_a_miss() {
+        // Child has logsource.category but not product; ancestor match must
+        // not count as success for /logsource/product.
+        let text = "title: Test\nlogsource:\n    category: test\n";
+        assert!(resolve_path_to_span(text, "/logsource/product").is_none());
+        assert_eq!(
+            resolve_path_to_span(text, "/logsource/category")
+                .unwrap()
+                .start_line,
+            2
+        );
+    }
+
+    #[test]
+    fn resolve_path_to_span_quoted_key() {
+        let text = "title: Test\n\"status\": test\n";
+        let span = resolve_path_to_span(text, "/status").expect("quoted status key");
+        assert_eq!(span.start_line, 1);
+        let text = "title: Test\n'status': test\n";
+        let span = resolve_path_to_span(text, "/status").expect("single-quoted status key");
+        assert_eq!(span.start_line, 1);
     }
 
     #[test]
