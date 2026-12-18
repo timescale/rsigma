@@ -347,14 +347,15 @@ mod keys {
 /// applied only when the file has a single YAML document (the patch target is
 /// unambiguous); in a multi-document file they fail instead of reverse-searching,
 /// because path existence alone can rewrite an unrelated later document.
-/// `Remove` patches are never applied to `action: global` / `reset` template
-/// documents: removing a shared inherited field would break following rules
-/// while per-fragment parse checks still pass. A fix counts as `applied` only
-/// when all of its patches land, the document then reads back as exactly the
-/// requested edit, and the edit adds no Sigma parse error; otherwise the
-/// document is left as it was and the fix counts as `failed`. Unsafe fixes and
-/// warnings without a fix are ignored. An unparseable document fails every
-/// safe fix and returns the source unchanged.
+/// `Remove` patches that resolve to an `action: global` / `reset` template are
+/// counted as failed and do not reverse-search other documents: removing a
+/// shared inherited field would break following rules, and falling through
+/// could delete the same path on an unrelated sibling override. A fix counts
+/// as `applied` only when all of its patches land, the document then reads
+/// back as exactly the requested edit, and the edit adds no Sigma parse error;
+/// otherwise the document is left as it was and the fix counts as `failed`.
+/// Unsafe fixes and warnings without a fix are ignored. An unparseable
+/// document fails every safe fix and returns the source unchanged.
 pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceFixOutcome {
     let ranges = crate::yaml_docs::document_line_ranges(source);
     let mut documents = split_documents(source);
@@ -388,9 +389,19 @@ pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceF
             .iter()
             .any(|p| matches!(p, FixPatch::Remove { .. }));
 
+        // A Remove that targets an action: global / reset template must fail
+        // closed: reverse search can delete the same path on an unrelated
+        // sibling (e.g. a detection's own level override).
+        if has_remove
+            && let Some(idx) = primary
+            && is_collection_template(&documents[idx])
+        {
+            failed += 1;
+            continue;
+        }
+
         let mut landed = false;
         if let Some(idx) = primary
-            && !(has_remove && is_collection_template(&documents[idx]))
             && let Some(fixed) = apply_fix_to_document(&documents[idx], &fix.patches)
         {
             documents[idx] = fixed;
@@ -968,6 +979,47 @@ filter:
                 .iter()
                 .all(|w| w.rule != super::super::LintRule::MissingLevel),
             "detection must not lose inherited level: {after:?}"
+        );
+    }
+
+    #[test]
+    fn remove_on_global_does_not_reverse_onto_sibling_override() {
+        // Global level is protected; detection overrides to low; filter inherits
+        // the global. Refusing the template Remove must not delete detection's low.
+        let source = "\
+action: global
+level: high
+logsource:
+    category: test
+---
+title: Detection
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+level: low
+detection:
+    sel:
+        a: b
+    condition: sel
+---
+title: Filter
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+filter:
+    rules:
+        - 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+    selection:
+        User: admin
+    condition: selection
+";
+        let outcome = fix_all(source);
+        let parts: Vec<_> = outcome.fixed_source.split("---\n").collect();
+        assert!(
+            parts[0].contains("level: high"),
+            "global level must remain: {}",
+            parts[0]
+        );
+        assert!(
+            parts[1].contains("level: low"),
+            "detection override must not be removed by reverse search: {}",
+            parts[1]
         );
     }
 
