@@ -355,6 +355,9 @@ pub type ProcessResult = Vec<EvaluationResult>;
 /// Inner maps use `Vec<(GroupKey, T)>` instead of `HashMap<GroupKey, T>` because
 /// `GroupKey` cannot be used as a JSON object key.
 ///
+/// Version 5 stores threshold window and retained event timestamps as Unix
+/// milliseconds, and preserves the fractional part of held inputs. Absence
+/// clocks, deadlines, suppression timestamps and watermark values stay in seconds.
 /// Version 4 adds source clocks, reorder state, retraction ledgers, and API
 /// maintenance windows; version 3 adds absence state and per-tenant clocks;
 /// version 2 nests state
@@ -498,7 +501,7 @@ pub struct SourceClockSnapshot {
 /// One held correlation input in a version 4 snapshot.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct HeldEventSnapshot {
-    /// Event timestamp.
+    /// Event time in seconds through snapshot version 4, or milliseconds in version 5.
     pub ts: i64,
     /// Sequence number within the tenant's held set.
     pub seq: u64,

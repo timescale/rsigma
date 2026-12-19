@@ -61,6 +61,89 @@ fn group_entries(engine: &CorrelationEngine) -> usize {
     engine.introspect().groups.iter().map(|g| g.entries).sum()
 }
 
+fn cutoff_events(times: [&str; 3]) -> [serde_json::Value; 3] {
+    times.map(|time| {
+        json!({
+            "EventType": "login",
+            "User": "fixture",
+            "@timestamp": format!("2026-10-12T{time}Z")
+        })
+    })
+}
+
+#[test]
+fn sliding_cutoff_keeps_the_exact_boundary_at_millisecond_precision() {
+    let rules = yaml("event_count", "    timespan: 120s", "        gte: 3");
+    let config = CorrelationConfig {
+        correlation_event_mode: rsigma_eval::CorrelationEventMode::Full,
+        ..Default::default()
+    };
+
+    for (times, expected) in [
+        (["11:03:38.900", "11:03:38.100", "11:05:38.500"], 0),
+        (["11:03:38.100", "11:03:38.900", "11:05:38.500"], 0),
+        (["11:03:38.900", "11:03:38.500", "11:05:38.500"], 1),
+    ] {
+        let values = cutoff_events(times);
+        let events: Vec<_> = values.iter().map(JsonEvent::borrow).collect();
+        let event_refs: Vec<_> = events.iter().collect();
+        for batch in [false, true] {
+            let mut engine = corr_engine_with_config(&rules, config.clone());
+            let results = if batch {
+                engine.process_batch(&event_refs)
+            } else {
+                events
+                    .iter()
+                    .map(|event| engine.process_event(event))
+                    .collect()
+            };
+            assert_eq!(results[0].correlation_count(), 0);
+            assert_eq!(results[1].correlation_count(), 0);
+            let final_result = &results[2];
+            assert_eq!(final_result.correlation_count(), expected);
+            if let Some(result) = final_result.correlations().next() {
+                let body = result.as_correlation().unwrap();
+                assert_eq!(body.aggregated_value, 3.0);
+                assert_eq!(body.events.as_deref(), Some(values.as_slice()));
+            }
+        }
+    }
+}
+
+#[test]
+fn sliding_cutoff_survives_restoring_processed_and_held_events() {
+    let rules = yaml("event_count", "    timespan: 120s", "        gte: 3");
+    for reorder_window in [0, 60] {
+        let config = CorrelationConfig {
+            reorder_window,
+            ..Default::default()
+        };
+        for (middle, expected) in [("11:03:38.100", 0), ("11:03:38.500", 1)] {
+            let values = cutoff_events(["11:03:38.900", middle, "11:05:38.500"]);
+            let mut engine = corr_engine_with_config(&rules, config.clone());
+            for value in &values[..2] {
+                assert_eq!(
+                    engine
+                        .process_event(&JsonEvent::borrow(value))
+                        .correlation_count(),
+                    0
+                );
+            }
+            let encoded = serde_json::to_string(&engine.export_state()).unwrap();
+            let snapshot: CorrelationSnapshot = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(snapshot.version, 5);
+            let mut restored = corr_engine_with_config(&rules, config.clone());
+            assert!(restored.import_state(snapshot));
+            let processed = restored.process_event(&JsonEvent::borrow(&values[2]));
+            let drained = restored.advance_clock(None, 1_792_000_000);
+            assert_eq!(
+                processed.correlation_count() + drained.correlation_count(),
+                expected
+            );
+        }
+    }
+}
+
 // =============================================================================
 // Future timestamps
 // =============================================================================

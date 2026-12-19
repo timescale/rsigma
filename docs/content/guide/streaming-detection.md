@@ -106,7 +106,7 @@ A timestamp more than `--max-future-skew` (default `5m`, config key `daemon.corr
 
 A correlation rule's optional `window` attribute controls how its `timespan` is anchored to the stream, and the engine evaluates each mode directly:
 
-- `sliding` (the default, and what an absent `window` means): a trailing per-event window. When an event arrives at time `t`, the correlation is evaluated over `(t - timespan, t]`, so two events correlate whenever they are within `timespan` of each other regardless of any fixed boundary.
+- `sliding` (the default, and what an absent `window` means): a trailing per-event window. When an event arrives at time `t`, the correlation retains millisecond precision and is evaluated over `[t - timespan, t]`, so two events correlate whenever they are within `timespan` of each other regardless of any fixed boundary.
 - `tumbling`: fixed, boundary-aligned, non-overlapping buckets of size `timespan`. The per-group state resets when an event lands in a new bucket. Use this when you want calendar-style buckets (for example a per-hour quota), accepting that events on opposite sides of a boundary are not compared.
 - `session`: a dynamic window that stays open while consecutive in-group events are within `gap` of each other, and closes after `gap` of inactivity. It restarts once the total span would exceed `timespan` (the hard cap). This is the only mode that catches a low-and-slow chain whose steps are each close together but whose total span exceeds any fixed `timespan`.
 

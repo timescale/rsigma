@@ -11,41 +11,44 @@ use serde_json::json;
 #[test]
 fn test_parse_timestamp_epoch_secs() {
     let val = EventValue::Int(1720612200);
-    assert_eq!(parse_timestamp_value(&val), Some(1720612200));
+    assert_eq!(
+        parse_timestamp_value(&val),
+        Some(EventTime::from_seconds(1720612200))
+    );
 }
 
 #[test]
 fn test_parse_timestamp_epoch_millis() {
-    let val = EventValue::Int(1720612200000);
-    assert_eq!(parse_timestamp_value(&val), Some(1720612200));
+    let val = EventValue::Int(1720612200123);
+    assert_eq!(parse_timestamp_value(&val), Some(EventTime(1720612200123)));
 }
 
 #[test]
 fn test_parse_timestamp_rfc3339() {
     let val = EventValue::Str(std::borrow::Cow::Borrowed("2024-07-10T12:30:00Z"));
     let ts = parse_timestamp_value(&val).unwrap();
-    assert_eq!(ts, 1720614600);
+    assert_eq!(ts, EventTime::from_seconds(1720614600));
 }
 
 #[test]
 fn test_parse_timestamp_naive() {
     let val = EventValue::Str(std::borrow::Cow::Borrowed("2024-07-10T12:30:00"));
     let ts = parse_timestamp_value(&val).unwrap();
-    assert_eq!(ts, 1720614600);
+    assert_eq!(ts, EventTime::from_seconds(1720614600));
 }
 
 #[test]
 fn test_parse_timestamp_with_space() {
     let val = EventValue::Str(std::borrow::Cow::Borrowed("2024-07-10 12:30:00"));
     let ts = parse_timestamp_value(&val).unwrap();
-    assert_eq!(ts, 1720614600);
+    assert_eq!(ts, EventTime::from_seconds(1720614600));
 }
 
 #[test]
 fn test_parse_timestamp_fractional() {
     let val = EventValue::Str(std::borrow::Cow::Borrowed("2024-07-10T12:30:00.123Z"));
     let ts = parse_timestamp_value(&val).unwrap();
-    assert_eq!(ts, 1720614600);
+    assert_eq!(ts, EventTime(1720614600123));
 }
 
 #[test]
@@ -73,7 +76,11 @@ fn test_parse_timestamp_every_form() {
         let event = json!({ "ts": val });
         let event = JsonEvent::borrow(&event);
         let field = event.get_field("ts").unwrap();
-        assert_eq!(parse_timestamp_value(&field), expected, "{val}");
+        assert_eq!(
+            parse_timestamp_value(&field).map(EventTime::seconds),
+            expected,
+            "{val}"
+        );
     }
 }
 
@@ -89,7 +96,7 @@ fn test_extract_timestamp_from_event() {
     let v = json!({"@timestamp": "2024-07-10T12:30:00Z", "data": "test"});
     let event = JsonEvent::borrow(&v);
     let ts = engine.extract_event_timestamp(&event);
-    assert_eq!(ts, Some(1720614600));
+    assert_eq!(ts, Some(EventTime::from_seconds(1720614600)));
 }
 
 #[test]
@@ -109,7 +116,7 @@ fn test_extract_timestamp_fallback_fields() {
     let v = json!({"timestamp": 1720613400, "data": "test"});
     let event = JsonEvent::borrow(&v);
     let ts = engine.extract_event_timestamp(&event);
-    assert_eq!(ts, Some(1720613400));
+    assert_eq!(ts, Some(EventTime::from_seconds(1720613400)));
 }
 
 #[test]
@@ -130,7 +137,7 @@ fn test_extract_timestamp_skips_out_of_range_fields() {
         let event = JsonEvent::borrow(&v);
         assert_eq!(
             engine.extract_event_timestamp(&event),
-            Some(1720613400),
+            Some(EventTime::from_seconds(1720613400)),
             "{bad} should fall through to the next field",
         );
 
@@ -833,7 +840,7 @@ fn test_future_skip_counts_only_events_that_feed_a_correlation() {
     engine.process_event_at(&JsonEvent::borrow(&click), far);
     assert_eq!(engine.future_skipped(), 1);
     assert_eq!(engine.state_count(), 0);
-    assert!(engine.high_water < far);
+    assert!(millis_to_seconds(engine.high_water) < far);
 }
 
 #[test]
@@ -3081,7 +3088,8 @@ fn test_custom_attr_timestamp_field_used_for_extraction() {
     // wildly different. We verify by checking the extracted value directly.
     let ts = engine
         .extract_event_timestamp(&JsonEvent::borrow(&ev))
-        .expect("should extract timestamp");
+        .expect("should extract timestamp")
+        .seconds();
     assert!(
         ts > 1_700_000_000 && ts < 1_800_000_000,
         "timestamp should be ~2026 epoch, got {ts}"
