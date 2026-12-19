@@ -35,6 +35,36 @@ pub(crate) fn epoch_seconds_from_float(v: f64) -> Option<i64> {
     epoch_seconds_from_int(v as i64)
 }
 
+/// Number of millisecond ticks in one second.
+pub(crate) const MILLIS_PER_SECOND: i64 = 1000;
+
+pub(crate) fn seconds_to_millis(seconds: i64) -> i64 {
+    seconds.saturating_mul(MILLIS_PER_SECOND)
+}
+
+pub(crate) fn millis_to_seconds(millis: i64) -> i64 {
+    millis.div_euclid(MILLIS_PER_SECOND)
+}
+
+pub(crate) fn epoch_millis_from_int(v: i64) -> Option<i64> {
+    epoch_seconds_from_int(v).map(|seconds| {
+        if v > EPOCH_MILLIS_THRESHOLD {
+            v
+        } else {
+            seconds_to_millis(seconds)
+        }
+    })
+}
+
+pub(crate) fn epoch_millis_from_float(v: f64) -> Option<i64> {
+    epoch_seconds_from_float(v)?;
+    Some(if v as i64 > EPOCH_MILLIS_THRESHOLD {
+        v as i64
+    } else {
+        (v * MILLIS_PER_SECOND as f64) as i64
+    })
+}
+
 /// Parse a timestamp string: RFC 3339, or `YYYY-MM-DD` followed by `T` or a
 /// space and `HH:MM:SS` with an optional fraction, read as UTC.
 pub(crate) fn parse_timestamp_str(s: &str) -> Option<DateTime<Utc>> {

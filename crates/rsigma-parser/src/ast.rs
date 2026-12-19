@@ -624,7 +624,7 @@ impl FromStr for CorrelationType {
 /// prefers (a trailing per-event window), so omitting `window` never changes the
 /// meaning of an existing rule.
 ///
-/// - `Sliding`: trailing window `(t - timespan, t]` evaluated per event.
+/// - `Sliding`: trailing window `[t - timespan, t]` evaluated per event.
 /// - `Tumbling`: fixed, boundary-aligned, non-overlapping buckets of size
 ///   `timespan`.
 /// - `Session`: dynamic window that extends while consecutive in-group events

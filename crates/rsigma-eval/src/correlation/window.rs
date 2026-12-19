@@ -730,6 +730,30 @@ impl WindowState {
         removed
     }
 
+    /// Re-encode non-absence timestamps when importing a legacy snapshot or
+    /// presenting state to callers that expect Unix seconds.
+    pub(crate) fn map_threshold_timestamps(&mut self, convert: impl Fn(i64) -> i64) {
+        match self {
+            Self::EventCount { timestamps } => {
+                timestamps.iter_mut().for_each(|ts| *ts = convert(*ts))
+            }
+            Self::ValueCount(values) => {
+                let old = std::mem::take(values);
+                for (ts, value) in old.iter() {
+                    values.push(convert(ts), value);
+                }
+            }
+            Self::Temporal { rule_hits } => rule_hits
+                .values_mut()
+                .flat_map(|hits| hits.iter_mut())
+                .for_each(|ts| *ts = convert(*ts)),
+            Self::NumericAgg { entries } => {
+                entries.iter_mut().for_each(|(ts, _)| *ts = convert(*ts))
+            }
+            Self::Absence { .. } => {}
+        }
+    }
+
     /// Bring restored state in line with what live processing produces:
     /// drop entries after `drop_after`, clamp entries after `clamp_to` down to
     /// it, and order every deque by timestamp. State from an older release or
@@ -845,6 +869,17 @@ impl WindowState {
         rule_refs: &[String],
         extended_expr: Option<&ConditionExpr>,
     ) -> Option<f64> {
+        self.check_condition_in_units(condition, corr_type, rule_refs, extended_expr, 1)
+    }
+
+    pub(crate) fn check_condition_in_units(
+        &self,
+        condition: &CompiledCondition,
+        corr_type: CorrelationType,
+        rule_refs: &[String],
+        extended_expr: Option<&ConditionExpr>,
+        units_per_second: i64,
+    ) -> Option<f64> {
         if self.entry_count() == 0 {
             return None;
         }
@@ -872,7 +907,7 @@ impl WindowState {
                     return None;
                 }
                 // Check if all referenced rules fired in order
-                if check_temporal_ordered(rule_refs, rule_hits) {
+                if check_temporal_ordered_in_units(rule_refs, rule_hits, units_per_second) {
                     count_distinct_rules(rule_refs) as f64
                 } else {
                     0.0
@@ -1165,15 +1200,27 @@ fn count_fired_rules(rule_refs: &[String], rule_hits: &HashMap<String, VecDeque<
 /// Taking the earliest hit at or after the previous rule's choice is enough:
 /// any valid sequence can swap in that earlier hit and stay valid, so the
 /// check is one pass over each rule's hits.
+#[cfg(test)]
 pub(super) fn check_temporal_ordered(
     rule_refs: &[String],
     rule_hits: &HashMap<String, VecDeque<i64>>,
 ) -> bool {
+    check_temporal_ordered_in_units(rule_refs, rule_hits, 1)
+}
+
+fn check_temporal_ordered_in_units(
+    rule_refs: &[String],
+    rule_hits: &HashMap<String, VecDeque<i64>>,
+    units_per_second: i64,
+) -> bool {
     let mut previous = i64::MIN;
     for rule_ref in rule_refs {
-        let earliest = rule_hits
-            .get(rule_ref.as_str())
-            .and_then(|hits| hits.iter().copied().filter(|&ts| ts >= previous).min());
+        let earliest = rule_hits.get(rule_ref.as_str()).and_then(|hits| {
+            hits.iter()
+                .map(|&ts| ts.div_euclid(units_per_second))
+                .filter(|&second| second >= previous)
+                .min()
+        });
         match earliest {
             Some(ts) => previous = ts,
             None => return false,

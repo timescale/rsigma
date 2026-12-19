@@ -191,6 +191,12 @@ impl EventBuffer {
         }
     }
 
+    pub(crate) fn map_timestamps(&mut self, convert: impl Fn(i64) -> i64) {
+        for entry in &mut self.entries {
+            entry.ts = convert(entry.ts);
+        }
+    }
+
     /// Drop entries after `drop_after`, clamp entries after `clamp_to` down
     /// to it, and restore `(timestamp, seq)` order, as for
     /// [`WindowState`](super::WindowState) on restore.
@@ -266,28 +272,36 @@ impl EventBuffer {
 
     /// Decompress the newest `n` entries, oldest first, with their sources
     /// index for index.
-    pub(crate) fn newest_events(&self, n: usize) -> (Vec<serde_json::Value>, Vec<EventSource>) {
-        let start = self.entries.len().saturating_sub(n);
-        self.entries
-            .iter()
-            .skip(start)
-            .filter_map(|e| Some((decompress_event(&e.data)?, event_source(&e.rule, &e.via))))
-            .unzip()
+    pub(crate) fn newest_events(
+        &self,
+        n: usize,
+        stable_within_second: bool,
+    ) -> (Vec<serde_json::Value>, Vec<EventSource>) {
+        newest_entries(&self.entries, n, stable_within_second, |entry| {
+            (entry.ts, entry.seq)
+        })
+        .into_iter()
+        .filter_map(|e| Some((decompress_event(&e.data)?, event_source(&e.rule, &e.via))))
+        .unzip()
     }
 
     /// Convert the newest `n` entries to event references, oldest first, with
     /// their sources index for index.
-    pub(crate) fn newest_refs(&self, n: usize) -> (Vec<EventRef>, Vec<EventSource>) {
-        let start = self.entries.len().saturating_sub(n);
-        self.entries
-            .iter()
-            .skip(start)
-            .filter_map(FullEntry::to_ref)
-            .map(|e| {
-                let source = event_source(&e.rule, &e.via);
-                (e.r, source)
-            })
-            .unzip()
+    pub(crate) fn newest_refs(
+        &self,
+        n: usize,
+        stable_within_second: bool,
+    ) -> (Vec<EventRef>, Vec<EventSource>) {
+        newest_entries(&self.entries, n, stable_within_second, |entry| {
+            (entry.ts, entry.seq)
+        })
+        .into_iter()
+        .filter_map(FullEntry::to_ref)
+        .map(|e| {
+            let source = event_source(&e.rule, &e.via);
+            (e.r, source)
+        })
+        .unzip()
     }
 
     /// Decompress the newest `n` entries whose timestamps fall in `[lo, hi]`,
@@ -468,6 +482,12 @@ impl EventRefBuffer {
         }
     }
 
+    pub(crate) fn map_timestamps(&mut self, convert: impl Fn(i64) -> i64) {
+        for entry in &mut self.entries {
+            entry.r.timestamp = convert(entry.r.timestamp);
+        }
+    }
+
     /// Drop refs after `drop_after`, clamp refs after `clamp_to` down to it,
     /// and restore `(timestamp, seq)` order, as for
     /// [`WindowState`](super::WindowState) on restore.
@@ -534,13 +554,17 @@ impl EventRefBuffer {
 
     /// Clone the newest `n` entries, oldest first, with their sources index
     /// for index.
-    pub(crate) fn newest_refs(&self, n: usize) -> (Vec<EventRef>, Vec<EventSource>) {
-        let start = self.entries.len().saturating_sub(n);
-        self.entries
-            .iter()
-            .skip(start)
-            .map(|e| (e.r.clone(), event_source(&e.rule, &e.via)))
-            .unzip()
+    pub(crate) fn newest_refs(
+        &self,
+        n: usize,
+        stable_within_second: bool,
+    ) -> (Vec<EventRef>, Vec<EventSource>) {
+        newest_entries(&self.entries, n, stable_within_second, |entry| {
+            (entry.r.timestamp, entry.seq)
+        })
+        .into_iter()
+        .map(|e| (e.r.clone(), event_source(&e.rule, &e.via)))
+        .unzip()
     }
 
     /// Clone the newest `n` entries whose timestamps fall in `[lo, hi]`, oldest
@@ -577,6 +601,27 @@ impl EventRefBuffer {
             }
         }
     }
+}
+
+fn newest_entries<T>(
+    entries: &VecDeque<T>,
+    n: usize,
+    stable_within_second: bool,
+    time_and_sequence: impl Fn(&T) -> (i64, u64),
+) -> Vec<&T> {
+    let mut newest: Vec<_> = entries
+        .iter()
+        .skip(entries.len().saturating_sub(n))
+        .collect();
+    if stable_within_second {
+        // Preserve the reported ordering of events in the same whole second
+        // while using their precise timestamps for retention and eviction.
+        newest.sort_by_key(|entry| {
+            let (ts, seq) = time_and_sequence(entry);
+            (crate::timestamp::millis_to_seconds(ts), seq)
+        });
+    }
+    newest
 }
 
 /// Insert `entry` in `key` order, then drop the oldest entries above `cap`.

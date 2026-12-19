@@ -1094,13 +1094,13 @@ fn test_newest_events_and_refs_return_oldest_first_slice() {
     for i in 0..4 {
         buf.push_seq(i + 1, 1000 + i as i64, &json!({"idx": i}), None);
     }
-    let events = buf.newest_events(2).0;
+    let events = buf.newest_events(2, false).0;
     assert_eq!(events.len(), 2);
     assert_eq!(events[0], json!({"idx": 2}));
     assert_eq!(events[1], json!({"idx": 3}));
-    assert_eq!(buf.newest_events(10).0.len(), 4);
+    assert_eq!(buf.newest_events(10, false).0.len(), 4);
 
-    let refs = buf.newest_refs(2).0;
+    let refs = buf.newest_refs(2, false).0;
     assert_eq!(refs.len(), 2);
     assert_eq!(refs[0].timestamp, 1002);
     assert_eq!(refs[1].timestamp, 1003);
@@ -1114,11 +1114,11 @@ fn test_newest_events_and_refs_return_oldest_first_slice() {
             None,
         );
     }
-    let refs = ref_buf.newest_refs(2).0;
+    let refs = ref_buf.newest_refs(2, false).0;
     assert_eq!(refs.len(), 2);
     assert_eq!(refs[0].id.as_deref(), Some("e-2"));
     assert_eq!(refs[1].id.as_deref(), Some("e-3"));
-    assert_eq!(ref_buf.newest_refs(10).0.len(), 4);
+    assert_eq!(ref_buf.newest_refs(10, false).0.len(), 4);
 }
 
 #[test]
@@ -1599,7 +1599,7 @@ fn test_event_buffers_keep_timestamp_order_and_evict_by_it() {
     full.evict(60);
     refs.evict(60);
     assert_eq!(
-        full.newest_refs(10)
+        full.newest_refs(10, false)
             .0
             .iter()
             .map(|r| r.timestamp)
@@ -1641,7 +1641,7 @@ fn test_event_buffers_bound_restored() {
     full.bound_restored(1_000, 2_000);
     refs.bound_restored(1_000, 2_000);
     assert_eq!(
-        full.newest_refs(10)
+        full.newest_refs(10, false)
             .0
             .iter()
             .map(|r| r.timestamp)

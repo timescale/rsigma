@@ -15,6 +15,7 @@ use super::RuleIdentity;
 #[derive(Debug, Clone)]
 pub(crate) struct HeldEvent {
     pub(crate) ts: i64,
+    pub(crate) millis: u16,
     pub(crate) seq: u64,
     pub(crate) event: serde_json::Value,
     pub(crate) identities: Vec<RuleIdentity>,
@@ -23,6 +24,14 @@ pub(crate) struct HeldEvent {
     pub(crate) mapping: Option<std::sync::Arc<HashMap<String, Vec<String>>>>,
     /// The event logsource the router resolved, when it had an extractor.
     pub(crate) logsource: Option<LogSource>,
+}
+
+impl HeldEvent {
+    pub(super) fn time(&self) -> super::EventTime {
+        super::EventTime(
+            crate::timestamp::seconds_to_millis(self.ts).saturating_add(i64::from(self.millis)),
+        )
+    }
 }
 
 /// Per-tenant reorder state: the newest event time, the watermark, and the
@@ -93,6 +102,7 @@ mod tests {
     fn held(ts: i64) -> HeldEvent {
         HeldEvent {
             ts,
+            millis: 0,
             seq: 0,
             event: serde_json::Value::Null,
             identities: Vec::new(),

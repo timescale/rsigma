@@ -289,7 +289,7 @@ When the `re` modifier is present, string values are parsed with `SigmaValue::fr
 
 Correlation rules accept an optional `window` attribute that controls how `timespan` is anchored to the event stream, plus a `gap` for session windows:
 
-- `sliding` (default): trailing per-event window `(t - timespan, t]`. Omitting `window` is equivalent and preserves existing behavior.
+- `sliding` (default): trailing per-event window `[t - timespan, t]`. Omitting `window` is equivalent and preserves existing behavior.
 - `tumbling`: fixed, boundary-aligned, non-overlapping buckets of size `timespan`.
 - `session`: dynamic window that extends while consecutive in-group events stay within `gap`, capped by `timespan` as the maximum total span. `gap` is required for `session` and must not be set for the other modes.
 

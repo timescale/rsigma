@@ -56,7 +56,10 @@ use crate::result::{
 use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 use crate::source_key::{LogSourceKey, SourceKey};
 use crate::tenant::TenantId;
-use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
+use crate::timestamp::{
+    MILLIS_PER_SECOND, epoch_millis_from_float, epoch_millis_from_int, millis_to_seconds,
+    parse_timestamp_str, seconds_to_millis,
+};
 
 use reorder::{HeldEvent, ReorderState};
 
@@ -72,7 +75,78 @@ struct RuleIdentity {
 // =============================================================================
 
 /// Current snapshot schema version. Bump when the serialized format changes.
-pub(crate) const SNAPSHOT_VERSION: u32 = 4;
+pub(crate) const SNAPSHOT_VERSION: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EventTime(i64);
+
+impl EventTime {
+    fn from_seconds(seconds: i64) -> Self {
+        Self(seconds_to_millis(seconds.min(i64::MAX / MILLIS_PER_SECOND)))
+    }
+
+    fn seconds(self) -> i64 {
+        millis_to_seconds(self.0)
+    }
+
+    fn clamped_to(self, seconds: i64) -> Self {
+        if seconds == self.seconds() {
+            self
+        } else {
+            Self::from_seconds(seconds)
+        }
+    }
+
+    fn millis(self) -> u16 {
+        self.0.rem_euclid(MILLIS_PER_SECOND) as u16
+    }
+
+    fn for_window(self, mode: WindowMode) -> i64 {
+        if mode == WindowMode::Sliding {
+            self.0
+        } else {
+            seconds_to_millis(self.seconds())
+        }
+    }
+}
+
+fn duration_millis(seconds: u64) -> u64 {
+    seconds
+        .saturating_mul(MILLIS_PER_SECOND as u64)
+        .min(i64::MAX as u64)
+}
+
+fn comparable_timestamp(state: &WindowState) -> i64 {
+    let latest = state.latest_timestamp().unwrap_or(i64::MIN);
+    if matches!(state, WindowState::Absence { .. }) {
+        seconds_to_millis(latest)
+    } else {
+        latest
+    }
+}
+
+fn window_is_stale(
+    now: EventTime,
+    last: i64,
+    staleness: u64,
+    mode: WindowMode,
+    absence: bool,
+) -> bool {
+    if absence {
+        now.seconds().saturating_sub(last) > staleness as i64
+    } else {
+        now.for_window(mode).saturating_sub(last) > duration_millis(staleness) as i64
+    }
+}
+
+fn buffer_cutoff(now: EventTime, timespan: u64, grace: u64, absence: bool) -> i64 {
+    let anchor = if absence {
+        seconds_to_millis(now.seconds())
+    } else {
+        now.0
+    };
+    anchor.saturating_sub(duration_millis(timespan.saturating_add(grace)) as i64)
+}
 
 /// Parent hops evaluated after a first-level correlation fire in one event.
 /// The first-level result is produced by `feed_detections`; each loop
@@ -248,6 +322,7 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     /// floor for "now", so a late event cannot make other groups' state look
     /// newer than it is.
     high_water: i64,
+    has_subsecond_time: bool,
     /// Live state keys per tenant, kept in step with `state` while a
     /// per-tenant cap is set, so quota checks and eviction touch only that
     /// tenant's entries. Empty when there is no per-tenant cap.
@@ -364,6 +439,7 @@ impl<L> CorrelationEngine<L> {
             future_skip_logged: false,
             wall_clock: i64::MIN,
             high_water: i64::MIN,
+            has_subsecond_time: false,
             tenant_keys: HashMap::new(),
             tenant_quota_evictions: 0,
             cap_evictions: 0,
@@ -1128,7 +1204,9 @@ impl<L> CorrelationEngine<L> {
         let (ts, advances_clock) = match self.extract_event_timestamp(event) {
             Some(ts) => (ts, true),
             None => match self.config.timestamp_fallback {
-                TimestampFallback::WallClock => (Utc::now().timestamp(), false),
+                TimestampFallback::WallClock => {
+                    (EventTime::from_seconds(Utc::now().timestamp()), false)
+                }
                 TimestampFallback::Skip => {
                     // Still surface detections, but skip correlation state.
                     return self.filter_detections(all_detections, &identities);
@@ -1149,9 +1227,8 @@ impl<L> CorrelationEngine<L> {
 
     /// Process an event with an explicit Unix epoch timestamp (seconds).
     ///
-    /// The timestamp is clamped to `[0, i64::MAX / 2]` to prevent overflow
-    /// when adding timespan durations internally, then bounded by the wall
-    /// clock as described on [`CorrelationConfig::max_future_skew`]. With
+    /// The timestamp is clamped to the range of nonnegative millisecond
+    /// timestamps, then bounded by the wall clock as described on [`CorrelationConfig::max_future_skew`]. With
     /// [`CorrelationConfig::clamp_future_timestamps`] disabled, only the
     /// overflow clamp applies, so a timestamp in the future is not moved back
     /// to the wall clock.
@@ -1178,7 +1255,7 @@ impl<L> CorrelationEngine<L> {
             event,
             all_detections,
             identities,
-            timestamp_secs,
+            EventTime::from_seconds(timestamp_secs),
             tenant,
             true,
             event_logsource.as_ref(),
@@ -1223,7 +1300,7 @@ impl<L> CorrelationEngine<L> {
             event,
             all_detections,
             identities,
-            timestamp_secs,
+            EventTime::from_seconds(timestamp_secs),
             tenant,
             true,
             None,
@@ -1236,12 +1313,12 @@ impl<L> CorrelationEngine<L> {
         &mut self,
         event: &impl Event,
         identities: &[RuleIdentity],
-        timestamp_secs: i64,
+        time: EventTime,
         tenant: Option<&TenantId>,
         advances_clock: bool,
         event_logsource: Option<&LogSource>,
     ) -> Vec<(EvaluationResult, usize)> {
-        let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
+        let timestamp_secs = time.seconds().clamp(0, i64::MAX / 2);
 
         // A shared `None` bucket is never allowed when tenancy is required:
         // skip the event's correlation update and count it.
@@ -1253,14 +1330,16 @@ impl<L> CorrelationEngine<L> {
         let Some(timestamp_secs) = self.bound_by_wall_clock(timestamp_secs, identities) else {
             return Vec::new();
         };
-        self.high_water = self.high_water.max(timestamp_secs);
+        let time = time.clamped_to(timestamp_secs);
+        self.high_water = self.high_water.max(time.0);
+        self.has_subsecond_time |= time.0.rem_euclid(MILLIS_PER_SECOND) != 0;
 
         // Memory management: evict before adding new state to enforce the
         // limit. Pending absence groups are bounded by `max_absence_entries`
         // and never evicted, so they do not count toward it.
         if self.state.len().saturating_sub(self.absence_pending()) >= self.config.max_state_entries
         {
-            self.evict_all(timestamp_secs);
+            self.evict_all(time);
         }
 
         if self.retention_dirty {
@@ -1331,7 +1410,7 @@ impl<L> CorrelationEngine<L> {
         self.feed_detections(
             event,
             identities,
-            timestamp_secs,
+            time,
             tenant,
             event_seq,
             &mut correlations,
@@ -1350,7 +1429,7 @@ impl<L> CorrelationEngine<L> {
             &correlations,
             &fired_indices,
             fired_retained,
-            timestamp_secs,
+            time,
             &mut chained,
             &mut chained_indices,
         );
@@ -1384,7 +1463,7 @@ impl<L> CorrelationEngine<L> {
         event: &impl Event,
         all_detections: Vec<EvaluationResult>,
         identities: Vec<RuleIdentity>,
-        timestamp_secs: i64,
+        time: EventTime,
         tenant: Option<&TenantId>,
         advances_clock: bool,
         event_logsource: Option<&LogSource>,
@@ -1399,7 +1478,7 @@ impl<L> CorrelationEngine<L> {
             fired.extend(self.apply_correlation(
                 event,
                 &identities,
-                timestamp_secs,
+                time,
                 tenant,
                 advances_clock,
                 event_logsource,
@@ -1409,7 +1488,7 @@ impl<L> CorrelationEngine<L> {
             return out;
         }
 
-        let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
+        let timestamp_secs = time.seconds().clamp(0, i64::MAX / 2);
         if self.config.require_tenant && tenant.is_none() {
             self.untenanted_skipped += 1;
             return self.filter_detections(all_detections, &identities);
@@ -1418,6 +1497,7 @@ impl<L> CorrelationEngine<L> {
             return self.filter_detections(all_detections, &identities);
         };
 
+        let time = time.clamped_to(timestamp_secs);
         let window = self.config.reorder_window as i64;
         let tenant_key = tenant.cloned();
         let mut watermark = {
@@ -1439,7 +1519,7 @@ impl<L> CorrelationEngine<L> {
             fired.extend(self.apply_correlation(
                 event,
                 &identities,
-                timestamp_secs,
+                time,
                 tenant,
                 advances_clock,
                 event_logsource,
@@ -1471,7 +1551,7 @@ impl<L> CorrelationEngine<L> {
                 fired.extend(self.apply_correlation(
                     event,
                     &identities,
-                    timestamp_secs,
+                    time,
                     tenant,
                     advances_clock,
                     event_logsource,
@@ -1482,6 +1562,7 @@ impl<L> CorrelationEngine<L> {
                     .or_default()
                     .hold(HeldEvent {
                         ts: timestamp_secs,
+                        millis: time.millis(),
                         seq: 0,
                         event: event.to_json(),
                         identities: identities.clone(),
@@ -1564,6 +1645,7 @@ impl<L> CorrelationEngine<L> {
         held: HeldEvent,
         tenant: Option<&TenantId>,
     ) -> Vec<(EvaluationResult, usize)> {
+        let time = held.time();
         let event = JsonEvent::owned(held.event);
         match held.mapping {
             Some(mapping) => {
@@ -1571,7 +1653,7 @@ impl<L> CorrelationEngine<L> {
                 self.apply_correlation(
                     &mapped,
                     &held.identities,
-                    held.ts,
+                    time,
                     tenant,
                     true,
                     held.logsource.as_ref(),
@@ -1580,7 +1662,7 @@ impl<L> CorrelationEngine<L> {
             None => self.apply_correlation(
                 &event,
                 &held.identities,
-                held.ts,
+                time,
                 tenant,
                 true,
                 held.logsource.as_ref(),
@@ -1833,12 +1915,15 @@ impl<L> CorrelationEngine<L> {
         let engine = &self.engine;
         let ts_fields = &self.config.timestamp_fields;
 
-        let batch_results: Vec<(Vec<IdentifiedEvaluation>, Option<LogSource>, Option<i64>)> =
-            crate::parallel::map_ordered(events, |e| {
-                let (detections, logsource) = engine.evaluate_identified(e);
-                let ts = extract_event_ts(e, ts_fields);
-                (detections, logsource, ts)
-            });
+        let batch_results: Vec<(
+            Vec<IdentifiedEvaluation>,
+            Option<LogSource>,
+            Option<EventTime>,
+        )> = crate::parallel::map_ordered(events, |e| {
+            let (detections, logsource) = engine.evaluate_identified(e);
+            let ts = extract_event_ts(e, ts_fields);
+            (detections, logsource, ts)
+        });
 
         // Sequential correlation phase
         let mut results = Vec::with_capacity(events.len());
@@ -1850,7 +1935,9 @@ impl<L> CorrelationEngine<L> {
             let (ts, advances_clock) = match ts_opt {
                 Some(ts) => (ts, true),
                 None => match self.config.timestamp_fallback {
-                    TimestampFallback::WallClock => (Utc::now().timestamp(), false),
+                    TimestampFallback::WallClock => {
+                        (EventTime::from_seconds(Utc::now().timestamp()), false)
+                    }
                     TimestampFallback::Skip => {
                         // Still return detection results, but skip correlation
                         results.push(self.filter_detections(detections, &identities));
@@ -1958,7 +2045,7 @@ impl<L> CorrelationEngine<L> {
                 *event,
                 detections,
                 identities,
-                *ts,
+                EventTime::from_seconds(*ts),
                 None,
                 true,
                 logsource.as_ref(),
@@ -2015,7 +2102,7 @@ impl<L> CorrelationEngine<L> {
         &mut self,
         event: &impl Event,
         identities: &[RuleIdentity],
-        ts: i64,
+        time: EventTime,
         tenant: Option<&TenantId>,
         event_seq: u64,
         out: &mut Vec<EvaluationResult>,
@@ -2052,7 +2139,7 @@ impl<L> CorrelationEngine<L> {
         for (corr_idx, rule_id, rule_name) in work {
             let before = out.len();
             let retained = self.update_correlation(
-                corr_idx, event, ts, tenant, &rule_id, &rule_name, event_seq, out, settled,
+                corr_idx, event, time, tenant, &rule_id, &rule_name, event_seq, out, settled,
             );
             for _ in before..out.len() {
                 fired_indices.push(corr_idx);
@@ -2110,7 +2197,7 @@ impl<L> CorrelationEngine<L> {
         &mut self,
         corr_idx: usize,
         event: &impl Event,
-        ts: i64,
+        time: EventTime,
         tenant: Option<&TenantId>,
         rule_id: &Option<String>,
         rule_name: &Option<String>,
@@ -2204,7 +2291,7 @@ impl<L> CorrelationEngine<L> {
             };
             return self.apply_absence_hit(
                 corr_idx,
-                ts,
+                time.seconds(),
                 tenant,
                 &group_key,
                 &rule_ref,
@@ -2232,7 +2319,7 @@ impl<L> CorrelationEngine<L> {
                 .saturating_sub(self.tenant_absence_pending(&state_key.tenant))
                 >= cap
         {
-            self.evict_tenant(tenant, ts, false);
+            self.evict_tenant(tenant, time, false);
         }
         if is_new {
             self.note_tenant_insert(&state_key);
@@ -2251,8 +2338,11 @@ impl<L> CorrelationEngine<L> {
         // buffers below are cleared in sync; on `Discard` (an event older than
         // the window it would join) the event is dropped without touching the
         // state or buffers.
+        let ts = time.for_window(window_mode);
+        let timespan = duration_millis(timespan);
+        let gap = gap_secs.map(duration_millis);
         let cutoff = sliding_cutoff(state, ts, timespan);
-        let decision = apply_window_open(state, ts, timespan, window_mode, gap_secs);
+        let decision = apply_window_open(state, ts, timespan, window_mode, gap);
         if decision == WindowDecision::Discard {
             return None;
         }
@@ -2292,7 +2382,7 @@ impl<L> CorrelationEngine<L> {
         // `timespan` cap.
         let dropped = state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
         self.window_truncations
-            .record(corr, max_group_entries, dropped, ts);
+            .record(corr, max_group_entries, dropped, time.seconds());
 
         // Push event into the buffer its retention requires, which can be
         // stronger than this correlation's own mode when a parent retains
@@ -2329,11 +2419,12 @@ impl<L> CorrelationEngine<L> {
         }
 
         // Check condition — after this, `state` is no longer used (NLL drops the borrow).
-        let fired = state.check_condition(
+        let fired = state.check_condition_in_units(
             &corr.condition,
             corr_type,
             &corr.rule_refs,
             corr.extended_expr.as_ref(),
+            MILLIS_PER_SECOND,
         );
         // Suppression runs on the group's newest event time, so a late event
         // neither shortens the window it opens nor reopens one early.
@@ -2342,7 +2433,7 @@ impl<L> CorrelationEngine<L> {
         if let Some(agg_value) = fired {
             let emission = Emission {
                 agg_value,
-                alert_ts: reference,
+                alert_ts: millis_to_seconds(reference),
                 report: ReportRange::Window,
                 absence: None,
             };
@@ -2397,12 +2488,23 @@ impl<L> CorrelationEngine<L> {
             return None;
         }
 
-        let reported = match emission.report {
-            ReportRange::Window => self.reported_events(key, event_mode, max_events),
-            ReportRange::Between(lo, hi) => {
-                self.reported_events_between(key, event_mode, max_events, lo, hi)
+        let mut reported = match emission.report {
+            ReportRange::Window => {
+                let stable_within_second =
+                    corr.window_mode == WindowMode::Sliding && corr.absence.is_none();
+                self.reported_events(key, event_mode, max_events, stable_within_second)
             }
+            ReportRange::Between(lo, hi) => self.reported_events_between(
+                key,
+                event_mode,
+                max_events,
+                seconds_to_millis(lo),
+                seconds_to_millis(hi).saturating_add(MILLIS_PER_SECOND - 1),
+            ),
         };
+        for event_ref in reported.event_refs.iter_mut().flatten() {
+            event_ref.timestamp = millis_to_seconds(event_ref.timestamp);
+        }
         let retained = self.capture_retained(key);
 
         // Only clone title/id/tags when we actually produce output.
@@ -2589,7 +2691,7 @@ impl<L> CorrelationEngine<L> {
             // A tenant's absence groups count against its quota. Only its
             // other windows can make room, so skip the sweep when it has none.
             if self.tenant_len(&state_key.tenant) > self.tenant_absence_pending(&state_key.tenant) {
-                self.evict_tenant(tenant, ts, true);
+                self.evict_tenant(tenant, EventTime::from_seconds(ts), true);
             }
             if self.tenant_len(&state_key.tenant) >= cap {
                 self.absence_counters.refused_tenant_quota += 1;
@@ -2939,6 +3041,8 @@ impl<L> CorrelationEngine<L> {
             Some(start) if reset => (false, start),
             _ => (reset, cutoff),
         };
+        let cutoff = seconds_to_millis(cutoff);
+        let ts = seconds_to_millis(ts);
         match retention_mode {
             CorrelationEventMode::Full => {
                 let buf = self
@@ -3449,7 +3553,7 @@ impl<L> CorrelationEngine<L> {
                 std::slice::from_ref(&fired.result),
                 &[fired.corr_idx],
                 vec![fired.retained],
-                obligation.deadline,
+                EventTime::from_seconds(obligation.deadline),
                 &mut chained,
                 &mut chained_indices,
             );
@@ -3594,7 +3698,7 @@ impl<L> CorrelationEngine<L> {
                     std::slice::from_ref(&fired.result),
                     &[fired.corr_idx],
                     vec![fired.retained],
-                    deadman.deadline,
+                    EventTime::from_seconds(deadman.deadline),
                     &mut chained,
                     &mut chained_indices,
                 );
@@ -3665,7 +3769,7 @@ impl<L> CorrelationEngine<L> {
         }
         if self.last_alert_reclaimed_at.is_none_or(|at| before > at) {
             self.last_alert_reclaimed_at = Some(before);
-            self.reclaim_last_alert(self.high_water);
+            self.reclaim_last_alert(millis_to_seconds(self.high_water));
         }
         out
     }
@@ -3839,13 +3943,14 @@ impl<L> CorrelationEngine<L> {
         key: &StateKey,
         mode: CorrelationEventMode,
         cap: usize,
+        stable_within_second: bool,
     ) -> ReportedEvents {
         match mode {
             CorrelationEventMode::Full => {
                 let (events, sources) = self
                     .event_buffers
                     .get(key)
-                    .map(|buf| buf.newest_events(cap))
+                    .map(|buf| buf.newest_events(cap, stable_within_second))
                     .unwrap_or_default();
                 ReportedEvents {
                     events: Some(events),
@@ -3855,9 +3960,9 @@ impl<L> CorrelationEngine<L> {
             }
             CorrelationEventMode::Refs => {
                 let (refs, sources) = if let Some(buf) = self.event_ref_buffers.get(key) {
-                    buf.newest_refs(cap)
+                    buf.newest_refs(cap, stable_within_second)
                 } else if let Some(buf) = self.event_buffers.get(key) {
-                    buf.newest_refs(cap)
+                    buf.newest_refs(cap, stable_within_second)
                 } else {
                     Default::default()
                 };
@@ -4084,7 +4189,7 @@ impl<L> CorrelationEngine<L> {
         fired: &[EvaluationResult],
         fired_indices: &[usize],
         fired_retained: Vec<Option<Retained>>,
-        ts: i64,
+        time: EventTime,
         out: &mut Vec<EvaluationResult>,
         out_indices: &mut Vec<usize>,
     ) {
@@ -4194,7 +4299,7 @@ impl<L> CorrelationEngine<L> {
                     let mut settled = Vec::new();
                     self.apply_absence_hit(
                         corr_idx,
-                        ts,
+                        time.seconds(),
                         tenant.as_ref(),
                         &group_key,
                         &fired_ref,
@@ -4226,7 +4331,7 @@ impl<L> CorrelationEngine<L> {
                         .saturating_sub(self.tenant_absence_pending(&state_key.tenant))
                         >= cap
                 {
-                    self.evict_tenant(tenant.as_ref(), ts, false);
+                    self.evict_tenant(tenant.as_ref(), time, false);
                 }
                 if is_new {
                     self.note_tenant_insert(&state_key);
@@ -4239,8 +4344,11 @@ impl<L> CorrelationEngine<L> {
                 // Arrivals older than the window they would join are
                 // discarded. A tumbling or session reset clears the parent's
                 // buffers in sync with its window state, as on the direct path.
+                let ts = time.for_window(window_mode);
+                let timespan = duration_millis(timespan);
+                let gap = gap_secs.map(duration_millis);
                 let cutoff = sliding_cutoff(state, ts, timespan);
-                let decision = apply_window_open(state, ts, timespan, window_mode, gap_secs);
+                let decision = apply_window_open(state, ts, timespan, window_mode, gap);
                 if decision == WindowDecision::Discard {
                     continue;
                 }
@@ -4272,12 +4380,13 @@ impl<L> CorrelationEngine<L> {
                 // the mutable state borrow and this read coexist.
                 let corr = &self.correlations[corr_idx];
                 self.window_truncations
-                    .record(corr, max_group_entries, dropped, ts);
-                let fired = state.check_condition(
+                    .record(corr, max_group_entries, dropped, time.seconds());
+                let fired = state.check_condition_in_units(
                     &corr.condition,
                     corr_type,
                     &corr.rule_refs,
                     corr.extended_expr.as_ref(),
+                    MILLIS_PER_SECOND,
                 );
                 let reference = state.latest_timestamp().map_or(ts, |latest| latest.max(ts));
 
@@ -4297,7 +4406,7 @@ impl<L> CorrelationEngine<L> {
                 if let Some(agg_value) = fired {
                     let emission = Emission {
                         agg_value,
-                        alert_ts: reference,
+                        alert_ts: millis_to_seconds(reference),
                         report: ReportRange::Window,
                         absence: None,
                     };
@@ -4387,13 +4496,17 @@ impl<L> CorrelationEngine<L> {
                 if let Some(state) = self.state.get_mut(&state_key) {
                     match contribution {
                         Contribution::Value(value) => {
-                            state.remove_hit(&fired_ref, alert_ts, Some(&value));
+                            state.remove_hit(&fired_ref, seconds_to_millis(alert_ts), Some(&value));
                         }
                         Contribution::Numeric(value) => {
-                            state.remove_hit(&fired_ref, alert_ts, Some(&value.to_string()));
+                            state.remove_hit(
+                                &fired_ref,
+                                seconds_to_millis(alert_ts),
+                                Some(&value.to_string()),
+                            );
                         }
                         Contribution::Count => {
-                            state.remove_hit(&fired_ref, alert_ts, None);
+                            state.remove_hit(&fired_ref, seconds_to_millis(alert_ts), None);
                         }
                         Contribution::Missing => {}
                     }
@@ -4524,15 +4637,8 @@ impl<L> CorrelationEngine<L> {
     ///
     /// Returns `None` if no field yields a valid timestamp; a value before
     /// 1970 or past the representable range does not count as one.
-    fn extract_event_timestamp(&self, event: &impl Event) -> Option<i64> {
-        for field_name in &self.config.timestamp_fields {
-            if let Some(val) = event.get_field(field_name)
-                && let Some(ts) = parse_timestamp_value(&val)
-            {
-                return Some(ts);
-            }
-        }
-        None
+    fn extract_event_timestamp(&self, event: &impl Event) -> Option<EventTime> {
+        extract_event_ts(event, &self.config.timestamp_fields)
     }
 
     // =========================================================================
@@ -4544,7 +4650,7 @@ impl<L> CorrelationEngine<L> {
     /// `now_secs` is floored at the newest event time correlation has
     /// accepted, so an earlier value never keeps expired state alive.
     pub fn evict_expired(&mut self, now_secs: i64) {
-        self.evict_all(now_secs);
+        self.evict_all(EventTime::from_seconds(now_secs));
     }
 
     /// Index a new state key under its tenant while a per-tenant cap is set.
@@ -4594,7 +4700,7 @@ impl<L> CorrelationEngine<L> {
     fn evict_tenant(
         &mut self,
         tenant: Option<&TenantId>,
-        now_secs: i64,
+        now: EventTime,
         counts_pending: bool,
     ) -> usize {
         let Some(cap) = self.config.max_state_entries_per_tenant else {
@@ -4616,21 +4722,37 @@ impl<L> CorrelationEngine<L> {
                 continue;
             };
             if let Some(correlation) = self.correlations.get(key.corr_idx) {
-                let timespan = correlation.timespan_secs as i64;
+                let timespan = correlation.timespan_secs;
+                let absence = correlation.absence.is_some();
                 match correlation.window_mode {
                     WindowMode::Sliding => {
-                        state.evict(now_secs - timespan, timespan as u64);
+                        let cutoff = buffer_cutoff(now, timespan, 0, absence);
+                        state.evict(
+                            if absence {
+                                millis_to_seconds(cutoff)
+                            } else {
+                                cutoff
+                            },
+                            timespan,
+                        );
+                        if !absence {
+                            if let Some(buf) = self.event_buffers.get_mut(key) {
+                                buf.evict(cutoff);
+                            }
+                            if let Some(buf) = self.event_ref_buffers.get_mut(key) {
+                                buf.evict(cutoff);
+                            }
+                        }
                     }
                     mode @ (WindowMode::Tumbling | WindowMode::Session) => {
                         let staleness = if mode == WindowMode::Session {
-                            correlation.gap_secs.map_or(timespan, |gap| gap as i64)
+                            correlation.gap_secs.unwrap_or(timespan)
                         } else {
                             timespan
                         };
-                        if state
-                            .latest_timestamp()
-                            .is_some_and(|last| now_secs - last > staleness)
-                        {
+                        if state.latest_timestamp().is_some_and(|last| {
+                            window_is_stale(now, last, staleness, mode, absence)
+                        }) {
                             state.clear_window();
                         }
                     }
@@ -4665,7 +4787,7 @@ impl<L> CorrelationEngine<L> {
                     if state.absence_pending() {
                         return None;
                     }
-                    Some((key, state.latest_timestamp().unwrap_or(i64::MIN)))
+                    Some((key, comparable_timestamp(state)))
                 })
                 .collect();
             if excess < by_staleness.len() {
@@ -4692,8 +4814,8 @@ impl<L> CorrelationEngine<L> {
     /// `now_secs` is floored at the newest accepted event time, so a late
     /// event that triggers eviction neither keeps stale state alive nor makes
     /// recent alerts look like they lie in the future.
-    fn evict_all(&mut self, now_secs: i64) {
-        let now_secs = now_secs.max(self.high_water);
+    fn evict_all(&mut self, now: EventTime) {
+        let now = EventTime(now.0.max(self.high_water));
         // Phase 1: Time-based eviction — remove entries outside their correlation
         // window. Eviction is window-mode aware:
         //
@@ -4704,7 +4826,7 @@ impl<L> CorrelationEngine<L> {
         //   whole group once it is stale (no event within its bucket span /
         //   session gap), which is exactly the point at which the next arrival
         //   would reset it anyway.
-        let specs: Vec<(u64, WindowMode, Option<u64>, u64)> = self
+        let specs: Vec<_> = self
             .correlations
             .iter()
             .enumerate()
@@ -4714,27 +4836,35 @@ impl<L> CorrelationEngine<L> {
                     c.window_mode,
                     c.gap_secs,
                     self.absence_grace(idx),
+                    c.absence.is_some(),
                 )
             })
             .collect();
 
         let mut removed_keys = Vec::new();
         self.state.retain(|key, state| {
-            if let Some(&(timespan, mode, gap, _)) = specs.get(key.corr_idx) {
+            if let Some(&(timespan, mode, gap, _, absence)) = specs.get(key.corr_idx) {
                 match mode {
                     WindowMode::Sliding => {
-                        state.evict(now_secs - timespan as i64, timespan);
+                        let cutoff = buffer_cutoff(now, timespan, 0, absence);
+                        state.evict(
+                            if absence {
+                                millis_to_seconds(cutoff)
+                            } else {
+                                cutoff
+                            },
+                            timespan,
+                        );
                     }
-                    WindowMode::Tumbling | WindowMode::Session => {
+                    mode @ (WindowMode::Tumbling | WindowMode::Session) => {
                         let staleness = if mode == WindowMode::Session {
                             gap.unwrap_or(timespan)
                         } else {
                             timespan
-                        } as i64;
-                        if state
-                            .latest_timestamp()
-                            .is_some_and(|last| now_secs - last > staleness)
-                        {
+                        };
+                        if state.latest_timestamp().is_some_and(|last| {
+                            window_is_stale(now, last, staleness, mode, absence)
+                        }) {
                             state.clear_window();
                         }
                     }
@@ -4757,9 +4887,9 @@ impl<L> CorrelationEngine<L> {
         // window state (dropped above when the group went stale).
         let state = &self.state;
         self.event_buffers.retain(|key, buf| {
-            if let Some(&(timespan, mode, _, grace)) = specs.get(key.corr_idx) {
+            if let Some(&(timespan, mode, _, grace, absence)) = specs.get(key.corr_idx) {
                 match mode {
-                    WindowMode::Sliding => buf.evict(now_secs - timespan as i64 - grace as i64),
+                    WindowMode::Sliding => buf.evict(buffer_cutoff(now, timespan, grace, absence)),
                     WindowMode::Tumbling | WindowMode::Session => {
                         if !state.contains_key(key) {
                             return false;
@@ -4770,9 +4900,9 @@ impl<L> CorrelationEngine<L> {
             !buf.is_empty()
         });
         self.event_ref_buffers.retain(|key, buf| {
-            if let Some(&(timespan, mode, _, grace)) = specs.get(key.corr_idx) {
+            if let Some(&(timespan, mode, _, grace, absence)) = specs.get(key.corr_idx) {
                 match mode {
-                    WindowMode::Sliding => buf.evict(now_secs - timespan as i64 - grace as i64),
+                    WindowMode::Sliding => buf.evict(buffer_cutoff(now, timespan, grace, absence)),
                     WindowMode::Tumbling | WindowMode::Session => {
                         if !state.contains_key(key) {
                             return false;
@@ -4809,7 +4939,7 @@ impl<L> CorrelationEngine<L> {
                 .state
                 .iter()
                 .filter(|(_, state)| !state.absence_pending())
-                .map(|(k, v)| (k, v.latest_timestamp().unwrap_or(i64::MIN)))
+                .map(|(key, state)| (key, comparable_timestamp(state)))
                 .collect();
             if excess < by_staleness.len() {
                 by_staleness.select_nth_unstable_by_key(excess, |&(_, ts)| ts);
@@ -4828,7 +4958,7 @@ impl<L> CorrelationEngine<L> {
         }
 
         // Phase 3: Evict last_alert entries whose suppress window has passed.
-        self.reclaim_last_alert(now_secs);
+        self.reclaim_last_alert(now.seconds());
     }
 
     /// Drop `last_alert` entries whose suppress window has passed.
@@ -5211,9 +5341,21 @@ impl<L> CorrelationEngine<L> {
     /// the correlation rules keep the same identifiers. State is nested per
     /// tenant; with tenancy off it is one `tenant: None` entry.
     pub fn export_state(&self) -> CorrelationSnapshot {
+        let uses_milliseconds = (self.has_subsecond_time
+            && (!self.state.is_empty()
+                || !self.event_buffers.is_empty()
+                || !self.event_ref_buffers.is_empty()))
+            || self
+                .reorder
+                .values()
+                .any(|state| state.held.values().any(|event| event.millis != 0));
         let mut by_tenant: BTreeMap<Option<TenantId>, TenantStateSnapshot> = BTreeMap::new();
 
         for (key, ws) in &self.state {
+            let mut window = ws.clone();
+            if !uses_milliseconds {
+                window.map_threshold_timestamps(millis_to_seconds);
+            }
             let corr_id = self.correlation_stable_id(key.corr_idx);
             by_tenant
                 .entry(key.tenant.clone())
@@ -5221,7 +5363,7 @@ impl<L> CorrelationEngine<L> {
                 .windows
                 .entry(corr_id)
                 .or_default()
-                .push((key.group_key.clone(), ws.clone()));
+                .push((key.group_key.clone(), window));
         }
 
         for (key, ts) in &self.last_alert {
@@ -5236,6 +5378,10 @@ impl<L> CorrelationEngine<L> {
         }
 
         for (key, buf) in &self.event_buffers {
+            let mut buffer = buf.clone();
+            if !uses_milliseconds {
+                buffer.map_timestamps(millis_to_seconds);
+            }
             let corr_id = self.correlation_stable_id(key.corr_idx);
             by_tenant
                 .entry(key.tenant.clone())
@@ -5243,10 +5389,14 @@ impl<L> CorrelationEngine<L> {
                 .event_buffers
                 .entry(corr_id)
                 .or_default()
-                .push((key.group_key.clone(), buf.clone()));
+                .push((key.group_key.clone(), buffer));
         }
 
         for (key, buf) in &self.event_ref_buffers {
+            let mut buffer = buf.clone();
+            if !uses_milliseconds {
+                buffer.map_timestamps(millis_to_seconds);
+            }
             let corr_id = self.correlation_stable_id(key.corr_idx);
             by_tenant
                 .entry(key.tenant.clone())
@@ -5254,7 +5404,7 @@ impl<L> CorrelationEngine<L> {
                 .event_ref_buffers
                 .entry(corr_id)
                 .or_default()
-                .push((key.group_key.clone(), buf.clone()));
+                .push((key.group_key.clone(), buffer));
         }
 
         for (tenant, clock) in &self.clocks {
@@ -5294,7 +5444,11 @@ impl<L> CorrelationEngine<L> {
                     .held
                     .values()
                     .map(|held| HeldEventSnapshot {
-                        ts: held.ts,
+                        ts: if uses_milliseconds {
+                            held.time().0
+                        } else {
+                            held.ts
+                        },
                         seq: held.seq,
                         event: held.event.clone(),
                         identities: held
@@ -5345,8 +5499,10 @@ impl<L> CorrelationEngine<L> {
             .values()
             .any(|state| matches!(state, WindowState::Absence { .. }))
             || !self.clocks.is_empty();
-        let version = if has_v4 {
+        let version = if uses_milliseconds {
             SNAPSHOT_VERSION
+        } else if has_v4 {
+            4
         } else if has_absence {
             3
         } else {
@@ -5382,7 +5538,7 @@ impl<L> CorrelationEngine<L> {
     /// Like [`import_state`](Self::import_state), returning the counts of
     /// restored and discarded entries.
     ///
-    /// Accepts versions 1, 2, 3, and 4. Attribution follows
+    /// Accepts versions 1 through 5. Attribution follows
     /// [`CorrelationConfig::require_tenant`]: with it set, untenanted entries
     /// are discarded; without it, tenanted entries are discarded. Returns
     /// `None` for an unknown version or a multi-ruleset snapshot that does not
@@ -5391,7 +5547,7 @@ impl<L> CorrelationEngine<L> {
         &mut self,
         mut snapshot: CorrelationSnapshot,
     ) -> Option<ImportStats> {
-        if !matches!(snapshot.version, 1..=4) {
+        if !(1..=SNAPSHOT_VERSION).contains(&snapshot.version) {
             return None;
         }
         if !snapshot.rulesets.is_empty() {
@@ -5401,6 +5557,8 @@ impl<L> CorrelationEngine<L> {
             let (_, inner) = std::mem::take(&mut snapshot.rulesets).pop_first()?;
             return self.import_state_detailed(inner);
         }
+        let legacy_seconds = snapshot.version < SNAPSHOT_VERSION;
+        self.has_subsecond_time |= !legacy_seconds;
         let id_to_idx = self.build_id_to_index_map();
         let require_tenant = self.config.require_tenant;
         let mut stats = ImportStats::default();
@@ -5414,6 +5572,9 @@ impl<L> CorrelationEngine<L> {
         } else {
             (i64::MAX, i64::MAX)
         };
+
+        let clamp_millis = seconds_to_millis(clamp_to).saturating_add(MILLIS_PER_SECOND - 1);
+        let drop_millis = seconds_to_millis(drop_after).saturating_add(MILLIS_PER_SECOND - 1);
 
         let mut tenant_states = std::mem::take(&mut snapshot.tenants);
         // The version 1 top-level maps are the untenanted bucket.
@@ -5490,7 +5651,12 @@ impl<L> CorrelationEngine<L> {
                     state.next_seq
                 };
                 for held in reorder.held {
-                    let ts = held.ts.min(clamp_to);
+                    let time = if legacy_seconds {
+                        EventTime::from_seconds(held.ts)
+                    } else {
+                        EventTime(held.ts)
+                    };
+                    let ts = time.seconds().min(clamp_to);
                     if ts > drop_after {
                         stats.discarded_future += 1;
                         continue;
@@ -5502,6 +5668,7 @@ impl<L> CorrelationEngine<L> {
                     {
                         slot.insert(HeldEvent {
                             ts,
+                            millis: time.clamped_to(ts).millis(),
                             seq,
                             event: held.event,
                             identities: held
@@ -5538,9 +5705,18 @@ impl<L> CorrelationEngine<L> {
                             continue;
                         }
                         let had_entries = !ws.is_empty();
-                        ws.bound_restored(clamp_to, drop_after);
+                        if window_is_absence {
+                            ws.bound_restored(clamp_to, drop_after);
+                        } else {
+                            if legacy_seconds {
+                                ws.map_threshold_timestamps(seconds_to_millis);
+                            }
+                            ws.bound_restored(clamp_millis, drop_millis);
+                        }
                         match ws.latest_timestamp() {
-                            Some(latest) => self.high_water = self.high_water.max(latest),
+                            Some(_) => {
+                                self.high_water = self.high_water.max(comparable_timestamp(&ws))
+                            }
                             None if had_entries && ws.is_empty() => {
                                 stats.discarded_future += 1;
                                 continue;
@@ -5584,7 +5760,10 @@ impl<L> CorrelationEngine<L> {
                         if dropped_groups.contains(&(corr_id.clone(), gk.clone())) {
                             continue;
                         }
-                        buf.bound_restored(clamp_to, drop_after);
+                        if legacy_seconds {
+                            buf.map_timestamps(seconds_to_millis);
+                        }
+                        buf.bound_restored(clamp_millis, drop_millis);
                         if buf.is_empty() {
                             continue;
                         }
@@ -5606,7 +5785,10 @@ impl<L> CorrelationEngine<L> {
                         if dropped_groups.contains(&(corr_id.clone(), gk.clone())) {
                             continue;
                         }
-                        buf.bound_restored(clamp_to, drop_after);
+                        if legacy_seconds {
+                            buf.map_timestamps(seconds_to_millis);
+                        }
+                        buf.bound_restored(clamp_millis, drop_millis);
                         if buf.is_empty() {
                             continue;
                         }
@@ -5831,7 +6013,7 @@ fn split_identified(
 ///
 /// Standalone version of `CorrelationEngine::extract_event_timestamp` for use
 /// in contexts where borrowing `&self` is not possible (e.g. rayon closures).
-fn extract_event_ts(event: &impl Event, timestamp_fields: &[String]) -> Option<i64> {
+fn extract_event_ts(event: &impl Event, timestamp_fields: &[String]) -> Option<EventTime> {
     for field_name in timestamp_fields {
         if let Some(val) = event.get_field(field_name)
             && let Some(ts) = parse_timestamp_value(&val)
@@ -5842,19 +6024,18 @@ fn extract_event_ts(event: &impl Event, timestamp_fields: &[String]) -> Option<i
     None
 }
 
-/// Parse an [`EventValue`] as a Unix epoch timestamp in seconds.
-///
-/// Values before 1970, non-finite floats, and dates past the representable
-/// range are `None`, so the next timestamp field or the fallback applies.
-fn parse_timestamp_value(val: &EventValue) -> Option<i64> {
+/// Parse event time at millisecond precision, rejecting out-of-range values
+/// so the next timestamp field or the fallback can apply.
+fn parse_timestamp_value(val: &EventValue) -> Option<EventTime> {
     match val {
-        EventValue::Int(i) => epoch_seconds_from_int(*i),
-        EventValue::Float(f) => epoch_seconds_from_float(*f),
+        EventValue::Int(i) => epoch_millis_from_int(*i),
+        EventValue::Float(f) => epoch_millis_from_float(*f),
         EventValue::Str(s) => parse_timestamp_str(s)
-            .map(|dt| dt.timestamp())
+            .map(|dt| dt.timestamp_millis())
             .filter(|ts| *ts >= 0),
         _ => None,
     }
+    .map(EventTime)
 }
 
 /// Render a value for a `value_count` distinct key. Unlike a group key, a

@@ -242,6 +242,8 @@ impl<L> CorrelationEngine<L> {
                 }
                 _ => None,
             };
+            let mut display_window = ws.clone();
+            display_window.map_threshold_timestamps(crate::timestamp::millis_to_seconds);
             let got = if absence_group.is_some() {
                 None
             } else {
@@ -254,16 +256,17 @@ impl<L> CorrelationEngine<L> {
             let met = if absence_group.is_some() {
                 false
             } else {
-                ws.check_condition(
+                ws.check_condition_in_units(
                     &corr.condition,
                     corr.correlation_type,
                     &corr.rule_refs,
                     corr.extended_expr.as_ref(),
+                    crate::timestamp::MILLIS_PER_SECOND,
                 )
                 .is_some()
             };
-            let earliest = ws.earliest_timestamp();
-            let latest = ws.latest_timestamp();
+            let earliest = display_window.earliest_timestamp();
+            let latest = display_window.latest_timestamp();
             let seconds_to_eviction = if absence_group.is_some() {
                 None
             } else {
@@ -302,7 +305,7 @@ impl<L> CorrelationEngine<L> {
                 last_alert,
                 suppress_secs,
                 suppression_remaining,
-                window: ws.clone(),
+                window: display_window,
                 ruleset: None,
                 tenant: key.tenant.clone(),
                 absence: absence_group,

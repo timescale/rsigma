@@ -1133,7 +1133,7 @@ impl RulesetEngines {
         &mut self,
         snapshot: &CorrelationSnapshot,
     ) -> Option<crate::ImportStats> {
-        if !matches!(snapshot.version, 1..=4) {
+        if !(1..=crate::correlation_engine::SNAPSHOT_VERSION).contains(&snapshot.version) {
             return None;
         }
         if snapshot.rulesets.is_empty() {
