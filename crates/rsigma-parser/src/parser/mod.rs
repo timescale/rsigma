@@ -153,7 +153,7 @@ pub struct CollectionMerge {
     /// Messages for skipped collection-action problems (unknown `action`,
     /// non-string `action`, `repeat` without a previous document). Non-mapping
     /// documents are not listed here; lint reports those on the raw pass.
-    pub soft_errors: Vec<String>,
+    pub soft_errors: Vec<(usize, String)>,
 }
 
 /// Apply `action: global` / `reset` / `repeat` the same way as [`parse_sigma_yaml`].
@@ -216,7 +216,7 @@ pub fn merge_collection_documents(yaml: &str) -> Result<CollectionMerge> {
             Some(CollectionDocumentOutcome::SoftError {
                 kind: DiagnosticKind::CollectionAction,
                 message,
-            }) => soft_errors.push(message),
+            }) => soft_errors.push((index, message)),
             Some(CollectionDocumentOutcome::SoftError { .. }) => {}
             None => match action.as_deref() {
                 Some("global") => global_source_index = Some(index),

@@ -1029,13 +1029,15 @@ fn lint_yaml_str_indexed(
     let mut all_warnings = Vec::new();
     let mut raw_docs: Vec<(usize, Value)> = Vec::new();
     let mut needs_merge = false;
-    let ranges = crate::yaml_docs::document_line_ranges(text);
+    let mut stream_ranges = crate::yaml_docs::document_line_ranges(text);
+    let mut stream_doc_count = 0usize;
 
     // Pass 1: raw documents — YAML syntax errors, non-mappings, and exemplar
     // checks on `action: global` / `repeat` / `reset` fragments. Full rule
     // checks run on the merged documents below (or on these raw docs when the
     // file has no `action` key).
     for (stream_index, doc) in yaml_serde::Deserializer::from_str(text).enumerate() {
+        stream_doc_count = stream_index + 1;
         let value: Value = match Value::deserialize(doc) {
             Ok(v) => v,
             Err(e) => {
@@ -1068,12 +1070,24 @@ fn lint_yaml_str_indexed(
         };
         if lint_raw {
             for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-                w.span = resolve_path_for_document(text, &w.path, stream_index, &ranges, &[]);
+                w.span = resolve_path_for_document(
+                    text,
+                    &w.path,
+                    stream_index,
+                    &stream_ranges,
+                    &[],
+                );
                 all_warnings.push(w);
             }
         } else {
             raw_docs.push((stream_index, value));
         }
+    }
+
+    if stream_doc_count != stream_ranges.len() {
+        // Splitter and deserializer disagree (e.g. consecutive `...` markers);
+        // span resolution falls back to the whole file like pre-merge lint.
+        stream_ranges.clear();
     }
 
     // Pass 2: when any document has an `action` key, merge like parse_sigma_yaml
@@ -1089,8 +1103,16 @@ fn lint_yaml_str_indexed(
     if needs_merge {
         match crate::merge_collection_documents(text) {
             Ok(merged) => {
-                for message in merged.soft_errors {
-                    all_warnings.push(err(LintRule::YamlParseError, message, "/"));
+                for (stream_index, message) in merged.soft_errors {
+                    let mut w = err(LintRule::YamlParseError, message, "/");
+                    w.span = resolve_path_for_document(
+                        text,
+                        "/",
+                        stream_index,
+                        &stream_ranges,
+                        &[],
+                    );
+                    all_warnings.push(w);
                 }
                 docs = merged.documents;
                 source_indices = merged.source_indices;
@@ -1115,7 +1137,7 @@ fn lint_yaml_str_indexed(
     for (i, (value, &src_idx)) in docs.iter().zip(&source_indices).enumerate() {
         let chain = inheritance_chain(i, &source_indices, &fallback_indices, &global_at_emit);
         for mut w in lint_yaml_value_ext(value, extra_ns, ads) {
-            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &stream_ranges, &chain);
             all_warnings.push(w);
         }
     }
@@ -1139,10 +1161,12 @@ fn lint_yaml_str_indexed(
         let mut doc_xref = Vec::new();
         lint_cross_references(std::slice::from_ref(value), index, &mut doc_xref);
         for mut w in doc_xref {
-            w.span = resolve_path_for_document(text, &w.path, src_idx, &ranges, &chain);
+            w.span = resolve_path_for_document(text, &w.path, src_idx, &stream_ranges, &chain);
             all_warnings.push(w);
         }
     }
+
+    clear_template_remove_fixes(text, &stream_ranges, &mut all_warnings);
 
     // Only after collection merge: identical findings from inherited global
     // fields would otherwise repeat once per following rule. Plain multi-doc
@@ -1152,6 +1176,80 @@ fn lint_yaml_str_indexed(
     } else {
         all_warnings
     }
+}
+
+/// Drop safe `Remove` fixes when the finding's span lies on a `action: global` /
+/// `reset` template: the patch would be refused at apply time and would only
+/// pollute `fixes failed` counts.
+fn clear_template_remove_fixes(
+    text: &str,
+    ranges: &[(usize, usize)],
+    warnings: &mut [LintWarning],
+) {
+    for warning in warnings.iter_mut() {
+        let fix = match warning.fix.as_ref() {
+            Some(f) if f.disposition == FixDisposition::Safe => f,
+            _ => continue,
+        };
+        if !fix
+            .patches
+            .iter()
+            .any(|p| matches!(p, FixPatch::Remove { .. }))
+        {
+            continue;
+        }
+        let Some(span) = warning.span else {
+            continue;
+        };
+        let Some(doc_text) = yaml_document_text_for_span(text, ranges, span) else {
+            continue;
+        };
+        if is_collection_action_template(&doc_text) {
+            warning.fix = None;
+        }
+    }
+}
+
+fn yaml_document_text_for_span(
+    text: &str,
+    ranges: &[(usize, usize)],
+    span: Span,
+) -> Option<String> {
+    let line = span.start_line as usize;
+    if !ranges.is_empty() {
+        let (start, end) = *ranges
+            .iter()
+            .find(|&&(s, e)| line >= s && line < e)?;
+        let lines: Vec<_> = text.lines().collect();
+        return Some(lines.get(start..end.min(lines.len()))?.join("\n"));
+    }
+    let mut offset = 0usize;
+    for piece in crate::yaml_docs::split_yaml_documents(text) {
+        let line_count = if piece.is_empty() {
+            0
+        } else if piece.ends_with('\n') {
+            piece.matches('\n').count()
+        } else {
+            piece.matches('\n').count() + 1
+        };
+        let end = offset + line_count;
+        if line >= offset && line < end {
+            return Some(piece);
+        }
+        offset = end;
+    }
+    None
+}
+
+fn is_collection_action_template(text: &str) -> bool {
+    let Ok(value) = yaml_serde::from_str::<yaml_serde::Value>(text) else {
+        return false;
+    };
+    value
+        .as_mapping()
+        .and_then(|m| m.get(yaml_serde::Value::String("action".into())))
+        .and_then(|v| v.as_str())
+        .is_some_and(|action| action == "global" || action == "reset")
 }
 
 /// Drop duplicate findings that share rule, path, message, and resolved span.
@@ -1180,11 +1278,6 @@ pub fn lint_yaml_str(text: &str) -> Vec<LintWarning> {
     lint_yaml_str_ext(text, &[], None)
 }
 
-fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
-    let line_count = text.lines().count();
-    resolve_path_to_span_range(text, path, 0, line_count)
-}
-
 /// Stream indices to try after `prefer` when a path is inherited.
 ///
 /// For each previous emit: walk that emit's previous-emit ancestry, then the
@@ -1199,7 +1292,6 @@ fn inheritance_chain(
     global_at_emit: &[Option<usize>],
 ) -> Vec<usize> {
     let mut chain = Vec::new();
-    let mut guard = 0usize;
 
     fn push_unique(chain: &mut Vec<usize>, idx: usize) {
         if !chain.contains(&idx) {
@@ -1213,12 +1305,10 @@ fn inheritance_chain(
         fallback_indices: &[Vec<usize>],
         global_at_emit: &[Option<usize>],
         chain: &mut Vec<usize>,
-        guard: &mut usize,
     ) {
-        if *guard > 64 || chain.contains(&idx) {
+        if chain.contains(&idx) {
             return;
         }
-        *guard += 1;
         if let Some(j) = source_indices.iter().position(|&s| s == idx) {
             // Previous emits first (not direct global template refs).
             if let Some(fb) = fallback_indices.get(j) {
@@ -1230,7 +1320,6 @@ fn inheritance_chain(
                             fallback_indices,
                             global_at_emit,
                             chain,
-                            guard,
                         );
                     }
                 }
@@ -1259,7 +1348,6 @@ fn inheritance_chain(
                 fallback_indices,
                 global_at_emit,
                 &mut chain,
-                &mut guard,
             );
         }
     }
@@ -1279,18 +1367,31 @@ fn resolve_path_for_document(
     inheritance: &[usize],
 ) -> Option<Span> {
     if ranges.is_empty() {
-        return resolve_path_to_span(text, path);
+        return resolve_path_to_span_lenient(text, path);
     }
     let prefer = prefer_index.min(ranges.len().saturating_sub(1));
     for idx in std::iter::once(prefer).chain(inheritance.iter().copied()) {
         let Some(&(start, end)) = ranges.get(idx) else {
             continue;
         };
-        if let Some(span) = resolve_path_to_span_range(text, path, start, end) {
+        if let Some(span) = resolve_path_to_span_range(text, path, start, end, false) {
             return Some(span);
         }
     }
-    None
+    let Some(&(start, end)) = ranges.get(prefer) else {
+        return None;
+    };
+    resolve_path_to_span_range(text, path, start, end, true)
+}
+
+fn resolve_path_to_span(text: &str, path: &str) -> Option<Span> {
+    let line_count = text.lines().count();
+    resolve_path_to_span_range(text, path, 0, line_count, false)
+}
+
+fn resolve_path_to_span_lenient(text: &str, path: &str) -> Option<Span> {
+    let line_count = text.lines().count();
+    resolve_path_to_span_range(text, path, 0, line_count, true)
 }
 
 fn resolve_path_to_span_range(
@@ -1298,6 +1399,7 @@ fn resolve_path_to_span_range(
     path: &str,
     range_start: usize,
     range_end: usize,
+    lenient_leaf: bool,
 ) -> Option<Span> {
     let lines: Vec<&str> = text.lines().collect();
     let range_end = range_end.min(lines.len());
@@ -1328,7 +1430,7 @@ fn resolve_path_to_span_range(
     let mut search_start = range_start;
     let mut last_matched_line: Option<usize> = None;
 
-    for segment in &segments {
+    for (seg_i, segment) in segments.iter().enumerate() {
         let array_index: Option<usize> = segment.parse().ok();
         let mut found = false;
 
@@ -1397,9 +1499,11 @@ fn resolve_path_to_span_range(
             line_num += 1;
         }
 
-        // Missing a leaf under an ancestor must be a miss so inheritance
-        // fallback can look at an earlier document for the full path.
         if !found {
+            let missing_last = seg_i + 1 == segments.len();
+            if lenient_leaf && missing_last && last_matched_line.is_some() {
+                break;
+            }
             return None;
         }
     }
@@ -2795,6 +2899,99 @@ logsource:
         assert!(
             span.start_line as usize >= ranges[0].0 && (span.start_line as usize) < ranges[0].1,
             "product must resolve on the global document: {span:?} {ranges:?}"
+        );
+    }
+
+    #[test]
+    fn missing_condition_span_on_detection_for_suppression() {
+        let text = "\
+title: Test
+logsource:
+    category: test
+# rsigma-disable-next-line missing_condition
+detection:
+    selection:
+        EventID: 1
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::MissingCondition)
+            .expect("expected MissingCondition");
+        let span = finding.span.expect("missing leaf should still anchor at detection:");
+        assert_eq!(span.start_line, 4, "{finding:?}");
+    }
+
+    #[test]
+    fn invalid_level_span_when_splitter_exceeds_stream_count() {
+        let text = "---\na: 1\n...\n...\n---\ntitle: Rule\nlogsource:\n    category: test\ndetection:\n    selection:\n        x: 1\n    condition: selection\nlevel: invalid_level\n";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::InvalidLevel)
+            .expect("expected InvalidLevel");
+        assert!(
+            finding.span.is_some(),
+            "whole-file fallback should still resolve level: {finding:?}"
+        );
+    }
+
+    #[test]
+    fn soft_collection_action_error_has_span() {
+        let text = "\
+action: global
+title: Base
+logsource:
+    category: test
+detection:
+    selection:
+        x: 1
+    condition: selection
+---
+action: glboal
+title: Typo
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| {
+                w.rule == LintRule::YamlParseError
+                    && w.message.contains("Unknown collection action: glboal")
+            })
+            .expect("expected soft collection error");
+        assert!(
+            finding.span.is_some(),
+            "soft error should pin the broken document: {finding:?}"
+        );
+    }
+
+    #[test]
+    fn filter_has_level_inherited_from_global_has_no_remove_fix() {
+        let text = "\
+action: global
+title: Base
+logsource:
+    category: test
+detection:
+    selection:
+        x: 1
+    condition: selection
+level: high
+---
+title: Filter
+filter:
+    selection:
+        y: 1
+    condition: selection
+";
+        let warnings = lint_yaml_str(text);
+        let finding = warnings
+            .iter()
+            .find(|w| w.rule == LintRule::FilterHasLevel)
+            .expect("expected FilterHasLevel");
+        assert!(
+            finding.fix.is_none(),
+            "Remove on inherited level in global template must not offer a fix: {finding:?}"
         );
     }
 
