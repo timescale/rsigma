@@ -340,33 +340,90 @@ mod keys {
 /// Apply every safe fix from `warnings` to `source`, returning the rewritten
 /// source plus applied/failed counts.
 ///
-/// Each fix lands on the first YAML document of `source` it changes, in
-/// document order, so identical findings in several documents of one file are
-/// fixed once each. A fix counts as `applied` only when all of its patches
-/// land, the document then reads back as exactly the requested edit, and the
-/// edit adds no Sigma parse error; otherwise the document is left as it was
-/// and the fix counts as `failed`. Unsafe fixes and warnings without a fix are
-/// ignored. An unparseable document fails every safe fix and returns the
-/// source unchanged.
+/// Each fix prefers the YAML document whose line range contains the finding's
+/// span (the document that owns the reported field). If that document cannot
+/// take the patch, documents are tried in reverse order so an `action: repeat`
+/// override still wins over an earlier template. Findings without a span are
+/// applied only when the file has a single YAML document (the patch target is
+/// unambiguous); in a multi-document file they fail instead of reverse-searching,
+/// because path existence alone can rewrite an unrelated later document.
+/// `Remove` patches that resolve to an `action: global` / `reset` template are
+/// counted as failed and do not reverse-search other documents: removing a
+/// shared inherited field would break following rules, and falling through
+/// could delete the same path on an unrelated sibling override. A fix counts
+/// as `applied` only when all of its patches land, the document then reads
+/// back as exactly the requested edit, and the edit adds no Sigma parse error;
+/// otherwise the document is left as it was and the fix counts as `failed`.
+/// Unsafe fixes and warnings without a fix are ignored. An unparseable
+/// document fails every safe fix and returns the source unchanged.
 pub fn apply_fixes_to_source(source: &str, warnings: &[&LintWarning]) -> SourceFixOutcome {
+    let ranges = crate::yaml_docs::document_line_ranges(source);
     let mut documents = split_documents(source);
     let mut applied = 0usize;
     let mut failed = 0usize;
 
-    let safe_fixes = warnings
-        .iter()
-        .filter_map(|w| w.fix.as_ref())
-        .filter(|f| f.disposition == FixDisposition::Safe);
-    for fix in safe_fixes {
-        let landed = documents.iter_mut().any(|document| {
-            match apply_fix_to_document(document, &fix.patches) {
-                Some(fixed) => {
-                    *document = fixed;
-                    true
-                }
-                None => false,
-            }
+    for warning in warnings {
+        let Some(fix) = warning.fix.as_ref() else {
+            continue;
+        };
+        if fix.disposition != FixDisposition::Safe {
+            continue;
+        }
+
+        let primary = warning.span.and_then(|span| {
+            let line = span.start_line as usize;
+            ranges
+                .iter()
+                .position(|&(start, end)| line >= start && line < end)
         });
+
+        // No span in a multi-doc file: do not reverse-search (ambiguous).
+        // No span in a single-doc file: that document is the only target.
+        if warning.span.is_none() && documents.len() != 1 {
+            failed += 1;
+            continue;
+        }
+
+        let has_remove = fix
+            .patches
+            .iter()
+            .any(|p| matches!(p, FixPatch::Remove { .. }));
+
+        // A Remove that targets an action: global / reset template must fail
+        // closed: reverse search can delete the same path on an unrelated
+        // sibling (e.g. a detection's own level override).
+        if has_remove
+            && let Some(idx) = primary
+            && is_collection_template(&documents[idx])
+        {
+            failed += 1;
+            continue;
+        }
+
+        let mut landed = false;
+        if let Some(idx) = primary
+            && let Some(fixed) = apply_fix_to_document(&documents[idx], &fix.patches)
+        {
+            documents[idx] = fixed;
+            landed = true;
+        }
+        if !landed {
+            landed = documents.iter_mut().enumerate().rev().any(|(i, document)| {
+                if Some(i) == primary {
+                    return false;
+                }
+                if has_remove && is_collection_template(document) {
+                    return false;
+                }
+                match apply_fix_to_document(document, &fix.patches) {
+                    Some(fixed) => {
+                        *document = fixed;
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
         if landed {
             applied += 1;
         } else {
@@ -406,6 +463,19 @@ fn apply_fix_to_document(text: &str, patches: &[FixPatch]) -> Option<String> {
 
 fn sigma_errors(text: &str) -> usize {
     crate::parse_sigma_yaml(text).map_or(usize::MAX, |collection| collection.error_count())
+}
+
+/// `action: global` / `reset` templates must not accept `Remove` patches: the
+/// key is shared with following rules, and per-fragment parse checks miss that.
+fn is_collection_template(text: &str) -> bool {
+    let Ok(value) = yaml_serde::from_str::<yaml_serde::Value>(text) else {
+        return false;
+    };
+    value
+        .as_mapping()
+        .and_then(|m| m.get(yaml_serde::Value::String("action".into())))
+        .and_then(|v| v.as_str())
+        .is_some_and(|action| action == "global" || action == "reset")
 }
 
 /// Apply one patch to a parsed value, the way the source edit should change it.
@@ -475,36 +545,8 @@ enum Edit<'a> {
     Remove,
 }
 
-/// Split a YAML stream into its documents' exact text, so the pieces
-/// concatenate back to `source`. A document starts at a `---` marker line,
-/// unless nothing but comments, blank lines, and directives came before it in
-/// the current piece, and after a `...` end marker line.
 fn split_documents(source: &str) -> Vec<String> {
-    let mut documents: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut has_content = false;
-    let mut ended = false;
-    for line in source.split_inclusive('\n') {
-        let bare = line.trim_end_matches(['\n', '\r']);
-        let is_marker = |marker: &str| {
-            bare.strip_prefix(marker)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
-        };
-        let blank = bare.trim().is_empty() || bare.starts_with('#');
-        if (is_marker("---") && has_content) || (ended && !blank && !bare.starts_with('%')) {
-            documents.push(std::mem::take(&mut current));
-            has_content = false;
-            ended = false;
-        }
-        current.push_str(line);
-        if is_marker("...") {
-            ended = true;
-        } else if !blank && !bare.starts_with('%') && !is_marker("---") {
-            has_content = true;
-        }
-    }
-    documents.push(current);
-    documents
+    crate::yaml_docs::split_yaml_documents(source)
 }
 
 #[cfg(test)]
@@ -867,6 +909,290 @@ mod tests {
     }
 
     #[test]
+    fn identical_inherited_fixes_apply_once() {
+        let source = "\
+action: global
+status: expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Rule A
+---
+title: Rule B
+";
+        let outcome = fix_all(source);
+        assert_eq!(outcome.failed, 0, "{outcome:?}");
+        assert_eq!(outcome.applied, 1, "{outcome:?}");
+        assert!(outcome.fixed_source.contains("status: experimental"));
+        assert!(!outcome.fixed_source.contains("expreimental"));
+    }
+
+    #[test]
+    fn remove_fix_does_not_strip_shared_global_level() {
+        let source = "\
+action: global
+level: high
+logsource:
+    category: test
+---
+title: Detection
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+detection:
+    sel:
+        a: b
+    condition: sel
+---
+title: Filter
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+filter:
+    rules:
+        - 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+    selection:
+        User: admin
+    condition: selection
+";
+        let warnings = lint_yaml_str(source);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.rule == super::super::LintRule::FilterHasLevel),
+            "expected filter_has_level: {warnings:?}"
+        );
+        let outcome = fix_all(source);
+        let global = outcome
+            .fixed_source
+            .split("---\n")
+            .next()
+            .expect("global document");
+        assert!(
+            global.contains("level: high"),
+            "shared global level must remain: {global}"
+        );
+        let after = lint_yaml_str(&outcome.fixed_source);
+        assert!(
+            after
+                .iter()
+                .all(|w| w.rule != super::super::LintRule::MissingLevel),
+            "detection must not lose inherited level: {after:?}"
+        );
+    }
+
+    #[test]
+    fn remove_on_global_does_not_reverse_onto_sibling_override() {
+        // Global level is protected; detection overrides to low; filter inherits
+        // the global. Refusing the template Remove must not delete detection's low.
+        let source = "\
+action: global
+level: high
+logsource:
+    category: test
+---
+title: Detection
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+level: low
+detection:
+    sel:
+        a: b
+    condition: sel
+---
+title: Filter
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+filter:
+    rules:
+        - 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+    selection:
+        User: admin
+    condition: selection
+";
+        let outcome = fix_all(source);
+        let parts: Vec<_> = outcome.fixed_source.split("---\n").collect();
+        assert!(
+            parts[0].contains("level: high"),
+            "global level must remain: {}",
+            parts[0]
+        );
+        assert!(
+            parts[1].contains("level: low"),
+            "detection override must not be removed by reverse search: {}",
+            parts[1]
+        );
+    }
+
+    #[test]
+    fn remove_fix_still_strips_level_owned_by_the_filter() {
+        let source = "\
+title: Filter
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+logsource:
+    category: test
+level: high
+filter:
+    rules:
+        - 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+    selection:
+        User: admin
+    condition: selection
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        assert!(
+            !outcome.fixed_source.contains("level:"),
+            "owned level should be removed: {}",
+            outcome.fixed_source
+        );
+    }
+
+    #[test]
+    fn repeat_fix_does_not_rewrite_newer_stable_global_for_older_typo() {
+        let source = "\
+title: First
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+action: global
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: global
+status: stable
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let parts: Vec<_> = outcome.fixed_source.split("---\n").collect();
+        assert!(
+            parts[1].contains("status: experimental") && !parts[1].contains("expreimental"),
+            "early typo global should be fixed: {}",
+            parts[1]
+        );
+        assert!(
+            parts[3].contains("status: stable"),
+            "later stable global must not be rewritten: {}",
+            parts[3]
+        );
+        assert!(
+            !parts[3].contains("experimental"),
+            "later stable global must not be rewritten: {}",
+            parts[3]
+        );
+    }
+
+    #[test]
+    fn repeat_fix_does_not_rewrite_valid_global_when_override_has_typo() {
+        let source = "\
+action: global
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Override
+status: expreimental
+---
+action: repeat
+title: Repeat One
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+---
+action: repeat
+title: Repeat Two
+id: 8e0b1a6d-4c3b-5a2f-9d1e-0f9a8b7c6d5e
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        assert!(
+            outcome
+                .fixed_source
+                .contains("action: global\nstatus: stable\n")
+                || outcome
+                    .fixed_source
+                    .lines()
+                    .any(|l| l.trim() == "status: stable"),
+            "global status must stay stable: {}",
+            outcome.fixed_source
+        );
+        // The first document block is the global template.
+        let global = outcome
+            .fixed_source
+            .split("---\n")
+            .next()
+            .expect("global document");
+        assert!(
+            global.contains("status: stable"),
+            "global must not become experimental: {global}"
+        );
+        assert!(
+            !global.contains("experimental"),
+            "global must not become experimental: {global}"
+        );
+        assert!(
+            outcome.fixed_source.contains("status: experimental"),
+            "override typo should be fixed: {}",
+            outcome.fixed_source
+        );
+    }
+
+    #[test]
+    fn repeat_override_fix_lands_on_the_repeat_document() {
+        // Doc 1 is valid; doc 2 repeats it with a typo'd status. The merged
+        // finding's fix must rewrite the repeat document, not the first rule.
+        let source = "\
+title: First
+status: test
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+status: expreimental
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
+        assert!(
+            first.contains("status: test"),
+            "first document must stay valid: {first}"
+        );
+        assert!(
+            !first.contains("expreimental") && !first.contains("experimental"),
+            "fix must not rewrite the first document: {first}"
+        );
+        assert!(
+            second.contains("status: experimental"),
+            "repeat document should be fixed: {second}"
+        );
+        assert!(
+            !second.contains("expreimental"),
+            "typo should be gone from the repeat document: {second}"
+        );
+    }
+
+    #[test]
     fn identical_findings_in_two_documents_are_fixed_once_each() {
         let doc = "title: T\nStatus: test\nlogsource:\n    category: test\ndetection:\n    sel:\n        a: b\n    condition: sel\n";
         let source = format!("{doc}---\n{doc}");
@@ -877,20 +1203,139 @@ mod tests {
     }
 
     #[test]
-    fn documents_split_back_into_the_same_text() {
-        for source in [
-            "",
-            "a: 1\n",
-            "# c\n---\na: 1\n---\nb: 2\n",
-            "%YAML 1.2\n---\na: 1\n...\n---\nb: 2\n",
-            "a: 1\n...\nb: 2\n",
-            "a: |\n    --- not a marker\nb: 2\r\n---\r\nc: 3",
-        ] {
-            assert_eq!(split_documents(source).concat(), source);
-        }
-        assert_eq!(split_documents("a: 1\n---\nb: 2\n").len(), 2);
-        assert_eq!(split_documents("---\na: 1\n").len(), 1);
-        assert_eq!(split_documents("a: 1\n...\nb: 2\n").len(), 2);
+    fn quoted_status_typo_fix_does_not_rewrite_later_valid_status() {
+        let source = "\
+title: First
+\"status\": expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Second
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
+        assert!(
+            first.contains("experimental"),
+            "quoted-key typo should be fixed: {first}"
+        );
+        assert!(
+            !first.contains("expreimental"),
+            "typo should be gone from the first document: {first}"
+        );
+        assert!(
+            second.contains("status: stable"),
+            "second document must stay stable: {second}"
+        );
+        assert!(
+            !second.contains("experimental"),
+            "fix must not rewrite the later valid status: {second}"
+        );
+    }
+
+    #[test]
+    fn spanless_fix_does_not_rewrite_later_valid_status() {
+        use super::super::{Fix, FixDisposition, FixPatch, LintRule, LintWarning, Severity};
+
+        let source = "\
+title: First
+status: expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Second
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+";
+        let warning = LintWarning {
+            rule: LintRule::InvalidStatus,
+            severity: Severity::Error,
+            message: "invalid status".into(),
+            path: "/status".into(),
+            span: None,
+            fix: Some(Fix {
+                title: "set status".into(),
+                disposition: FixDisposition::Safe,
+                patches: vec![FixPatch::ReplaceValue {
+                    path: "/status".into(),
+                    new_value: "experimental".into(),
+                }],
+            }),
+        };
+        let outcome = apply_fixes_to_source(source, &[&warning]);
+        assert_eq!(outcome.applied, 0, "{outcome:?}");
+        assert_eq!(outcome.failed, 1, "{outcome:?}");
+        assert_eq!(outcome.fixed_source, source);
+    }
+
+    #[test]
+    fn earlier_typo_fix_does_not_rewrite_later_valid_status() {
+        // Doc 1 has the typo; doc 2 is already valid. The fix for doc 1 must
+        // not land on doc 2's status: stable via reverse search.
+        let source = "\
+title: First
+status: expreimental
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+---
+title: Second
+status: stable
+logsource:
+    category: test
+detection:
+    sel:
+        a: b
+    condition: sel
+level: low
+";
+        let outcome = fix_all(source);
+        assert!(outcome.applied >= 1, "{outcome:?}");
+        let (first, second) = outcome.fixed_source.split_once("---\n").unwrap();
+        assert!(
+            first.contains("status: experimental"),
+            "first document should be fixed: {first}"
+        );
+        assert!(
+            !first.contains("expreimental"),
+            "typo should be gone from the first document: {first}"
+        );
+        assert!(
+            second.contains("status: stable"),
+            "second document must stay stable: {second}"
+        );
+        assert!(
+            !second.contains("experimental"),
+            "fix must not rewrite the later valid status: {second}"
+        );
     }
 
     #[test]

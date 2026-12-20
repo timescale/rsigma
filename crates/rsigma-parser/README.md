@@ -13,6 +13,7 @@ This library is part of [rsigma].
 | Function | Description |
 |----------|-------------|
 | `parse_sigma_yaml(yaml: &str)` | Parse a multi-document YAML string into a `SigmaCollection` |
+| `merge_collection_documents(yaml: &str)` | Apply `action: global` / `repeat` / `reset` and return a `CollectionMerge` (merged documents, source indices, previous-ancestry fallbacks, active global at emit time, and soft collection-action error messages; used by lint and schema validation) |
 | `parse_sigma_file(path: &Path)` | Parse a single YAML file |
 | `parse_sigma_directory(dir: &Path)` | Recursively parse all `.yml`/`.yaml` files in a directory |
 | `parse_sigma_directory_with(dir: &Path, options: &WalkOptions)` | The same with explicit walk options, such as following external links |
@@ -85,7 +86,7 @@ Iterating `yaml_serde::Deserializer::from_str` does not end after a syntax error
 | Function | Description |
 |----------|-------------|
 | `lint_yaml_value(value: &Value)` | Lint a single YAML document value (auto-detects document type) |
-| `lint_yaml_str(text: &str)` | Lint raw YAML string with source span resolution |
+| `lint_yaml_str(text: &str)` | Lint raw YAML string with source span resolution; multi-document collections are merged (`action: global` / `repeat` / `reset`) before full checks |
 | `lint_yaml_str_with_config(text: &str, config: &LintConfig)` | Lint with config-based suppression |
 | `lint_yaml_file(path: &Path)` | Lint all documents in a file |
 | `lint_yaml_file_with_config(path: &Path, config: &LintConfig)` | Lint a file with config |

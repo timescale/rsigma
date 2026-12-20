@@ -700,6 +700,73 @@ level: medium
 }
 
 #[test]
+fn merge_collection_documents_matches_parse_global() {
+    let yaml = r#"
+action: global
+title: Global Rule
+logsource:
+    product: windows
+---
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: high
+---
+detection:
+    selection:
+        EventID: 2
+    condition: selection
+level: medium
+"#;
+    let merged = merge_collection_documents(yaml).unwrap();
+    assert!(merged.soft_errors.is_empty());
+    assert_eq!(merged.documents.len(), 2);
+    assert_eq!(merged.source_indices, vec![1, 2]);
+    assert_eq!(merged.fallback_indices, vec![vec![0], vec![0]]);
+    assert_eq!(merged.global_at_emit, vec![None, None]);
+    for doc in &merged.documents {
+        let m = doc.as_mapping().unwrap();
+        assert_eq!(
+            m.get(yaml_serde::Value::String("title".into()))
+                .and_then(|v| v.as_str()),
+            Some("Global Rule")
+        );
+        assert!(
+            m.get(yaml_serde::Value::String("logsource".into()))
+                .is_some()
+        );
+        assert!(m.get(yaml_serde::Value::String("action".into())).is_none());
+    }
+}
+
+#[test]
+fn merge_collection_repeat_fallback_includes_mid_stream_global() {
+    let yaml = r#"
+title: First
+logsource:
+    product: windows
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+level: low
+---
+action: global
+status: experimental
+---
+action: repeat
+title: Second
+id: 9f1c2b7e-5d4a-4c3b-8e2f-1a0b9c8d7e6f
+"#;
+    let merged = merge_collection_documents(yaml).unwrap();
+    assert_eq!(merged.source_indices, vec![0, 2]);
+    // Repeat walks previous emit first; active global is trailing.
+    assert_eq!(merged.fallback_indices, vec![vec![], vec![0]]);
+    assert_eq!(merged.global_at_emit, vec![None, Some(1)]);
+}
+
+#[test]
 fn test_unknown_modifier_error() {
     let result = parse_field_spec("field|foobar");
     assert!(result.is_err());

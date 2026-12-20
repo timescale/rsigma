@@ -33,6 +33,7 @@ The crate has no RSigma dependencies and pulls in `yaml_serde` 0.10 (the maintai
 | Type | Purpose |
 |------|---------|
 | `parse_sigma_yaml(&str) -> Result<SigmaCollection, SigmaParserError>` | The main entry point. Accepts single-document or multi-document YAML (`---` separator). |
+| `merge_collection_documents(&str) -> Result<CollectionMerge, SigmaParserError>` | Apply `action: global` / `repeat` / `reset` the same way as `parse_sigma_yaml` and return merged documents, each document's source stream index, previous-ancestry fallback indices, the active global at emit time (for `repeat`, searched after that ancestry), and soft collection-action error messages (unknown `action`, and similar). `MergeTooDeep` is returned as an error. {{ added "unreleased" }} |
 | `parse_sigma_file(&Path)`, `parse_sigma_directory(&Path)` | File and directory variants. |
 | `parse_sigma_directory_with(&Path, &WalkOptions)` | Directory variant with explicit walk options. `parse_sigma_directory` uses the defaults: each real directory and file is visited once, and links that resolve outside the directory are skipped and recorded as `DiagnosticKind::SkippedPath` warnings that name the entry but not its target. {{ added "0.29.0" }} |
 | `walk::{walk_files, WalkOptions, Walk, WalkedFile, SkippedEntry, SkipReason, has_yaml_extension, any_file}` | The directory walker every rule, ruleset, source, and corpus loader uses. `WalkOptions` sets `follow_external_links`, a `confine_to` boundary other than the walked directory, hidden-entry skipping, `max_depth`, and the file filter. A `WalkedFile` carries the path as reached (for display) and its canonical `real_path` (to open). {{ added "0.29.0" }} |
@@ -99,7 +100,7 @@ assert_eq!(collection.rules[0].title, "Whoami");
 
 ## Linting
 
-The linter runs the {{ rsigma.lint.rules }} spec-conformance checks against parsed (or partially parsed) rules and returns `LintWarning`s:
+The linter runs the {{ rsigma.lint.rules }} spec-conformance checks against parsed (or partially parsed) rules and returns `LintWarning`s. `lint_yaml_str`, directory lint, and related helpers apply `merge_collection_documents` before full checks so multi-document collections inherit `action: global` the same way as parse/validate. {{ added "unreleased" }}
 
 ```rust
 use rsigma_parser::lint::{lint_yaml_directory, LintConfig};
