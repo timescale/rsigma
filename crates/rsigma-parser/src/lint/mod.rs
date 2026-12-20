@@ -1070,13 +1070,8 @@ fn lint_yaml_str_indexed(
         };
         if lint_raw {
             for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
-                w.span = resolve_path_for_document(
-                    text,
-                    &w.path,
-                    stream_index,
-                    &stream_ranges,
-                    &[],
-                );
+                w.span =
+                    resolve_path_for_document(text, &w.path, stream_index, &stream_ranges, &[]);
                 all_warnings.push(w);
             }
         } else {
@@ -1105,13 +1100,8 @@ fn lint_yaml_str_indexed(
             Ok(merged) => {
                 for (stream_index, message) in merged.soft_errors {
                     let mut w = err(LintRule::YamlParseError, message, "/");
-                    w.span = resolve_path_for_document(
-                        text,
-                        "/",
-                        stream_index,
-                        &stream_ranges,
-                        &[],
-                    );
+                    w.span =
+                        resolve_path_for_document(text, "/", stream_index, &stream_ranges, &[]);
                     all_warnings.push(w);
                 }
                 docs = merged.documents;
@@ -1217,9 +1207,7 @@ fn yaml_document_text_for_span(
 ) -> Option<String> {
     let line = span.start_line as usize;
     if !ranges.is_empty() {
-        let (start, end) = *ranges
-            .iter()
-            .find(|&&(s, e)| line >= s && line < e)?;
+        let (start, end) = *ranges.iter().find(|&&(s, e)| line >= s && line < e)?;
         let lines: Vec<_> = text.lines().collect();
         return Some(lines.get(start..end.min(lines.len()))?.join("\n"));
     }
@@ -1378,9 +1366,7 @@ fn resolve_path_for_document(
             return Some(span);
         }
     }
-    let Some(&(start, end)) = ranges.get(prefer) else {
-        return None;
-    };
+    let &(start, end) = ranges.get(prefer)?;
     resolve_path_to_span_range(text, path, start, end, true)
 }
 
@@ -2918,7 +2904,9 @@ detection:
             .iter()
             .find(|w| w.rule == LintRule::MissingCondition)
             .expect("expected MissingCondition");
-        let span = finding.span.expect("missing leaf should still anchor at detection:");
+        let span = finding
+            .span
+            .expect("missing leaf should still anchor at detection:");
         assert_eq!(span.start_line, 4, "{finding:?}");
     }
 
