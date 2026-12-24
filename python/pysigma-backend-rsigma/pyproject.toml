@@ -18,7 +18,7 @@ Documentation = "https://rsigma.io"
 
 [dependency-groups]
 dev = [
-  "hypothesis==6.170.32",
+  "hypothesis==6.177.1",
   "jsonschema==4.26.0",
   "mypy==2.4.1",
   "pytest==9.2.0",
