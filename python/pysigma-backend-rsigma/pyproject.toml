@@ -20,7 +20,7 @@ Documentation = "https://rsigma.io"
 dev = [
   "hypothesis==6.170.32",
   "jsonschema==4.26.0",
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pytest==9.2.0",
   "ruff==0.17.6",
   "sigma-cli==4.1.2",
