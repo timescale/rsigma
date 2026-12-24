@@ -969,7 +969,7 @@ dev = [
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "ruff", specifier = "==0.17.6" },
-    { name = "sigma-cli", specifier = "==4.1.2" },
+    { name = "sigma-cli", specifier = "==4.2.0" },
 ]
 
 [[package]]
@@ -1271,7 +1271,7 @@ wheels = [
 
 [[package]]
 name = "sigma-cli"
-version = "4.1.2"
+version = "4.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -1279,9 +1279,9 @@ dependencies = [
     { name = "prettytable" },
     { name = "pysigma" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cc/c6/2b99fa4d978fa955e082e5549e4c4f76bafe7e137e981dda8c79b3595892/sigma_cli-4.1.2.tar.gz", hash = "sha256:141d79a0814b5744e1794c350e2bb06111ff95b5e5109ab4b18e8c40a2b85bf9", size = 52951, upload-time = "2026-12-04T23:51:47.794Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/c5/7ee657a77f7e32405730034ab03ff014c5818c1fef6be8ff5b7c43f62c94/sigma_cli-4.2.0.tar.gz", hash = "sha256:da9113177c9cced45c7bc02de5d2175c9550372d249ff2e363848c1219d451f4", size = 53740, upload-time = "2026-12-13T23:02:18.964Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e8/79/da1d5b7b53baa26750b0b88049ef9d2727a764412f97e1860a7c895fdaaa/sigma_cli-4.1.2-py3-none-any.whl", hash = "sha256:65a4047ab259adeb7d8ca90388e31694521834b3dfc19ef199679c1583cab013", size = 59304, upload-time = "2026-12-04T23:51:46.584Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/45/ab893362a5504eb11098aebafcec4c5e5873fc0425c2c53c109e3725fbea/sigma_cli-4.2.0-py3-none-any.whl", hash = "sha256:8b01ffa6c8e194d264098eb71d844cd8f99881f0e0637b0beb372eab71e959b8", size = 60248, upload-time = "2026-12-13T23:02:17.797Z" },
 ]
 
 [[package]]
